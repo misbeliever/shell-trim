@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0 — Repo Map, Delta Reads, Accurate Misses & Context Audit
+- **Cargo formatting checks**: summarize rustfmt diffs by file and keep diagnostics and the exit status. Use `--raw` for the full diff.
+- **Repository map**: show entry points, directory counts, and selected top-level declarations for a repo or subdirectory within an adjustable output budget.
+- **Experimental delta reads**: opt in to unchanged-read stubs for recent full reads in the same agent session. Stats track the stubs and raw follow-ups separately.
+- **Targeted outline reads**: show heading and key lookup hints and report per-language outline drill-down rates for matched follow-ups.
+- **Repeated operations**: rank recurring reads and commands by cumulative output tokens in stats recommendations, export, and inspect.
+- **Context audit findings**: flag large startup rule files, repeated global and repo rule blocks, and large on-demand skill bodies.
+- **Byte-aware auto outlines**: use a configurable byte threshold for structured Markdown, JSON, and YAML with few lines. Automatic reads of agent instruction files keep the full text.
+- **Possible trim misses**: match explicit raw or full retries to the immediately preceding matching run. Command retries use a fingerprint of the executable name, arguments, and working directory. Older command events still contribute to savings.
+- **Rollout reporting**: stats, audit, and export accept an explicit UTC date or timestamp. Audit and export share an inclusive cutoff across transcript and telemetry data, and expose the resolved cutoff in reports. Inspect continues to open older exports.
+- **Test runner candidates**: export and inspect show aggregate counts for recognized runners to inform future trimming support.
+- **Telemetry opt-out**: set `TRM_NO_TELEMETRY=1` to stop recording new events.
+
 ## v0.2.2 — Safer Anon Exports, Exact Passthrough & Faster `git status`
 - **`trm export --anon`**: allowlists command names, known subcommands, and safe flags while omitting filenames, search terms, env values, and `--flag=value` payloads.
 - **`trm export` full bypasses**: exports all bypass records without the 200-entry cap; dashboard sampling now caps after timestamp sorting so recent entries aren't dropped.

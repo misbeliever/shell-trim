@@ -247,12 +247,14 @@ fn telemetry_tracks_gross_net_drilldowns_and_misses() {
         .unwrap();
     assert!(r3.status.success());
 
-    let r4 = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
-        .args(["read", file.to_str().unwrap(), "--raw"])
-        .output()
-        .unwrap();
-    assert!(r4.status.success());
+    for _ in 0..2 {
+        let reread = Command::new(trm_bin())
+            .env("TRM_LOG_PATH", &log)
+            .args(["read", file.to_str().unwrap(), "--raw"])
+            .output()
+            .unwrap();
+        assert!(reread.status.success());
+    }
 
     let stats = Command::new(trm_bin())
         .env("TRM_LOG_PATH", &log)
@@ -261,7 +263,7 @@ fn telemetry_tracks_gross_net_drilldowns_and_misses() {
         .unwrap();
     assert!(stats.status.success());
     let json = String::from_utf8(stats.stdout).unwrap();
-    assert!(json.contains("\"events\":4"), "got: {json}");
+    assert!(json.contains("\"events\":5"), "got: {json}");
     assert!(json.contains("\"outline_drilldowns\":1"), "got: {json}");
     assert!(json.contains("\"trim_misses\":1"), "got: {json}");
 
@@ -511,13 +513,15 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
     assert!(gs.contains("… [+"), "expected long-line truncation: {gs}");
 
     // Follow-up `--all` on same pattern by same agent -> counts as 1 trim miss
-    let all = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
-        .env("TRM_AGENT", "codex")
-        .args(["rg", "--all", "needle", dir.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(all.status.success());
+    for _ in 0..2 {
+        let all = Command::new(trm_bin())
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_AGENT", "codex")
+            .args(["rg", "--all", "needle", dir.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(all.status.success());
+    }
 
     let stats = Command::new(trm_bin())
         .env("TRM_LOG_PATH", &log)
@@ -525,7 +529,7 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
         .output()
         .unwrap();
     let sj = String::from_utf8(stats.stdout).unwrap();
-    assert!(sj.contains("\"events\":2"), "got: {sj}");
+    assert!(sj.contains("\"events\":3"), "got: {sj}");
     assert!(sj.contains("\"trim_misses\":1"), "got: {sj}");
 
     let _ = fs::remove_dir_all(&dir);
@@ -707,6 +711,83 @@ fn copilot_and_pi_install_uninstall_and_audit() {
     assert!(pj.contains("\"rg\":1"), "got: {pj}");
 
     let _ = fs::remove_dir_all(&fake_home);
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_retries_match_only_the_previous_same_invocation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("cargo_retry");
+    let other_dir = dir.join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let log = dir.join("events.jsonl");
+    let cargo = dir.join("cargo");
+    fs::write(
+        &cargo,
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' 'running 1 test' 'test example::one ... ok' ",
+            "'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .current_dir(cwd)
+            .env("PATH", &dir)
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "cargo_retry")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for _ in 0..3 {
+        let trimmed = run(&dir, &["cargo", "test"]);
+        assert!(!trimmed.contains("example::one"), "{trimmed}");
+    }
+    for (cwd, args) in [
+        (&dir, &["cargo", "test", "--all", "--raw"][..]),
+        (&other_dir, &["cargo", "test", "--raw"][..]),
+    ] {
+        let raw = run(cwd, args);
+        assert!(raw.contains("example::one"), "{raw}");
+    }
+    let unmatched = run(&dir, &["stats", "--json"]);
+    assert!(unmatched.contains(r#""trim_misses":0"#), "{unmatched}");
+
+    for _ in 0..2 {
+        run(&dir, &["cargo", "test", "--raw"]);
+    }
+    let matched = run(&dir, &["stats", "--json"]);
+    assert!(matched.contains(r#""events":7"#), "{matched}");
+    assert!(matched.contains(r#""trim_misses":1"#), "{matched}");
+
+    let legacy_log = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (before, fp_and_after) = line.split_once(r#","fp":"#).unwrap();
+            let (_, after) = fp_and_after.split_once(r#","lang":"#).unwrap();
+            format!(r#"{before},"lang":{after}"#) + "\n"
+        })
+        .collect::<String>();
+    fs::write(&log, legacy_log).unwrap();
+    let legacy = run(&dir, &["stats", "--json"]);
+    assert!(legacy.contains(r#""events":7"#), "{legacy}");
+    assert!(legacy.contains(r#""trim_misses":0"#), "{legacy}");
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1843,6 +1924,321 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
 }
 
 #[test]
+fn markdown_auto_outline_uses_bytes_and_preserves_full_instruction_reads() {
+    let dir = temp_dir("markdown_outline_bytes");
+    let config = dir.join("config.toml");
+    let doc = dir.join("guide.md");
+    let prose = "Detailed paragraph content. ".repeat(130);
+    let structured = format!("# First\n{prose}\n## Second\n{prose}\n## Third\n{prose}\n");
+    fs::write(&doc, &structured).unwrap();
+    let run = |path: &std::path::Path, args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .env("TRM_CONFIG", &config)
+            .args(["read", path.to_str().unwrap(), "--no-stats"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let auto = run(&doc, &[]);
+    assert!(
+        auto.contains("outline of 6 lines") && auto.contains("Third"),
+        "{auto}"
+    );
+    assert!(!auto.contains(&prose), "{auto}");
+    assert_eq!(run(&doc, &["--raw"]), structured);
+    assert_eq!(run(&doc, &["-r", "2-2"]), format!("{prose}\n"));
+
+    let headings = "# First\n## Second\n## Third\n";
+    let below_threshold = format!("{headings}{}\n", "x".repeat(10_238 - headings.len()));
+    fs::write(&doc, &below_threshold).unwrap();
+    assert_eq!(run(&doc, &[]), below_threshold);
+    fs::write(&doc, format!("{below_threshold}\n")).unwrap();
+    assert!(run(&doc, &[]).contains("outline of"));
+
+    for name in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "SKILL.md",
+        "copilot-instructions.md",
+    ] {
+        let instructions = dir.join(name);
+        let full_text = structured.repeat(60);
+        fs::write(&instructions, &full_text).unwrap();
+        assert_eq!(run(&instructions, &[]), full_text, "{name}");
+        assert!(
+            run(&instructions, &["--outline"]).contains("outline of"),
+            "{name}"
+        );
+    }
+
+    let unstructured = format!("{}\n", prose.repeat(3));
+    fs::write(&doc, &unstructured).unwrap();
+    assert_eq!(run(&doc, &[]), unstructured);
+
+    let minified = format!("{}\n", prose.repeat(7));
+    fs::write(&doc, &minified).unwrap();
+    let compact = run(&doc, &[]);
+    assert!(compact.contains("minified"), "{compact}");
+    assert!(compact.len() < minified.len());
+    assert_eq!(run(&doc, &["--raw"]), minified);
+
+    fs::write(&doc, &structured).unwrap();
+    for threshold in [0, structured.len() + 1] {
+        fs::write(
+            &config,
+            format!("[read]\nmarkdown_outline_bytes = {threshold}\n"),
+        )
+        .unwrap();
+        assert_eq!(run(&doc, &[]), structured);
+    }
+
+    let only_headings = "# One\n## Two\n## Three\n";
+    fs::write(&doc, only_headings).unwrap();
+    fs::write(&config, "markdown_outline_bytes = 1\n").unwrap();
+    assert_eq!(run(&doc, &[]), only_headings);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
+    let dir = temp_dir("delta_reads");
+    let log = dir.join("events.jsonl");
+    let config = dir.join("config.toml");
+    let file = dir.join("notes.txt");
+    let first = "Original content. ".repeat(20) + "\n";
+    let changed = first.replace("Original", "Modified");
+    assert_eq!(first.len(), changed.len());
+    fs::write(&file, &first).unwrap();
+
+    let run = |session: &str, args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", &config)
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", session)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let dir_cache = dir.join(".cache/trm/read-delta-v1");
+    assert_eq!(run("first", &["read", "notes.txt"]), first);
+    assert!(!dir_cache.exists());
+    assert_ne!(
+        run(
+            "first",
+            &["read", "notes.txt", "--delta", "--max-chars", "10"]
+        ),
+        first
+    );
+    assert!(!dir_cache.exists());
+    assert_eq!(run("first", &["read", "notes.txt", "--delta"]), first);
+
+    let absolute = file.to_str().unwrap();
+    let stub = run("first", &["read", absolute, "--delta"]);
+    assert!(stub.contains("unchanged since full read"), "{stub}");
+    assert_eq!(stub.lines().count(), 1);
+    assert_eq!(run("first", &["read", absolute, "--raw"]), first);
+    assert_eq!(run("second", &["read", absolute, "--delta"]), first);
+
+    fs::write(&file, &changed).unwrap();
+    fs::write(&config, "[read]\ndelta = true\n").unwrap();
+    assert_eq!(run("first", &["read", absolute]), changed);
+    assert!(run("first", &["read", absolute]).contains("unchanged since full read"));
+
+    for entry in fs::read_dir(&dir_cache).unwrap().flatten() {
+        let path = entry.path();
+        let record = fs::read_to_string(&path).unwrap();
+        let mut fields = record.split_ascii_whitespace();
+        fs::write(
+            &path,
+            format!("{} {} 1\n", fields.next().unwrap(), fields.next().unwrap()),
+        )
+        .unwrap();
+    }
+    assert_eq!(run("first", &["read", absolute]), changed);
+    let stats = run("first", &["stats", "--json"]);
+    assert!(stats.contains(r#""delta_stubs":2"#), "{stats}");
+    assert!(stats.contains(r#""delta_raw_followups":1"#), "{stats}");
+    assert!(stats.contains(r#""trim_misses":0"#), "{stats}");
+    assert!(!stats.contains(r#""stub_tokens_avoided":0"#), "{stats}");
+    let stats = run("first", &["stats", "--recommend"]);
+    assert!(
+        stats.contains("Delta stubs: 2 (1 --raw follow-ups)"),
+        "{stats}"
+    );
+    assert!(!stats.contains("delta = false"), "{stats}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn delta_reads_fall_back_when_home_cache_is_unwritable() {
+    let dir = temp_dir("delta_fallback");
+    let user = format!(
+        "test-{}-{}",
+        std::process::id(),
+        dir.file_name().unwrap().to_string_lossy()
+    );
+    let fallback = PathBuf::from(format!("/tmp/trm-read-delta-v1-{user}"));
+    fs::write(dir.join(".cache"), "blocks cache directory creation").unwrap();
+    let content = "A line worth remembering in the fallback cache.\n".repeat(8);
+    fs::write(dir.join("notes.txt"), &content).unwrap();
+    let run = |flag: &str| {
+        let out = Command::new(trm_bin())
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_NO_TELEMETRY", "1")
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "fallback")
+            .env("USER", &user)
+            .args(["read", "notes.txt", flag])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run("--delta"), content);
+    assert!(run("--delta").contains("unchanged since full read"));
+    let slot = fs::read_dir(&fallback)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = fs::read_to_string(&slot).unwrap();
+    let (hashes, _) = record.trim_end().rsplit_once(' ').unwrap();
+    fs::write(slot, format!("{hashes} 1\n")).unwrap();
+    assert_eq!(run("--raw"), content);
+    assert!(run("--delta").contains("unchanged since full read"));
+    fs::remove_dir_all(fallback).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reports_outline_drilldown_rate_for_targeted_headings_and_full_retries() {
+    let dir = temp_dir("outline_drilldown_rate");
+    let log = dir.join("events.jsonl");
+    let doc = dir.join("guide.md");
+    let prose = "An example paragraph with enough detail to outline. ".repeat(75);
+    fs::write(
+        &doc,
+        format!("# Start\n{prose}\n# Middle Section\n{prose}\n# End\n{prose}\n"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "outline-rate")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let file = doc.to_str().unwrap();
+    assert!(run(&["read", file]).contains("-s <heading>"));
+    let targeted = run(&["read", file, "-s", "Middle Section"]);
+    assert!(targeted.contains("# Middle Section") && !targeted.contains("# End"));
+    run(&["read", file]);
+    run(&["read", file, "--raw"]);
+    let expected = "markdown outline drill-down rate: 50.0% (targeted 1, possible misses 1)";
+    assert!(run(&["stats", "--by-lang"]).contains(expected));
+
+    let report = run(&["export", "--since", "all"]);
+    assert!(
+        report.contains(r#""outline_drilldown_pct": 50.0"#),
+        "{report}"
+    );
+    let report_path = dir.join("report.json");
+    fs::write(&report_path, report).unwrap();
+    assert!(run(&["inspect", report_path.to_str().unwrap()]).contains(expected));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn structured_data_auto_outline_uses_bytes_and_keeps_unicode_previews() {
+    let dir = temp_dir("structured_data_outline");
+    let config = dir.join("config.toml");
+    let value = "é".repeat(1_800);
+    let json = format!(
+        "{{\n  \"first\": \"a{value}\",\n  \"second\": \"third {value}\",\n  \"third\": \"{value}\"\n}}\n"
+    );
+    let yaml = format!("first: {value}\nsecond: third {value}\nthird: {value}\n");
+    for (name, content) in [("package.json", json), ("workflow.yml", yaml)] {
+        let path = dir.join(name);
+        fs::write(&path, &content).unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new(trm_bin())
+                .env("TRM_CONFIG", &config)
+                .args(["read", path.to_str().unwrap(), "--no-stats"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        fs::write(&config, "").unwrap();
+        let output = run(&[]);
+        for key in ["first", "second", "third"] {
+            assert!(output.contains(key), "{output}");
+        }
+        assert!(
+            output.contains("outline of") && output.contains("é…"),
+            "{output}"
+        );
+        assert!(output.contains("-s <key>"), "{output}");
+        let key = run(&["-s", "third"]);
+        assert!(key.contains("third") && !key.contains("second"), "{key}");
+        assert!(output.len() < content.len());
+        assert_eq!(run(&["--raw"]), content);
+        assert_eq!(
+            run(&["-r", "2-2"]),
+            format!("{}\n", content.lines().nth(1).unwrap())
+        );
+
+        fs::write(&config, "[read]\noutline_bytes = 0\n").unwrap();
+        assert_eq!(run(&[]), content);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
     let dir = temp_dir("raw_mode_split");
     let log = dir.join("events.jsonl");
@@ -2223,6 +2619,233 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
 }
 
 #[test]
+fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
+    let dir = temp_dir("repeated_operations");
+    let log = dir.join("events.jsonl");
+    let mut events = String::new();
+    for (cmd, path, fp, requested, effective, tokens) in [
+        ("git", "git:diff", "a", "raw", "raw", 600),
+        ("git", "git:diff", "a", "all", "all", 600),
+        ("git", "git:diff", "a", "auto", "raw", 600),
+        ("git", "git:diff", "b", "auto", "raw", 2_000),
+        ("read", "AGENTS.md", "", "auto", "raw", 500),
+        ("read", "AGENTS.md", "", "raw", "raw", 500),
+        (
+            "rg",
+            "rg:private-fixture-query",
+            "c",
+            "auto",
+            "grouped",
+            200,
+        ),
+        ("rg", "rg:private-fixture-query", "c", "all", "all", 200),
+    ] {
+        let fingerprint = if fp.is_empty() {
+            "null".to_string()
+        } else {
+            format!(r#""{fp}""#)
+        };
+        events.push_str(&format!(
+            r#"{{"ts":100,"cmd":"{cmd}","path":"{path}","fp":{fingerprint},"lang":"text","req_mode":"{requested}","eff_mode":"{effective}","total_lines":100,"raw_bytes":10000,"out_bytes":1000,"raw_tokens":2500,"out_tokens":{tokens}}}"#
+        ));
+        events.push('\n');
+    }
+    fs::write(&log, events).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .env("TRM_HOME", &dir)
+            .env("TRM_LOG_PATH", &log)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let stats = run(&["stats", "--recommend"]);
+    let start = stats.find("Repeated operations by output tokens").unwrap();
+    let ranking = &stats[start..];
+    assert!(
+        ranking.contains("1,800 tok over 3 calls  git:diff"),
+        "{ranking}"
+    );
+    assert!(
+        ranking.contains("raw 1, all 1, auto passthrough 1"),
+        "{ranking}"
+    );
+    assert!(ranking.find("git:diff").unwrap() < ranking.find("AGENTS.md").unwrap());
+    assert!(!ranking.contains("2,000 tok"), "{ranking}");
+    assert!(ranking.contains("trm audit --context"), "{ranking}");
+
+    let report = run(&["export", "--since", "all", "--anon"]);
+    assert!(!report.contains("private-fixture-query"), "{report}");
+    let report_path = dir.join("report.json");
+    fs::write(&report_path, report).unwrap();
+    let inspect = run(&["inspect", report_path.to_str().unwrap()]);
+    assert!(inspect.contains("Repeated operations by output tokens"));
+    assert!(
+        inspect.contains("1,800 tok over 3 calls  git:diff"),
+        "{inspect}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
+    let dir = temp_dir("repo_map");
+    for folder in ["src", "tests", "target"] {
+        fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fixture\"\n").unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        "fn hidden_symbol() {}\npub struct PublicType {}\nimpl PublicType {\n    pub fn nested_method() {}\n}\npub fn api_one() {}\npub fn api_two() {}\npub fn api_three() {}\npub fn api_four() {}\npub fn api_five() {}\n",
+    ).unwrap();
+    fs::write(
+        dir.join("src/worker.rs"),
+        "pub fn worker_entry() {}\nmod external; // module declaration\nmod inline {}\nfn main() {}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("tests/demo.rs"), "pub fn test_only() {}\n").unwrap();
+    fs::write(dir.join("target/generated.rs"), "pub fn generated() {}\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let full = run(&["map"]);
+    assert!(
+        full.contains("Entry: Cargo.toml") && full.contains("tests/ (1 files)"),
+        "{full}"
+    );
+    assert!(
+        full.contains("src/main.rs:2 pub struct PublicType"),
+        "{full}"
+    );
+    assert!(
+        full.contains("src/worker.rs:1 pub fn worker_entry"),
+        "{full}"
+    );
+    assert_eq!(full.matches("src/main.rs:").count(), 5, "{full}");
+    assert!(full.contains("src/worker.rs:4 fn main()"), "{full}");
+    assert!(full.contains("src/worker.rs:3 mod inline"), "{full}");
+    for excluded in [
+        "hidden_symbol",
+        "nested_method",
+        "test_only",
+        "generated",
+        "mod external",
+    ] {
+        assert!(!full.contains(excluded), "{full}");
+    }
+    assert!(full.contains("Omitted:"), "{full}");
+    let scoped = run(&["map", "tests"]);
+    assert!(
+        scoped.contains("tests/demo.rs:1 pub fn test_only"),
+        "{scoped}"
+    );
+    assert!(!scoped.contains("PublicType"), "{scoped}");
+    let small = run(&["map", "--budget=64"]);
+    assert!((small.len() * 10).div_ceil(42) <= 64, "{small}");
+
+    for args in [&["init", "-q"][..], &["add", "src/main.rs"][..]] {
+        assert!(
+            Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let tracked = run(&["map", "src"]);
+    assert!(
+        tracked.contains("PublicType") && !tracked.contains("worker_entry"),
+        "{tracked}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_audit_flags_repeated_rules_and_keeps_skill_bodies_out_of_startup_totals() {
+    let dir = temp_dir("context_findings");
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    let skill_dir = home.join(".codex/skills/example");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+
+    let repeated = "private-fixture-marker: use the documented commands and check their output before completing the task. ".repeat(3);
+    fs::write(
+        home.join(".codex/AGENTS.md"),
+        format!(
+            "# Global heading\n\n{repeated}\n\n{}",
+            "Extra startup detail. ".repeat(250)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("AGENTS.md"),
+        format!("# Repo heading\n\n{}\n", repeated.replace(". ", ".\n")),
+    )
+    .unwrap();
+    fs::write(repo.join("CLAUDE.md"), &repeated).unwrap();
+
+    let skill = skill_dir.join("SKILL.md");
+    let metadata = "---\r\nname: example\r\ndescription: Example skill.\r\n---\r\n";
+    fs::write(&skill, metadata).unwrap();
+    let audit = |extra: &[&str]| {
+        let out = Command::new(trm_bin())
+            .current_dir(&repo)
+            .env("TRM_HOME", &home)
+            .args(["audit", "--context", "--agent", "codex"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let before = audit(&["--json"]);
+    assert!(before.contains(r#""heavy_skill_bodies": []"#));
+    fs::write(
+        &skill,
+        format!("{metadata}{}", "private-skill-body ".repeat(600)),
+    )
+    .unwrap();
+    let after = audit(&["--json"]);
+    assert_eq!(
+        before.lines().nth(1),
+        after.lines().nth(1),
+        "startup total changed"
+    );
+    assert!(after.contains(r#""large_rule_files": [{"path":"#));
+    assert_eq!(after.matches(r#""shared_tokens_est":"#).count(), 1);
+    assert!(after.contains(r#""global_line": 3"#) && after.contains(r#""repo_line": 3"#));
+    assert!(after.contains(r#""heavy_skill_bodies": [{"name": "example""#));
+    assert!(!after.contains("private-fixture-marker") && !after.contains("private-skill-body"));
+    let text = audit(&[]);
+    for heading in [
+        "Large always-on rule files",
+        "Repeated global and repo rule blocks",
+        "Large skill bodies (loaded on demand)",
+    ] {
+        assert!(text.contains(heading), "{text}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn audit_context_offline_and_export_anon() {
     let dir = temp_dir("context_anon");
     let log = dir.join("events.jsonl");
@@ -2427,6 +3050,138 @@ fn export_keeps_all_bypasses_past_200_and_anon_hides_operands() {
         !json.contains("internal-client"),
         "anon export leaked search term"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_and_export_share_an_inclusive_rollout_cutoff() {
+    let dir = temp_dir("rollout_cutoff");
+    let audit_dir = dir.join("audit");
+    fs::create_dir_all(&audit_dir).unwrap();
+    let mut transcript = String::new();
+    for (timestamp, name) in [
+        ("", "undated"),
+        (r#""timestamp":"2026-02-27T23:59:59Z","#, "before"),
+        (r#""timestamp":"2026-02-28T02:00:00+02:00","#, "at"),
+        (r#""timestamp":"2026-02-28T00:00:01Z","#, "after"),
+        (r#""timestamp":"invalid","#, "invalid"),
+    ] {
+        transcript.push_str(&format!(
+            r#"{{{timestamp}"message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"cat {name}.txt"}}}}]}}}}"#
+        ));
+        transcript.push('\n');
+    }
+    transcript.push_str(concat!(
+        r#"{"timestamp":"2026-02-27T23:59:59Z","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"jest"}}]}}"#,
+        "\n",
+        r#"{"timestamp":"2026-02-28T00:00:01Z","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"python3 -m pytest private_operand.py && go test ./private-package"}}]}}"#,
+        "\n",
+    ));
+    fs::write(audit_dir.join("session.jsonl"), transcript).unwrap();
+
+    let cutoff = 1_772_236_800_u64;
+    let log = dir.join("events.jsonl");
+    let events: String = [cutoff - 1, cutoff, cutoff + 1]
+        .iter()
+        .map(|ts| format!(
+            r#"{{"ts":{ts},"cmd":"read","path":"file.txt","lang":"text","req_mode":"auto","eff_mode":"raw","total_lines":10,"raw_bytes":300,"out_bytes":200,"raw_tokens":75,"out_tokens":50}}"#
+        ) + "\n")
+        .collect();
+    fs::write(&log, events).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .env("TRM_HOME", &dir)
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_AUDIT_DIR", format!("claude:{}", audit_dir.display()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for args in [
+        &["stats", "--json", "--since=2026-02-28"][..],
+        &["stats", "--json", "-s", "2026-02-28T00:00:00Z"][..],
+    ] {
+        let stats = run(args);
+        assert!(stats.contains(r#""events":2"#), "{stats}");
+    }
+    let stats = run(&["stats", "--json"]);
+    assert!(stats.contains(r#""events":3"#), "{stats}");
+
+    let audit = run(&["audit", "--since=2026-02-28", "--json"]);
+    assert!(
+        audit.contains(&format!(r#""since_cutoff_unix_secs":{cutoff}"#)),
+        "{audit}"
+    );
+    assert!(audit.contains(r#""bypasses":2"#), "{audit}");
+
+    let report = run(&["export", "-s", "2026-02-28T00:00:00Z"]);
+    assert!(
+        report.contains(&format!(r#""since_cutoff_unix_secs": {cutoff}"#)),
+        "{report}"
+    );
+    assert!(report.contains(r#""events": 2"#), "{report}");
+    assert!(report.contains(r#""bypasses": 2"#), "{report}");
+    for name in ["at", "after"] {
+        assert!(report.contains(&format!("cat {name}.txt")), "{report}");
+    }
+    for name in ["before", "undated", "invalid"] {
+        assert!(!report.contains(&format!("cat {name}.txt")), "{report}");
+    }
+    let anon = run(&["export", "--since=2026-02-28", "--anon"]);
+    assert!(
+        anon.contains(r#""runner_candidates": {"go test": 1, "pytest": 1}"#),
+        "{anon}"
+    );
+    assert!(!anon.contains("private_operand.py"), "{anon}");
+    assert!(!anon.contains("private-package"), "{anon}");
+
+    let report_path = dir.join("report.json");
+    fs::write(&report_path, report).unwrap();
+    let inspected = run(&["inspect", report_path.to_str().unwrap()]);
+    assert!(inspected.contains(&cutoff.to_string()));
+    assert!(inspected.contains("Test runner candidates"));
+    assert!(inspected.contains("pytest: 1"));
+
+    let all = run(&["export", "-s", "all"]);
+    assert!(all.contains(r#""events": 3"#), "{all}");
+    assert!(all.contains(r#""bypasses": 5"#), "{all}");
+    assert!(all.contains(r#""since_cutoff_unix_secs": null"#), "{all}");
+
+    let relative = run(&["export", "-s", "36500d"]);
+    assert!(
+        relative.contains(r#""since_secs": 3153600000"#),
+        "{relative}"
+    );
+    assert!(relative.contains(r#""bypasses": 5"#), "{relative}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn telemetry_opt_out_preserves_existing_events() {
+    let dir = temp_dir("telemetry_opt_out");
+    let log = dir.join("events.jsonl");
+    let src = dir.join("example.rs");
+    fs::write(&src, "fn main() {}\n").unwrap();
+    fs::write(&log, "existing log\n").unwrap();
+
+    let output = Command::new(trm_bin())
+        .env("TRM_NO_TELEMETRY", "1")
+        .env("TRM_LOG_PATH", &log)
+        .args(["read", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("fn main() {}"));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "existing log\n");
 
     let _ = fs::remove_dir_all(&dir);
 }

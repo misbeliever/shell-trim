@@ -116,6 +116,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         };
         telemetry::log_search_event(
             &query_key,
+            &opts.rg_args,
             req_mode,
             eff_mode,
             total_lines,

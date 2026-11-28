@@ -75,6 +75,7 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         telemetry::log_cmd_event(
             "fs",
             &key,
+            telemetry::command_fingerprint("ls", &opts.args),
             "fs",
             req_mode,
             eff_mode,
@@ -232,6 +233,7 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         telemetry::log_cmd_event(
             "fs",
             &key,
+            telemetry::command_fingerprint("find", &opts.args),
             "fs",
             req_mode,
             eff_mode,
@@ -347,7 +349,7 @@ fn filter_noisy_find_lines(raw: &str) -> String {
     out
 }
 
-fn is_noisy_path(path: &str) -> bool {
+pub(crate) fn is_noisy_path(path: &str) -> bool {
     path.split('/').any(|seg| NOISY_DIRS.contains(&seg))
 }
 

@@ -11,6 +11,23 @@ use crate::telemetry;
 
 const BINARY_SNIFF_BYTES: usize = 8192;
 
+pub(crate) fn is_agent_instruction(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            [
+                "AGENTS.md",
+                "CLAUDE.md",
+                "GEMINI.md",
+                "SKILL.md",
+                "copilot-instructions.md",
+            ]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+        })
+}
+
 pub fn run(opts: &ReadOptions) -> Result<(), String> {
     let multi = opts.paths.len() > 1;
     for (idx, path) in opts.paths.iter().enumerate() {
@@ -101,8 +118,21 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
 
     // Decide effective mode (honoring optional ~/.config/trm/config.toml thresholds)
     let cfg = Config::load();
+    let is_markdown_instruction = lang == Language::Markdown && is_agent_instruction(path);
+    let byte_outline = (opts.mode == ReadMode::Auto
+        && effective_range.is_none()
+        && !is_markdown_instruction
+        && matches!(lang, Language::Markdown | Language::Json | Language::Yaml)
+        && cfg.outline_bytes != 0
+        && baseline_bytes >= cfg.outline_bytes)
+        .then(|| outline::extract_outline(&strip_cr_lines(slice_lines), lang));
+    let outline_by_bytes = byte_outline
+        .as_ref()
+        .is_some_and(|entries| entries.len() >= 3);
     let is_minified_auto = opts.mode == ReadMode::Auto
         && effective_range.is_none()
+        && !is_markdown_instruction
+        && !outline_by_bytes
         && total_lines <= cfg.small_lines
         && baseline_bytes >= cfg.minified_bytes;
 
@@ -111,7 +141,11 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
 
     let mut eff_mode = match opts.mode {
         ReadMode::Auto => {
-            if effective_range.is_some() || (total_lines <= cfg.small_lines && !is_minified_auto) {
+            if effective_range.is_some() || is_markdown_instruction {
+                ReadMode::Raw
+            } else if outline_by_bytes {
+                ReadMode::Outline
+            } else if total_lines <= cfg.small_lines && !is_minified_auto {
                 ReadMode::Raw
             } else if total_lines > cfg.outline_lines && lang.supports_outline() {
                 ReadMode::Outline
@@ -179,10 +213,12 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                 }
             }
             ReadMode::Outline => {
-                let clean_slice = strip_cr_lines(slice_lines);
-                let outlined = outline::extract_outline(&clean_slice, lang);
+                let outlined = byte_outline.unwrap_or_else(|| {
+                    outline::extract_outline(&strip_cr_lines(slice_lines), lang)
+                });
                 if outlined.len() < 3 && opts.mode == ReadMode::Auto {
                     eff_mode = ReadMode::Minimal;
+                    let clean_slice = strip_cr_lines(slice_lines);
                     let items = filter::filter_lines(
                         &clean_slice,
                         slice_start_1based,
@@ -196,16 +232,72 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                     )]
                 } else {
                     let mut v = outlined;
+                    let (target, result) = match lang {
+                        Language::Markdown => ("heading", "section text"),
+                        Language::Json | Language::Yaml => ("key", "a key's lines"),
+                        _ => ("symbol", "raw code"),
+                    };
                     v.push(format!(
-                        "[trm: outline of {total_lines} lines ({}) — 'trm read {path} -r START-END' or '-s <symbol>' for raw code]",
+                        "[trm: outline of {total_lines} lines ({}) — 'trm read {path} -r START-END' or '-s <{target}>' for {result}]",
                         lang.name()
                     ));
-                    v
+                    if opts.mode == ReadMode::Auto
+                        && outline_by_bytes
+                        && !opts.line_numbers
+                        && v.iter().map(|line| line.len() + 1).sum::<usize>() >= baseline_bytes
+                    {
+                        eff_mode = ReadMode::Raw;
+                        format_raw(slice_lines, slice_start_1based, false)
+                    } else {
+                        v
+                    }
                 }
             }
             ReadMode::Auto => unreachable!(),
         }
     };
+
+    let delta_enabled = opts.delta || cfg.delta;
+    let delta_read = if eff_mode_label.is_none()
+        && eff_mode == ReadMode::Raw
+        && matches!(opts.mode, ReadMode::Auto | ReadMode::Raw)
+        && effective_range.is_none()
+        && opts.max_chars.is_none()
+        && opts.max_lines.is_none()
+        && !opts.line_numbers
+        && !is_agent_instruction(path)
+        && path != "-"
+        && (delta_enabled || opts.mode == ReadMode::Raw)
+    {
+        crate::read_delta::DeltaRead::load(path, &raw_bytes_vec, delta_enabled)
+    } else {
+        None
+    };
+    if delta_enabled
+        && opts.mode == ReadMode::Auto
+        && let Some((now, since)) = delta_read.as_ref().and_then(|entry| {
+            let now = telemetry::now_secs();
+            entry.unchanged_since(now).map(|since| (now, since))
+        })
+    {
+        let message = format!(
+            "[trm: unchanged since full read {}; use --raw to reprint]",
+            telemetry::fmt_age(since, now)
+        );
+        if message.len() + 1 < baseline_bytes {
+            return emit_and_log(
+                path,
+                lang,
+                "auto",
+                "delta",
+                None,
+                total_lines,
+                baseline_bytes,
+                &[message],
+                opts.log_stats,
+            );
+        }
+    }
 
     apply_limits(&mut output_lines, opts, !skip_max_chars_in_limits);
     emit_and_log(
@@ -218,7 +310,11 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         baseline_bytes,
         &output_lines,
         opts.log_stats,
-    )
+    )?;
+    if let Some(entry) = delta_read {
+        entry.remember(telemetry::now_secs());
+    }
+    Ok(())
 }
 
 fn run_symbol_read(
@@ -397,6 +493,8 @@ fn emit_and_log(
     handle
         .write_all(rendered.as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
+
+    handle.flush().map_err(|e| format!("write failed: {e}"))?;
 
     if log_stats {
         let canonical_path = if path == "-" {

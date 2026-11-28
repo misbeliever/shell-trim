@@ -9,6 +9,8 @@ pub struct Config {
     pub small_lines: usize,
     pub outline_lines: usize,
     pub minified_bytes: usize,
+    pub outline_bytes: usize,
+    pub delta: bool,
     pub rg_max_total: usize,
     pub rg_per_file: usize,
     pub rg_max_chars: usize,
@@ -21,6 +23,8 @@ impl Default for Config {
             small_lines: 80,
             outline_lines: 260,
             minified_bytes: 12_288,
+            outline_bytes: 10_240,
+            delta: false,
             rg_max_total: 50,
             rg_per_file: 6,
             rg_max_chars: 180,
@@ -85,6 +89,19 @@ impl Config {
                 "outline_lines" | "read.outline_lines" => {
                     if let Ok(n) = val.parse() {
                         cfg.outline_lines = n;
+                    }
+                }
+                "outline_bytes"
+                | "read.outline_bytes"
+                | "markdown_outline_bytes"
+                | "read.markdown_outline_bytes" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.outline_bytes = n;
+                    }
+                }
+                "delta" | "read.delta" => {
+                    if let Ok(enabled) = val.parse() {
+                        cfg.delta = enabled;
                     }
                 }
                 "minified_bytes" | "read.minified_bytes" => {

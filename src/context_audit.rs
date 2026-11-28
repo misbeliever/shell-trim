@@ -13,12 +13,17 @@ use crate::json::{JsonParser, json_string};
 use crate::style::{Theme, fmt_compact};
 use crate::telemetry;
 
+const LARGE_RULE_TOKENS: usize = 1_000;
+const LARGE_SKILL_BODY_TOKENS: usize = 2_000;
+const MIN_SHARED_BLOCK_BYTES: usize = 160;
+
 struct RuleItem {
     agent: String,
     path: String,
     bytes: usize,
     tokens: usize,
     has_trm: bool,
+    blocks: BTreeMap<String, usize>,
 }
 
 struct SkillItem {
@@ -26,6 +31,16 @@ struct SkillItem {
     source: String,
     name: String,
     bytes: usize,
+    tokens: usize,
+    path: String,
+    body_tokens: usize,
+}
+
+struct RuleOverlap<'a> {
+    global: &'a RuleItem,
+    repo: &'a RuleItem,
+    global_line: usize,
+    repo_line: usize,
     tokens: usize,
 }
 
@@ -85,7 +100,7 @@ pub fn load_snapshot() -> ContextSnapshot {
     let ancestors = repo_ancestors(&cwd);
     let want_all = |_: &str| true;
 
-    let rules = scan_rules(&home, &ancestors, &want_all);
+    let rules = scan_rules(&home, &ancestors, &want_all, false);
     let skill_scan = scan_skills(&home, &ancestors, &want_all);
     let servers = scan_mcp_configs(&home, &ancestors, &want_all);
     let probed: Vec<(McpServerConfig, Option<McpProbeResult>)> =
@@ -137,9 +152,19 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
 
     let want_agent = |a: &str| opts.agent_filter.as_ref().is_none_or(|f| f == a);
 
-    let rules = scan_rules(&home, &ancestors, &want_agent);
+    let rules = scan_rules(&home, &ancestors, &want_agent, true);
+    let overlaps = rule_overlaps(&rules);
+    let large_rules: Vec<_> = rules
+        .iter()
+        .filter(|r| r.tokens >= LARGE_RULE_TOKENS)
+        .collect();
     let skill_scan = scan_skills(&home, &ancestors, &want_agent);
     let skills = skill_scan.skills;
+    let mut heavy_skills: Vec<_> = skills
+        .iter()
+        .filter(|s| s.body_tokens >= LARGE_SKILL_BODY_TOKENS)
+        .collect();
+    heavy_skills.sort_by_key(|s| std::cmp::Reverse(s.body_tokens));
     let disabled_plugins = skill_scan.disabled_plugins;
     let servers = scan_mcp_configs(&home, &ancestors, &want_agent);
 
@@ -189,6 +214,9 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             &disabled_plugins,
             &probed,
             &top_tools,
+            &large_rules,
+            &overlaps,
+            &heavy_skills,
             opts.all,
         );
         return Ok(());
@@ -254,6 +282,49 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                 rules.len() - 12
             );
         }
+    }
+
+    let finding_limit = if opts.all { usize::MAX } else { 10 };
+    if !large_rules.is_empty() {
+        println!("\n{}", t.bold("Large always-on rule files"));
+        println!("  Review these startup rules for detail that can move to a reference file.");
+        for rule in large_rules.iter().take(finding_limit) {
+            println!(
+                "  {:>6} tok   {}",
+                fmt_compact(rule.tokens),
+                display_path(&rule.path, &home)
+            );
+        }
+    }
+    if !overlaps.is_empty() {
+        println!("\n{}", t.bold("Repeated global and repo rule blocks"));
+        for overlap in overlaps.iter().take(finding_limit) {
+            println!(
+                "  {:>6} tok   {}:{} and {}:{}",
+                fmt_compact(overlap.tokens),
+                display_path(&overlap.global.path, &home),
+                overlap.global_line,
+                display_path(&overlap.repo.path, &home),
+                overlap.repo_line,
+            );
+        }
+    }
+    if !heavy_skills.is_empty() {
+        println!("\n{}", t.bold("Large skill bodies (loaded on demand)"));
+        println!("  Consider moving reference material into files read only when needed.");
+        for skill in heavy_skills.iter().take(finding_limit) {
+            println!(
+                "  {:>6} tok   {}",
+                fmt_compact(skill.body_tokens),
+                display_path(&skill.path, &home)
+            );
+        }
+    }
+    if [large_rules.len(), overlaps.len(), heavy_skills.len()]
+        .into_iter()
+        .any(|count| count > finding_limit)
+    {
+        println!("  Use --all to see the remaining findings.");
     }
 
     println!(
@@ -393,7 +464,12 @@ fn repo_ancestors(cwd: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn scan_rules<F>(home: &Path, ancestors: &[PathBuf], want_agent: &F) -> Vec<RuleItem>
+fn scan_rules<F>(
+    home: &Path,
+    ancestors: &[PathBuf],
+    want_agent: &F,
+    include_blocks: bool,
+) -> Vec<RuleItem>
 where
     F: Fn(&str) -> bool,
 {
@@ -428,7 +504,7 @@ where
         );
     }
 
-    if want_agent("repo") {
+    if want_agent("repo") || include_blocks {
         for dir in ancestors {
             for file in ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
                 candidates.push(("repo", dir.join(file), false));
@@ -453,6 +529,14 @@ where
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for (agent, path, check_frontmatter) in candidates {
+        if agent == "repo"
+            && !want_agent("repo")
+            && !repo_rule_agents(&path)
+                .iter()
+                .any(|agent| want_agent(agent))
+        {
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
@@ -474,11 +558,77 @@ where
             bytes,
             tokens,
             has_trm: content.contains("<!-- trm:start -->"),
+            blocks: if include_blocks {
+                rule_blocks(&content)
+            } else {
+                BTreeMap::new()
+            },
         });
     }
 
     out.sort_by_key(|r| std::cmp::Reverse(r.tokens));
     out
+}
+
+fn repo_rule_agents(path: &Path) -> &'static [&'static str] {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("AGENTS.md") => &["codex", "pi"],
+        Some("CLAUDE.md") => &["claude"],
+        Some("GEMINI.md") => &["agy"],
+        _ if path.extension().is_some_and(|ext| ext == "mdc") => &["cursor"],
+        _ => &[],
+    }
+}
+
+fn rule_blocks(content: &str) -> BTreeMap<String, usize> {
+    let mut blocks = BTreeMap::new();
+    let mut block = String::new();
+    let mut start = 0;
+    for (i, line) in content.lines().chain([""]).enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            if block.len() >= MIN_SHARED_BLOCK_BYTES {
+                blocks.entry(std::mem::take(&mut block)).or_insert(start);
+            }
+            block.clear();
+            continue;
+        }
+        if block.is_empty() {
+            start = i + 1;
+        }
+        for word in trimmed.split_whitespace() {
+            if !block.is_empty() {
+                block.push(' ');
+            }
+            block.push_str(word);
+        }
+    }
+    blocks
+}
+
+fn rule_overlaps(rules: &[RuleItem]) -> Vec<RuleOverlap<'_>> {
+    let mut overlaps = Vec::new();
+    for repo in rules.iter().filter(|rule| rule.agent == "repo") {
+        let agents = repo_rule_agents(Path::new(&repo.path));
+        for global in rules
+            .iter()
+            .filter(|rule| agents.contains(&rule.agent.as_str()))
+        {
+            for (block, &repo_line) in &repo.blocks {
+                if let Some(&global_line) = global.blocks.get(block) {
+                    overlaps.push(RuleOverlap {
+                        global,
+                        repo,
+                        global_line,
+                        repo_line,
+                        tokens: telemetry::estimate_tokens_for_lang(block.len(), "markdown"),
+                    });
+                }
+            }
+        }
+    }
+    overlaps.sort_by_key(|overlap| std::cmp::Reverse(overlap.tokens));
+    overlaps
 }
 
 fn is_opt_out_rule(content: &str) -> bool {
@@ -756,6 +906,14 @@ where
                 name,
                 bytes: meta_bytes,
                 tokens,
+                path: skill_file.to_string_lossy().into_owned(),
+                body_tokens: telemetry::estimate_tokens_for_lang(
+                    skill_parts(&content)
+                        .map_or(content.as_str(), |(_, body)| body)
+                        .trim()
+                        .len(),
+                    "markdown",
+                ),
             });
         }
     }
@@ -771,15 +929,22 @@ where
     }
 }
 
-fn extract_frontmatter(content: &str) -> Option<&str> {
+fn skill_parts(content: &str) -> Option<(&str, &str)> {
     let rest = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))?;
-    if let Some(end) = rest.find("\n---") {
-        Some(&rest[..end])
-    } else {
-        None
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return Some((&rest[..offset], &rest[offset + line.len()..]));
+        }
+        offset += line.len();
     }
+    None
+}
+
+fn extract_frontmatter(content: &str) -> Option<&str> {
+    skill_parts(content).map(|(frontmatter, _)| frontmatter)
 }
 
 fn parse_skill_frontmatter(content: &str, fallback_name: &str) -> (String, String, bool) {
@@ -1329,6 +1494,9 @@ fn print_json(
     disabled_plugins: &[String],
     probed: &[(McpServerConfig, Option<McpProbeResult>)],
     top_tools: &[(String, usize)],
+    large_rules: &[&RuleItem],
+    overlaps: &[RuleOverlap<'_>],
+    heavy_skills: &[&SkillItem],
     show_all: bool,
 ) {
     println!("{{");
@@ -1383,6 +1551,40 @@ fn print_json(
         );
     }
     println!("  ],");
+    let finding_limit = if show_all { usize::MAX } else { 10 };
+    let large_rule_json = large_rules
+        .iter()
+        .take(finding_limit)
+        .map(|r| {
+            format!(
+                "{{\"path\": {}, \"tokens_est\": {}}}",
+                json_string(&r.path),
+                r.tokens
+            )
+        })
+        .collect::<Vec<_>>();
+    let overlap_json = overlaps.iter().take(finding_limit).map(|r| format!(
+        "{{\"global_path\": {}, \"global_line\": {}, \"repo_path\": {}, \"repo_line\": {}, \"shared_tokens_est\": {}}}",
+        json_string(&r.global.path), r.global_line, json_string(&r.repo.path), r.repo_line, r.tokens
+    )).collect::<Vec<_>>();
+    let heavy_skill_json = heavy_skills
+        .iter()
+        .take(finding_limit)
+        .map(|s| {
+            format!(
+                "{{\"name\": {}, \"path\": {}, \"body_tokens_est\": {}}}",
+                json_string(&s.name),
+                json_string(&s.path),
+                s.body_tokens
+            )
+        })
+        .collect::<Vec<_>>();
+    println!("  \"large_rule_files\": [{}],", large_rule_json.join(", "));
+    println!("  \"repeated_rule_blocks\": [{}],", overlap_json.join(", "));
+    println!(
+        "  \"heavy_skill_bodies\": [{}],",
+        heavy_skill_json.join(", ")
+    );
     println!("  \"mcp_servers\": [");
     for (i, (srv, probe)) in probed.iter().enumerate() {
         let comma = if i + 1 < probed.len() { "," } else { "" };
@@ -1572,6 +1774,7 @@ mod tests {
                 bytes: 400,
                 tokens: 100,
                 has_trm: true,
+                blocks: BTreeMap::new(),
             },
             RuleItem {
                 agent: "codex".into(),
@@ -1579,6 +1782,7 @@ mod tests {
                 bytes: 400,
                 tokens: 100,
                 has_trm: true,
+                blocks: BTreeMap::new(),
             },
             RuleItem {
                 agent: "claude".into(),
@@ -1586,6 +1790,7 @@ mod tests {
                 bytes: 400,
                 tokens: 100,
                 has_trm: true,
+                blocks: BTreeMap::new(),
             },
         ];
         let skills = vec![
@@ -1595,6 +1800,8 @@ mod tests {
                 name: "shared".into(),
                 bytes: 800,
                 tokens: 200,
+                path: String::new(),
+                body_tokens: 0,
             },
             SkillItem {
                 agent: "agy".into(),
@@ -1602,6 +1809,8 @@ mod tests {
                 name: "agy-only".into(),
                 bytes: 2000,
                 tokens: 500,
+                path: String::new(),
+                body_tokens: 0,
             },
             SkillItem {
                 agent: "claude".into(),
@@ -1609,6 +1818,8 @@ mod tests {
                 name: "claude-only".into(),
                 bytes: 80,
                 tokens: 20,
+                path: String::new(),
+                body_tokens: 0,
             },
         ];
         let taxes = compute_agent_taxes(Path::new("/nonexistent"), &rules, &skills, &[], None);

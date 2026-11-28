@@ -13,9 +13,11 @@ mod inspect;
 mod install;
 mod json;
 mod lang;
+mod map;
 mod outline;
 mod pipe;
 mod read;
+mod read_delta;
 mod search;
 mod style;
 mod swift;
@@ -75,6 +77,13 @@ fn main() -> ExitCode {
             Err(e) => {
                 eprintln!("trm ls: {e}");
                 ExitCode::from(2)
+            }
+        },
+        Ok(cli::Command::Map(opts)) => match map::run(&opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("trm map: {e}");
+                ExitCode::FAILURE
             }
         },
         Ok(cli::Command::Find(opts)) => match fs_cmd::run_find(&opts) {

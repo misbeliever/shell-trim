@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::process::{Command, ExitCode};
 
@@ -31,6 +32,10 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         let trimmed = match subcmd {
             "test" => trim_cargo_test(&combined, code == 0),
             "build" | "check" | "clippy" | "b" | "c" => trim_cargo_build(&combined, code == 0),
+            "fmt" if opts.args.iter().any(|arg| arg == "--check") => {
+                let stdout = trim_cargo_fmt(&String::from_utf8_lossy(&output.stdout));
+                combine_streams(stdout.as_bytes(), &output.stderr)
+            }
             _ => combined.clone(),
         };
         if trimmed.len() >= raw_bytes {
@@ -52,6 +57,7 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         telemetry::log_cmd_event(
             "cargo",
             &key,
+            telemetry::command_fingerprint("cargo", &opts.args),
             "rust",
             req_mode,
             eff_mode,
@@ -62,6 +68,52 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::from(code as u8))
+}
+
+fn trim_cargo_fmt(raw: &str) -> String {
+    let mut files = BTreeSet::new();
+    let mut summary = String::new();
+    let mut in_diff = false;
+    for line in raw.split_inclusive('\n') {
+        if let Some((path, number)) = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("Diff in ")
+            .and_then(|header| header.strip_suffix(':'))
+            .and_then(|header| header.rsplit_once(':'))
+            && !path.is_empty()
+            && number.parse::<usize>().is_ok()
+        {
+            if files.insert(path) {
+                summary.push_str(line);
+            }
+            in_diff = true;
+            continue;
+        }
+
+        // Rustfmt can color additions and removals, resetting before the next line.
+        let body = line
+            .trim_start_matches("\x1b(B\x1b[m")
+            .trim_start_matches("\x1b[0m");
+        if in_diff
+            && (body.starts_with([' ', '+', '-'])
+                || body.starts_with("\x1b[31m-")
+                || body.starts_with("\x1b[32m+"))
+        {
+            continue;
+        }
+        in_diff = false;
+        summary.push_str(line);
+    }
+    if !files.is_empty() {
+        if !summary.ends_with('\n') {
+            summary.push('\n');
+        }
+        summary.push_str(&format!(
+            "Files needing formatting: {} (use --raw for full diffs)\n",
+            files.len()
+        ));
+    }
+    summary
 }
 
 pub(crate) fn combine_streams(stdout: &[u8], stderr: &[u8]) -> String {
@@ -310,5 +362,26 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         assert!(fail_out.contains("test b ... FAILED"));
         assert!(fail_out.contains("panicked at 'boom'"));
         assert!(fail_out.contains("test result: FAILED. 1 passed; 1 failed"));
+    }
+    #[test]
+    fn cargo_fmt_summarizes_each_file_once_and_keeps_other_output() {
+        let raw = concat!(
+            "Diff in src/a.rs:1:\n-old\n+new\n",
+            "Diff in src/a.rs:40:\n\x1b[31m-old\n\x1b(B\x1b[m\x1b[32m+new\n\x1b(B\x1b[m context\n",
+            "Diff in src/b.rs:2:\n-old\n+new\n",
+            "error: failed to resolve a different module\n  --> src/lib.rs:3:1\n",
+        );
+        assert_eq!(
+            super::trim_cargo_fmt(raw),
+            concat!(
+                "Diff in src/a.rs:1:\nDiff in src/b.rs:2:\n",
+                "error: failed to resolve a different module\n  --> src/lib.rs:3:1\n",
+                "Files needing formatting: 2 (use --raw for full diffs)\n",
+            )
+        );
+        assert_eq!(
+            super::trim_cargo_fmt("warning: bad config\n"),
+            "warning: bad config\n"
+        );
     }
 }

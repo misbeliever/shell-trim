@@ -29,6 +29,7 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
             telemetry::log_cmd_event(
                 "pipe",
                 &format!("pipe:{kind}"),
+                None,
                 kind,
                 "raw",
                 "raw",
@@ -75,6 +76,7 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
         telemetry::log_cmd_event(
             "pipe",
             &format!("pipe:{kind}"),
+            None,
             kind,
             req_mode,
             final_mode,

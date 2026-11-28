@@ -42,9 +42,11 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
         .get("redacted")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let since_label = match root.get("since_secs").and_then(|v| v.as_u64()) {
-        Some(s) => fmt_window(s),
-        None => "all".to_string(),
+    let cutoff = root.get("since_cutoff_unix_secs").and_then(|v| v.as_u64());
+    let since_label = match (root.get("since_secs").and_then(|v| v.as_u64()), cutoff) {
+        (Some(s), _) => fmt_window(s),
+        (None, Some(_)) => "explicit cutoff".to_string(),
+        (None, None) => "all".to_string(),
     };
 
     let mut out = String::with_capacity(2048);
@@ -56,6 +58,9 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
         ),
     ));
     out.push('\n');
+    if let Some(ts) = cutoff {
+        out.push_str(&format!("  Since: Unix timestamp {ts} (UTC, inclusive)\n"));
+    }
 
     if let Some(agents) = root.get("installed_agents").and_then(|v| v.as_object())
         && !agents.is_empty()
@@ -130,9 +135,21 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
             theme.pct_color(net_pct, &format!("{net_pct:.1}%")),
         ));
         out.push_str(&format!(
-            "  Misses: {misses} (~{} wasted)   Drill-downs: {drilldowns}   Large passthroughs: {lp_count}\n",
+            "  Possible misses: {misses} (~{} wasted)   Drill-downs: {drilldowns}   Large passthroughs: {lp_count}\n",
             fmt_compact(wasted)
         ));
+    }
+
+    if let Some(stats) = root.get("stats") {
+        let count = |key| stats.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+        let stubs = count("delta_stubs");
+        if stubs > 0 {
+            out.push_str(&format!(
+                "  Delta reads: {stubs} stubs, {} estimated tokens avoided, {} raw follow-ups\n",
+                count("stub_tokens_avoided"),
+                count("delta_raw_followups")
+            ));
+        }
     }
 
     if let Some(audit) = root.get("audit") {
@@ -156,6 +173,37 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
         render_bucket_section(&mut out, "By mode", stats.get("by_mode"), theme);
         render_bucket_section(&mut out, "By agent", stats.get("by_agent"), theme);
         render_bucket_section(&mut out, "By lang", stats.get("by_lang"), theme);
+        if let Some(languages) = stats.get("by_lang").and_then(|v| v.as_object()) {
+            for (lang, bucket) in languages {
+                if let Some(rate) = bucket.get("outline_drilldown_pct").and_then(|v| v.as_f64()) {
+                    let targeted = bucket
+                        .get("drilldowns")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let misses = bucket
+                        .get("outline_misses")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    out.push_str(&format!(
+                        "  {lang} outline drill-down rate: {rate:.1}% (targeted {targeted}, possible misses {misses})\n"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(candidates) = root.get("runner_candidates").and_then(|v| v.as_object())
+        && !candidates.is_empty()
+    {
+        let mut ranked: Vec<_> = candidates
+            .iter()
+            .filter_map(|(name, count)| Some((name, count.as_u64()?)))
+            .collect();
+        ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        out.push_str(&format!("\n{}\n", theme.bold("Test runner candidates")));
+        for (name, count) in ranked {
+            out.push_str(&format!("  {name}: {count}\n"));
+        }
     }
 
     if let Some(misses) = root.get("misses").and_then(|v| v.as_array())
@@ -171,7 +219,7 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
         });
         out.push_str(&format!(
             "\n{}\n",
-            theme.bold(&format!("Top misses ({} total)", misses.len()))
+            theme.bold(&format!("Possible trim misses ({} total)", misses.len()))
         ));
         for m in sorted.into_iter().take(10) {
             let wasted = m
@@ -221,6 +269,32 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
             let kind = b.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
             let cmd = b.get("cmd").and_then(|v| v.as_str()).unwrap_or("?");
             out.push_str(&format!("  [{agent}/{kind}] {}\n", truncate_chars(cmd, 90)));
+        }
+    }
+
+    if let Some(operations) = root.get("repeated_operations").and_then(|v| v.as_array())
+        && !operations.is_empty()
+    {
+        out.push_str(&format!(
+            "\n{}\n",
+            theme.bold("Repeated operations by output tokens")
+        ));
+        for op in operations.iter().take(10) {
+            let text = |key| op.get(key).and_then(|v| v.as_str());
+            let count = |key| op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            out.push_str(&crate::telemetry::format_repeated_operation(
+                text("path").unwrap_or("?"),
+                text("match_kind").unwrap_or("?"),
+                count("calls"),
+                count("out_tokens_est"),
+                (
+                    count("explicit_raw"),
+                    count("explicit_all"),
+                    count("automatic_passthroughs"),
+                ),
+                text("suggestion"),
+            ));
+            out.push('\n');
         }
     }
 
@@ -359,7 +433,7 @@ mod tests {
         assert!(out.contains("Events: 12"));
         assert!(out.contains("Gross saved: 3.0K (75.0%)"));
         assert!(out.contains("90.0% adoption (18 adopted / 2 bypasses"));
-        assert!(out.contains("Top misses (1 total)"));
+        assert!(out.contains("Possible trim misses (1 total)"));
         assert!(out.contains("~/app/foo.rs"));
         assert!(out.contains("Bypasses (1 total) (cat:1)"));
         assert!(out.contains("Top large passthroughs (1 total)"));

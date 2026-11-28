@@ -23,11 +23,11 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
 
     if !opts.raw && subcmd == "status" && !has_short_status_flag(&opts.args[1..]) {
-        return run_compact_status(&opts.args[1..], opts.log_stats);
+        return run_compact_status(opts);
     }
 
     if !opts.raw && subcmd == "log" && !has_custom_log_format(&opts.args[1..]) {
-        return run_compact_log(&opts.args[1..], opts.log_stats);
+        return run_compact_log(opts);
     }
 
     let output = Command::new("git")
@@ -104,6 +104,7 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         telemetry::log_cmd_event(
             "git",
             &key,
+            telemetry::command_fingerprint("git", &opts.args),
             "git",
             req_mode,
             eff_mode,
@@ -180,7 +181,8 @@ fn is_already_compact_show(args: &[String]) -> bool {
         })
 }
 
-fn run_compact_status(extra_args: &[String], log_stats: bool) -> Result<ExitCode, String> {
+fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
+    let extra_args = &opts.args[1..];
     let porcelain = Command::new("git")
         .arg("status")
         .args(["--porcelain=v1", "-b"])
@@ -200,7 +202,7 @@ fn run_compact_status(extra_args: &[String], log_stats: bool) -> Result<ExitCode
     let compact = format_porcelain_status(&raw_porcelain);
 
     // Estimate standard `git status` byte length from porcelain output so we only invoke git once
-    let baseline_bytes = if log_stats {
+    let baseline_bytes = if opts.log_stats {
         estimate_verbose_status_bytes(&raw_porcelain).max(compact.len())
     } else {
         compact.len()
@@ -210,7 +212,7 @@ fn run_compact_status(extra_args: &[String], log_stats: bool) -> Result<ExitCode
         .write_all(compact.as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
 
-    if log_stats {
+    if opts.log_stats {
         let eff = if compact.len() < baseline_bytes {
             "trimmed"
         } else {
@@ -219,6 +221,7 @@ fn run_compact_status(extra_args: &[String], log_stats: bool) -> Result<ExitCode
         telemetry::log_cmd_event(
             "git",
             "git:status",
+            telemetry::command_fingerprint("git", &opts.args),
             "git",
             "auto",
             eff,
@@ -373,7 +376,8 @@ fn format_group(label: &str, items: &[String], cap: usize) -> String {
     }
 }
 
-fn run_compact_log(extra_args: &[String], log_stats: bool) -> Result<ExitCode, String> {
+fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
+    let extra_args = &opts.args[1..];
     let mut cmd = Command::new("git");
     cmd.arg("log").arg("--oneline");
     if !has_log_limit(extra_args) {
@@ -397,12 +401,20 @@ fn run_compact_log(extra_args: &[String], log_stats: bool) -> Result<ExitCode, S
         .write_all(&output.stdout)
         .map_err(|e| format!("write failed: {e}"))?;
 
-    if log_stats {
+    if opts.log_stats {
         // Estimate verbose git log baseline (~3.5x oneline: commit hash + Author + Date + blank lines)
         let lines = raw_bytes_lines(&output.stdout);
         let est_raw = out_bytes + lines * 110;
         telemetry::log_cmd_event(
-            "git", "git:log", "git", "auto", "trimmed", lines, est_raw, out_bytes,
+            "git",
+            "git:log",
+            telemetry::command_fingerprint("git", &opts.args),
+            "git",
+            "auto",
+            "trimmed",
+            lines,
+            est_raw,
+            out_bytes,
         );
     }
 

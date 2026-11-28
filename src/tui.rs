@@ -513,7 +513,7 @@ fn render_kpi_header(
                 "  {} {}   {} {}   {} {}   {} {}   {} {}   {} {}",
                 t.dim("Cmds:"),
                 stats.events_count,
-                t.dim("Misses:"),
+                t.dim("Possible misses:"),
                 if stats.misses_count > 0 {
                     t.red(&stats.misses_count.to_string())
                 } else {
@@ -838,14 +838,14 @@ fn render_misses_tab(
     aud: &AuditSummary,
     body: &mut Vec<String>,
 ) {
-    body.push(t.bold("Recent Trim Misses (re-read raw):"));
+    body.push(t.bold("Possible trim misses (recent retries):"));
     if stats.recent_misses.is_empty() {
         body.push(t.green("  None detected in this window."));
     } else {
         for m in &stats.recent_misses {
             body.push(format!(
                 "  {} {}",
-                t.red("✗"),
+                t.dim("?"),
                 truncate(m, w.saturating_sub(6))
             ));
         }

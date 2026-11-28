@@ -45,7 +45,7 @@ pub(super) fn outline_json(lines: &[&str]) -> Vec<String> {
             let key = &trimmed[..colon + 1];
             let val_hint = trimmed[colon + 2..].trim();
             let preview = if val_hint.len() > 40 {
-                format!("{}…", &val_hint[..37])
+                preview_prefix(val_hint, 37)
             } else {
                 val_hint.to_string()
             };
@@ -80,7 +80,7 @@ pub(super) fn outline_yaml(lines: &[&str]) -> Vec<String> {
         if let Some((k, v)) = raw.split_once(':') {
             let v = v.trim();
             let preview = if v.len() > 50 {
-                format!("{}…", &v[..47])
+                preview_prefix(v, 47)
             } else {
                 v.to_string()
             };
@@ -101,4 +101,11 @@ pub(super) fn outline_yaml(lines: &[&str]) -> Vec<String> {
         out.push(format!("{range:>11}| {label}"));
     }
     out
+}
+
+fn preview_prefix(value: &str, mut end: usize) -> String {
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
 }

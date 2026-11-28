@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -17,6 +17,7 @@ pub struct Event {
     pub provider: String,
     pub model: String,
     pub path: String,
+    pub fp: Option<String>,
     pub lang: String,
     pub req_mode: String,
     pub eff_mode: String,
@@ -95,6 +96,14 @@ pub struct Bucket {
     pub misses: usize,
     pub wasted_tokens: usize,
     pub drilldowns: usize,
+    pub outline_misses: usize,
+}
+
+impl Bucket {
+    pub fn outline_drilldown_pct(&self) -> Option<f64> {
+        let total = self.drilldowns + self.outline_misses;
+        (total > 0).then(|| self.drilldowns as f64 * 100.0 / total as f64)
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -109,6 +118,9 @@ pub struct StatsSnapshot {
     pub wasted_tokens: usize,
     pub misses_count: usize,
     pub drilldowns: usize,
+    pub delta_stubs: usize,
+    pub stub_tokens_avoided: usize,
+    pub delta_raw_followups: usize,
     pub turns_saved: usize,
     pub daily_saved: Vec<usize>, // last 7 days net tokens saved (oldest -> newest)
     pub by_cmd: BTreeMap<String, Bucket>,
@@ -120,6 +132,88 @@ pub struct StatsSnapshot {
     pub large_passthroughs: Vec<LargePassthrough>,
     pub recent_misses: Vec<String>,
     pub recent_events: Vec<(u64, String, String, String, usize, usize)>, // ts, agent, cmd, path, raw_tok, out_tok
+}
+
+#[derive(Default)]
+pub struct RepeatedOperation<'a> {
+    pub cmd: &'a str,
+    pub path: &'a str,
+    pub match_kind: &'static str,
+    pub calls: usize,
+    pub out_tokens: usize,
+    pub explicit_raw: usize,
+    pub explicit_all: usize,
+    pub automatic_passthroughs: usize,
+    pub suggestion: Option<&'static str>,
+}
+
+pub fn repeated_operations(events: &[Event]) -> Vec<RepeatedOperation<'_>> {
+    let mut groups = BTreeMap::new();
+    for e in events
+        .iter()
+        .filter(|e| e.path != "<stdin>" && e.cmd != "pipe")
+    {
+        let key = (
+            e.cmd.as_str(),
+            e.fp.is_some(),
+            e.fp.as_deref().unwrap_or(&e.path),
+        );
+        let group = groups.entry(key).or_insert_with(|| RepeatedOperation {
+            cmd: &e.cmd,
+            path: &e.path,
+            match_kind: if e.fp.is_some() {
+                "invocation"
+            } else if e.cmd == "read" {
+                "file"
+            } else {
+                "legacy label"
+            },
+            suggestion: match (e.cmd.as_str(), e.path.as_str()) {
+                ("git", "git:diff") => {
+                    Some("Use git diff --stat or limit the diff to relevant paths.")
+                }
+                ("rg", _) => Some("Limit the search path or use --block for focused matches."),
+                ("read", path) if crate::read::is_agent_instruction(path) => {
+                    Some("Use trm audit --context to review instruction size and overlap.")
+                }
+                ("read", _) => {
+                    Some("Use a symbol or line range when you only need part of the file.")
+                }
+                _ => None,
+            },
+            ..RepeatedOperation::default()
+        });
+        group.calls += 1;
+        group.out_tokens += e.out_tokens;
+        match e.req_mode.as_str() {
+            "raw" => group.explicit_raw += 1,
+            "all" => group.explicit_all += 1,
+            "auto" if e.display_mode() == "pass" => group.automatic_passthroughs += 1,
+            _ => {}
+        }
+    }
+    let mut ranked: Vec<_> = groups
+        .into_values()
+        .filter(|op| op.calls > 1 && op.out_tokens >= LARGE_PASSTHROUGH_MIN_TOKENS)
+        .collect();
+    ranked.sort_by_key(|op| std::cmp::Reverse(op.out_tokens));
+    ranked
+}
+
+pub fn format_repeated_operation(
+    label: &str,
+    match_kind: &str,
+    calls: usize,
+    tokens: usize,
+    modes: (usize, usize, usize),
+    suggestion: Option<&str>,
+) -> String {
+    let (raw, all, pass) = modes;
+    let hint = suggestion.map_or(String::new(), |s| format!("  {s}"));
+    format!(
+        "  {} tok over {calls} calls  {label} [{match_kind}; raw {raw}, all {all}, auto passthrough {pass}]{hint}",
+        fmt_num(tokens)
+    )
 }
 
 enum StatsLoad {
@@ -136,11 +230,10 @@ enum StatsLoad {
 /// Index of logged `trm` executions keyed by `(session_id, cmd)` -> sorted `(ts, path)` entries.
 /// Used by `audit` to recognize pre-hook raw commands that `trm hook` rewrote at runtime.
 pub(crate) fn load_session_cmd_timestamps(
-    since_secs: Option<u64>,
+    cutoff: Option<u64>,
 ) -> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
     let mut index: std::collections::HashMap<(String, String), Vec<(u64, String)>> =
         std::collections::HashMap::new();
-    let cutoff = since_secs.map(|d| now_secs().saturating_sub(d));
     let mut raw = String::new();
     let lp = primary_log_path();
     if lp.exists()
@@ -173,7 +266,7 @@ pub(crate) fn load_session_cmd_timestamps(
 }
 
 fn compute_stats(
-    since_secs: Option<u64>,
+    cutoff: Option<u64>,
     agent_filter: Option<&str>,
     model_filter: Option<&str>,
     reread_window_secs: u64,
@@ -198,7 +291,6 @@ fn compute_stats(
     }
 
     let now = now_secs();
-    let cutoff = since_secs.map(|d| now.saturating_sub(d));
     let mut events: Vec<Event> = raw
         .lines()
         .filter_map(parse_event)
@@ -238,6 +330,10 @@ fn compute_stats(
             b.raw_tokens += e.raw_tokens;
             b.out_tokens += e.out_tokens;
         }
+        if e.eff_mode == "delta" {
+            snap.delta_stubs += 1;
+            snap.stub_tokens_avoided += e.raw_tokens.saturating_sub(e.out_tokens);
+        }
         if e.display_mode() == "pass" && e.raw_tokens >= LARGE_PASSTHROUGH_MIN_TOKENS {
             snap.large_passthroughs.push(LargePassthrough {
                 ts: e.ts,
@@ -256,122 +352,103 @@ fn compute_stats(
             .then_with(|| b.raw_tokens.cmp(&a.raw_tokens))
     });
 
-    for (i, e) in events.iter().enumerate() {
-        if e.eff_mode == "raw"
-            || e.eff_mode == "all"
-            || e.eff_mode == "symbol"
-            || e.path == "<stdin>"
+    for (i, next) in events.iter().enumerate() {
+        let is_read = next.cmd == "read";
+        let explicit_retry = matches!(next.req_mode.as_str(), "raw" | "all");
+        let is_symbol = is_read && next.eff_mode == "symbol";
+        let is_followup = if is_read {
+            is_symbol || (next.eff_mode == "raw" && (explicit_retry || next.range.is_some()))
+        } else {
+            explicit_retry && next.fp.is_some()
+        };
+        if !is_followup || next.path == "<stdin>" {
+            continue;
+        }
+        let previous = events[..i]
+            .iter()
+            .rev()
+            .take_while(|e| next.ts.saturating_sub(e.ts) <= reread_window_secs)
+            .find(|e| {
+                e.cmd == next.cmd
+                    && e.agent == next.agent
+                    && e.session == next.session
+                    && if is_read {
+                        e.path == next.path
+                    } else {
+                        e.fp == next.fp
+                    }
+            });
+        let Some(e) = previous else { continue };
+        if e.eff_mode == "delta" {
+            if is_read && next.req_mode == "raw" && next.range.is_none() {
+                snap.delta_raw_followups += 1;
+            }
+            continue;
+        }
+        if matches!(e.eff_mode.as_str(), "raw" | "all" | "symbol")
+            || matches!(e.req_mode.as_str(), "raw" | "all")
         {
             continue;
         }
-        for next in &events[i + 1..] {
-            let delta = next.ts.saturating_sub(e.ts);
-            if delta > reread_window_secs {
-                break;
-            }
-            if next.cmd != e.cmd || next.path != e.path || !same_actor(e, next) {
-                continue;
-            }
-            if e.cmd != "read" {
-                // Only count explicit --all / --raw retries as misses (not auto never-expand fallbacks)
-                if next.req_mode == "all" || next.req_mode == "raw" {
-                    snap.misses_count += 1;
-                    snap.wasted_tokens += e.out_tokens;
-                    for b in [
-                        snap.by_cmd.entry(e.cmd.clone()).or_default(),
-                        snap.by_mode
-                            .entry(e.display_mode().to_string())
-                            .or_default(),
-                        snap.by_agent.entry(e.agent.clone()).or_default(),
-                        snap.by_model.entry(e.model_key()).or_default(),
-                        snap.by_lang.entry(e.lang.clone()).or_default(),
-                    ] {
-                        b.misses += 1;
-                        b.wasted_tokens += e.out_tokens;
-                    }
-                    snap.misses.push(TrimMiss {
-                        ts: e.ts,
-                        cmd: e.cmd.clone(),
-                        path: e.path.clone(),
-                        agent: e.agent.clone(),
-                        model_key: e.model_key(),
-                        first_mode: e.eff_mode.clone(),
-                        followup_mode: next.req_mode.clone(),
-                        followup_range: next.range.clone(),
-                        total_lines: e.total_lines,
-                        delta_secs: delta,
-                        wasted_tokens: e.out_tokens,
-                    });
-                    snap.recent_misses.push(format!(
-                        "{:>7} [{}] {} ({} -> {} in {}s, -{} tok)",
-                        fmt_age(e.ts, now),
-                        e.agent,
-                        short_path(&e.path),
-                        e.eff_mode,
-                        next.req_mode,
-                        delta,
-                        e.out_tokens
-                    ));
-                    break;
-                }
-                continue;
-            }
-            if next.eff_mode != "raw" {
-                continue;
-            }
-            let cov = range_coverage(next.range.as_deref(), e.total_lines);
-            if e.eff_mode == "outline" && cov < 0.85 {
-                snap.drilldowns += 1;
-                snap.by_cmd.entry(e.cmd.clone()).or_default().drilldowns += 1;
-                snap.by_mode
-                    .entry(e.display_mode().to_string())
-                    .or_default()
-                    .drilldowns += 1;
-                snap.by_agent.entry(e.agent.clone()).or_default().drilldowns += 1;
-                snap.by_model.entry(e.model_key()).or_default().drilldowns += 1;
-                snap.by_lang.entry(e.lang.clone()).or_default().drilldowns += 1;
-                break;
-            }
-            if next.range.is_none() || cov >= 0.85 {
-                snap.misses_count += 1;
-                snap.wasted_tokens += e.out_tokens;
-                for b in [
-                    snap.by_cmd.entry(e.cmd.clone()).or_default(),
-                    snap.by_mode
-                        .entry(e.display_mode().to_string())
-                        .or_default(),
-                    snap.by_agent.entry(e.agent.clone()).or_default(),
-                    snap.by_model.entry(e.model_key()).or_default(),
-                    snap.by_lang.entry(e.lang.clone()).or_default(),
-                ] {
-                    b.misses += 1;
-                    b.wasted_tokens += e.out_tokens;
-                }
-                snap.misses.push(TrimMiss {
-                    ts: e.ts,
-                    cmd: e.cmd.clone(),
-                    path: e.path.clone(),
-                    agent: e.agent.clone(),
-                    model_key: e.model_key(),
-                    first_mode: e.eff_mode.clone(),
-                    followup_mode: "raw".to_string(),
-                    followup_range: next.range.clone(),
-                    total_lines: e.total_lines,
-                    delta_secs: delta,
-                    wasted_tokens: e.out_tokens,
-                });
-                snap.recent_misses.push(format!(
-                    "{:>7} [{}] {} ({} -> raw in {}s, -{} tok)",
-                    fmt_age(e.ts, now),
-                    e.agent,
-                    short_path(&e.path),
-                    e.eff_mode,
-                    delta,
-                    e.out_tokens
-                ));
-                break;
+
+        let coverage = if is_symbol {
+            // Symbol events record the full-file baseline and bytes actually returned.
+            next.out_bytes as f64 / next.raw_bytes.max(1) as f64
+        } else {
+            range_coverage(next.range.as_deref(), e.total_lines)
+        };
+        let outline_followup = is_read && e.eff_mode == "outline";
+        let drilldown = outline_followup && coverage < 0.85;
+        if !drilldown && (is_symbol || (is_read && next.range.is_some() && coverage < 0.85)) {
+            continue;
+        }
+        for bucket in [
+            snap.by_cmd.entry(e.cmd.clone()).or_default(),
+            snap.by_mode
+                .entry(e.display_mode().to_string())
+                .or_default(),
+            snap.by_agent.entry(e.agent.clone()).or_default(),
+            snap.by_model.entry(e.model_key()).or_default(),
+            snap.by_lang.entry(e.lang.clone()).or_default(),
+        ] {
+            if drilldown {
+                bucket.drilldowns += 1;
+            } else {
+                bucket.misses += 1;
+                bucket.outline_misses += usize::from(outline_followup);
+                bucket.wasted_tokens += e.out_tokens;
             }
         }
+        if drilldown {
+            snap.drilldowns += 1;
+            continue;
+        }
+
+        let delta = next.ts.saturating_sub(e.ts);
+        let followup_mode = if is_read { "raw" } else { &next.req_mode };
+        snap.misses_count += 1;
+        snap.wasted_tokens += e.out_tokens;
+        snap.misses.push(TrimMiss {
+            ts: e.ts,
+            cmd: e.cmd.clone(),
+            path: e.path.clone(),
+            agent: e.agent.clone(),
+            model_key: e.model_key(),
+            first_mode: e.eff_mode.clone(),
+            followup_mode: followup_mode.to_string(),
+            followup_range: next.range.clone(),
+            total_lines: e.total_lines,
+            delta_secs: delta,
+            wasted_tokens: e.out_tokens,
+        });
+        snap.recent_misses.push(format!(
+            "{:>7} [{}] {} ({} -> {followup_mode} in {delta}s, -{} tok)",
+            fmt_age(e.ts, now),
+            e.agent,
+            short_path(&e.path),
+            e.eff_mode,
+            e.out_tokens
+        ));
     }
 
     snap.gross_saved = snap.raw_tokens as isize - snap.out_tokens as isize;
@@ -382,11 +459,10 @@ fn compute_stats(
     // Count verified `rg:block` turns saved (not followed by a `read` within window)
     for (i, e) in events.iter().enumerate() {
         if e.cmd == "rg" && e.eff_mode == "block" {
-            let followed_by_read = events[i + 1..].iter().any(|n| {
-                n.ts.saturating_sub(e.ts) <= reread_window_secs
-                    && n.cmd == "read"
-                    && same_actor(e, n)
-            });
+            let followed_by_read = events[i + 1..]
+                .iter()
+                .take_while(|n| n.ts.saturating_sub(e.ts) <= reread_window_secs)
+                .any(|n| n.cmd == "read" && n.agent == e.agent && n.session == e.session);
             if !followed_by_read {
                 snap.turns_saved += 1;
             }
@@ -437,10 +513,14 @@ fn compute_stats(
 }
 
 pub fn load_snapshot(since_secs: Option<u64>) -> StatsSnapshot {
+    load_report_stats(since_secs.map(|d| now_secs().saturating_sub(d))).0
+}
+
+pub fn load_report_stats(cutoff: Option<u64>) -> (StatsSnapshot, Vec<Event>) {
     let window = crate::config::Config::load().reread_window_secs;
-    match compute_stats(since_secs, None, None, window) {
-        StatsLoad::Ready { snap, .. } => *snap,
-        _ => StatsSnapshot::default(),
+    match compute_stats(cutoff, None, None, window) {
+        StatsLoad::Ready { snap, events, .. } => (*snap, events),
+        _ => (StatsSnapshot::default(), Vec::new()),
     }
 }
 
@@ -451,7 +531,7 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn detect_agent() -> String {
+pub(crate) fn detect_agent() -> String {
     if let Some(a) = non_empty_env("TRM_AGENT") {
         let lower = a.to_lowercase();
         return if lower == "antigravity" {
@@ -499,7 +579,7 @@ fn detect_agent() -> String {
     "shell".into()
 }
 
-fn detect_session() -> Option<String> {
+pub(crate) fn detect_session() -> Option<String> {
     non_empty_env("TRM_SESSION")
         .or_else(|| non_empty_env("ANTIGRAVITY_CONVERSATION_ID"))
         .or_else(|| non_empty_env("CODEX_THREAD_ID"))
@@ -689,6 +769,9 @@ pub fn log_read_event(
     raw_bytes: usize,
     out_bytes: usize,
 ) {
+    if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+        return;
+    }
     let (provider, model) = detect_provider_and_model();
     let ev = Event {
         ts: now_secs(),
@@ -698,6 +781,7 @@ pub fn log_read_event(
         provider,
         model,
         path: path.into(),
+        fp: None,
         lang: lang.into(),
         req_mode: req_mode.into(),
         eff_mode: eff_mode.into(),
@@ -718,8 +802,26 @@ pub fn log_read_event(
     }
 }
 
+// NUL separates cwd, program, and argv without ambiguity. OS paths and argv cannot contain it.
+pub fn command_fingerprint(program: &str, args: &[String]) -> Option<String> {
+    let cwd = env::current_dir().ok()?;
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in [cwd.as_os_str().as_encoded_bytes(), program.as_bytes()]
+        .into_iter()
+        .chain(args.iter().map(|arg| arg.as_bytes()))
+    {
+        for byte in part.iter().copied().chain([0]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Some(format!("{hash:016x}"))
+}
+
 pub fn log_search_event(
     query_key: &str,
+    args: &[String],
     req_mode: &str,
     eff_mode: &str,
     total_lines: usize,
@@ -729,6 +831,7 @@ pub fn log_search_event(
     log_cmd_event(
         "rg",
         query_key,
+        command_fingerprint("rg", args),
         "search",
         req_mode,
         eff_mode,
@@ -742,6 +845,7 @@ pub fn log_search_event(
 pub fn log_cmd_event(
     cmd: &str,
     path: &str,
+    fp: Option<String>,
     lang: &str,
     req_mode: &str,
     eff_mode: &str,
@@ -749,6 +853,9 @@ pub fn log_cmd_event(
     raw_bytes: usize,
     out_bytes: usize,
 ) {
+    if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+        return;
+    }
     let (provider, model) = detect_provider_and_model();
     let ev = Event {
         ts: now_secs(),
@@ -758,6 +865,7 @@ pub fn log_cmd_event(
         provider,
         model,
         path: path.into(),
+        fp,
         lang: lang.into(),
         req_mode: req_mode.into(),
         eff_mode: eff_mode.into(),
@@ -775,16 +883,6 @@ pub fn log_cmd_event(
         && let Some(fb) = fallback_log_path()
     {
         let _ = append_line(&fb, &line);
-    }
-}
-
-fn same_actor(a: &Event, b: &Event) -> bool {
-    if a.agent != b.agent {
-        return false;
-    }
-    match (&a.session, &b.session) {
-        (Some(sa), Some(sb)) => sa == sb,
-        _ => true,
     }
 }
 
@@ -806,7 +904,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     }
 
     let (events, snap, total_raw_bytes, total_out_bytes) = match compute_stats(
-        opts.since_secs,
+        opts.since.cutoff(now_secs()),
         opts.agent_filter.as_deref(),
         opts.model_filter.as_deref(),
         opts.reread_window_secs,
@@ -840,7 +938,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
 
     if opts.json {
         println!(
-            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}}}",
+            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}}}",
             snap.events_count,
             total_raw_bytes,
             total_out_bytes,
@@ -851,6 +949,9 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.misses_count,
             snap.wasted_tokens,
             snap.drilldowns,
+            snap.delta_stubs,
+            snap.stub_tokens_avoided,
+            snap.delta_raw_followups,
             snap.net_saved,
             snap.net_pct
         );
@@ -891,7 +992,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         theme.dim("Re-read waste:"),
         waste_str,
         theme.dim(&format!(
-            "({} trim misses, {} outline drill-downs)",
+            "({} possible trim misses, {} outline drill-downs)",
             snap.misses_count, snap.drilldowns
         ))
     );
@@ -902,6 +1003,13 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         theme.pct_color(snap.net_pct, &format!("{:>5.1}%", snap.net_pct)),
         theme.bar(snap.net_pct, 12)
     );
+
+    if snap.delta_stubs > 0 {
+        println!(
+            "  Delta stubs: {} ({} --raw follow-ups)",
+            snap.delta_stubs, snap.delta_raw_followups
+        );
+    }
 
     if snap.by_cmd.len() > 1 {
         print_bucket_table(&theme, "By command", "cmd", &snap.by_cmd);
@@ -920,11 +1028,19 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
 
     if opts.by_lang {
         print_bucket_table(&theme, "By language", "lang", &snap.by_lang);
+        for (lang, bucket) in &snap.by_lang {
+            if let Some(rate) = bucket.outline_drilldown_pct() {
+                println!(
+                    "  {lang} outline drill-down rate: {rate:.1}% (targeted {}, possible misses {})",
+                    bucket.drilldowns, bucket.outline_misses
+                );
+            }
+        }
     }
 
     if opts.misses {
         println!(
-            "\nTrim misses (same agent/session re-read raw within {}s):",
+            "\nPossible trim misses (raw or full follow-up within {}s):",
             opts.reread_window_secs
         );
         if snap.misses.is_empty() {
@@ -952,7 +1068,24 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     }
 
     if opts.recommend {
-        let hints = collect_recommendations(&events, &snap.misses, &snap.by_agent, &snap.by_model);
+        let repeated = repeated_operations(&events);
+        if !repeated.is_empty() {
+            println!("\nRepeated operations by output tokens:");
+            for op in repeated.iter().take(10) {
+                println!(
+                    "{}",
+                    format_repeated_operation(
+                        &short_path(op.path),
+                        op.match_kind,
+                        op.calls,
+                        op.out_tokens,
+                        (op.explicit_raw, op.explicit_all, op.automatic_passthroughs),
+                        op.suggestion,
+                    )
+                );
+            }
+        }
+        let hints = collect_recommendations(&events, &snap, crate::config::Config::load().delta);
         println!("\nRecommendations:");
         if events.len() < 10 {
             println!(
@@ -974,14 +1107,41 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
 
 fn collect_recommendations(
     events: &[Event],
-    misses: &[TrimMiss],
-    by_agent: &BTreeMap<String, Bucket>,
-    by_model: &BTreeMap<String, Bucket>,
+    snap: &StatsSnapshot,
+    delta_enabled: bool,
 ) -> Vec<String> {
     let mut hints: Vec<String> = Vec::new();
+    let misses = &snap.misses;
+
+    let mut delta_hurts = false;
+    if snap.delta_stubs >= 5 {
+        let rate = snap.delta_raw_followups as f64 / snap.delta_stubs as f64;
+        if rate >= 0.30 {
+            delta_hurts = true;
+            hints.push(format!(
+                "`read --delta` was followed by `--raw` reprints on {}/{} stubs ({:.0}%) — consider setting `delta = false` under `[read]` in your TRM config (default `~/.config/trm/config.toml`).",
+                snap.delta_raw_followups, snap.delta_stubs, rate * 100.0,
+            ));
+        }
+    }
+    if !delta_enabled && !delta_hurts {
+        let (repeats, tokens) = delta_candidates(events);
+        if repeats >= 5 && tokens >= 1_500 {
+            hints.push(format!(
+                "Detected {repeats} repeated full reads with unchanged size (~{} tokens) within 15m — try setting `delta = true` under `[read]` in your TRM config (default `~/.config/trm/config.toml`).",
+                fmt_num(tokens)
+            ));
+        }
+    }
+    let bursts = discovery_bursts(events);
+    if bursts >= 3 {
+        hints.push(format!(
+            "{bursts} sessions had 4+ discovery calls (ls/find/rg/read) across at least 3 files in their first 3 recorded minutes — try `trm map` for repo orientation."
+        ));
+    }
 
     // 1. Agent-level high miss rate
-    for (agent, b) in by_agent {
+    for (agent, b) in &snap.by_agent {
         let trimmed_reads = b.reads;
         if trimmed_reads >= 5 && b.misses > 0 {
             let miss_rate = (b.misses as f64 / trimmed_reads as f64) * 100.0;
@@ -998,7 +1158,7 @@ fn collect_recommendations(
     }
 
     // 2. Model-level high miss rate
-    for (model, b) in by_model {
+    for (model, b) in &snap.by_model {
         if model == "unknown" {
             continue;
         }
@@ -1069,37 +1229,7 @@ fn collect_recommendations(
         ));
     }
 
-    // 6. Hot repeat-read raw files (ignore small files <= small_lines that should be read raw)
-    let small_lines = crate::config::Config::load().small_lines;
-    let mut raw_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for e in events {
-        if e.cmd == "read"
-            && e.eff_mode == "raw"
-            && e.range.is_none()
-            && e.path != "<stdin>"
-            && e.total_lines > small_lines
-        {
-            let c = raw_counts.entry(e.path.as_str()).or_default();
-            c.0 += 1;
-            c.1 += e.out_tokens;
-        }
-    }
-    let mut hot: Vec<(&str, usize, usize)> = raw_counts
-        .into_iter()
-        .filter(|(_, (cnt, tok))| *cnt >= 4 && *tok >= 1_500)
-        .map(|(p, (cnt, tok))| (p, cnt, tok))
-        .collect();
-    hot.sort_by_key(|a| std::cmp::Reverse(a.2));
-    if let Some((path, cnt, tok)) = hot.first() {
-        hints.push(format!(
-            "Hot repeat raw file: {} read raw {} times ({} tok total) — use `-s <symbol>` or `-r A-B`.",
-            short_path(path),
-            cnt,
-            fmt_num(*tok)
-        ));
-    }
-
-    // 7. Per-language high miss rate tuning
+    // 6. Per-language high miss rate tuning
     let mut lang_reads: BTreeMap<&str, usize> = BTreeMap::new();
     let mut path_lang: BTreeMap<&str, &str> = BTreeMap::new();
     for e in events {
@@ -1158,6 +1288,76 @@ fn collect_recommendations(
     }
 
     hints
+}
+
+// Stats supplies events in timestamp order.
+fn delta_candidates(events: &[Event]) -> (usize, usize) {
+    let mut previous = BTreeMap::new();
+    let mut repeats = 0;
+    let mut tokens = 0;
+    for e in events {
+        let Some(session) = e.session.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if e.cmd != "read"
+            || e.eff_mode != "raw"
+            || !matches!(e.req_mode.as_str(), "auto" | "raw")
+            || e.range.is_some()
+            || e.path.is_empty()
+            || matches!(e.path.as_str(), "-" | "<stdin>")
+            || crate::read::is_agent_instruction(&e.path)
+        {
+            continue;
+        }
+        let key = (e.agent.as_str(), session, e.path.as_str());
+        // Matching byte counts conservatively excludes reads that appear truncated.
+        if e.raw_bytes != e.out_bytes {
+            previous.remove(&key);
+            continue;
+        }
+        let prior = previous.insert(key, e);
+        if e.req_mode == "auto"
+            && prior.is_some_and(|prior| {
+                e.raw_bytes == prior.raw_bytes
+                    && e.ts.saturating_sub(prior.ts) <= crate::read_delta::TTL_SECS
+            })
+        {
+            repeats += 1;
+            tokens += e.raw_tokens;
+        }
+    }
+    (repeats, tokens)
+}
+
+fn discovery_bursts(events: &[Event]) -> usize {
+    let mut sessions = BTreeMap::new();
+    for e in events {
+        let Some(session) = e.session.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let (start, calls, files) = sessions
+            .entry((e.agent.as_str(), session))
+            .or_insert_with(|| (e.ts, 0, BTreeSet::new()));
+        if e.ts.saturating_sub(*start) > 180 {
+            continue;
+        }
+        match e.cmd.as_str() {
+            "fs" | "rg" => *calls += 1,
+            "read"
+                if !e.path.is_empty()
+                    && !matches!(e.path.as_str(), "-" | "<stdin>")
+                    && !crate::read::is_agent_instruction(&e.path) =>
+            {
+                *calls += 1;
+                files.insert(e.path.as_str());
+            }
+            _ => {}
+        }
+    }
+    sessions
+        .values()
+        .filter(|(_, calls, files)| *calls >= 4 && files.len() >= 3)
+        .count()
 }
 
 type SessionModelTimeline = Vec<(u64, String, String)>;
@@ -1445,8 +1645,9 @@ fn serialize_event(e: &Event) -> String {
         Some(s) => jstr(s),
         None => "null".to_string(),
     };
+    let fp_json = e.fp.as_deref().map_or_else(|| "null".to_string(), jstr);
     format!(
-        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}}}",
+        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}}}",
         e.ts,
         jstr(&e.cmd),
         jstr(&e.agent),
@@ -1495,6 +1696,10 @@ fn parse_event(line: &str) -> Option<Event> {
             .unwrap_or("unknown")
             .to_string(),
         path: obj.get("path").and_then(JsonValue::as_str)?.to_string(),
+        fp: obj
+            .get("fp")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string),
         lang: obj.get("lang").and_then(JsonValue::as_str)?.to_string(),
         req_mode: obj.get("req_mode").and_then(JsonValue::as_str)?.to_string(),
         eff_mode: obj.get("eff_mode").and_then(JsonValue::as_str)?.to_string(),
@@ -1533,6 +1738,7 @@ mod tests {
         let mut events = Vec::new();
         for i in 0..5 {
             events.push(Event {
+                fp: None,
                 ts: 100 + i,
                 cmd: "read".into(),
                 agent: "codex".into(),
@@ -1551,6 +1757,7 @@ mod tests {
                 out_tokens: 200,
             });
             events.push(Event {
+                fp: None,
                 ts: 200 + i,
                 cmd: "rg".into(),
                 agent: "codex".into(),
@@ -1582,7 +1789,14 @@ mod tests {
             delta_secs: 10,
             wasted_tokens: 200,
         }];
-        let hints = collect_recommendations(&events, &misses, &BTreeMap::new(), &BTreeMap::new());
+        let hints = collect_recommendations(
+            &events,
+            &StatsSnapshot {
+                misses,
+                ..StatsSnapshot::default()
+            },
+            false,
+        );
         assert!(
             hints
                 .iter()
@@ -1595,5 +1809,93 @@ mod tests {
                 .any(|h| h.contains("`rg --block` is working cleanly")),
             "got: {hints:?}"
         );
+    }
+
+    #[test]
+    fn delta_recommendation_requires_enough_stubs_and_raw_followups() {
+        for (delta_stubs, delta_raw_followups, expected) in [
+            (4, 4, None),
+            (5, 1, None),
+            (5, 2, Some("2/5 stubs (40%)")),
+            (10, 3, Some("3/10 stubs (30%)")),
+        ] {
+            let snap = StatsSnapshot {
+                delta_stubs,
+                delta_raw_followups,
+                ..StatsSnapshot::default()
+            };
+            let hints = collect_recommendations(&[], &snap, false);
+            let hint = hints.iter().find(|hint| hint.contains("delta = false"));
+            assert_eq!(hint.is_some(), expected.is_some());
+            if let Some(expected) = expected {
+                assert!(hint.unwrap().contains(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn recommends_delta_and_map_for_repeated_qualifying_activity() {
+        let read = Event {
+            ts: 100,
+            cmd: "read".into(),
+            agent: "codex".into(),
+            session: Some("first".into()),
+            provider: "unknown".into(),
+            model: "unknown".into(),
+            path: "src/main.rs".into(),
+            fp: None,
+            lang: "rust".into(),
+            req_mode: "auto".into(),
+            eff_mode: "raw".into(),
+            range: None,
+            total_lines: 20,
+            raw_bytes: 1200,
+            out_bytes: 1200,
+            raw_tokens: 300,
+            out_tokens: 300,
+        };
+        let mut repeats = vec![read.clone(); 6];
+        repeats[0].req_mode = "raw".into();
+        repeats[5].ts += crate::read_delta::TTL_SECS;
+        let snap = StatsSnapshot::default();
+        let recommends_delta = |events: &[Event], enabled| {
+            collect_recommendations(events, &snap, enabled)
+                .iter()
+                .any(|hint| hint.contains("delta = true"))
+        };
+        assert!(recommends_delta(&repeats, false));
+        assert!(!recommends_delta(&repeats, true));
+        assert!(!recommends_delta(&repeats[..5], false));
+        repeats[5].ts += 1;
+        assert!(!recommends_delta(&repeats, false));
+        repeats[5].ts -= 1;
+        repeats[2].path = "AGENTS.md".into();
+        assert!(!recommends_delta(&repeats, false));
+
+        let mut exploration = Vec::new();
+        for session in ["first", "second", "third"] {
+            for (cmd, path) in [
+                ("fs", "ls:."),
+                ("read", "src/main.rs"),
+                ("read", "src/lib.rs"),
+                ("read", "Cargo.toml"),
+            ] {
+                exploration.push(Event {
+                    cmd: cmd.into(),
+                    path: path.into(),
+                    session: Some(session.into()),
+                    ..read.clone()
+                });
+            }
+        }
+        let recommends_map = |events: &[Event]| {
+            collect_recommendations(events, &snap, false)
+                .iter()
+                .any(|hint| hint.contains("try `trm map`"))
+        };
+        assert!(recommends_map(&exploration));
+        assert!(!recommends_map(&exploration[..8]));
+        exploration[11].ts += 181;
+        assert!(!recommends_map(&exploration));
     }
 }

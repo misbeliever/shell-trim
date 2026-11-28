@@ -26,7 +26,7 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         opts.args.first().map(|s| s.as_str()).unwrap_or("")
     };
 
-    let (rendered, eff_mode) = if opts.raw {
+    let (rendered, eff_mode) = if opts.raw || has_swift_payload_flag(&opts.args) {
         (combined.clone(), "raw")
     } else {
         let trimmed = match subcmd {
@@ -53,6 +53,7 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         telemetry::log_cmd_event(
             "swift",
             &key,
+            telemetry::command_fingerprint(bin, &opts.args),
             "swift",
             req_mode,
             eff_mode,
@@ -63,6 +64,23 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::from(code as u8))
+}
+
+fn has_swift_payload_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--show-bin-path"
+                | "--show-codecov-path"
+                | "--list-tests"
+                | "list-tests"
+                | "--print-manifest-job-graph"
+                | "--print-pif-manifest-graph"
+                | "--help"
+                | "-h"
+                | "--version"
+        )
+    })
 }
 
 fn is_build_noise(trimmed: &str) -> bool {

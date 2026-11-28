@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 
 use crate::audit;
-use crate::cli::ExportOptions;
+use crate::cli::{ExportOptions, ReportSince};
 use crate::config::Config;
 use crate::doctor;
 use crate::json::json_string as jstr;
@@ -12,8 +12,9 @@ use crate::telemetry::{self, Bucket};
 
 pub fn run(opts: &ExportOptions) -> Result<(), String> {
     let cfg = Config::load();
-    let stats = telemetry::load_snapshot(opts.since_secs);
-    let audit_sum = audit::load_summary_full(opts.since_secs);
+    let cutoff = opts.since.cutoff(telemetry::now_secs());
+    let (stats, events) = telemetry::load_report_stats(cutoff);
+    let audit_sum = audit::load_summary_full(cutoff, opts.since.excludes_undated());
     let agents = doctor::installed_agents();
     let home = Config::home_dir().to_string_lossy().into_owned();
 
@@ -52,9 +53,14 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     out.push_str(&format!("  \"arch\": {},\n", jstr(env::consts::ARCH)));
     out.push_str(&format!("  \"redacted\": {},\n", opts.redact));
     out.push_str(&format!("  \"anonymized\": {},\n", opts.anon));
-    match opts.since_secs {
-        Some(s) => out.push_str(&format!("  \"since_secs\": {s},\n")),
-        None => out.push_str("  \"since_secs\": null,\n"),
+    match opts.since {
+        ReportSince::Relative(Some(s)) => out.push_str(&format!("  \"since_secs\": {s},\n")),
+        _ => out.push_str("  \"since_secs\": null,\n"),
+    }
+
+    match cutoff {
+        Some(ts) => out.push_str(&format!("  \"since_cutoff_unix_secs\": {ts},\n")),
+        None => out.push_str("  \"since_cutoff_unix_secs\": null,\n"),
     }
 
     // Config
@@ -65,6 +71,8 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
         "    \"reread_window_secs\": {},\n",
         cfg.reread_window_secs
     ));
+    out.push_str(&format!("    \"outline_bytes\": {},\n", cfg.outline_bytes));
+    out.push_str(&format!("    \"delta\": {},\n", cfg.delta));
     out.push_str(&format!("    \"rg_max_total\": {},\n", cfg.rg_max_total));
     out.push_str(&format!("    \"rg_per_file\": {},\n", cfg.rg_per_file));
     out.push_str(&format!("    \"rg_max_chars\": {}\n", cfg.rg_max_chars));
@@ -109,6 +117,15 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
         "    \"large_passthroughs_count\": {},\n",
         stats.large_passthroughs.len()
     ));
+    out.push_str(&format!("    \"delta_stubs\": {},\n", stats.delta_stubs));
+    out.push_str(&format!(
+        "    \"stub_tokens_avoided\": {},\n",
+        stats.stub_tokens_avoided
+    ));
+    out.push_str(&format!(
+        "    \"delta_raw_followups\": {},\n",
+        stats.delta_raw_followups
+    ));
     out.push_str("    \"by_mode\": ");
     push_buckets_json(&mut out, &stats.by_mode, 4);
     out.push_str(",\n");
@@ -142,6 +159,15 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     push_audit_rows_json(&mut out, &audit_sum.by_model, 4);
     out.push('\n');
     out.push_str("  },\n");
+
+    out.push_str("  \"runner_candidates\": {");
+    for (idx, (name, count)) in audit_sum.runner_candidates.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("{}: {count}", jstr(name)));
+    }
+    out.push_str("},\n");
 
     // Full untruncated trim misses
     out.push_str("  \"misses\": [\n");
@@ -195,6 +221,21 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     }
     out.push_str("  ],\n");
 
+    out.push_str("  \"repeated_operations\": [");
+    for (idx, op) in telemetry::repeated_operations(&events).iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let label = clean_path(op.path);
+        let suggestion = op.suggestion.map_or_else(|| "null".to_string(), jstr);
+        out.push_str(&format!(
+            "{{\"cmd\": {}, \"path\": {}, \"match_kind\": {}, \"calls\": {}, \"out_tokens_est\": {}, \"explicit_raw\": {}, \"explicit_all\": {}, \"automatic_passthroughs\": {}, \"suggestion\": {suggestion}}}",
+            jstr(op.cmd), jstr(&label), jstr(op.match_kind), op.calls, op.out_tokens,
+            op.explicit_raw, op.explicit_all, op.automatic_passthroughs
+        ));
+    }
+    out.push_str("],\n");
+
     // Large auto passthroughs (>= 300 tok, non-slice) — potential missed trimming opportunities
     out.push_str("  \"large_passthroughs\": [\n");
     for (idx, lp) in stats.large_passthroughs.iter().enumerate() {
@@ -246,15 +287,18 @@ fn push_buckets_json(out: &mut String, map: &BTreeMap<String, Bucket>, indent: u
     let len = map.len();
     for (idx, (k, b)) in map.iter().enumerate() {
         let comma = if idx + 1 < len { "," } else { "" };
+        let drilldown_pct = b
+            .outline_drilldown_pct()
+            .map_or_else(|| "null".to_string(), |pct| format!("{pct:.1}"));
         out.push_str(&format!(
-            "{inner}{}: {{\"reads\": {}, \"raw_tokens_est\": {}, \"out_tokens_est\": {}, \"misses\": {}, \"wasted_tokens_est\": {}, \"drilldowns\": {}}}{comma}\n",
+            "{inner}{}: {{\"reads\": {}, \"raw_tokens_est\": {}, \"out_tokens_est\": {}, \"misses\": {}, \"wasted_tokens_est\": {}, \"drilldowns\": {}, \"outline_misses\": {}, \"outline_drilldown_pct\": {drilldown_pct}}}{comma}\n",
             jstr(k),
             b.reads,
             b.raw_tokens,
             b.out_tokens,
             b.misses,
             b.wasted_tokens,
-            b.drilldowns
+            b.drilldowns, b.outline_misses
         ));
     }
     out.push_str(&format!("{pad}}}"));
@@ -432,14 +476,13 @@ fn fnv1a_hex8(s: &str) -> String {
 }
 
 pub(crate) fn anonymize_path(path: &str) -> String {
-    if path == "<stdin>"
-        || path.starts_with("git:")
-        || path.starts_with("rg:")
-        || path.starts_with("ls:")
-        || path.starts_with("find:")
-        || path.starts_with("pipe:")
-    {
+    if path == "<stdin>" || path.starts_with("git:") || path.starts_with("pipe:") {
         return path.to_string();
+    }
+    if let Some((kind, _)) = path.split_once(':')
+        && matches!(kind, "rg" | "ls" | "find")
+    {
+        return format!("{kind}:{}", fnv1a_hex8(path));
     }
     let ext = std::path::Path::new(path)
         .extension()

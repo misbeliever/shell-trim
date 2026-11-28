@@ -42,9 +42,21 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
         let Some((start, end)) = parse_outline_range(range_part.trim()) else {
             continue;
         };
-        if has_word_match(decl_trimmed, symbol) {
+        let key = match lang {
+            Language::Json => decl_trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.split_once("\":"))
+                .map(|(key, _)| key),
+            Language::Yaml => decl_trimmed.split_once(':').map(|(key, _)| key.trim()),
+            _ => None,
+        };
+        if key.map_or_else(|| has_word_match(decl_trimmed, symbol), |key| key == symbol) {
             exact.push((start, end));
-        } else if decl_trimmed.to_lowercase().contains(&sym_lower) {
+        } else if key
+            .unwrap_or(decl_trimmed)
+            .to_lowercase()
+            .contains(&sym_lower)
+        {
             fuzzy.push((start, end));
         }
     }

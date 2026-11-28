@@ -88,6 +88,7 @@ enum ReadCmdKind {
     TrmFs,
     Ls,
     Find,
+    Runner(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -109,43 +110,53 @@ pub struct AuditSummary {
     pub by_model: Vec<(String, usize, usize, f64)>, // name, adopted, total, pct
     pub bypass_samples: Vec<BypassSample>,
     pub recent_bypasses: Vec<String>,
+    pub runner_candidates: BTreeMap<&'static str, usize>,
 }
 
 type ScanSessionsResult = (
     BTreeMap<String, AuditBucket>,
     BTreeMap<String, AuditBucket>,
     Vec<BypassSample>,
+    BTreeMap<&'static str, usize>,
     usize,
     u64,
 );
 
-fn scan_sessions(since_secs: Option<u64>, agent_filter: Option<&str>) -> ScanSessionsResult {
+fn scan_sessions(
+    cutoff: Option<u64>,
+    exclude_undated: bool,
+    agent_filter: Option<&str>,
+) -> ScanSessionsResult {
     let home_path = crate::config::Config::home_dir();
     let now = crate::telemetry::now_secs();
-    let cutoff = since_secs.map(|d| now.saturating_sub(d));
+    // An explicit cutoff uses transcript timestamps even for files restored with older mtimes.
+    let file_cutoff = if exclude_undated { None } else { cutoff };
 
     let mut by_agent: BTreeMap<String, AuditBucket> = BTreeMap::new();
     let mut by_model: BTreeMap<String, AuditBucket> = BTreeMap::new();
     let mut samples: Vec<BypassSample> = Vec::new();
     let mut files_scanned = 0usize;
-    let mut hook_events = crate::telemetry::load_session_cmd_timestamps(since_secs);
+    let mut runner_candidates = BTreeMap::new();
+    let mut hook_events = crate::telemetry::load_session_cmd_timestamps(cutoff);
 
     let want_agent = |name: &str| -> bool { agent_filter.is_none_or(|f| f == name) };
 
     if let Ok(custom) = env::var("TRM_AUDIT_DIR") {
         if let Some((agent, dir)) = custom.split_once(':') {
             let mut files = Vec::new();
-            collect_jsonl_files(Path::new(dir), cutoff, &mut files);
+            collect_jsonl_files(Path::new(dir), file_cutoff, &mut files);
             for f in files {
                 files_scanned += 1;
                 scan_file(
                     agent,
                     &f,
                     cutoff,
+                    exclude_undated,
                     &mut hook_events,
                     &mut by_agent,
                     &mut by_model,
                     &mut samples,
+                    &mut runner_candidates,
                 );
             }
         }
@@ -159,17 +170,19 @@ fn scan_sessions(since_secs: Option<u64>, agent_filter: Option<&str>) -> ScanSes
         for (agent, dir) in dirs {
             if want_agent(agent) && dir.exists() {
                 let mut files = Vec::new();
-                collect_jsonl_files(dir, cutoff, &mut files);
+                collect_jsonl_files(dir, file_cutoff, &mut files);
                 for f in files {
                     files_scanned += 1;
                     scan_file(
                         agent,
                         &f,
                         cutoff,
+                        exclude_undated,
                         &mut hook_events,
                         &mut by_agent,
                         &mut by_model,
                         &mut samples,
+                        &mut runner_candidates,
                     );
                 }
             }
@@ -186,16 +199,18 @@ fn scan_sessions(since_secs: Option<u64>, agent_filter: Option<&str>) -> ScanSes
                         .join(".system_generated")
                         .join("logs")
                         .join("transcript.jsonl");
-                    if transcript.exists() && file_passes_cutoff(&transcript, cutoff) {
+                    if transcript.exists() && file_passes_cutoff(&transcript, file_cutoff) {
                         files_scanned += 1;
                         scan_file(
                             "agy",
                             &transcript,
                             cutoff,
+                            exclude_undated,
                             &mut hook_events,
                             &mut by_agent,
                             &mut by_model,
                             &mut samples,
+                            &mut runner_candidates,
                         );
                     }
                 }
@@ -203,19 +218,35 @@ fn scan_sessions(since_secs: Option<u64>, agent_filter: Option<&str>) -> ScanSes
         }
     }
 
-    (by_agent, by_model, samples, files_scanned, now)
+    (
+        by_agent,
+        by_model,
+        samples,
+        runner_candidates,
+        files_scanned,
+        now,
+    )
 }
 
 pub fn load_summary(since_secs: Option<u64>) -> AuditSummary {
-    load_summary_inner(since_secs, Some(200))
+    load_summary_inner(
+        since_secs.map(|d| crate::telemetry::now_secs().saturating_sub(d)),
+        false,
+        Some(200),
+    )
 }
 
-pub fn load_summary_full(since_secs: Option<u64>) -> AuditSummary {
-    load_summary_inner(since_secs, None)
+pub fn load_summary_full(cutoff: Option<u64>, exclude_undated: bool) -> AuditSummary {
+    load_summary_inner(cutoff, exclude_undated, None)
 }
 
-fn load_summary_inner(since_secs: Option<u64>, sample_limit: Option<usize>) -> AuditSummary {
-    let (by_agent, by_model, mut samples, files_scanned, now) = scan_sessions(since_secs, None);
+fn load_summary_inner(
+    cutoff: Option<u64>,
+    exclude_undated: bool,
+    sample_limit: Option<usize>,
+) -> AuditSummary {
+    let (by_agent, by_model, mut samples, runner_candidates, files_scanned, now) =
+        scan_sessions(cutoff, exclude_undated, None);
 
     let mut adopted = 0usize;
     let mut bypasses = 0usize;
@@ -271,6 +302,7 @@ fn load_summary_inner(since_secs: Option<u64>, sample_limit: Option<usize>) -> A
         by_model: models,
         bypass_samples: samples,
         recent_bypasses,
+        runner_candidates,
     }
 }
 
@@ -278,8 +310,12 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     if opts.context {
         return crate::context_audit::run(opts);
     }
-    let (by_agent, by_model, mut samples, files_scanned, now) =
-        scan_sessions(opts.since_secs, opts.agent_filter.as_deref());
+    let cutoff = opts.since.cutoff(crate::telemetry::now_secs());
+    let (by_agent, by_model, mut samples, _, files_scanned, now) = scan_sessions(
+        cutoff,
+        opts.since.excludes_undated(),
+        opts.agent_filter.as_deref(),
+    );
 
     let mut total = AuditBucket::default();
     for b in by_agent.values() {
@@ -302,8 +338,9 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     }
 
     if opts.json {
+        let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
         println!(
-            "{{\"files_scanned\":{},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1}}}",
+            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1}}}",
             files_scanned,
             total.trm_read,
             total.cat,
@@ -342,6 +379,11 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             )
         )
     );
+    if let Some(ts) = cutoff {
+        println!("  Since: Unix timestamp {ts} (UTC, inclusive)");
+    } else {
+        println!("  Since: all retained history");
+    }
     println!(
         "  {:<21} {:>6}  {}  {}  {}",
         theme.bold("Adopted (trm):"),
@@ -696,14 +738,17 @@ fn promote_if_hook_rewritten(
     kind
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_file(
     agent: &str,
     path: &Path,
     cutoff: Option<u64>,
+    exclude_undated: bool,
     hook_events: &mut std::collections::HashMap<(String, String), Vec<(u64, String)>>,
     by_agent: &mut BTreeMap<String, AuditBucket>,
     by_model: &mut BTreeMap<String, AuditBucket>,
     samples: &mut Vec<BypassSample>,
+    runner_candidates: &mut BTreeMap<&'static str, usize>,
 ) {
     let Ok(content) = fs::read_to_string(path) else {
         return;
@@ -722,14 +767,15 @@ fn scan_file(
         }
         if let Some(ts_str) = extract_json_string_field(line, "\"timestamp\"")
             .or_else(|| extract_json_string_field(line, "\"created_at\""))
-            && let Some(secs) = parse_iso8601_utc(&ts_str)
         {
-            current_ts = Some(secs);
+            if let Some(secs) = parse_iso8601_utc(&ts_str) {
+                current_ts = Some(secs);
+            } else if exclude_undated {
+                current_ts = None;
+            }
         }
 
-        if let (Some(c), Some(ts)) = (cutoff, current_ts)
-            && ts < c
-        {
+        if cutoff.is_some_and(|c| current_ts.map_or(exclude_undated, |ts| ts < c)) {
             continue;
         }
 
@@ -776,11 +822,16 @@ fn scan_file(
                 current_ts,
                 hook_events,
             );
+            if let ReadCmdKind::Runner(name) = kind {
+                *runner_candidates.entry(name).or_default() += 1;
+                continue;
+            }
             let ab = by_agent.entry(agent.to_string()).or_default();
             let mb = by_model
                 .entry(format!("{agent}/{current_model}"))
                 .or_default();
             match kind {
+                ReadCmdKind::Runner(_) => unreachable!(),
                 ReadCmdKind::TrmRead => {
                     ab.trm_read += 1;
                     mb.trm_read += 1;
@@ -1075,6 +1126,20 @@ fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
             Some("git") => Some(ReadCmdKind::TrmGit),
             _ => None,
         },
+        "pytest" => Some(ReadCmdKind::Runner("pytest")),
+        "python" | "python3" if rest.starts_with(&["-m", "pytest"]) => {
+            Some(ReadCmdKind::Runner("pytest"))
+        }
+        "go" if rest.starts_with(&["test"]) => Some(ReadCmdKind::Runner("go test")),
+        "jest" => Some(ReadCmdKind::Runner("jest")),
+        "vitest" => Some(ReadCmdKind::Runner("vitest")),
+        "npx" if rest.starts_with(&["jest"]) => Some(ReadCmdKind::Runner("jest")),
+        "npx" if rest.starts_with(&["vitest"]) => Some(ReadCmdKind::Runner("vitest")),
+        "npm" if rest.starts_with(&["test"]) || rest.starts_with(&["run", "test"]) => {
+            Some(ReadCmdKind::Runner("npm test"))
+        }
+        "phpunit" => Some(ReadCmdKind::Runner("phpunit")),
+        "pest" => Some(ReadCmdKind::Runner("pest")),
         "ls" => Some(ReadCmdKind::Ls),
         "find" => {
             // Ignore mutating find invocations (`-delete`, `-exec`, `-execdir`)
@@ -1387,10 +1452,31 @@ fn parse_quoted_str(s: &str, start: usize, quote: u8) -> Option<(String, usize)>
     None
 }
 
-/// Parse ISO-8601 UTC timestamp like `2026-11-26T11:15:30Z` or `2026-11-26T11:15:30.123Z`.
+/// Parse a transcript timestamp to whole Unix seconds, assuming UTC if no offset is present.
 pub(crate) fn parse_iso8601_utc(s: &str) -> Option<u64> {
     let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+    if b.len() < 19
+        || !s.is_ascii()
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let fields = [
+        &s[0..4],
+        &s[5..7],
+        &s[8..10],
+        &s[11..13],
+        &s[14..16],
+        &s[17..19],
+    ];
+    if fields
+        .iter()
+        .any(|field| !field.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
     let year: i64 = s[0..4].parse().ok()?;
@@ -1399,9 +1485,39 @@ pub(crate) fn parse_iso8601_utc(s: &str) -> Option<u64> {
     let hour: u64 = s[11..13].parse().ok()?;
     let min: u64 = s[14..16].parse().ok()?;
     let sec: u64 = s[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+    let days_in_month = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || min > 59 || sec > 59 {
         return None;
     }
+    let mut zone = &s[19..];
+    if let Some(fraction) = zone.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        zone = &fraction[digits..];
+    }
+    let offset = match zone.as_bytes() {
+        b"" | b"Z" => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
+            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) =>
+        {
+            let hours: i64 = zone[1..3].parse().ok()?;
+            let minutes: i64 = zone[4..6].parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let seconds = hours * 3_600 + minutes * 60;
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
     // Howard Hinnant's days-from-civil algorithm (days since 1970-01-01)
     let y = year - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -1410,10 +1526,7 @@ pub(crate) fn parse_iso8601_utc(s: &str) -> Option<u64> {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + (doe as i64) - 719_468;
-    if days < 0 {
-        return None;
-    }
-    Some((days as u64) * 86_400 + hour * 3_600 + min * 60 + sec)
+    u64::try_from(days * 86_400 + (hour * 3_600 + min * 60 + sec) as i64 - offset).ok()
 }
 
 #[cfg(test)]

@@ -112,11 +112,12 @@ pub struct ReadOptions {
     pub line_numbers: bool,
     pub lang_override: Option<String>,
     pub log_stats: bool,
+    pub delta: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct StatsOptions {
-    pub since_secs: Option<u64>,
+    pub since: ReportSince,
     pub by_lang: bool,
     pub by_agent: bool,
     pub by_model: bool,
@@ -129,9 +130,28 @@ pub struct StatsOptions {
     pub reread_window_secs: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportSince {
+    Relative(Option<u64>),
+    Absolute(u64),
+}
+
+impl ReportSince {
+    pub fn cutoff(self, now: u64) -> Option<u64> {
+        match self {
+            Self::Relative(duration) => duration.map(|secs| now.saturating_sub(secs)),
+            Self::Absolute(ts) => Some(ts),
+        }
+    }
+
+    pub fn excludes_undated(self) -> bool {
+        matches!(self, Self::Absolute(_))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
-    pub since_secs: Option<u64>,
+    pub since: ReportSince,
     pub agent_filter: Option<String>,
     pub by_model: bool,
     pub bypasses: bool,
@@ -195,7 +215,7 @@ pub struct UiOptions {
 
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
-    pub since_secs: Option<u64>,
+    pub since: ReportSince,
     pub out_path: Option<String>,
     pub redact: bool,
     pub anon: bool,
@@ -207,10 +227,17 @@ pub struct InspectOptions {
 }
 
 #[derive(Debug)]
+pub struct MapOptions {
+    pub dir: String,
+    pub budget: usize,
+}
+
+#[derive(Debug)]
 pub enum Command {
     Help,
     Version,
     Read(ReadOptions),
+    Map(MapOptions),
     Search(SearchOptions),
     Swift(&'static str, ExecTrimOptions),
     Cargo(ExecTrimOptions),
@@ -234,6 +261,7 @@ trm — fast, language-aware shell output trimmer for AI coding agents
 
 USAGE:
   trm read <file|-> [files...] [options]   (aliases: trm cat|head|tail|sed -n)
+  trm map [dir] [--budget N]              repo shape and declarations (default: 600 estimated tokens)
   trm rg [options] <rg-args...>            (alias: trm grep)
   trm swift [options] <args...>            trim swift build/test output (also: trm swiftc)
   trm cargo [options] <args...>            trim cargo build/check/clippy/test output
@@ -265,6 +293,7 @@ READ OPTIONS:
   -c, --max-chars <N>    truncate output lines longer than N chars
   -L, --line-numbers     prefix every output line with its 1-based line number
   -l, --lang <ext>       override language detection (useful for stdin '-')
+      --delta            skip unchanged recent full reads in the same session
       --no-stats         do not record telemetry for this invocation
 
 SEARCH OPTIONS (trm rg / trm grep):
@@ -279,20 +308,20 @@ SEARCH OPTIONS (trm rg / trm grep):
   (all other flags and paths are passed straight to rg)
 
 STATS OPTIONS:
-  -s, --since <dur>      filter window: 1h, 24h, 7d, 30d, all (default: all)
+  -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: all)
   -a, --by-agent         show breakdown by agent (gross/net, misses, drill-downs)
   -m, --by-model         show breakdown by provider/model
   -l, --by-lang          show breakdown by language
       --agent <name>     filter stats to one agent (e.g. codex, agy, claude)
       --model <substr>   filter stats by provider/model substring
-      --misses           list detected trim misses (re-reads)
+      --misses           list possible trim misses (raw or full follow-ups)
       --recommend        analyze logged data and suggest threshold/config tweaks
       --window <secs>    re-read detection window in seconds (default: 180)
   -j, --json             output stats as JSON
       --reset            clear recorded telemetry
 
 AUDIT OPTIONS:
-  -s, --since <dur>      scan logs modified within window (default: 7d)
+  -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: 7d)
       --agent <name>     filter to one agent (codex, agy, claude, copilot, pi, cursor)
   -m, --by-model         show adoption breakdown by agent/model
   -b, --bypasses         list recent bypassed cat/head/tail/sed/rg/grep commands
@@ -302,7 +331,7 @@ AUDIT OPTIONS:
       --all              show all rules, skills & tools in --context output
 
 EXPORT OPTIONS (trm export / trm report):
-  -s, --since <dur>      filter window for misses & bypasses (default: 7d)
+  -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: 7d)
   -o, --out <file>       write JSON report to file instead of stdout
       --anon             deterministically hash repo/file paths while keeping extensions
       --no-redact        keep raw $HOME paths and command values unredacted
@@ -314,6 +343,8 @@ INSTALL / UNINSTALL OPTIONS:
 
 AUTO MODE HEURISTICS:
   - Explicit --range       -> raw (safe for editing)
+  - Markdown, JSON, YAML (>=10240 bytes) -> outline when at least three entries are present
+  - Agent instruction Markdown -> raw
   - Small files (<=80 L)   -> raw
   - Medium files (81-260)  -> minimal (strips non-doc comments & blank runs)
   - Large files (>260 L)   -> outline (declarations + [Lstart-Lend] ranges)
@@ -330,6 +361,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "read" => parse_read(&args[1..]),
+        "map" => parse_map(&args[1..]),
         "cat" => parse_cat_alias(&args[1..]),
         "head" => parse_head_tail_alias(&args[1..], false),
         "tail" => parse_head_tail_alias(&args[1..], true),
@@ -359,6 +391,35 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn parse_map(args: &[String]) -> Result<Command, String> {
+    let mut dir = None;
+    let mut budget = 600;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--budget" => args.next().ok_or("missing value for --budget")?,
+            arg if arg.starts_with("--budget=") => &arg["--budget=".len()..],
+            arg if arg.starts_with('-') => return Err(format!("unknown map option '{arg}'")),
+            path => {
+                if dir.replace(path.to_string()).is_some() {
+                    return Err("trm map accepts one directory".into());
+                }
+                continue;
+            }
+        };
+        budget = value
+            .parse()
+            .ok()
+            .filter(|&n| n >= 32)
+            .ok_or("--budget must be an integer of at least 32")?;
+    }
+    Ok(Command::Map(MapOptions {
+        dir: dir.unwrap_or_else(|| ".".into()),
+        budget,
+    }))
+}
+
 fn parse_read(args: &[String]) -> Result<Command, String> {
     let mut paths: Vec<String> = Vec::new();
     let mut mode = ReadMode::Auto;
@@ -371,6 +432,7 @@ fn parse_read(args: &[String]) -> Result<Command, String> {
     let mut line_numbers = false;
     let mut lang_override: Option<String> = None;
     let mut log_stats = true;
+    let mut delta = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -383,6 +445,7 @@ fn parse_read(args: &[String]) -> Result<Command, String> {
                 mode = ReadMode::parse(v)?;
             }
             "--raw" => mode = ReadMode::Raw,
+            "--delta" => delta = true,
             "--minimal" => mode = ReadMode::Minimal,
             "--outline" | "--symbols" => mode = ReadMode::Outline,
             "--aggressive" => mode = ReadMode::Aggressive,
@@ -529,11 +592,12 @@ fn parse_read(args: &[String]) -> Result<Command, String> {
         line_numbers,
         lang_override,
         log_stats,
+        delta,
     }))
 }
 
 fn parse_stats(args: &[String]) -> Result<Command, String> {
-    let mut since_secs: Option<u64> = None;
+    let mut since = ReportSince::Relative(None);
     let mut by_lang = false;
     let mut by_agent = false;
     let mut by_model = false;
@@ -553,10 +617,10 @@ fn parse_stats(args: &[String]) -> Result<Command, String> {
             "-s" | "--since" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for -s/--since")?;
-                since_secs = parse_duration(v)?;
+                since = parse_report_since(v)?;
             }
             s if s.starts_with("--since=") => {
-                since_secs = parse_duration(&s["--since=".len()..])?;
+                since = parse_report_since(&s["--since=".len()..])?;
             }
             "-l" | "--by-lang" => by_lang = true,
             "-a" | "--by-agent" => by_agent = true,
@@ -592,7 +656,7 @@ fn parse_stats(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Stats(StatsOptions {
-        since_secs,
+        since,
         by_lang,
         by_agent,
         by_model,
@@ -607,7 +671,7 @@ fn parse_stats(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_audit(args: &[String]) -> Result<Command, String> {
-    let mut since_secs: Option<u64> = Some(7 * 86_400);
+    let mut since = ReportSince::Relative(Some(7 * 86_400));
     let mut agent_filter: Option<String> = None;
     let mut by_model = false;
     let mut bypasses = false;
@@ -624,10 +688,10 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
             "-s" | "--since" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for -s/--since")?;
-                since_secs = parse_duration(v)?;
+                since = parse_report_since(v)?;
             }
             s if s.starts_with("--since=") => {
-                since_secs = parse_duration(&s["--since=".len()..])?;
+                since = parse_report_since(&s["--since=".len()..])?;
             }
             "--agent" => {
                 i += 1;
@@ -652,7 +716,7 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Audit(AuditOptions {
-        since_secs,
+        since,
         agent_filter,
         by_model,
         bypasses,
@@ -664,7 +728,7 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_export(args: &[String]) -> Result<Command, String> {
-    let mut since_secs: Option<u64> = Some(7 * 86_400);
+    let mut since = ReportSince::Relative(Some(7 * 86_400));
     let mut out_path: Option<String> = None;
     let mut redact = true;
     let mut anon = false;
@@ -677,10 +741,10 @@ fn parse_export(args: &[String]) -> Result<Command, String> {
             "-s" | "--since" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for -s/--since")?;
-                since_secs = parse_duration(v)?;
+                since = parse_report_since(v)?;
             }
             s if s.starts_with("--since=") => {
-                since_secs = parse_duration(&s["--since=".len()..])?;
+                since = parse_report_since(&s["--since=".len()..])?;
             }
             "-o" | "--out" => {
                 i += 1;
@@ -698,7 +762,7 @@ fn parse_export(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Export(ExportOptions {
-        since_secs,
+        since,
         out_path,
         redact,
         anon,
@@ -1061,6 +1125,7 @@ fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
         line_numbers,
         lang_override: None,
         log_stats,
+        delta: false,
     }))
 }
 
@@ -1123,6 +1188,7 @@ fn parse_head_tail_alias(args: &[String], is_tail: bool) -> Result<Command, Stri
         line_numbers: false,
         lang_override: None,
         log_stats,
+        delta: false,
     }))
 }
 
@@ -1205,7 +1271,48 @@ fn parse_sed_alias(args: &[String]) -> Result<Command, String> {
         line_numbers: false,
         lang_override: None,
         log_stats,
+        delta: false,
     }))
+}
+
+fn parse_report_since(input: &str) -> Result<ReportSince, String> {
+    let input = input.trim();
+    if let Ok(duration) = parse_duration(input) {
+        return Ok(ReportSince::Relative(duration));
+    }
+    let timestamp = match input.as_bytes() {
+        [_, _, _, _, b'-', _, _, b'-', _, _] => format!("{input}T00:00:00Z"),
+        [
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            b'T',
+            _,
+            _,
+            b':',
+            _,
+            _,
+            b':',
+            _,
+            _,
+            b'Z',
+        ] => input.to_string(),
+        _ => String::new(),
+    };
+    crate::audit::parse_iso8601_utc(&timestamp)
+        .map(ReportSince::Absolute)
+        .ok_or_else(|| {
+            format!(
+                "invalid --since '{input}' (use e.g. 7d, all, YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SSZ)"
+            )
+        })
 }
 
 fn parse_duration(s: &str) -> Result<Option<u64>, String> {
@@ -1215,15 +1322,24 @@ fn parse_duration(s: &str) -> Result<Option<u64>, String> {
     }
     if let Some(num) = s.strip_suffix('d') {
         let n: u64 = num.parse().map_err(|_| format!("invalid duration '{s}'"))?;
-        return Ok(Some(n * 86_400));
+        return n
+            .checked_mul(86_400)
+            .map(Some)
+            .ok_or_else(|| format!("invalid duration '{s}'"));
     }
     if let Some(num) = s.strip_suffix('h') {
         let n: u64 = num.parse().map_err(|_| format!("invalid duration '{s}'"))?;
-        return Ok(Some(n * 3_600));
+        return n
+            .checked_mul(3_600)
+            .map(Some)
+            .ok_or_else(|| format!("invalid duration '{s}'"));
     }
     if let Some(num) = s.strip_suffix('m') {
         let n: u64 = num.parse().map_err(|_| format!("invalid duration '{s}'"))?;
-        return Ok(Some(n * 60));
+        return n
+            .checked_mul(60)
+            .map(Some)
+            .ok_or_else(|| format!("invalid duration '{s}'"));
     }
     if let Some(num) = s.strip_suffix('s') {
         let n: u64 = num.parse().map_err(|_| format!("invalid duration '{s}'"))?;
@@ -1366,24 +1482,43 @@ mod tests {
     }
 
     #[test]
+    fn validates_rollout_dates_and_utc_timestamps() {
+        assert_eq!(
+            parse_report_since("2024-02-29").unwrap(),
+            parse_report_since("2024-02-29T00:00:00Z").unwrap()
+        );
+        for invalid in [
+            "2026-02-29",
+            "2026-04-31",
+            "2026-02-28T24:00:00Z",
+            "2026-02-28T00:00:00+02:00",
+            "2026-02-28T00:00:00Zulu",
+            "é26-02-28",
+            "18446744073709551615d",
+        ] {
+            assert!(parse_report_since(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn short_flags_work_for_stats_audit_export_and_ui() {
         let Ok(Command::Stats(st)) = parse(&s(&["stats", "-s", "24h", "-a", "-m", "-l", "-j"]))
         else {
             panic!("expected Stats");
         };
-        assert_eq!(st.since_secs, Some(86_400));
+        assert_eq!(st.since, ReportSince::Relative(Some(86_400)));
         assert!(st.by_agent && st.by_model && st.by_lang && st.json);
 
         let Ok(Command::Audit(au)) = parse(&s(&["audit", "-s", "7d", "-m", "-b", "-j"])) else {
             panic!("expected Audit");
         };
-        assert_eq!(au.since_secs, Some(7 * 86_400));
+        assert_eq!(au.since, ReportSince::Relative(Some(7 * 86_400)));
         assert!(au.by_model && au.bypasses && au.json);
 
         let Ok(Command::Export(ex)) = parse(&s(&["export", "-s", "24h", "-o", "out.json"])) else {
             panic!("expected Export");
         };
-        assert_eq!(ex.since_secs, Some(86_400));
+        assert_eq!(ex.since, ReportSince::Relative(Some(86_400)));
         assert_eq!(ex.out_path.as_deref(), Some("out.json"));
         assert!(ex.redact);
 

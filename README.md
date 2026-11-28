@@ -193,7 +193,7 @@ Live full-screen terminal dashboard (zero external crates, auto-refreshes every 
 - **KPI Header Cards**: Net saved + 7d sparkline, Adoption %, Health (misses/waste/1-call `rg`), and Turn-0 Tax
 - **`[1] Overview`**: 2-column wide layout with Command breakdown & Agent/Model adoption
 - **`[2] Agents`**: Per-agent and per-provider/model token savings
-- **`[3] Misses`**: Recent trim misses, bypassed legacy commands & large passthroughs
+- **`[3] Misses`**: Possible trim misses, bypassed legacy commands & large passthroughs
 - **`[4] Live`**: Live stream of `trm` commands (`p` to pause/resume)
 - **`[5] Context`**: Turn-0 tax by agent, enabled skills by source & configured MCP servers
 - Keys: `1–5` / `←→` / `Tab` switch views · `w` cycle window (`1h`/`24h`/`7d`/`all`) · `↑↓` / `j`/`k` / `PgUp`/`PgDn` scroll · `p` pause · `r` refresh · `q` quit
@@ -205,18 +205,27 @@ trm ui --once       # single snapshot frame
 
 ---
 
+### `trm map` — Repository orientation
+
+```bash
+trm map
+trm map src --budget 400
+```
+
+The map shows entry points, directory counts, and selected top-level declarations with line references. It uses tracked files when Git is available and a filtered directory walk otherwise. It favors source directories and public declarations, caps declarations per file, and shows tests and fixtures as counts unless you map those directories directly. The default budget is 600 estimated output tokens. Roughly one quarter is available for repo shape, with the rest used for symbols and omission counts. Use `--budget N` for a different budget (minimum 32).
+
 ### `trm stats` (alias: `trm gain`) — Net Savings & Auto-Tuning
-Unlike naive byte counters, `trm stats` tracks **net** estimated token savings (per-language bytes-per-token factors) by detecting **trim misses** (when the same agent/session immediately re-reads a file `--raw` or re-runs `rg --all` within 180s) and distinguishing them from intended **outline drill-downs** (`outline` → narrow `-r` slice).
+`trm stats` estimates net token savings and flags **possible trim misses** when an agent requests raw or full output after a matching trimmed run within 180 seconds by default. Each retry is compared with the immediately preceding matching run for that agent and session. Command matches use the original arguments and working directory. Older command events without a fingerprint still contribute to savings. A narrow reread after an outline counts as a drill-down. A raw retry can also be a deliberate verification run.
 
 ```bash
 trm stats -s 7d -a -m -l --misses --recommend
 ```
 
-- `-s, --since <dur>` — time window (`1h`, `24h`, `7d`, `30d`, `all`)
+- `-s, --since <window>` — duration, `YYYY-MM-DD` at midnight UTC, `YYYY-MM-DDTHH:MM:SSZ`, or `all` (default)
 - `-a, --by-agent` / `-m, --by-model` / `-l, --by-lang` — compare savings and miss rates across agents, models, and languages
 - `-j, --json` — output stats as JSON
-- `--misses` — list exact files/queries that triggered a raw re-read
-- `--recommend` — analyze logged history and suggest concrete threshold tweaks
+- `--misses` — list possible misses from raw or full follow-ups
+- `--recommend` — rank repeated operations by cumulative output tokens and suggest tuning or narrower commands
 - **Sandbox-safe logging:** writes to `~/.local/share/trm/events.jsonl` when writable, spills to `/tmp/trm-events-<user>.jsonl` inside sandboxed agent shells, and auto-merges into the persistent log when you run `trm stats`
 
 ---
@@ -235,13 +244,22 @@ trm audit -s 24h -b
 trm audit --context
 trm audit --context --probe-mcp
 
-# Export shareable JSON report (--anon hashes repo/file paths while keeping extensions)
-trm export -s 7d -o trm-report.json
-trm export -s 7d --anon -o trm-anon.json
+# Export from a known rollout date
+trm export --since 2026-11-28 --anon -o trm-anon.json
 
 # Render a compact terminal summary from any exported JSON report
-trm inspect trm-report.json
+trm inspect trm-anon.json
 ```
+
+Use `-s 'Heading name'` to read a Markdown section, `-s 'key'` for an outlined JSON or YAML key, or `-r START-END` for exact lines. `trm stats --by-lang` and `trm inspect` show the outline drill-down rate for each language with observed outcomes. The rate is targeted follow-ups divided by targeted follow-ups plus possible outline misses. The comparison uses the existing retry window, so it excludes outlines without a matched follow-up.
+
+Exported reports include a repeated-operations ranking that `trm inspect` can display. It ranks groups with at least two calls and 300 estimated output tokens, with counts for explicit raw, explicit full, and automatic passthrough requests. File reads group by path, and current command events group by invocation. Older commands group by their recorded labels and may combine different invocations.
+
+The context audit flags always-on rule files of about 1,000 estimated tokens or more and skill bodies of about 2,000 tokens or more. Skill bodies are loaded on demand and are reported separately from startup metadata. The audit also lists repeated global and repo rule blocks for the same agent. It matches text after normalizing whitespace and shows file paths and line numbers. Review the matches before consolidating instructions. Use `--all` for the full list or `--json` for structured findings.
+
+Audit and export default to the last seven days. Use `--since all` for retained history, `--since YYYY-MM-DD` for midnight UTC, or `--since YYYY-MM-DDTHH:MM:SSZ` for a specific UTC time. The cutoff is inclusive and appears in report JSON as `since_cutoff_unix_secs`. Transcript entries without their own timestamp can inherit the most recent timestamp in the session log. An explicit date or timestamp excludes commands with no usable timestamp. Duration windows and `all` keep their existing treatment of undated commands.
+
+Adoption and bypasses come from local agent transcripts, which can predate your rollout. Savings and misses come from events recorded by `trm`. Set `TRM_NO_TELEMETRY=1` in the environment that runs `trm` to stop recording new events. The existing logs remain available for reports. Without new events, audit may count commands rewritten by hooks as bypasses. Events stay on disk locally and can contain file paths, search terms, tool and model names, and size estimates. By default, export masks home-directory prefixes and common secret patterns. With `--anon`, it also hashes report paths while keeping extensions and omits command operands and flag values. Reports still include timestamps, agent and model names, and configuration values. Exports also include aggregate counts for recognized test runner candidates such as pytest and Go test. These counts contain runner names and totals and leave adoption percentages unchanged.
 
 *Smart command classification ignores piped filters (`rg foo | head -n 10`, `ls | grep swift`), heredoc writes (`cat <<EOF > f`), and in-place edits (`sed -i`). Short flags: `-s` (`--since`), `-m` (`--by-model`), `-b` (`--bypasses`), `-j` (`--json`), `-o` (`--out`).*
 
@@ -269,13 +287,21 @@ All thresholds have sensible defaults and can be overridden via `~/.config/trm/c
 small_lines = 80
 outline_lines = 260
 minified_bytes = 12288
+outline_bytes = 10240
+delta = false
 rg_max_total = 50
 rg_per_file = 6
 rg_max_chars = 180
 reread_window_secs = 180
 ```
 
+In automatic mode, Markdown, JSON, and YAML files of at least 10 KiB (10,240 bytes) can use an outline even below the small-file line limit. The outline needs at least three headings or key entries and must be smaller than the full text. Set `outline_bytes = 0` to disable the byte rule. The earlier `markdown_outline_bytes` setting is accepted as an alias. Agent instruction files such as `AGENTS.md`, `CLAUDE.md`, and `SKILL.md` stay full in automatic mode. Explicit read modes and ranges take precedence.
+
 ---
+
+### Experimental unchanged-read stubs
+
+Use `trm read --delta <file>` or set `delta = true` in the config to opt in. An automatic full-file read can return a one-line stub if the same agent session received the complete, unchanged file within 15 minutes. The timer starts at the last full read. A stub does not extend it. Use `--raw` to print the file again and refresh an active cache entry. The cache stores fingerprints and timestamps locally. Agent instructions, stdin, ranges, symbols, line-numbered reads, and capped output remain outside the experiment. Stats and exported reports show stub counts, estimated tokens avoided, and raw follow-ups within the configured retry window.
 
 ## Design Principles
 
