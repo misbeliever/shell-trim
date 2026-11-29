@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.3 — Actionable Recommendations & TUI
+
+### Features
+
+- **Actionable recommendations**. `trm stats --recommend` presents an action, its evidence with denominators, and a concrete next step. Healthy `rg --block` results appear separately under Working well.
+- **Recommendations tab**. `trm ui` adds a sixth tab, an actionable count on Overview, a selectable list with details on wide terminals, and Enter-to-open details on narrow terminals. Recommendations follow the selected time window.
+
+### Fixes
+
+- **Repository orientation advice**. Explain when to run `trm map` and show which local Git repositories contributed to the recommendation when their paths can be identified.
+- **Outline threshold advice**. Count only matched retried reads in the candidate line range and use the configured threshold, avoiding duplicate path counts and suggestions that repeat the current setting.
+- **Recommendation viewport**. Keep the wide-screen list scroll independent from selected-item details and return the details to the top when selection changes.
+
 ## v0.3.2 — Turn Savings & Telemetry Reliability
 
 ### Features

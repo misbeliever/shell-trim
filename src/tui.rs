@@ -15,7 +15,7 @@ const WINDOWS: &[(&str, Option<u64>)] = &[
     ("all", None),
 ];
 
-const NUM_TABS: usize = 5;
+const NUM_TABS: usize = 6;
 
 struct RawTermGuard {
     saved_stty: Option<String>,
@@ -63,8 +63,10 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         Some("all") => 3,
         _ => 1, // default 24h
     };
-    let mut tab: usize = 0; // 0 Overview, 1 Agents, 2 Misses, 3 Live, 4 Context
+    let mut tab: usize = 0; // Overview, Agents, Misses, Live, Context, Recommendations
     let mut scroll: usize = 0;
+    let mut selected_recommendation = 0usize;
+    let mut recommendation_detail = false;
     let mut paused = false;
 
     if opts.once {
@@ -75,7 +77,19 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         let ctx = context_audit::load_snapshot();
         let (cols, rows) = term_size();
         let frame = render_frame(
-            &theme, tab, label, None, scroll, paused, cols, rows, &stats, &aud, &ctx,
+            &theme,
+            tab,
+            label,
+            None,
+            scroll,
+            selected_recommendation,
+            recommendation_detail,
+            paused,
+            cols,
+            rows,
+            &stats,
+            &aud,
+            &ctx,
         );
         crate::output::write_flush(frame.as_bytes())?;
         return Ok(());
@@ -134,7 +148,32 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 needs_redraw = true;
             }
             if resp_win == win_idx {
+                let previous_recommendation = stats
+                    .recommendations
+                    .actions
+                    .get(selected_recommendation)
+                    .cloned();
                 stats = new_stats;
+                let next_selection = selected_recommendation
+                    .min(stats.recommendations.actions.len().saturating_sub(1));
+                select_recommendation(
+                    &mut selected_recommendation,
+                    &mut scroll,
+                    next_selection,
+                    stats.recommendations.actions.len(),
+                );
+                if previous_recommendation
+                    != stats
+                        .recommendations
+                        .actions
+                        .get(selected_recommendation)
+                        .cloned()
+                {
+                    scroll = 0;
+                }
+                if stats.recommendations.actions.is_empty() {
+                    recommendation_detail = false;
+                }
                 aud = new_aud;
                 data_win_idx = resp_win;
                 needs_redraw = true;
@@ -166,6 +205,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 WINDOWS[data_win_idx].0,
                 pending_win,
                 scroll,
+                selected_recommendation,
+                recommendation_detail,
                 paused,
                 cols,
                 rows,
@@ -230,32 +271,120 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                     b"5" => {
                         tab = 4;
                         scroll = 0;
+                        recommendation_detail = false;
+                        needs_redraw = true;
+                    }
+                    b"6" => {
+                        tab = 5;
+                        scroll = 0;
+                        recommendation_detail = false;
                         needs_redraw = true;
                     }
                     b"\t" | b"l" | b"\x1b[C" => {
                         tab = (tab + 1) % NUM_TABS;
                         scroll = 0;
+                        recommendation_detail = false;
                         needs_redraw = true;
                     }
                     b"h" | b"\x1b[D" | b"\x1b[Z" => {
                         tab = (tab + NUM_TABS - 1) % NUM_TABS;
                         scroll = 0;
+                        recommendation_detail = false;
                         needs_redraw = true;
                     }
                     b"j" | b"\x1b[B" => {
-                        scroll = scroll.saturating_add(1);
+                        if tab == 5
+                            && recommendation_detail
+                            && last_size.0.saturating_sub(1).max(20) < 108
+                        {
+                            scroll = scroll.saturating_add(1);
+                        } else if tab == 5 {
+                            let next_selection = selected_recommendation.saturating_add(1);
+                            select_recommendation(
+                                &mut selected_recommendation,
+                                &mut scroll,
+                                next_selection,
+                                stats.recommendations.actions.len(),
+                            );
+                        } else {
+                            scroll = scroll.saturating_add(1);
+                        }
                         needs_redraw = true;
                     }
                     b"k" | b"\x1b[A" => {
-                        scroll = scroll.saturating_sub(1);
+                        if tab == 5
+                            && recommendation_detail
+                            && last_size.0.saturating_sub(1).max(20) < 108
+                        {
+                            scroll = scroll.saturating_sub(1);
+                        } else if tab == 5 {
+                            let next_selection = selected_recommendation.saturating_sub(1);
+                            select_recommendation(
+                                &mut selected_recommendation,
+                                &mut scroll,
+                                next_selection,
+                                stats.recommendations.actions.len(),
+                            );
+                        } else {
+                            scroll = scroll.saturating_sub(1);
+                        }
+                        needs_redraw = true;
+                    }
+                    b"\r" | b"\n"
+                        if tab == 5
+                            && last_size.0.saturating_sub(1).max(20) < 108
+                            && !stats.recommendations.actions.is_empty() =>
+                    {
+                        recommendation_detail = !recommendation_detail;
+                        scroll = 0;
                         needs_redraw = true;
                     }
                     b"\x1b[6~" | [4] => {
-                        scroll = scroll.saturating_add(10);
+                        if tab == 5
+                            && !recommendation_detail
+                            && last_size.0.saturating_sub(1).max(20) < 108
+                        {
+                            let next_selection = selected_recommendation.saturating_add(10);
+                            select_recommendation(
+                                &mut selected_recommendation,
+                                &mut scroll,
+                                next_selection,
+                                stats.recommendations.actions.len(),
+                            );
+                        } else if tab == 5 && last_size.0.saturating_sub(1).max(20) >= 108 {
+                            let w = last_size.0.saturating_sub(1).max(20);
+                            let list_w = (w / 3).clamp(32, 44);
+                            let detail_w = w.saturating_sub(list_w + 3);
+                            let detail_lines = stats
+                                .recommendations
+                                .actions
+                                .get(selected_recommendation)
+                                .map(|rec| recommendation_detail_lines(&theme, rec, detail_w).len())
+                                .unwrap_or(1);
+                            let header_rows =
+                                3 + render_kpi_header(&theme, w, &stats, &aud, &ctx).len();
+                            let viewport = last_size.1.saturating_sub(header_rows + 2).max(4);
+                            scroll = page_down_offset(scroll, detail_lines, viewport);
+                        } else {
+                            scroll = scroll.saturating_add(10);
+                        }
                         needs_redraw = true;
                     }
                     b"\x1b[5~" | [21] => {
-                        scroll = scroll.saturating_sub(10);
+                        if tab == 5
+                            && !recommendation_detail
+                            && last_size.0.saturating_sub(1).max(20) < 108
+                        {
+                            let next_selection = selected_recommendation.saturating_sub(10);
+                            select_recommendation(
+                                &mut selected_recommendation,
+                                &mut scroll,
+                                next_selection,
+                                stats.recommendations.actions.len(),
+                            );
+                        } else {
+                            scroll = scroll.saturating_sub(10);
+                        }
                         needs_redraw = true;
                     }
                     b"g" | b"\x1b[H" => {
@@ -315,6 +444,19 @@ fn term_size() -> (usize, usize) {
     (100, 30)
 }
 
+fn select_recommendation(
+    selected: &mut usize,
+    detail_scroll: &mut usize,
+    requested: usize,
+    count: usize,
+) {
+    let next = requested.min(count.saturating_sub(1));
+    if next != *selected {
+        *selected = next;
+        *detail_scroll = 0;
+    }
+}
+
 fn parse_stty_size(stdout: &[u8]) -> Option<(usize, usize)> {
     let s = String::from_utf8_lossy(stdout);
     let mut it = s.split_whitespace();
@@ -333,6 +475,8 @@ pub fn render_frame(
     win_label: &str,
     pending_win: Option<&str>,
     scroll: usize,
+    selected_recommendation: usize,
+    recommendation_detail: bool,
     paused: bool,
     cols: usize,
     rows: usize,
@@ -346,10 +490,17 @@ pub fn render_frame(
     let mut lines: Vec<String> = Vec::new();
 
     // 1. Top navigation bar with highlighted active tab pill + window selector pills
-    let tabs: [&str; 5] = if w < 74 {
-        ["1 Over", "2 Agnt", "3 Miss", "4 Live", "5 Ctx"]
+    let tabs: [&str; 6] = if w < 74 {
+        ["1 Over", "2 Agnt", "3 Miss", "4 Live", "5 Ctx", "6 Rec"]
     } else {
-        ["1 Overview", "2 Agents", "3 Misses", "4 Live", "5 Context"]
+        [
+            "1 Overview",
+            "2 Agents",
+            "3 Misses",
+            "4 Live",
+            "5 Context",
+            "6 Recommend",
+        ]
     };
     let tab_bar: Vec<String> = tabs
         .iter()
@@ -428,12 +579,30 @@ pub fn render_frame(
         1 => render_agents_tab(t, bar_w, name_w, stats, &mut body),
         2 => render_misses_tab(t, w, stats, aud, &mut body),
         3 => render_live_tab(t, w, paused, stats, &mut body),
-        _ => render_context_tab(t, ctx, &mut body),
+        4 => render_context_tab(t, ctx, &mut body),
+        _ => render_recommendations_tab(
+            t,
+            w,
+            RecommendationView {
+                selected: selected_recommendation,
+                detail_scroll: scroll,
+                show_detail: recommendation_detail,
+                viewport: body_budget,
+            },
+            &stats.recommendations,
+            &mut body,
+        ),
     }
 
     let total_body = body.len();
     let max_scroll = total_body.saturating_sub(body_budget);
-    let offset = scroll.min(max_scroll);
+    let offset = if tab == 5 && w < 108 && !recommendation_detail {
+        selected_recommendation.min(max_scroll)
+    } else if tab == 5 && w >= 108 {
+        0
+    } else {
+        scroll.min(max_scroll)
+    };
     for line in body.into_iter().skip(offset).take(body_budget) {
         lines.push(line);
     }
@@ -443,10 +612,18 @@ pub fn render_frame(
     }
     lines.push(t.dim(&"─".repeat(w)));
 
-    let footer_left = if tab == 3 {
-        "  [1-5/←→] view  [w] time  [p] pause  [↑↓/PgUp/Dn] scroll  [r] refresh  [q] quit"
+    let footer_left = if tab == 5 && w < 108 {
+        if recommendation_detail {
+            "  [1-6/←→] view  [Enter] list  [↑↓/PgUp/Dn] scroll  [w] time  [q] quit"
+        } else {
+            "  [1-6/←→] view  [↑↓] select  [Enter] details  [w] time  [q] quit"
+        }
+    } else if tab == 5 {
+        "  [1-6/←→] view  [↑↓] select  [PgUp/Dn] details  [w] time  [r] refresh  [q] quit"
+    } else if tab == 3 {
+        "  [1-6/←→] view  [w] time  [p] pause  [↑↓/PgUp/Dn] scroll  [r] refresh  [q] quit"
     } else {
-        "  [1-5/←→] view  [w] time  [↑↓/PgUp/Dn] scroll  [r] refresh  [q] quit"
+        "  [1-6/←→] view  [w] time  [↑↓/PgUp/Dn] scroll  [r] refresh  [q] quit"
     };
     let footer_right = if total_body > body_budget {
         let start = offset + 1;
@@ -665,6 +842,16 @@ fn render_overview_tab(
     aud: &AuditSummary,
     body: &mut Vec<String>,
 ) {
+    let recommendation_count = stats.recommendations.actions.len();
+    body.push(if recommendation_count == 0 {
+        t.dim("Actionable recommendations: 0  ·  press 6 to review")
+    } else {
+        t.amber(&format!(
+            "Actionable recommendations: {recommendation_count}  ·  press 6 to review"
+        ))
+    });
+    body.push(String::new());
+
     let mut left_col = Vec::new();
     left_col.push(t.bold("By Command:"));
     if stats.by_cmd.is_empty() {
@@ -895,6 +1082,180 @@ fn render_misses_tab(
     }
 }
 
+struct RecommendationView {
+    selected: usize,
+    detail_scroll: usize,
+    show_detail: bool,
+    viewport: usize,
+}
+
+fn recommendation_detail_lines(
+    t: &Theme,
+    rec: &telemetry::Recommendation,
+    width: usize,
+) -> Vec<String> {
+    let mut detail = vec![t.bold(&rec.title), String::new(), t.dim("Why it appeared:")];
+    detail.extend(
+        wrap_words(&rec.evidence, width)
+            .into_iter()
+            .map(|line| format!("  {line}")),
+    );
+    if let Some(next_step) = &rec.next_step {
+        detail.push(String::new());
+        detail.push(t.dim("Next step:"));
+        detail.extend(
+            wrap_words(next_step, width)
+                .into_iter()
+                .map(|line| format!("  {}", t.cyan(&line))),
+        );
+    }
+    detail
+}
+
+fn page_down_offset(offset: usize, content_lines: usize, viewport: usize) -> usize {
+    offset
+        .saturating_add(10)
+        .min(content_lines.saturating_sub(viewport))
+}
+
+fn render_recommendations_tab(
+    t: &Theme,
+    w: usize,
+    view: RecommendationView,
+    report: &telemetry::RecommendationReport,
+    body: &mut Vec<String>,
+) {
+    let RecommendationView {
+        selected,
+        detail_scroll,
+        show_detail,
+        viewport,
+    } = view;
+    let selected = selected.min(report.actions.len().saturating_sub(1));
+    if w >= 108 {
+        let list_w = (w / 3).clamp(32, 44);
+        let detail_w = w.saturating_sub(list_w + 3);
+        let mut list = vec![t.bold(&format!("Recommendations ({})", report.actions.len()))];
+        if report.actions.is_empty() {
+            list.push(t.dim("  No threshold changes suggested."));
+        }
+        for (idx, rec) in report.actions.iter().enumerate() {
+            let marker = if idx == selected {
+                t.cyan("›")
+            } else {
+                " ".to_string()
+            };
+            let title = truncate(&rec.title, list_w.saturating_sub(4));
+            let title = if idx == selected {
+                t.cyan(&title)
+            } else {
+                title
+            };
+            list.push(format!(" {marker} {title}"));
+        }
+        append_working_well(t, &mut list, &report.working_well, list_w);
+
+        let detail = report
+            .actions
+            .get(selected)
+            .map(|rec| recommendation_detail_lines(t, rec, detail_w))
+            .unwrap_or_else(|| vec![t.dim("No recommendation selected.")]);
+        let visible_list: Vec<String> = list.into_iter().skip(selected).take(viewport).collect();
+        let detail_scroll = detail_scroll.min(detail.len().saturating_sub(viewport));
+        let visible_detail: Vec<String> = detail
+            .into_iter()
+            .skip(detail_scroll)
+            .take(viewport)
+            .collect();
+        body.extend(join_columns(&visible_list, &visible_detail, list_w, 3));
+    } else if show_detail && let Some(rec) = report.actions.get(selected) {
+        body.push(t.bold(&format!(
+            "Recommendation {}/{}",
+            selected + 1,
+            report.actions.len()
+        )));
+        body.push(String::new());
+        body.push(t.bold(&rec.title));
+        body.push(String::new());
+        body.push(t.dim("Why it appeared:"));
+        body.extend(
+            wrap_words(&rec.evidence, w.saturating_sub(4))
+                .into_iter()
+                .map(|line| format!("  {line}")),
+        );
+        if let Some(next_step) = &rec.next_step {
+            body.push(String::new());
+            body.push(t.dim("Next step:"));
+            body.extend(
+                wrap_words(next_step, w.saturating_sub(4))
+                    .into_iter()
+                    .map(|line| format!("  {}", t.cyan(&line))),
+            );
+        }
+        append_working_well(t, body, &report.working_well, w);
+    } else {
+        body.push(t.bold(&format!("Recommendations ({})", report.actions.len())));
+        if report.actions.is_empty() {
+            body.push(t.dim("  No threshold changes suggested."));
+        }
+        for (idx, rec) in report.actions.iter().enumerate() {
+            let marker = if idx == selected {
+                t.cyan("›")
+            } else {
+                " ".to_string()
+            };
+            let title = truncate(&rec.title, w.saturating_sub(5));
+            let title = if idx == selected {
+                t.cyan(&title)
+            } else {
+                title
+            };
+            body.push(format!(" {marker} {title}"));
+        }
+        append_working_well(t, body, &report.working_well, w);
+    }
+}
+
+fn append_working_well(
+    t: &Theme,
+    body: &mut Vec<String>,
+    items: &[telemetry::Recommendation],
+    width: usize,
+) {
+    if items.is_empty() {
+        return;
+    }
+    body.push(String::new());
+    body.push(t.bold("Working well:"));
+    for item in items {
+        let line = format!("{} — {}", item.title, item.evidence);
+        body.extend(
+            wrap_words(&line, width.saturating_sub(2))
+                .into_iter()
+                .map(|line| format!("  {}", t.green(&line))),
+        );
+    }
+}
+
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 fn render_live_tab(
     t: &Theme,
     w: usize,
@@ -1116,6 +1477,8 @@ mod tests {
             "24h",
             Some("7d"),
             0,
+            0,
+            false,
             false,
             120,
             30,
@@ -1129,7 +1492,9 @@ mod tests {
         assert!(overview.contains("[24h]"));
         assert!(overview.contains("→7d…"));
 
-        let context = render_frame(&t, 4, "24h", None, 0, true, 120, 30, &stats, &aud, &ctx);
+        let context = render_frame(
+            &t, 4, "24h", None, 0, 0, false, true, 120, 30, &stats, &aud, &ctx,
+        );
         assert!(context.contains("[PAUSED]"));
         assert!(context.contains("Turn-0 Tax by Agent"));
         assert!(context.contains("node_repl"));
@@ -1142,7 +1507,7 @@ mod tests {
             ..ctx
         };
         let narrow = render_frame(
-            &t, 4, "24h", None, 0, false, 60, 20, &stats, &aud, &wide_ctx,
+            &t, 4, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &wide_ctx,
         );
         let narrow_lines: Vec<&str> = narrow.lines().collect();
         assert!(
@@ -1167,11 +1532,126 @@ mod tests {
         let (c40, r20) = parse_stty_size(b"20 40\n").unwrap();
         assert_eq!((c40, r20), (40, 20));
         let tiny = render_frame(
-            &t, 4, "24h", None, 0, false, c40, r20, &stats, &aud, &wide_ctx,
+            &t, 4, "24h", None, 0, 0, false, false, c40, r20, &stats, &aud, &wide_ctx,
         );
         for (idx, line) in tiny.lines().enumerate() {
             let vw = style::visible_width(line);
             assert!(vw < 40, "line {idx} overflowed 40 cols ({vw}): {line:?}");
         }
+    }
+
+    #[test]
+    fn recommendation_tab_shows_narrow_list_and_enter_details() {
+        let t = Theme { color: true };
+        let mut stats = StatsSnapshot::default();
+        stats.recommendations = telemetry::RecommendationReport {
+            actions: vec![telemetry::Recommendation {
+                title: "Inspect YAML trim misses".into(),
+                evidence: "1 of 5 trimmed YAML reads was followed by a raw retry.".into(),
+                next_step: Some("Run: trm stats --by-lang --misses".into()),
+            }],
+            working_well: vec![telemetry::Recommendation {
+                title: "rg --block".into(),
+                evidence: "68 expansions, 0 follow-ups (0%).".into(),
+                next_step: None,
+            }],
+        };
+        let aud = AuditSummary::default();
+        let ctx = ContextSnapshot::default();
+
+        let overview = render_frame(
+            &t, 0, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,
+        );
+        assert!(
+            overview.contains("Actionable recommendations: 1"),
+            "got: {overview}"
+        );
+
+        let list = render_frame(
+            &t, 5, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,
+        );
+        assert!(list.contains("Inspect YAML trim misses"), "got: {list}");
+        assert!(list.contains("Enter"), "got: {list}");
+        assert!(!list.contains("1 of 5 trimmed YAML reads"), "got: {list}");
+        for (idx, line) in list.lines().enumerate() {
+            assert!(
+                style::visible_width(line) < 60,
+                "line {idx} exceeded 60 columns: {line:?}"
+            );
+        }
+
+        let detail = render_frame(
+            &t, 5, "24h", None, 0, 0, true, false, 60, 20, &stats, &aud, &ctx,
+        );
+        assert!(
+            detail.contains("1 of 5 trimmed YAML reads"),
+            "got: {detail}"
+        );
+        assert!(
+            detail.contains("Run: trm stats --by-lang --misses"),
+            "got: {detail}"
+        );
+        for (idx, line) in detail.lines().enumerate() {
+            assert!(
+                style::visible_width(line) < 60,
+                "line {idx} exceeded 60 columns: {line:?}"
+            );
+        }
+
+        let wide = render_frame(
+            &t, 5, "24h", None, 0, 0, false, false, 140, 30, &stats, &aud, &ctx,
+        );
+        assert!(wide.contains("1 of 5 trimmed YAML reads"), "got: {wide}");
+        assert!(
+            wide.contains("Run: trm stats --by-lang --misses"),
+            "got: {wide}"
+        );
+        assert!(wide.contains("68 expansions, 0 follow-ups"), "got: {wide}");
+    }
+
+    #[test]
+    fn wide_recommendation_selection_keeps_details_in_view() {
+        let t = Theme { color: true };
+        let mut stats = StatsSnapshot::default();
+        stats.recommendations.actions = (0..8)
+            .map(|idx| telemetry::Recommendation {
+                title: format!("Recommendation {idx}"),
+                evidence: format!("distinctive evidence for recommendation {idx}"),
+                next_step: Some(format!("Run: command-{idx}")),
+            })
+            .collect();
+        let mut selected = 6;
+        let mut detail_scroll = 7;
+        select_recommendation(&mut selected, &mut detail_scroll, 7, 8);
+        assert_eq!((selected, detail_scroll), (7, 0));
+
+        let frame = render_frame(
+            &t,
+            5,
+            "24h",
+            None,
+            detail_scroll,
+            selected,
+            false,
+            false,
+            120,
+            14,
+            &stats,
+            &AuditSummary::default(),
+            &ContextSnapshot::default(),
+        );
+        assert!(frame.contains("Recommendation 7"), "got: {frame}");
+        assert!(
+            frame.contains("distinctive evidence for recommendation 7"),
+            "got: {frame}"
+        );
+    }
+
+    #[test]
+    fn page_down_clamps_recommendation_details_to_last_full_page() {
+        let first_page = page_down_offset(0, 6, 4);
+        assert_eq!(first_page, 2);
+        assert_eq!(page_down_offset(first_page, 6, 4), 2);
+        assert_eq!(page_down_offset(0, 3, 4), 0);
     }
 }

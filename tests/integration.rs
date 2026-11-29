@@ -725,45 +725,107 @@ fn symbol_jump_and_multi_file_read_work() {
 }
 
 #[test]
-fn stats_recommend_flags_high_miss_rate() {
+fn stats_recommendations_pair_evidence_actions_and_working_well() {
     let dir = temp_dir("recommend");
     let log = dir.join("events.jsonl");
-    let file = dir.join("Mid.swift");
-    let mut src = String::from("import Foundation\n\n");
-    for i in 0..30 {
-        src.push_str(&format!("func f{i}() {{\n"));
-        for j in 0..8 {
-            src.push_str(&format!("    let v{j} = {j}\n"));
+    let config = dir.join("config.toml");
+    fs::write(&config, "[read]\noutline_lines = 150\n").unwrap();
+    for file_idx in 0..9 {
+        let file = dir.join(format!("Mid{file_idx}.swift"));
+        let mut src = String::from("import Foundation\n\n");
+        for i in 0..22 {
+            src.push_str(&format!("func f{i}() {{\n"));
+            for j in 0..8 {
+                src.push_str(&format!("    let v{j} = {j}\n"));
+            }
+            src.push_str("}\n");
         }
-        src.push_str("}\n");
-    }
-    fs::write(&file, &src).unwrap();
+        fs::write(&file, &src).unwrap();
 
-    // Trigger 3 outline -> full raw misses by same agent
-    for _ in 0..3 {
         let _ = Command::new(trm_bin())
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_CONFIG", &config)
             .env("TRM_AGENT", "codex")
             .args(["read", file.to_str().unwrap()])
             .output()
             .unwrap();
+        if file_idx < 4 {
+            let _ = Command::new(trm_bin())
+                .env("TRM_LOG_PATH", &log)
+                .env("TRM_CONFIG", &config)
+                .env("TRM_AGENT", "codex")
+                .args(["read", file.to_str().unwrap(), "--raw"])
+                .output()
+                .unwrap();
+        }
+        if file_idx == 0 {
+            let _ = Command::new(trm_bin())
+                .env("TRM_LOG_PATH", &log)
+                .env("TRM_CONFIG", &config)
+                .env("TRM_AGENT", "codex")
+                .args(["read", file.to_str().unwrap()])
+                .output()
+                .unwrap();
+        }
+    }
+    let small_file = dir.join("Below201.swift");
+    let mut small_src = String::from("import Foundation\n\n");
+    for i in 0..18 {
+        small_src.push_str(&format!("func f{i}() {{\n"));
+        for j in 0..8 {
+            small_src.push_str(&format!("    let v{j} = {j}\n"));
+        }
+        small_src.push_str("}\n");
+    }
+    fs::write(&small_file, small_src).unwrap();
+    for args in [
+        vec!["read", small_file.to_str().unwrap()],
+        vec!["read", small_file.to_str().unwrap(), "--raw"],
+    ] {
         let _ = Command::new(trm_bin())
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_CONFIG", &config)
             .env("TRM_AGENT", "codex")
-            .args(["read", file.to_str().unwrap(), "--raw"])
+            .args(args)
+            .output()
+            .unwrap();
+    }
+
+    let block_file = dir.join("Blocks.swift");
+    let mut block_src = String::from("import Foundation\n\n");
+    for i in 0..5 {
+        block_src.push_str(&format!("func f{i}() {{ let token{i} = {i} }}\n"));
+    }
+    fs::write(&block_file, block_src).unwrap();
+    for i in 0..5 {
+        let query = format!("token{i}");
+        let _ = Command::new(trm_bin())
+            .env("TRM_LOG_PATH", &log)
+            .args(["rg", &query, block_file.to_str().unwrap(), "--block"])
             .output()
             .unwrap();
     }
 
     let out = Command::new(trm_bin())
         .env("TRM_LOG_PATH", &log)
+        .env("TRM_CONFIG", &config)
         .args(["stats", "--recommend"])
         .output()
         .unwrap();
     assert!(out.status.success());
     let s = String::from_utf8(out.stdout).unwrap();
     assert!(s.contains("Recommendations:"), "got: {s}");
-    assert!(s.contains("Agent 'codex' has a"), "got: {s}");
+    assert!(
+        s.contains("Review the outline threshold for 201–260 line files"),
+        "got: {s}"
+    );
+    assert!(
+        s.contains("4 of 10 outlined reads in this range were followed by a raw retry."),
+        "got: {s}"
+    );
+    assert!(s.contains("Consider: outline_lines = 260"), "got: {s}");
+    assert!(s.contains("Working well:"), "got: {s}");
+    assert!(s.contains("5 expansions, 0 follow-ups (0%)"), "got: {s}");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3690,9 +3752,18 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
 
     let report = run("report", &["stats", "--since", "all", "--recommend"]);
     assert!(
-        report.contains("4 sessions had 4+ discovery calls"),
+        report.contains("4 sessions had at least 4 discovery calls"),
         "{report}"
     );
+    assert!(
+        report.contains("Run trm map before exploring a repo"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Sessions by repo: 4 other or unidentified."),
+        "{report}"
+    );
+    fs::create_dir(dir.join(".git")).unwrap();
     let contents = fs::read_to_string(&log).unwrap();
     let maps: Vec<_> = contents
         .lines()
@@ -3720,7 +3791,12 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     let cutoff = "1970-01-01T00:01:41Z";
     let report = run("report", &["stats", "--since", cutoff, "--recommend"]);
     assert!(
-        report.contains("4 sessions had 4+ discovery calls"),
+        report.contains("4 sessions had at least 4 discovery calls"),
+        "{report}"
+    );
+    let repo = dir.file_name().unwrap().to_string_lossy();
+    assert!(
+        report.contains(&format!("Sessions by repo: {repo} (4).")),
         "{report}"
     );
     let stats = run(
