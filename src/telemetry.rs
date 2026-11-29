@@ -953,7 +953,11 @@ fn append_line(path: &Path, line: &str) -> bool {
     let Some(_lock) = lock else {
         return false;
     };
-    open_log(path).is_some_and(|mut file| writeln!(file, "{line}").is_ok())
+    // Keep the JSON and its delimiter together even when writers use different locks.
+    let mut record = String::with_capacity(line.len() + 1);
+    record.push_str(line);
+    record.push('\n');
+    open_log(path).is_some_and(|mut file| file.write_all(record.as_bytes()).is_ok())
 }
 
 fn move_fallback(fallback: &Path, dir: &Path) -> bool {
