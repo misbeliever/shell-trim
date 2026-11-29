@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.2 — Turn Savings & Telemetry Reliability
+
+### Features
+
+- **Turn savings**. `trm stats --recommend`, `trm export`, and `trm inspect` report Codex transcript match coverage, the share of positive estimated savings from the first three turns, and modeled replay impact within compaction boundaries. Recommendations rank trim misses by modeled replay impact, which stays separate from net savings.
+- **Repeated line ranges**. `trm stats --recommend` flags overlapping requested line ranges within the same agent session and shows how much overlap occurred in matched early turns.
+
+### Fixes
+
+- **Repo orientation recommendations**. `trm stats --recommend` skips the `trm map` suggestion for sessions that already ran it before their first discovery call and whose map covers the files they explored. Earlier maps outside the report window still inform the suggestion. Map usage events carry no token savings.
+- **Sandbox telemetry reporting**. Stats and export can read existing private telemetry when the sandbox prevents lock creation or permission changes on files that already have the correct mode.
+- **Telemetry record writes**. Append each JSON record and its newline together to reduce interleaving from concurrent writers.
+
 ## v0.3.1 — Reliability, Security & Read Performance
 
 ### Fixes

@@ -102,6 +102,17 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
         }
     }
     crate::output::write(output.as_bytes())?;
+    telemetry::log_cmd_event(
+        "map",
+        &root.to_string_lossy(),
+        None,
+        "text",
+        "map",
+        "map",
+        0,
+        0,
+        0,
+    );
     Ok(())
 }
 

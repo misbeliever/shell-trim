@@ -110,6 +110,7 @@ impl Bucket {
 
 #[derive(Debug, Default, Clone)]
 pub struct StatsSnapshot {
+    earlier_maps: Vec<Event>,
     pub events_count: usize,
     pub raw_tokens: usize,
     pub out_tokens: usize,
@@ -202,6 +203,87 @@ pub fn repeated_operations(events: &[Event]) -> Vec<RepeatedOperation<'_>> {
     ranked
 }
 
+#[derive(Default)]
+struct ReadOverlap {
+    overlapping_reads: usize,
+    overlapping_lines: usize,
+    early_overlapping_lines: usize,
+}
+
+fn repeated_read_overlap<'a>(
+    events: &'a [Event],
+    early_events: &std::collections::HashSet<usize>,
+) -> Vec<(&'a str, ReadOverlap)> {
+    let mut seen = BTreeMap::<_, Vec<(usize, usize)>>::new();
+    let mut by_path = BTreeMap::<_, ReadOverlap>::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.cmd != "read" || event.eff_mode != "raw" || event.path == "<stdin>" {
+            continue;
+        }
+        let Some(session) = event
+            .session
+            .as_deref()
+            .filter(|session| !session.is_empty())
+        else {
+            continue;
+        };
+        let Some(range) = event
+            .range
+            .as_deref()
+            .and_then(|range| LineRange::parse(range).ok())
+        else {
+            continue;
+        };
+        let Some(end) = range.end else { continue };
+        let end = if event.total_lines == 0 {
+            end
+        } else {
+            end.min(event.total_lines)
+        };
+        let start = range.start;
+        if end < start {
+            continue;
+        }
+
+        // The stored intervals are sorted and disjoint, so overlap is counted once per read.
+        let intervals = seen
+            .entry((event.agent.as_str(), session, event.path.as_str()))
+            .or_default();
+        let first = intervals.partition_point(|&(_, right)| right.saturating_add(1) < start);
+        let last = intervals.partition_point(|&(left, _)| left <= end.saturating_add(1));
+        let mut shared = 0usize;
+        for &(left, right) in &intervals[first..last] {
+            let lo = left.max(start);
+            let hi = right.min(end);
+            if lo <= hi {
+                shared = shared.saturating_add(hi - lo + 1);
+            }
+        }
+        let merged_start = intervals
+            .get(first)
+            .filter(|_| first < last)
+            .map_or(start, |&(left, _)| left.min(start));
+        let merged_end = if first < last {
+            intervals[last - 1].1.max(end)
+        } else {
+            end
+        };
+        intervals.splice(first..last, [(merged_start, merged_end)]);
+        if shared > 0 {
+            let overlap = by_path.entry(event.path.as_str()).or_default();
+            overlap.overlapping_reads += 1;
+            overlap.overlapping_lines = overlap.overlapping_lines.saturating_add(shared);
+            if early_events.contains(&index) {
+                overlap.early_overlapping_lines =
+                    overlap.early_overlapping_lines.saturating_add(shared);
+            }
+        }
+    }
+    let mut ranked: Vec<_> = by_path.into_iter().collect();
+    ranked.sort_by_key(|(_, overlap)| std::cmp::Reverse(overlap.overlapping_lines));
+    ranked
+}
+
 pub fn format_repeated_operation(
     label: &str,
     match_kind: &str,
@@ -286,6 +368,7 @@ fn compute_stats(
     agent_filter: Option<&str>,
     model_filter: Option<&str>,
     reread_window_secs: u64,
+    recommend: bool,
 ) -> StatsLoad {
     flush_fallback_into_primary();
     let fallback_lock = telemetry_lock(true);
@@ -320,10 +403,20 @@ fn compute_stats(
     }
 
     let now = now_secs();
+    let mut earlier_maps = Vec::new();
     let mut events: Vec<Event> = raw
         .lines()
         .filter_map(parse_event)
-        .filter(|e| cutoff.is_none_or(|c| e.ts >= c))
+        .filter_map(|event| {
+            if cutoff.is_none_or(|cutoff| event.ts >= cutoff) {
+                Some(event)
+            } else {
+                if recommend && event.cmd == "map" {
+                    earlier_maps.push(event);
+                }
+                None
+            }
+        })
         .collect();
     enrich_models_from_sessions(&mut events);
     events.retain(|e| {
@@ -338,6 +431,7 @@ fn compute_stats(
     let mut total_raw_bytes = 0usize;
     let mut total_out_bytes = 0usize;
     let mut snap = StatsSnapshot {
+        earlier_maps,
         events_count: events.len(),
         ..StatsSnapshot::default()
     };
@@ -551,7 +645,7 @@ pub fn load_snapshot(since_secs: Option<u64>) -> StatsSnapshot {
 
 pub fn load_report_stats(cutoff: Option<u64>) -> (StatsSnapshot, Vec<Event>) {
     let window = crate::config::Config::load().reread_window_secs;
-    match compute_stats(cutoff, None, None, window) {
+    match compute_stats(cutoff, None, None, window, false) {
         StatsLoad::Ready { snap, events, .. } => (*snap, events),
         _ => (StatsSnapshot::default(), Vec::new()),
     }
@@ -1252,6 +1346,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         opts.agent_filter.as_deref(),
         opts.model_filter.as_deref(),
         opts.reread_window_secs,
+        opts.recommend,
     ) {
         StatsLoad::EmptyLog => {
             if opts.json {
@@ -1283,9 +1378,18 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         .recommend
         .then(|| crate::turn_savings::TurnSavings::collect(&events, &snap.misses));
 
+    let overlaps = turns
+        .as_ref()
+        .map(|turns| repeated_read_overlap(&events, &turns.early_events));
+
     if opts.json {
         let turn_json = turns.as_ref().map_or_else(String::new, |summary| {
-            format!(",\"turn_savings\":{}", summary.json())
+            let overlap_json = overlaps.iter().flatten().take(10).map(|(path, overlap)| {
+                format!("{{\"path\":{},\"overlapping_reads\":{},\"overlapping_lines\":{},\"early_overlapping_lines\":{}}}",
+                    crate::json::json_string(path), overlap.overlapping_reads,
+                    overlap.overlapping_lines, overlap.early_overlapping_lines)
+            }).collect::<Vec<_>>().join(",");
+            format!(",\"turn_savings\":{},\"repeated_read_overlap_basis\":\"requested_ranges\",\"repeated_read_overlap\":[{overlap_json}]", summary.json())
         });
         outln!(
             "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{turn_json}}}",
@@ -1435,6 +1539,20 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                 );
             }
         }
+        if let Some(overlaps) = overlaps.filter(|rows| !rows.is_empty()) {
+            outln!(
+                "\nRequested-range overlap in the same session (before output limits; files may have changed):"
+            );
+            for (path, overlap) in overlaps.iter().take(10) {
+                outln!(
+                    "  {}: {} overlapping requested lines across {} reads ({} in matched early turns)",
+                    short_path(path),
+                    overlap.overlapping_lines,
+                    overlap.overlapping_reads,
+                    overlap.early_overlapping_lines
+                );
+            }
+        }
         let repeated = repeated_operations(&events);
         if !repeated.is_empty() {
             outln!("\nRepeated operations by output tokens:");
@@ -1550,7 +1668,7 @@ fn collect_recommendations(
             ));
         }
     }
-    let bursts = discovery_bursts(events);
+    let bursts = discovery_bursts(events, &snap.earlier_maps);
     if bursts >= 3 {
         hints.push(format!(
             "{bursts} sessions had 4+ discovery calls (ls/find/rg/read) across at least 3 files in their first 3 recorded minutes — try `trm map` for repo orientation."
@@ -1746,19 +1864,39 @@ fn delta_candidates(events: &[Event]) -> (usize, usize) {
     (repeats, tokens)
 }
 
-fn discovery_bursts(events: &[Event]) -> usize {
+fn discovery_bursts(events: &[Event], earlier_maps: &[Event]) -> usize {
+    let mut prior_roots = BTreeMap::<_, BTreeSet<_>>::new();
+    for map in earlier_maps {
+        if let Some(session) = map.session.as_deref()
+            && Path::new(&map.path).is_absolute()
+        {
+            prior_roots
+                .entry((map.agent.as_str(), session))
+                .or_default()
+                .insert(map.path.as_str());
+        }
+    }
     let mut sessions = BTreeMap::new();
     for e in events {
         let Some(session) = e.session.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let (start, calls, files) = sessions
-            .entry((e.agent.as_str(), session))
-            .or_insert_with(|| (e.ts, 0, BTreeSet::new()));
+        let key = (e.agent.as_str(), session);
+        let (start, calls, files, early_map_roots) = sessions.entry(key).or_insert_with(|| {
+            (
+                e.ts,
+                0,
+                BTreeSet::new(),
+                prior_roots.remove(&key).unwrap_or_default(),
+            )
+        });
         if e.ts.saturating_sub(*start) > 180 {
             continue;
         }
         match e.cmd.as_str() {
+            "map" if *calls == 0 && Path::new(&e.path).is_absolute() => {
+                early_map_roots.insert(e.path.as_str());
+            }
             "fs" | "rg" => *calls += 1,
             "read"
                 if !e.path.is_empty()
@@ -1773,7 +1911,13 @@ fn discovery_bursts(events: &[Event]) -> usize {
     }
     sessions
         .values()
-        .filter(|(_, calls, files)| *calls >= 4 && files.len() >= 3)
+        .filter(|(_, calls, files, roots)| {
+            *calls >= 4
+                && files.len() >= 3
+                && !roots
+                    .iter()
+                    .any(|root| files.iter().all(|file| Path::new(file).starts_with(root)))
+        })
         .count()
 }
 

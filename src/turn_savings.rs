@@ -120,6 +120,10 @@ pub(crate) struct TurnSavings {
     pub matched_gross: i64,
     pub early_gross: i64,
     pub replay: i64,
+    positive: i64,
+    matched_positive: i64,
+    early_positive: i64,
+    pub early_events: HashSet<usize>,
     pub leaks: Vec<(usize, usize, usize)>,
 }
 
@@ -165,14 +169,18 @@ impl TurnSavings {
             events: events.len(),
             ..Self::default()
         };
-        for e in events {
+        for (index, e) in events.iter().enumerate() {
             let saved = e.raw_tokens as i64 - e.out_tokens as i64;
             summary.gross += saved;
+            summary.positive += saved.max(0);
             if let Some((turn, remaining)) = locate(&e.agent, e.session.as_deref(), e.ts) {
                 summary.matched += 1;
                 summary.matched_gross += saved;
+                summary.matched_positive += saved.max(0);
                 if turn <= EARLY_TURNS {
                     summary.early_gross += saved;
+                    summary.early_positive += saved.max(0);
+                    summary.early_events.insert(index);
                 }
                 summary.replay = summary
                     .replay
@@ -194,9 +202,9 @@ impl TurnSavings {
     }
 
     pub fn json(&self) -> String {
-        let early_share = percent(self.early_gross, self.matched_gross)
+        let early_share = percent(self.early_positive, self.matched_positive)
             .map_or_else(|| "null".into(), |share| format!("{share:.1}"));
-        let savings_coverage = percent(self.matched_gross, self.gross)
+        let savings_coverage = percent(self.matched_positive, self.positive)
             .map_or_else(|| "null".into(), |share| format!("{share:.1}"));
         format!(
             "{{\"events\":{},\"matched_events\":{},\"gross_saved_tokens\":{},\"matched_gross_saved_tokens\":{},\"early_gross_saved_tokens\":{},\"early_turns\":{},\"modeled_replay_tokens\":{},\"early_savings_share_pct\":{early_share},\"savings_coverage_pct\":{savings_coverage}}}",
@@ -217,19 +225,19 @@ fn percent(part: i64, total: i64) -> Option<f64> {
 
 pub(crate) fn render(summary: &crate::json::JsonValue) -> String {
     let n = |key| summary.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
-    let share = |part, total| {
-        percent(part, total).map_or_else(|| "n/a".into(), |share| format!("{share:.1}%"))
+    let share = |key| {
+        summary
+            .get(key)
+            .and_then(|v| v.as_f64())
+            .map_or_else(|| "n/a".into(), |share| format!("{share:.1}%"))
     };
     format!(
-        "  Turn match coverage: {}/{} events ({} of estimated gross savings)\n  Early-turn savings share (first {} turns): {} of matched estimated gross savings\n  Modeled replay token impact: {} (observed later turns, before caching discounts)\n",
+        "  Turn match coverage: {}/{} events ({} of positive estimated savings)\n  Early-turn savings share (first {} turns): {} of matched positive estimated savings\n  Modeled replay token impact: {} (observed later turns, before caching discounts)\n",
         n("matched_events"),
         n("events"),
-        share(n("matched_gross_saved_tokens"), n("gross_saved_tokens")),
+        share("savings_coverage_pct"),
         n("early_turns"),
-        share(
-            n("early_gross_saved_tokens"),
-            n("matched_gross_saved_tokens")
-        ),
+        share("early_savings_share_pct"),
         n("modeled_replay_tokens")
     )
 }

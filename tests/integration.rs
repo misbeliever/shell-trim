@@ -3537,6 +3537,20 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
     }
     contents.push_str(r#"{"ts":3,"agent":"codex","session":"session","cmd":"read","path":"a.rs","lang":"rust","req_mode":"raw","eff_mode":"raw","raw_bytes":400,"out_bytes":400,"raw_tokens":40,"out_tokens":40}"#);
     contents.push('\n');
+    for (ts, session, range) in [
+        (4, "session", "1-5"),
+        (5, "session", "3-7"),
+        (6, "other", "1-20"),
+        (32, "session", "6-9"),
+        (33, "session", "3-7"),
+    ] {
+        contents.push_str(&format!(
+            "{{\"ts\":{ts},\"agent\":\"codex\",\"session\":\"{session}\",\"cmd\":\"read\",\"path\":\"overlap.rs\",\"lang\":\"rust\",\"req_mode\":\"raw\",\"eff_mode\":\"raw\",\"range\":\"{range}\",\"total_lines\":20,\"raw_bytes\":40,\"out_bytes\":40,\"raw_tokens\":10,\"out_tokens\":10}}\n"
+        ));
+    }
+    // Output expansion in the fourth turn must not inflate the early share.
+    contents.push_str(r#"{"ts":34,"agent":"codex","session":"session","cmd":"read","path":"expanded.rs","lang":"rust","req_mode":"auto","eff_mode":"minimal","raw_bytes":40,"out_bytes":140,"raw_tokens":10,"out_tokens":35}"#);
+    contents.push('\n');
     fs::write(&log, contents).unwrap();
     let run = |args: &[&str]| {
         let out = Command::new(trm_bin())
@@ -3556,11 +3570,17 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
     let plain = run(&["stats", "--since", "all", "--json"]);
     assert!(!plain.contains("turn_savings"));
     let stats = run(&["stats", "--since", "all", "--recommend", "--json"]);
+    assert!(
+        stats.contains(
+            "\"overlapping_reads\":3,\"overlapping_lines\":10,\"early_overlapping_lines\":3"
+        ),
+        "{stats}"
+    );
     let export = run(&["export", "--since", "all", "--anon"]);
     for report in [stats, export.clone()] {
-        assert!(report.contains("\"matched_events\":3"), "{report}");
+        assert!(report.contains("\"matched_events\":8"), "{report}");
         assert!(
-            report.contains("\"matched_gross_saved_tokens\":40"),
+            report.contains("\"matched_gross_saved_tokens\":15"),
             "{report}"
         );
         assert!(
@@ -3574,12 +3594,140 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
         recommendations.contains("10 modeled replay tokens (10 wasted × 1 later turns)"),
         "{recommendations}"
     );
+    assert!(
+        recommendations
+            .contains("10 overlapping requested lines across 3 reads (3 in matched early turns)"),
+        "{recommendations}"
+    );
     let path = dir.join("report.json");
     fs::write(&path, export).unwrap();
     let inspect = run(&["inspect", path.to_str().unwrap()]);
     assert!(
-        inspect.contains("75.0% of matched estimated gross savings"),
+        inspect.contains("75.0% of matched positive estimated savings"),
         "{inspect}"
     );
+    let source = dir.join("truncated.rs");
+    fs::write(
+        &source,
+        (1..=60)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    for (range, expected) in [("1-50", "line 1"), ("40-60", "line 40")] {
+        let out = Command::new(trm_bin())
+            .env("TRM_HOME", &dir)
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_SESSION", "truncation")
+            .env_remove("TRM_NO_TELEMETRY")
+            .args([
+                "read",
+                source.to_str().unwrap(),
+                "--raw",
+                "-r",
+                range,
+                "--max-lines",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().lines().next(),
+            Some(expected)
+        );
+    }
+    let stats = run(&["stats", "--since", "all", "--recommend", "--json"]);
+    assert!(
+        stats.contains("\"repeated_read_overlap_basis\":\"requested_ranges\""),
+        "{stats}"
+    );
+    assert!(
+        stats.contains("truncated.rs\",\"overlapping_reads\":1,\"overlapping_lines\":11"),
+        "{stats}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn map_before_discovery_suppresses_the_repo_orientation_hint() {
+    let dir = temp_dir("map_before_discovery");
+    let log = dir.join("events.jsonl");
+    for path in ["a.rs", "b.rs", "c.rs"] {
+        fs::write(dir.join(path), "fn test() {}\n").unwrap();
+    }
+
+    let run = |session: &str, args: &[&str]| {
+        let output = Command::new(trm_bin())
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_SESSION", session)
+            .env_remove("TRM_NO_TELEMETRY")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::create_dir(dir.join("unrelated")).unwrap();
+    for session in ["before", "after", "no-map-1", "no-map-2", "unrelated"] {
+        if session == "before" {
+            run(session, &["map"]);
+        }
+        if session == "unrelated" {
+            run(session, &["map", "unrelated"]);
+        }
+        run(session, &["read", "a.rs", "b.rs", "c.rs", "a.rs", "--raw"]);
+        if session == "after" {
+            run(session, &["map"]);
+        }
+    }
+
+    let report = run("report", &["stats", "--since", "all", "--recommend"]);
+    assert!(
+        report.contains("4 sessions had 4+ discovery calls"),
+        "{report}"
+    );
+    let contents = fs::read_to_string(&log).unwrap();
+    let maps: Vec<_> = contents
+        .lines()
+        .filter(|line| line.contains("\"cmd\":\"map\""))
+        .collect();
+    assert_eq!(maps.len(), 3);
+    assert!(
+        maps.iter()
+            .all(|event| event.contains("\"raw_tokens\":0") && event.contains("\"out_tokens\":0"))
+    );
+
+    // Move the early maps outside the window while keeping discovery inside it.
+    let windowed_log: String = contents
+        .lines()
+        .map(|line| {
+            let (stamp, fields) = line.split_once(',').unwrap();
+            assert!(stamp.starts_with("{\"ts\":"));
+            let earlier_map =
+                line.contains("\"cmd\":\"map\"") && !line.contains("\"session\":\"after\"");
+            let ts = if earlier_map { 100 } else { 101 };
+            format!("{{\"ts\":{ts},{fields}\n")
+        })
+        .collect();
+    fs::write(&log, windowed_log).unwrap();
+    let cutoff = "1970-01-01T00:01:41Z";
+    let report = run("report", &["stats", "--since", cutoff, "--recommend"]);
+    assert!(
+        report.contains("4 sessions had 4+ discovery calls"),
+        "{report}"
+    );
+    let stats = run(
+        "report",
+        &["stats", "--since", cutoff, "--recommend", "--json"],
+    );
+    assert!(stats.starts_with("{\"events\":21,"), "{stats}");
+
     let _ = fs::remove_dir_all(dir);
 }
