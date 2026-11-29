@@ -24,7 +24,7 @@ AI coding agents burn massive context on raw `cat`, `head`, `tail`, `sed -n`, `r
 `trm` sits directly at the shell layer so it works identically across **Codex**, **Antigravity**, **Claude Code**, **GitHub Copilot CLI**, **Pi**, and **Cursor**—trimming noise *before* bytes enter the context window or session transcript, while staying **edit-safe** so agents don't fail patches and re-read raw files.
 
 <p align="center">
-  <img src="assets/demo.gif" alt="trm demo — auto-block search, test trimming, and 5-tab live TUI dashboard" width="100%" />
+<img src="assets/demo.gif" alt="trm demo — auto-block search, test trimming, and 6-tab live TUI dashboard" width="100%" />
 </p>
 
 ### Real-World Benchmarks
@@ -198,7 +198,8 @@ Live full-screen terminal dashboard (zero external crates, auto-refreshes every 
 - **`[3] Misses`**: Possible trim misses, bypassed legacy commands & large passthroughs
 - **`[4] Live`**: Live stream of `trm` commands (`p` to pause/resume)
 - **`[5] Context`**: Turn-0 tax by agent, enabled skills by source & configured MCP servers
-- Keys: `1–5` / `←→` / `Tab` switch views · `w` cycle window (`1h`/`24h`/`7d`/`all`) · `↑↓` / `j`/`k` / `PgUp`/`PgDn` scroll · `p` pause · `r` refresh · `q` quit
+- **`[6] Recommend`**: Select actionable recommendations and inspect their evidence and next steps
+- Keys: `1–6` / `←→` / `Tab` switch views · `w` cycle window (`1h`/`24h`/`7d`/`all`) · `↑↓` / `j`/`k` / `PgUp`/`PgDn` navigate or scroll · `Enter` opens recommendation details on narrow terminals · `p` pause · `r` refresh · `q` quit
 
 ```bash
 trm ui              # interactive dashboard
@@ -253,7 +254,7 @@ trm export --since 2026-11-28 --anon -o trm-anon.json
 trm inspect trm-anon.json
 ```
 
-Use `-s 'Heading name'` to read a Markdown section, `-s 'key'` for an outlined JSON or YAML key, or `-r START-END` for exact lines. `trm stats --by-lang` and `trm inspect` show the outline drill-down rate for each language with observed outcomes. The rate is targeted follow-ups divided by targeted follow-ups plus possible outline misses. The comparison uses the existing retry window, so it excludes outlines without a matched follow-up.
+Use `-s 'Heading name'` to read a Markdown section, `-s 'key'` for an outlined JSON or YAML key, or `-r START-END` for exact lines. Large YAML mappings also list immediate child paths such as `jobs.build`; `-s jobs.build` returns that exact block. `trm stats --by-lang` and `trm inspect` show the outline drill-down rate for each language with observed outcomes. The rate is targeted follow-ups divided by targeted follow-ups plus possible outline misses. The comparison uses the existing retry window, so it excludes outlines without a matched follow-up.
 
 Exported reports include a repeated-operations ranking that `trm inspect` can display. It ranks groups with at least two calls and 300 estimated output tokens, with counts for explicit raw, explicit full, and automatic passthrough requests. File reads group by path, and current command events group by invocation. Older commands group by their recorded labels and may combine different invocations.
 

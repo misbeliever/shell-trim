@@ -102,7 +102,7 @@ pub fn compact_ls_long(raw: &str, show_all: bool) -> String {
             continue;
         }
         let perms = parts[0];
-        let size_bytes: u64 = parts[4].parse().unwrap_or(0);
+        let size = parts[4];
         let name = parts[8..].join(" ");
         if name == "." || name == ".." {
             continue;
@@ -110,10 +110,17 @@ pub fn compact_ls_long(raw: &str, show_all: bool) -> String {
         total_seen += 1;
         if perms.starts_with('d') {
             dirs.push(format!("{name}/"));
-        } else if size_bytes >= 1024 {
-            files.push(format!("{name} ({})", fmt_size(size_bytes)));
         } else {
-            files.push(name);
+            match size.parse::<u64>() {
+                Ok(bytes) if bytes >= 1024 => files.push(format!("{name} ({})", fmt_size(bytes))),
+                Err(_)
+                    if size.starts_with(|ch: char| ch.is_ascii_digit())
+                        && size.ends_with(|ch: char| ch.is_ascii_alphabetic()) =>
+                {
+                    files.push(format!("{name} ({size})"));
+                }
+                _ => files.push(name),
+            }
         }
     }
 
@@ -378,6 +385,15 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
             "got: {out}"
         );
         assert!(!out.contains("alice"), "should strip owner/perms: {out}");
+    }
+
+    #[test]
+    fn compacts_ls_long_without_dropping_human_readable_sizes() {
+        let raw = "-rwxr-xr-x  1 alice staff  1.4M Nov 30 00:09 target/release/trm\n";
+        assert_eq!(
+            compact_ls_long(raw, false).trim_end(),
+            "files (1): target/release/trm (1.4M)"
+        );
     }
 
     #[test]

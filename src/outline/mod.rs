@@ -24,6 +24,27 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
 /// Find 1-based inclusive `(start, end)` line ranges for declarations matching `symbol`.
 /// Prefers exact identifier matches; falls back to case-insensitive substring matches.
 pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(usize, usize)> {
+    if lang == Language::Yaml {
+        let entries = data::yaml_entries(lines);
+        let exact = find_yaml_path_in_entries(&entries, symbol);
+        if !exact.is_empty() {
+            return exact;
+        }
+        let query = symbol.to_lowercase();
+        let fuzzy: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                let key = if entry.parent.is_some() {
+                    &entry.path
+                } else {
+                    &entry.key
+                };
+                key.to_lowercase().contains(&query)
+            })
+            .map(|entry| (entry.start, entry.end))
+            .collect();
+        return fuzzy;
+    }
     let entries = extract_outline(lines, lang);
     let mut exact = Vec::new();
     let mut fuzzy = Vec::new();
@@ -64,6 +85,27 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
     if !exact.is_empty() { exact } else { fuzzy }
 }
 
+/// Find exact YAML paths without fuzzy matching or comma splitting.
+pub fn find_yaml_path_ranges(lines: &[&str], path: &str) -> Vec<(usize, usize)> {
+    find_yaml_path_in_entries(&data::yaml_entries(lines), path)
+}
+
+fn find_yaml_path_in_entries(entries: &[data::YamlEntry], path: &str) -> Vec<(usize, usize)> {
+    let exact_roots: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.parent.is_none() && (entry.raw_key == path || entry.key == path))
+        .map(|entry| (entry.start, entry.end))
+        .collect();
+    if !exact_roots.is_empty() {
+        return exact_roots;
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.parent.is_some() && entry.path == path)
+        .map(|entry| (entry.start, entry.end))
+        .collect()
+}
+
 /// Suggest up to `max_results` closest outline declarations when `-s <symbol>` misses,
 /// formatted as `[Lstart-Lend] <decl>` so agents can jump directly instead of reading raw.
 pub fn suggest_symbols(
@@ -72,7 +114,21 @@ pub fn suggest_symbols(
     symbol: &str,
     max_results: usize,
 ) -> Vec<String> {
-    let entries = extract_outline(lines, lang);
+    let entries = if lang == Language::Yaml {
+        data::yaml_entries(lines)
+            .into_iter()
+            .map(|entry| {
+                let label = if entry.parent.is_some() {
+                    entry.path
+                } else {
+                    entry.raw_key
+                };
+                format!("{:>11}| {label}", data::yaml_range(entry.start, entry.end))
+            })
+            .collect()
+    } else {
+        extract_outline(lines, lang)
+    };
     let q_lower = symbol.to_lowercase();
     let q_words = split_ident_words(symbol);
     let mut scored: Vec<(usize, String)> = Vec::new();
@@ -487,6 +543,251 @@ mod tests {
         assert_eq!(enclosing_block(&lines, Language::Rust, 3, 60), Some((2, 4)));
         let sugg = suggest_symbols(&lines, Language::Rust, "runAll", 2);
         assert!(sugg.iter().any(|s| s.contains("run_all")), "got: {sugg:?}");
+    }
+
+    #[test]
+    fn yaml_commented_document_markers_end_parent_and_child_ranges() {
+        for marker in ["---  # next document", "...\t# end of document"] {
+            let lines = [
+                "jobs:",
+                "  build:",
+                "    run: test",
+                marker,
+                "---",
+                "other: value",
+            ];
+            assert_eq!(
+                find_symbol_ranges(&lines, Language::Yaml, "jobs"),
+                vec![(1, 3)]
+            );
+            assert_eq!(
+                find_symbol_ranges(&lines, Language::Yaml, "jobs.build"),
+                vec![(2, 3)]
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_nested_symbols_cover_mapping_blocks_without_scanning_scalars() {
+        let lines = [
+            "jobs:",
+            "  \"build-app\":",
+            "    runs-on: ubuntu-latest",
+            "    steps:",
+            "      - run: |",
+            "          fake-key: this is shell text",
+            "          another-fake: also shell text",
+            "  test:",
+            "    steps:",
+            "      - run: cargo test",
+            "  deploy:",
+            "    strategy:",
+            "      matrix:",
+            "        include:",
+            "          - os: linux",
+            "            target: x86_64",
+            "          - os: macos",
+            "            target: arm64",
+            "    steps:",
+            "      - run: echo deploy",
+            "    timeout-minutes: 15",
+            "---",
+            "services:",
+            "  db:",
+            "    image: postgres:16",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "jobs.build-app"),
+            vec![(2, 7)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "jobs.test"),
+            vec![(8, 10)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "services.db"),
+            vec![(24, 25)]
+        );
+        let outline = extract_outline(&lines, Language::Yaml).join("\n");
+        assert!(outline.contains("L2-7|   jobs.build-app"), "{outline}");
+        assert!(!outline.contains("fake-key"), "{outline}");
+        assert!(!outline.contains("another-fake"), "{outline}");
+    }
+
+    #[test]
+    fn yaml_nested_lookup_handles_four_space_indentation_and_literal_dots() {
+        let indented = [
+            "jobs:",
+            "    build:",
+            "      name: nested",
+            "services:",
+            "    build:",
+            "      image: worker",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&indented, Language::Yaml, "jobs.build"),
+            vec![(2, 3)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&indented, Language::Yaml, "services.build"),
+            vec![(5, 6)]
+        );
+
+        let ambiguous = [
+            "jobs:",
+            "  build:",
+            "    command: nested",
+            "jobs.build:",
+            "  command: literal",
+        ];
+        let outline = extract_outline(&ambiguous, Language::Yaml).join("\n");
+        assert!(!outline.contains("jobs.build\n"), "{outline}");
+        assert_eq!(
+            find_symbol_ranges(&ambiguous, Language::Yaml, "jobs.build"),
+            vec![(4, 5)]
+        );
+    }
+
+    #[test]
+    fn yaml_hidden_children_remain_jumpable_and_suggestable() {
+        let mut owned = vec!["jobs:".to_string()];
+        for index in 0..10 {
+            owned.push(format!("  job{index}:"));
+            owned.push(format!("    name: job {index}"));
+        }
+        let lines: Vec<_> = owned.iter().map(String::as_str).collect();
+        let outline = extract_outline(&lines, Language::Yaml).join("\n");
+        assert!(outline.contains("jobs.job7"), "{outline}");
+        assert!(!outline.contains("jobs.job8"), "{outline}");
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "jobs.job9"),
+            vec![(20, 21)]
+        );
+        assert!(
+            suggest_symbols(&lines, Language::Yaml, "jobs.jbo9", 3)
+                .iter()
+                .any(|suggestion| suggestion.contains("jobs.job9"))
+        );
+    }
+
+    #[test]
+    fn yaml_anchored_and_tagged_block_scalars_hide_scalar_text() {
+        let lines = [
+            "jobs: &shared |",
+            "  fake: this is scalar text",
+            "  body text",
+            "script: !!str >-",
+            "  tagged-fake: also scalar text",
+            "  second text",
+            "following:",
+            "  enabled: true",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "jobs"),
+            vec![(1, 3)]
+        );
+        assert!(find_symbol_ranges(&lines, Language::Yaml, "jobs.fake").is_empty());
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "script"),
+            vec![(4, 6)]
+        );
+        assert!(find_symbol_ranges(&lines, Language::Yaml, "script.tagged-fake").is_empty());
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "following"),
+            vec![(7, 8)]
+        );
+        let outline = extract_outline(&lines, Language::Yaml).join("\n");
+        assert!(!outline.contains("jobs.fake"), "{outline}");
+        assert!(!outline.contains("script.tagged-fake"), "{outline}");
+    }
+
+    #[test]
+    fn yaml_plain_apostrophes_and_quoted_colons_keep_child_ranges() {
+        let mut lines = vec![
+            "services:",
+            "  owner's-db:",
+            "    image: postgres",
+            "  \"host: port\":",
+            "    image: redis",
+        ];
+        lines.extend(["  # padding"; 16]);
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "services.owner's-db"),
+            vec![(2, 3)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "services.host: port"),
+            vec![(4, 21)]
+        );
+        let outline = extract_outline(&lines, Language::Yaml).join("\n");
+        assert!(outline.contains("services.owner's-db"), "{outline}");
+        assert!(!outline.contains("services.image"), "{outline}");
+    }
+
+    #[test]
+    fn yaml_multiline_strings_do_not_advertise_child_keys() {
+        let mut lines = vec![
+            "services: \"opening",
+            "  fake: part of the string",
+            "  closing\"",
+        ];
+        lines.extend(["  # padding"; 17]);
+        lines.extend(["jobs: &shared # build jobs", "  build:", "    run: test"]);
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "services"),
+            vec![(1, 20)]
+        );
+        assert!(find_symbol_ranges(&lines, Language::Yaml, "services.fake").is_empty());
+        assert!(
+            !extract_outline(&lines, Language::Yaml)
+                .iter()
+                .any(|line| line.contains("services.fake"))
+        );
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "jobs.build"),
+            vec![(22, 23)]
+        );
+    }
+
+    #[test]
+    fn yaml_flow_collections_keep_parent_ranges_without_child_paths() {
+        for (opening, closing) in [("{", "}"), ("[", "]")] {
+            let header = format!("services: &shared {opening}");
+            let mut lines = vec![header.as_str(), "  api: {image: redis}"];
+            lines.extend(["  # padding"; 17]);
+            lines.extend([closing, "other: value"]);
+            assert_eq!(
+                find_symbol_ranges(&lines, Language::Yaml, "services"),
+                vec![(1, 20)]
+            );
+            assert!(find_symbol_ranges(&lines, Language::Yaml, "services.api").is_empty());
+            let outline = extract_outline(&lines, Language::Yaml).join("\n");
+            assert!(!outline.contains("services.api"), "{outline}");
+            assert_eq!(
+                find_symbol_ranges(&lines, Language::Yaml, "other"),
+                vec![(21, 21)]
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_unaddressable_sibling_still_closes_previous_child_range() {
+        let mut owned = vec![
+            "root:".to_string(),
+            "  valid:".to_string(),
+            "    enabled: true".to_string(),
+            "  \"literal.key\":".to_string(),
+            "    value: |".to_string(),
+        ];
+        owned.extend((0..20).map(|idx| format!("      fake{idx}: scalar text")));
+        let lines: Vec<_> = owned.iter().map(String::as_str).collect();
+        let outline = extract_outline(&lines, Language::Yaml).join("\n");
+        assert!(outline.contains("L2-3|   root.valid"), "{outline}");
+        assert!(!outline.contains("root.literal.key"), "{outline}");
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Yaml, "root.valid"),
+            vec![(2, 3)]
+        );
     }
 
     #[test]

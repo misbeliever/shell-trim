@@ -68,39 +68,310 @@ pub(super) fn outline_json(lines: &[&str]) -> Vec<String> {
     out
 }
 
-pub(super) fn outline_yaml(lines: &[&str]) -> Vec<String> {
-    let mut keys: Vec<(usize, String)> = Vec::new();
-    for (i, raw) in lines.iter().enumerate() {
-        if raw.is_empty() || raw.starts_with(' ') || raw.starts_with('\t') || raw.starts_with('#') {
+const YAML_CHILD_SECTION_MIN_LINES: usize = 20;
+const YAML_CHILD_LIMIT: usize = 8;
+
+#[derive(Clone)]
+pub(super) struct YamlEntry {
+    pub(super) raw_key: String,
+    pub(super) key: String,
+    pub(super) path: String,
+    pub(super) parent: Option<String>,
+    pub(super) parent_start: Option<usize>,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    value: String,
+}
+
+struct YamlKeyLine {
+    index: usize,
+    document: usize,
+    indent: usize,
+    raw_key: String,
+    key: String,
+    value: String,
+}
+
+pub(super) fn yaml_entries(lines: &[&str]) -> Vec<YamlEntry> {
+    let (keys, boundaries) = scan_yaml_keys(lines);
+    let roots: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, key)| (key.indent == 0).then_some(idx))
+        .collect();
+    let root_names: std::collections::BTreeSet<&str> =
+        roots.iter().map(|idx| keys[*idx].key.as_str()).collect();
+    let mut entries = Vec::new();
+    let mut boundary_idx = 0;
+
+    for (root_pos, &key_idx) in roots.iter().enumerate() {
+        let root = &keys[key_idx];
+        while boundaries
+            .get(boundary_idx)
+            .is_some_and(|boundary| *boundary <= root.index)
+        {
+            boundary_idx += 1;
+        }
+        let boundary = boundaries.get(boundary_idx).copied().unwrap_or(lines.len());
+        let next_root = roots
+            .get(root_pos + 1)
+            .map(|idx| &keys[*idx])
+            .filter(|next| next.document == root.document)
+            .map(|next| next.index)
+            .unwrap_or(boundary);
+        let root_end = next_root.min(boundary);
+        let start = root.index + 1;
+        let end = root_end.max(start);
+        entries.push(YamlEntry {
+            raw_key: root.raw_key.clone(),
+            key: root.key.clone(),
+            path: root.key.clone(),
+            parent: None,
+            parent_start: None,
+            start,
+            end,
+            value: root.value.clone(),
+        });
+
+        if root.key.contains('.')
+            || yaml_value_header(&mut root.value.split_whitespace())
+                .is_some_and(|header| !header.starts_with('#'))
+        {
             continue;
         }
-        if raw.starts_with("---") || raw.starts_with("...") {
+        let section_end = keys.partition_point(|key| key.index < root_end);
+        let child_keys = &keys[key_idx + 1..section_end];
+        let Some(child_indent) = child_keys.first().map(|key| key.indent) else {
+            continue;
+        };
+        if child_indent == 0 {
             continue;
         }
-        if let Some((k, v)) = raw.split_once(':') {
-            let v = v.trim();
-            let preview = if v.len() > 50 {
-                preview_prefix(v, 47)
-            } else {
-                v.to_string()
-            };
-            keys.push((i, format!("{k}: {preview}")));
+        let siblings: Vec<usize> = child_keys
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, key)| (key.indent == child_indent).then_some(idx))
+            .collect();
+        for (idx, &child_idx) in siblings.iter().enumerate() {
+            let child = &child_keys[child_idx];
+            let child_end = siblings
+                .get(idx + 1)
+                .map(|next| child_keys[*next].index)
+                .unwrap_or(root_end)
+                .min(root_end);
+            if child.key.contains('.') {
+                continue;
+            }
+            let path = format!("{}.{}", root.key, child.key);
+            if root_names.contains(path.as_str()) {
+                continue;
+            }
+            entries.push(YamlEntry {
+                raw_key: child.raw_key.clone(),
+                key: child.key.clone(),
+                path,
+                parent: Some(root.key.clone()),
+                parent_start: Some(start),
+                start: child.index + 1,
+                end: child_end.max(child.index + 1),
+                value: child.value.clone(),
+            });
         }
     }
-    let mut out = Vec::with_capacity(keys.len());
-    for (idx, (line_idx, label)) in keys.iter().enumerate() {
-        let end_idx = keys
-            .get(idx + 1)
-            .map(|(next_i, _)| next_i.saturating_sub(1))
-            .unwrap_or_else(|| lines.len().saturating_sub(1));
-        let range = if end_idx > *line_idx {
-            format!("L{}-{}", line_idx + 1, end_idx + 1)
+    entries
+}
+
+pub(super) fn outline_yaml(lines: &[&str]) -> Vec<String> {
+    let entries = yaml_entries(lines);
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while let Some(entry) = entries.get(idx) {
+        if entry.parent.is_some() {
+            idx += 1;
+            continue;
+        }
+        let preview = if entry.value.len() > 50 {
+            preview_prefix(&entry.value, 47)
         } else {
-            format!("L{}", line_idx + 1)
+            entry.value.clone()
         };
-        out.push(format!("{range:>11}| {label}"));
+        let label = if preview.is_empty() {
+            format!("{}:", entry.raw_key)
+        } else {
+            format!("{}: {preview}", entry.raw_key)
+        };
+        out.push(format!(
+            "{:>11}| {label}",
+            yaml_range(entry.start, entry.end)
+        ));
+        let show_children =
+            entry.end.saturating_sub(entry.start).saturating_add(1) >= YAML_CHILD_SECTION_MIN_LINES;
+        idx += 1;
+        let mut shown = 0;
+        while let Some(child) = entries
+            .get(idx)
+            .filter(|child| child.parent_start == Some(entry.start))
+        {
+            if show_children && shown < YAML_CHILD_LIMIT {
+                out.push(format!(
+                    "{:>11}|   {}",
+                    yaml_range(child.start, child.end),
+                    child.path
+                ));
+                shown += 1;
+            }
+            idx += 1;
+        }
     }
     out
+}
+
+pub(super) fn yaml_range(start: usize, end: usize) -> String {
+    if start == end {
+        format!("L{start}")
+    } else {
+        format!("L{start}-{end}")
+    }
+}
+
+fn scan_yaml_keys(lines: &[&str]) -> (Vec<YamlKeyLine>, Vec<usize>) {
+    let mut keys = Vec::new();
+    let mut boundaries = Vec::new();
+    let mut document = 0;
+    let mut scalar_indent = None;
+    let mut sequence_indents: Vec<usize> = Vec::new();
+
+    for (index, raw) in lines.iter().enumerate() {
+        let indent = raw.bytes().take_while(|byte| *byte == b' ').count();
+        let trimmed = raw[indent..].trim_end();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if scalar_indent.is_some_and(|parent| indent > parent) {
+            continue;
+        }
+        scalar_indent = None;
+        if indent == 0 && is_yaml_boundary(trimmed) {
+            boundaries.push(index);
+            document += 1;
+            sequence_indents.clear();
+            continue;
+        }
+        while sequence_indents
+            .last()
+            .is_some_and(|level| indent <= *level)
+        {
+            sequence_indents.pop();
+        }
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            sequence_indents.push(indent);
+            continue;
+        }
+        if sequence_indents.last().is_some_and(|level| indent > *level) {
+            continue;
+        }
+        if raw.starts_with('\t')
+            || trimmed.starts_with('?') && trimmed.as_bytes().get(1) == Some(&b' ')
+        {
+            continue;
+        }
+        let Some(colon) = yaml_mapping_colon(trimmed) else {
+            continue;
+        };
+        let raw_key = trimmed[..colon].trim();
+        if raw_key.is_empty() {
+            continue;
+        }
+        let key = unquote_yaml_key(raw_key);
+        let value = trimmed[colon + 1..].trim().to_string();
+        keys.push(YamlKeyLine {
+            index,
+            document,
+            indent,
+            raw_key: raw_key.to_string(),
+            key,
+            value: value.clone(),
+        });
+        if is_block_scalar(&value) {
+            scalar_indent = Some(indent);
+        }
+    }
+    (keys, boundaries)
+}
+
+fn is_yaml_boundary(line: &str) -> bool {
+    ["---", "..."].iter().any(|marker| {
+        line == *marker
+            || line.strip_prefix(marker).is_some_and(|rest| {
+                rest.starts_with([' ', '\t'])
+                    && rest.trim_start_matches([' ', '\t']).starts_with('#')
+            })
+    })
+}
+
+fn yaml_mapping_colon(line: &str) -> Option<usize> {
+    let mut chars = line.char_indices().peekable();
+    if let Some(&(_, quote @ ('\'' | '"'))) = chars.peek() {
+        chars.next();
+        while let Some((_, ch)) = chars.next() {
+            if quote == '"' && ch == '\\' {
+                chars.next();
+            } else if ch == quote {
+                if quote == '\'' && chars.peek().is_some_and(|(_, next)| *next == quote) {
+                    chars.next();
+                    continue;
+                }
+                let (index, separator) = chars.find(|(_, ch)| !ch.is_whitespace())?;
+                return (separator == ':'
+                    && chars.peek().is_none_or(|(_, next)| next.is_whitespace()))
+                .then_some(index);
+            }
+        }
+        return None;
+    }
+    while let Some((index, ch)) = chars.next() {
+        if ch == ':' && chars.peek().is_none_or(|(_, next)| next.is_whitespace()) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn unquote_yaml_key(key: &str) -> String {
+    if key.len() >= 2 && key.starts_with('\'') && key.ends_with('\'') {
+        key[1..key.len() - 1].replace("''", "'")
+    } else if key.len() >= 2 && key.starts_with('"') && key.ends_with('"') {
+        key[1..key.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        key.to_string()
+    }
+}
+
+fn yaml_value_header<'a>(tokens: &mut std::str::SplitWhitespace<'a>) -> Option<&'a str> {
+    tokens.find(|token| !token.starts_with(['&', '!']))
+}
+
+fn is_block_scalar(value: &str) -> bool {
+    let mut tokens = value.split_whitespace();
+    let Some(header) = yaml_value_header(&mut tokens) else {
+        return false;
+    };
+    let Some(marker) = header.chars().next() else {
+        return false;
+    };
+    if marker != '|' && marker != '>' {
+        return false;
+    }
+    if !header[marker.len_utf8()..]
+        .chars()
+        .all(|ch| matches!(ch, '+' | '-' | '0'..='9'))
+    {
+        return false;
+    }
+    let trailing = tokens.collect::<Vec<_>>().join(" ");
+    trailing.is_empty() || trailing.starts_with('#')
 }
 
 fn preview_prefix(value: &str, mut end: usize) -> String {

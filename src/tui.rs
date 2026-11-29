@@ -1094,9 +1094,10 @@ fn recommendation_detail_lines(
     rec: &telemetry::Recommendation,
     width: usize,
 ) -> Vec<String> {
+    let text_width = width.saturating_sub(2);
     let mut detail = vec![t.bold(&rec.title), String::new(), t.dim("Why it appeared:")];
     detail.extend(
-        wrap_words(&rec.evidence, width)
+        wrap_words(&rec.evidence, text_width)
             .into_iter()
             .map(|line| format!("  {line}")),
     );
@@ -1104,7 +1105,7 @@ fn recommendation_detail_lines(
         detail.push(String::new());
         detail.push(t.dim("Next step:"));
         detail.extend(
-            wrap_words(next_step, width)
+            wrap_words(next_step, text_width)
                 .into_iter()
                 .map(|line| format!("  {}", t.cyan(&line))),
         );
@@ -1644,6 +1645,26 @@ mod tests {
         assert!(
             frame.contains("distinctive evidence for recommendation 7"),
             "got: {frame}"
+        );
+    }
+
+    #[test]
+    fn recommendation_detail_wraps_within_indented_width() {
+        let text = "covering those files.";
+        let rec = telemetry::Recommendation {
+            title: "Map".into(),
+            evidence: text.into(),
+            next_step: Some(text.into()),
+        };
+        let lines = recommendation_detail_lines(&Theme { color: false }, &rec, text.len());
+        assert!(
+            lines
+                .iter()
+                .all(|line| style::visible_width(line) <= text.len())
+        );
+        assert_eq!(
+            lines.iter().filter(|line| line.trim() == "files.").count(),
+            2
         );
     }
 

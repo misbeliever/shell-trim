@@ -1703,27 +1703,25 @@ fn collect_recommendations(
                     rate * 100.0
                 ),
                 next_step: Some(
-                    "Consider: delta = false under [read] in ~/.config/trm/config.toml".into(),
+                    "Consider: delta = false under [read] in your active config".into(),
                 ),
             });
         }
     }
     if !delta_enabled && !delta_hurts {
-        let (repeats, tokens) = delta_candidates(events);
+        let (repeats, tokens, eligible) = delta_candidates(events);
         if repeats >= 5 && tokens >= 1_500 {
             report.actions.push(Recommendation {
-                title: "Enable delta reads for repeated unchanged files".into(),
+                title: "Try delta for repeated full reads".into(),
                 evidence: format!(
-                    "{repeats} repeated full reads had unchanged size (~{} tokens) within 15m.",
+                    "{repeats} of {eligible} eligible automatic full reads repeated at the same size within 15m (~{} tokens).",
                     fmt_num(tokens)
                 ),
-                next_step: Some(
-                    "Consider: delta = true under [read] in ~/.config/trm/config.toml".into(),
-                ),
+                next_step: Some("Consider: delta = true under [read] in your active config".into()),
             });
         }
     }
-    let (bursts, repos) = discovery_bursts(events, &snap.earlier_maps);
+    let (bursts, eligible_sessions, repos) = discovery_bursts(events, &snap.earlier_maps);
     if bursts >= 3 {
         let mut repos: Vec<_> = repos.into_iter().collect();
         repos.sort_by(|(a, a_count), (b, b_count)| b_count.cmp(a_count).then_with(|| a.cmp(b)));
@@ -1746,7 +1744,7 @@ fn collect_recommendations(
         report.actions.push(Recommendation {
             title: "Run trm map before exploring a repo".into(),
             evidence: format!(
-                "{bursts} sessions had at least 4 discovery calls across 3+ files in their first 3 recorded minutes without an earlier map covering those files. Sessions by repo: {}.",
+                "{bursts} of {eligible_sessions} sessions with qualifying discovery activity had at least 4 calls across 3+ files in their first 3 recorded minutes without an earlier map covering those files. Sessions by repo: {}.",
                 scope.join(", ")
             ),
             next_step: Some("Run: trm map".into()),
@@ -1971,10 +1969,11 @@ fn collect_recommendations(
 }
 
 // Stats supplies events in timestamp order.
-fn delta_candidates(events: &[Event]) -> (usize, usize) {
+fn delta_candidates(events: &[Event]) -> (usize, usize, usize) {
     let mut previous = BTreeMap::new();
     let mut repeats = 0;
     let mut tokens = 0;
+    let mut eligible = 0;
     for e in events {
         let Some(session) = e.session.as_deref().filter(|s| !s.is_empty()) else {
             continue;
@@ -1996,20 +1995,24 @@ fn delta_candidates(events: &[Event]) -> (usize, usize) {
             continue;
         }
         let prior = previous.insert(key, e);
-        if e.req_mode == "auto"
-            && prior.is_some_and(|prior| {
+        if e.req_mode == "auto" {
+            eligible += 1;
+            if prior.is_some_and(|prior| {
                 e.raw_bytes == prior.raw_bytes
                     && e.ts.saturating_sub(prior.ts) <= crate::read_delta::TTL_SECS
-            })
-        {
-            repeats += 1;
-            tokens += e.raw_tokens;
+            }) {
+                repeats += 1;
+                tokens += e.raw_tokens;
+            }
         }
     }
-    (repeats, tokens)
+    (repeats, tokens, eligible)
 }
 
-fn discovery_bursts(events: &[Event], earlier_maps: &[Event]) -> (usize, BTreeMap<PathBuf, usize>) {
+fn discovery_bursts(
+    events: &[Event],
+    earlier_maps: &[Event],
+) -> (usize, usize, BTreeMap<PathBuf, usize>) {
     let mut prior_roots = BTreeMap::<_, BTreeSet<_>>::new();
     for map in earlier_maps {
         if let Some(session) = map.session.as_deref()
@@ -2054,12 +2057,15 @@ fn discovery_bursts(events: &[Event], earlier_maps: &[Event]) -> (usize, BTreeMa
             _ => {}
         }
     }
-    let bursts = sessions.values().filter(|(_, calls, files, roots)| {
-        *calls >= 4
-            && files.len() >= 3
-            && !roots
-                .iter()
-                .any(|root| files.iter().all(|file| Path::new(file).starts_with(root)))
+    let candidates: Vec<_> = sessions
+        .values()
+        .filter(|(_, calls, files, _)| *calls >= 4 && files.len() >= 3)
+        .collect();
+    let eligible = candidates.len();
+    let bursts = candidates.into_iter().filter(|(_, _, files, roots)| {
+        !roots
+            .iter()
+            .any(|root| files.iter().all(|file| Path::new(file).starts_with(root)))
     });
     let mut count = 0;
     let mut repos = BTreeMap::new();
@@ -2081,7 +2087,7 @@ fn discovery_bursts(events: &[Event], earlier_maps: &[Event]) -> (usize, BTreeMa
             *repos.entry(root.to_path_buf()).or_default() += 1;
         }
     }
-    (count, repos)
+    (count, eligible, repos)
 }
 
 type SessionModelTimeline = Vec<(u64, String, String)>;
@@ -2912,6 +2918,20 @@ mod tests {
                 })
         };
         assert!(recommends_delta(&repeats, false));
+        let delta = collect_recommendations(&repeats, &snap, false, 260, 10_240)
+            .actions
+            .into_iter()
+            .find(|hint| {
+                hint.next_step
+                    .as_deref()
+                    .is_some_and(|step| step.contains("delta = true"))
+            })
+            .unwrap();
+        assert!(
+            delta
+                .evidence
+                .contains("5 of 5 eligible automatic full reads repeated at the same size")
+        );
         assert!(!recommends_delta(&repeats, true));
         assert!(!recommends_delta(&repeats[..5], false));
         repeats[5].ts += 1;
@@ -2943,6 +2963,15 @@ mod tests {
                 .any(|hint| hint.next_step.as_deref() == Some("Run: trm map"))
         };
         assert!(recommends_map(&exploration));
+        let map = collect_recommendations(&exploration, &snap, false, 260, 10_240)
+            .actions
+            .into_iter()
+            .find(|hint| hint.next_step.as_deref() == Some("Run: trm map"))
+            .unwrap();
+        assert!(
+            map.evidence
+                .contains("3 of 3 sessions with qualifying discovery activity")
+        );
         assert!(!recommends_map(&exploration[..8]));
         exploration[11].ts += 181;
         assert!(!recommends_map(&exploration));

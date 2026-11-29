@@ -640,13 +640,21 @@ fn run_symbol_read(
 ) -> Result<(), String> {
     let total_lines = all_lines.len();
     let clean_lines = strip_cr_lines(all_lines);
-    let queries: Vec<&str> = sym
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let exact_yaml = if lang == Language::Yaml {
+        outline::find_yaml_path_ranges(&clean_lines, sym)
+    } else {
+        Vec::new()
+    };
+    let queries: Vec<&str> = if exact_yaml.is_empty() {
+        sym.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut ranges = exact_yaml;
     let mut missing: Vec<&str> = Vec::new();
     for q in &queries {
         let found = outline::find_symbol_ranges(&clean_lines, lang, q);

@@ -2466,6 +2466,190 @@ fn structured_data_auto_outline_uses_bytes_and_keeps_unicode_previews() {
 }
 
 #[test]
+fn auto_yaml_with_too_few_outline_entries_does_not_count_as_outline() {
+    let dir = temp_dir("yaml_short_outline_falls_back");
+    let file = dir.join("large.yaml");
+    let config = dir.join("config.toml");
+    let log = dir.join("events.jsonl");
+    let mut content = String::from("document: |\n");
+    for _ in 0..300 {
+        content.push_str("  text that is part of a scalar, not a mapping key\n");
+    }
+    fs::write(&file, content).unwrap();
+    fs::write(
+        &config,
+        "[read]\nsmall_lines = 80\noutline_lines = 100\noutline_bytes = 1\n",
+    )
+    .unwrap();
+
+    let read = Command::new(trm_bin())
+        .env("TRM_CONFIG", &config)
+        .env("TRM_LOG_PATH", &log)
+        .env_remove("TRM_NO_TELEMETRY")
+        .args(["read", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let events = fs::read_to_string(log).unwrap();
+    assert!(events.contains("\"eff_mode\":\"minimal\""), "{events}");
+    assert!(!events.contains("\"eff_mode\":\"outline\""), "{events}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workflow = root.join(".github/workflows/release.yml");
+    let compose = root.join("tests/fixtures/compose.yaml");
+
+    let validate_advertised_paths = |path: &std::path::Path| {
+        let content = fs::read_to_string(path).unwrap();
+        let source_lines: Vec<_> = content.lines().collect();
+        let outlined = Command::new(trm_bin())
+            .args(["read", path.to_str().unwrap(), "--outline", "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(
+            outlined.status.success(),
+            "{}",
+            String::from_utf8_lossy(&outlined.stderr)
+        );
+        let outlined = String::from_utf8(outlined.stdout).unwrap();
+        let outlined_len = outlined.len();
+        let raw = Command::new(trm_bin())
+            .args(["read", path.to_str().unwrap(), "--raw", "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(raw.status.success());
+        let raw_len = raw.stdout.len();
+        let raw_content = String::from_utf8_lossy(&raw.stdout);
+        let mut advertised = Vec::new();
+
+        for line in outlined.lines() {
+            let Some((range, label)) = line.split_once('|') else {
+                continue;
+            };
+            let symbol = label.trim();
+            if !symbol.contains('.') || symbol.ends_with(':') {
+                continue;
+            }
+            let range = range.trim().strip_prefix('L').unwrap();
+            let (start, end) = range.split_once('-').unwrap_or((range, range));
+            let start: usize = start.parse().unwrap();
+            let end: usize = end.parse().unwrap();
+            let selected = Command::new(trm_bin())
+                .args(["read", path.to_str().unwrap(), "-s", symbol, "--no-stats"])
+                .output()
+                .unwrap();
+            assert!(
+                selected.status.success(),
+                "{}: {}",
+                symbol,
+                String::from_utf8_lossy(&selected.stderr)
+            );
+            let selected = String::from_utf8(selected.stdout).unwrap();
+            assert!(selected.starts_with(&format!("[L{start}-L{end}]\n")));
+            let expected = source_lines[start - 1..end]
+                .iter()
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                selected.split_once('\n').unwrap().1,
+                format!("{expected}\n")
+            );
+            assert!(raw_content.contains(&expected));
+            assert!(
+                selected.len() < raw_len,
+                "{symbol} was not smaller than raw"
+            );
+            assert!(outlined_len + selected.len() < outlined_len + raw_len);
+            advertised.push(symbol.to_string());
+        }
+        advertised
+    };
+
+    let workflow_symbols = validate_advertised_paths(&workflow);
+    assert!(workflow_symbols.iter().any(|symbol| symbol == "jobs.build"));
+    assert!(
+        workflow_symbols
+            .iter()
+            .any(|symbol| symbol == "jobs.release")
+    );
+    let compose_symbols = validate_advertised_paths(&compose);
+    assert!(compose_symbols.iter().any(|symbol| symbol == "services.db"));
+    assert!(
+        compose_symbols
+            .iter()
+            .any(|symbol| symbol == "services.api")
+    );
+
+    let dir = temp_dir("yaml_symbol_drilldown");
+    let log = dir.join("events.jsonl");
+    for args in [
+        vec!["read", workflow.to_str().unwrap(), "--outline"],
+        vec!["read", workflow.to_str().unwrap(), "-s", "jobs.build"],
+    ] {
+        let run = Command::new(trm_bin())
+            .env("TRM_LOG_PATH", &log)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "yaml-symbol-drilldown")
+            .env_remove("TRM_NO_TELEMETRY")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+    }
+    let stats = Command::new(trm_bin())
+        .env("TRM_LOG_PATH", &log)
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let stats = String::from_utf8(stats.stdout).unwrap();
+    assert!(stats.contains("\"outline_drilldowns\":1"), "{stats}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn yaml_symbol_lookup_prefers_a_complete_comma_containing_path() {
+    let dir = temp_dir("yaml_comma_symbol");
+    let file = dir.join("services.yaml");
+    fs::write(
+        &file,
+        "services:\n  \"db,blue\":\n    marker: quoted\n  db:\n    marker: db-only\n  blue:\n    marker: blue-only\n",
+    )
+    .unwrap();
+    let run = |symbol: &str| {
+        let output = Command::new(trm_bin())
+            .args(["read", file.to_str().unwrap(), "-s", symbol, "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let exact = run("services.db,blue");
+    assert!(exact.contains("marker: quoted"), "{exact}");
+    assert!(!exact.contains("db-only"), "{exact}");
+    assert!(!exact.contains("blue-only"), "{exact}");
+
+    let multiple = run("services.db,services.blue");
+    assert!(multiple.contains("marker: db-only"), "{multiple}");
+    assert!(multiple.contains("marker: blue-only"), "{multiple}");
+    assert!(!multiple.contains("marker: quoted"), "{multiple}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
     let dir = temp_dir("raw_mode_split");
     let log = dir.join("events.jsonl");
@@ -3752,7 +3936,7 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
 
     let report = run("report", &["stats", "--since", "all", "--recommend"]);
     assert!(
-        report.contains("4 sessions had at least 4 discovery calls"),
+        report.contains("4 of 5 sessions with qualifying discovery activity"),
         "{report}"
     );
     assert!(
@@ -3791,7 +3975,7 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     let cutoff = "1970-01-01T00:01:41Z";
     let report = run("report", &["stats", "--since", cutoff, "--recommend"]);
     assert!(
-        report.contains("4 sessions had at least 4 discovery calls"),
+        report.contains("4 of 5 sessions with qualifying discovery activity"),
         "{report}"
     );
     let repo = dir.file_name().unwrap().to_string_lossy();
