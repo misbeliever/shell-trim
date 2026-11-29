@@ -555,7 +555,7 @@ fn file_passes_cutoff(path: &Path, cutoff: Option<u64>) -> bool {
     secs >= c
 }
 
-fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

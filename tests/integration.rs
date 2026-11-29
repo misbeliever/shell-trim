@@ -3503,3 +3503,83 @@ fn install_and_uninstall_finish_all_agents_when_stdout_closed() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
+    let dir = temp_dir("turn_savings");
+    let transcripts = dir.join("sessions");
+    fs::create_dir(&transcripts).unwrap();
+    let mut transcript =
+        String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n");
+    for (index, start) in [0, 10, 20, 30].into_iter().enumerate() {
+        if index == 2 {
+            transcript.push_str("{\"type\":\"compacted\"}\n");
+        }
+        for (kind, seconds) in [("task_started", start), ("task_complete", start + 8)] {
+            transcript.push_str(&format!(
+                "{{\"timestamp\":\"1970-01-01T00:00:{seconds:02}.100Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\",\"turn_id\":\"{index}\"}}}}\n"
+            ));
+        }
+    }
+    fs::write(transcripts.join("session.jsonl"), transcript).unwrap();
+    let log = dir.join("events.jsonl");
+    let mut contents = String::new();
+    for (ts, session, saved) in [
+        (2, "session", 30),
+        (32, "session", 10),
+        (10, "session", 20),
+        (12, "missing", 40),
+    ] {
+        contents.push_str(&format!(
+            "{{\"ts\":{ts},\"agent\":\"codex\",\"session\":\"{session}\",\"cmd\":\"read\",\"path\":\"a.rs\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"minimal\",\"total_lines\":20,\"raw_bytes\":400,\"out_bytes\":100,\"raw_tokens\":{},\"out_tokens\":10}}\n",
+            saved + 10
+        ));
+    }
+    contents.push_str(r#"{"ts":3,"agent":"codex","session":"session","cmd":"read","path":"a.rs","lang":"rust","req_mode":"raw","eff_mode":"raw","raw_bytes":400,"out_bytes":400,"raw_tokens":40,"out_tokens":40}"#);
+    contents.push('\n');
+    fs::write(&log, contents).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(trm_bin())
+            .env("TRM_HOME", &dir)
+            .env("TRM_AUDIT_DIR", format!("codex:{}", transcripts.display()))
+            .env("TRM_LOG_PATH", &log)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let plain = run(&["stats", "--since", "all", "--json"]);
+    assert!(!plain.contains("turn_savings"));
+    let stats = run(&["stats", "--since", "all", "--recommend", "--json"]);
+    let export = run(&["export", "--since", "all", "--anon"]);
+    for report in [stats, export.clone()] {
+        assert!(report.contains("\"matched_events\":3"), "{report}");
+        assert!(
+            report.contains("\"matched_gross_saved_tokens\":40"),
+            "{report}"
+        );
+        assert!(
+            report.contains("\"early_gross_saved_tokens\":30"),
+            "{report}"
+        );
+        assert!(report.contains("\"modeled_replay_tokens\":30"), "{report}");
+    }
+    let recommendations = run(&["stats", "--since", "all", "--recommend"]);
+    assert!(
+        recommendations.contains("10 modeled replay tokens (10 wasted × 1 later turns)"),
+        "{recommendations}"
+    );
+    let path = dir.join("report.json");
+    fs::write(&path, export).unwrap();
+    let inspect = run(&["inspect", path.to_str().unwrap()]);
+    assert!(
+        inspect.contains("75.0% of matched estimated gross savings"),
+        "{inspect}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

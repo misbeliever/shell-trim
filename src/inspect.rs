@@ -76,6 +76,10 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
         out.push_str(&format!("  Agents: {summary}\n"));
     }
 
+    if let Some(turns) = root.get("turn_savings").filter(|v| v.as_object().is_some()) {
+        out.push_str(&crate::turn_savings::render(turns));
+    }
+
     if let Some(stats) = root.get("stats") {
         let events = stats.get("events").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let raw_tok = stats

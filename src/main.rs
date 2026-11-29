@@ -25,6 +25,7 @@ mod style;
 mod swift;
 mod telemetry;
 mod tui;
+mod turn_savings;
 
 use std::process::ExitCode;
 

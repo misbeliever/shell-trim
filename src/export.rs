@@ -13,6 +13,7 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     let cfg = Config::load();
     let cutoff = opts.since.cutoff(telemetry::now_secs());
     let (stats, events) = telemetry::load_report_stats(cutoff);
+    let turns = crate::turn_savings::TurnSavings::collect(&events, &stats.misses);
     let audit_sum = audit::load_summary_full(cutoff, opts.since.excludes_undated());
     let agents = doctor::installed_agents();
     let home = Config::home_dir().to_string_lossy().into_owned();
@@ -61,6 +62,8 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
         Some(ts) => out.push_str(&format!("  \"since_cutoff_unix_secs\": {ts},\n")),
         None => out.push_str("  \"since_cutoff_unix_secs\": null,\n"),
     }
+
+    out.push_str(&format!("  \"turn_savings\": {},\n", turns.json()));
 
     // Config
     out.push_str("  \"config\": {\n");

@@ -76,6 +76,7 @@ pub struct LargePassthrough {
 
 #[derive(Debug, Clone)]
 pub struct TrimMiss {
+    pub session: Option<String>,
     pub ts: u64,
     pub cmd: String,
     pub path: String,
@@ -460,6 +461,7 @@ fn compute_stats(
         snap.misses_count += 1;
         snap.wasted_tokens += e.out_tokens;
         snap.misses.push(TrimMiss {
+            session: e.session.clone(),
             ts: e.ts,
             cmd: e.cmd.clone(),
             path: e.path.clone(),
@@ -1277,10 +1279,16 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     };
 
     let now = now_secs();
+    let turns = opts
+        .recommend
+        .then(|| crate::turn_savings::TurnSavings::collect(&events, &snap.misses));
 
     if opts.json {
+        let turn_json = turns.as_ref().map_or_else(String::new, |summary| {
+            format!(",\"turn_savings\":{}", summary.json())
+        });
         outln!(
-            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}}}",
+            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{turn_json}}}",
             snap.events_count,
             total_raw_bytes,
             total_out_bytes,
@@ -1411,7 +1419,22 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         }
     }
 
-    if opts.recommend {
+    if let Some(turns) = turns {
+        let summary = crate::json::JsonParser::parse(&turns.json())?;
+        crate::output::text(format_args!("\n{}", crate::turn_savings::render(&summary)))?;
+        if !turns.leaks.is_empty() {
+            outln!("\nTrim misses by modeled replay impact:");
+            for &(index, remaining, impact) in turns.leaks.iter().take(5) {
+                let miss = &snap.misses[index];
+                outln!(
+                    "  {}: {} modeled replay tokens ({} wasted × {} later turns)",
+                    short_path(&miss.path),
+                    impact,
+                    miss.wasted_tokens,
+                    remaining
+                );
+            }
+        }
         let repeated = repeated_operations(&events);
         if !repeated.is_empty() {
             outln!("\nRepeated operations by output tokens:");
@@ -2387,6 +2410,7 @@ mod tests {
             });
         }
         let misses = vec![TrimMiss {
+            session: None,
             ts: 101,
             cmd: "read".into(),
             path: "/tmp/f0.swift".into(),
