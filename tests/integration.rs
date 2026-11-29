@@ -16,6 +16,42 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn stats_reads_existing_telemetry_when_lock_is_unavailable() {
+    let dir = temp_dir("stats_without_lock");
+    let source = dir.join("input.txt");
+    let log = dir.join("events.jsonl");
+    fs::write(&source, "example input\n").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(trm_bin())
+            .env("TRM_LOG_PATH", &log)
+            .env_remove("TRM_NO_TELEMETRY")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        run(&["read", source.to_str().unwrap(), "--raw"])
+            .status
+            .success()
+    );
+    let lock = dir.join(".events.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+
+    let stats = run(&["stats", "--json"]);
+    assert!(stats.status.success());
+    assert!(
+        String::from_utf8(stats.stdout)
+            .unwrap()
+            .contains("\"events\":1,")
+    );
+    assert!(!run(&["stats", "--reset"]).status.success());
+    assert!(log.is_file());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn swift_nested_comments_and_strings_preserved() {
     let dir = temp_dir("swift_comments");
     let file = dir.join("Sample.swift");

@@ -235,11 +235,10 @@ pub(crate) fn load_session_cmd_timestamps(
 ) -> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
     flush_fallback_into_primary();
     let fallback_lock = telemetry_lock(true);
-    let include_fallback = fallback_lock.is_some() || fallback_log_path().is_none();
+    let include_fallback = fallback_lock.is_some();
+    // Archived logs can be read without the fallback lock. Exclude live
+    // fallback files in that case so a concurrent migration cannot double-count.
     let _lock = fallback_lock.or_else(|| primary_telemetry_lock(true));
-    let Some(_lock) = _lock else {
-        return std::collections::HashMap::new();
-    };
     let mut index: std::collections::HashMap<(String, String), Vec<(u64, String)>> =
         std::collections::HashMap::new();
     let mut raw = String::new();
@@ -247,12 +246,12 @@ pub(crate) fn load_session_cmd_timestamps(
     if let Some(s) = read_log(&lp) {
         raw.push_str(&s);
     }
-    if include_fallback {
-        for path in migrated_log_paths() {
-            if let Some(s) = read_log(&path) {
-                raw.push_str(&s);
-            }
+    for path in migrated_log_paths() {
+        if let Some(s) = read_log(&path) {
+            raw.push_str(&s);
         }
+    }
+    if include_fallback {
         for path in [fallback_log_path(), legacy_fallback_log_path()]
             .into_iter()
             .flatten()
@@ -289,23 +288,22 @@ fn compute_stats(
 ) -> StatsLoad {
     flush_fallback_into_primary();
     let fallback_lock = telemetry_lock(true);
-    let include_fallback = fallback_lock.is_some() || fallback_log_path().is_none();
+    let include_fallback = fallback_lock.is_some();
+    // Archived logs can be read without the fallback lock. Exclude live
+    // fallback files in that case so a concurrent migration cannot double-count.
     let _lock = fallback_lock.or_else(|| primary_telemetry_lock(true));
-    let Some(_lock) = _lock else {
-        return StatsLoad::EmptyLog;
-    };
     let lp = primary_log_path();
     let fb = fallback_log_path();
     let mut raw = String::new();
     if let Some(s) = read_log(&lp) {
         raw.push_str(&s);
     }
-    if include_fallback {
-        for path in migrated_log_paths() {
-            if let Some(s) = read_log(&path) {
-                raw.push_str(&s);
-            }
+    for path in migrated_log_paths() {
+        if let Some(s) = read_log(&path) {
+            raw.push_str(&s);
         }
+    }
+    if include_fallback {
         for path in [fb, legacy_fallback_log_path()]
             .into_iter()
             .flatten()
@@ -844,7 +842,9 @@ fn prepare_private_dir(path: &Path) -> bool {
         if !meta.is_dir() || meta.uid() != effective_uid() {
             return false;
         }
-        if fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_err() {
+        if meta.mode() & 0o777 != 0o700
+            && fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_err()
+        {
             return false;
         }
     }
@@ -876,13 +876,15 @@ fn open_log(path: &Path) -> Option<File> {
         if !meta.is_file() || meta.uid() != effective_uid() {
             return None;
         }
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .ok()?;
+        if meta.mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .ok()?;
+        }
     }
     Some(file)
 }
 
-fn read_log(path: &Path) -> Option<String> {
+fn open_log_readonly(path: &Path) -> Option<File> {
     if !prepare_log_path(path)
         || !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
     {
@@ -899,7 +901,7 @@ fn read_log(path: &Path) -> Option<String> {
             0x20000 | 0x800
         });
     }
-    let mut file = options.open(path).ok()?;
+    let file = options.open(path).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -907,9 +909,16 @@ fn read_log(path: &Path) -> Option<String> {
         if !meta.is_file() || meta.uid() != effective_uid() {
             return None;
         }
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .ok()?;
+        if meta.mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .ok()?;
+        }
     }
+    Some(file)
+}
+
+fn read_log(path: &Path) -> Option<String> {
+    let mut file = open_log_readonly(path)?;
     let mut content = String::new();
     file.read_to_string(&mut content).ok()?;
     Some(content)
@@ -1030,7 +1039,11 @@ fn primary_telemetry_lock_for(
 }
 
 fn lock_file(path: PathBuf, shared: bool) -> Option<TelemetryLock> {
-    let file = open_log(&path)?;
+    let file = if shared {
+        open_log_readonly(&path).or_else(|| open_log(&path))?
+    } else {
+        open_log(&path)?
+    };
     #[cfg(unix)]
     {
         if unsafe { flock(file.as_raw_fd(), if shared { 1 } else { 2 }) } != 0 {
