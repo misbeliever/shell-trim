@@ -313,6 +313,37 @@ mod tests {
     }
 
     #[test]
+    fn rust_import_preview_summarizes_grouped_imports_by_prefix() {
+        let single_line = [
+            "use std::collections::{BTreeMap, HashMap};",
+            "use std::env;",
+            "fn main() {",
+            "}",
+        ];
+        let single_out = extract_outline(&single_line, Language::Rust).join("\n");
+        assert!(
+            single_out.contains("L1-2| // 2 imports (std::collections, std::env)"),
+            "got: {single_out}"
+        );
+        assert!(!single_out.contains(",,"), "got: {single_out}");
+
+        let multiline = [
+            "use std::collections::{",
+            "    BTreeMap,",
+            "    HashMap,",
+            "};",
+            "use std::env;",
+            "fn main() {",
+            "}",
+        ];
+        let multiline_out = extract_outline(&multiline, Language::Rust).join("\n");
+        assert!(
+            multiline_out.contains("L1-5| // 2 imports (std::collections, std::env)"),
+            "got: {multiline_out}"
+        );
+    }
+
+    #[test]
     fn swift_protocol_requirements_and_class_func() {
         let lines = [
             "protocol Worker {",

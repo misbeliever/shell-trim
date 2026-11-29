@@ -93,9 +93,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     };
 
     let out_bytes = rendered.len();
-    io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
+    crate::output::write(rendered.as_bytes())?;
 
     if opts.log_stats {
         let query_key = extract_query_key(&opts.rg_args);

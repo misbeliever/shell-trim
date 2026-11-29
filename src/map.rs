@@ -101,7 +101,7 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
             append_if_fits(&mut output, "More omitted\n", opts.budget);
         }
     }
-    print!("{output}");
+    crate::output::write(output.as_bytes())?;
     Ok(())
 }
 

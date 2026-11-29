@@ -1,17 +1,27 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::InstallOptions;
 use crate::config::Config;
 use crate::json::{JsonParser, JsonValue};
+use crate::output::Progress;
 use crate::style::Theme;
+
+/// Progress lines are best effort: a closed stdout disables them without
+/// aborting the filesystem work.
+macro_rules! progressln {
+    ($progress:expr, $($arg:tt)*) => {
+        $progress.line(format_args!($($arg)*))
+    };
+}
 
 const MARKER_START: &str = "<!-- trm:start -->";
 const MARKER_END: &str = "<!-- trm:end -->";
+const CURSOR_FRONT_MATTER: &str = "---\ndescription: Always use trm for shell file reads, searches, git, and builds\nalwaysApply: true\n---";
 
 const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
@@ -43,16 +53,9 @@ fn rule_block_for(agent: &str) -> String {
         ),
         _ => None, // codex uses shell + apply_patch directly
     };
-    let body = match extra {
+    match extra {
         Some(line) => format!("{MARKER_START}\n{CORE_RULE_LINES}\n{line}\n{MARKER_END}"),
         None => format!("{MARKER_START}\n{CORE_RULE_LINES}\n{MARKER_END}"),
-    };
-    if agent == "cursor" {
-        format!(
-            "---\ndescription: Always use trm for shell file reads, searches, git, and builds\nalwaysApply: true\n---\n\n{body}"
-        )
-    } else {
-        body
     }
 }
 
@@ -66,6 +69,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
     }
 
     let home = Config::home_dir();
+    let mut progress = Progress::new();
     let mut actions = 0usize;
 
     // 1. Codex: ~/.codex/AGENTS.md
@@ -74,7 +78,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         if codex_dir.exists() || opts.only.as_deref() == Some("codex") {
             let target = codex_dir.join("AGENTS.md");
             let status = upsert_rule_block(&target, &rule_block_for("codex"), opts.dry_run)?;
-            println!(
+            progressln!(
+                progress,
                 "  [codex]       {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -88,7 +93,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         if gemini_dir.exists() || opts.only.as_deref() == Some("agy") {
             let target = gemini_dir.join("config").join("GEMINI.md");
             let status = upsert_rule_block(&target, &rule_block_for("agy"), opts.dry_run)?;
-            println!(
+            progressln!(
+                progress,
                 "  [agy]         {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -102,7 +108,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         if claude_dir.exists() || opts.only.as_deref() == Some("claude") {
             let target = claude_dir.join("CLAUDE.md");
             let status = upsert_rule_block(&target, &rule_block_for("claude"), opts.dry_run)?;
-            println!(
+            progressln!(
+                progress,
                 "  [claude]      {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -116,7 +123,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         if copilot_dir.exists() || opts.only.as_deref() == Some("copilot") {
             let target = copilot_dir.join("copilot-instructions.md");
             let status = upsert_rule_block(&target, &rule_block_for("copilot"), opts.dry_run)?;
-            println!(
+            progressln!(
+                progress,
                 "  [copilot]     {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -130,7 +138,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         if pi_dir.exists() || opts.only.as_deref() == Some("pi") {
             let target = pi_dir.join("agent").join("AGENTS.md");
             let status = upsert_rule_block(&target, &rule_block_for("pi"), opts.dry_run)?;
-            println!(
+            progressln!(
+                progress,
                 "  [pi]          {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -143,12 +152,20 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         let cursor_dir = home.join(".cursor");
         if cursor_dir.exists() || opts.only.as_deref() == Some("cursor") {
             let target = cursor_dir.join("rules").join("trm.mdc");
-            let status = upsert_rule_block(&target, &rule_block_for("cursor"), opts.dry_run)?;
-            println!(
+            let block = rule_block_for("cursor");
+            let block = if target.exists() {
+                block
+            } else {
+                format!("{CURSOR_FRONT_MATTER}\n\n{block}")
+            };
+            let status = upsert_rule_block(&target, &block, opts.dry_run)?;
+            progressln!(
+                progress,
                 "  [cursor]      {status:<9} {}",
                 display_path(&target, &home)
             );
-            println!(
+            progressln!(
+                progress,
                 "    note: Cursor desktop IDE may also need rule pasted into Settings -> Rules -> User Rules."
             );
             actions += 1;
@@ -167,21 +184,18 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
                 }
-                fs::write(&hook_path, CLAUDE_HOOK_SCRIPT)
+                atomic_write_mode(&hook_path, CLAUDE_HOOK_SCRIPT.as_bytes(), 0o755)
                     .map_err(|e| format!("cannot write {}: {e}", hook_path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755));
-                }
                 "installed"
             };
-            println!(
+            progressln!(
+                progress,
                 "  [claude-hook] {status:<9} {}",
                 display_path(&hook_path, &home)
             );
             if !opts.dry_run {
-                println!(
+                progressln!(
+                    progress,
                     "    Add to ~/.claude/settings.json:\n    {{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"Bash\",\"hooks\":[{{\"type\":\"command\",\"command\":\"~/.claude/hooks/trm-rewrite.sh\"}}]}}]}}}}"
                 );
             }
@@ -195,7 +209,8 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         if gemini_dir.exists() || opts.only.as_deref() == Some("agy") {
             let hooks_path = gemini_dir.join("config").join("hooks.json");
             let status = upsert_agy_hook(&hooks_path, opts.dry_run)?;
-            println!(
+            progressln!(
+                progress,
                 "  [agy-hook]    {status:<9} {}",
                 display_path(&hooks_path, &home)
             );
@@ -204,14 +219,21 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
     }
 
     if actions == 0 {
-        println!(
+        progressln!(
+            progress,
             "No supported agent directories detected (~/.codex, ~/.gemini, ~/.claude, ~/.copilot, ~/.pi, ~/.cursor)."
         );
-        println!("Use --only codex|agy|claude|copilot|pi|cursor to install explicitly.");
+        progressln!(
+            progress,
+            "Use --only codex|agy|claude|copilot|pi|cursor to install explicitly."
+        );
     } else if opts.dry_run {
-        println!("\n(dry-run: no files were modified)");
+        progressln!(progress, "\n(dry-run: no files were modified)");
     } else {
-        println!("\ntrm rules installed. Run 'trm uninstall' anytime to cleanly remove them.");
+        progressln!(
+            progress,
+            "\ntrm rules installed. Run 'trm uninstall' anytime to cleanly remove them."
+        );
     }
 
     Ok(())
@@ -275,12 +297,14 @@ fn play_install_banner() {
 
 pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     let home = Config::home_dir();
+    let mut progress = Progress::new();
 
     if want(&opts.only, "codex") {
         let target = home.join(".codex").join("AGENTS.md");
         if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run)?;
-            println!(
+            let status = remove_rule_block(&target, opts.dry_run, None)?;
+            progressln!(
+                progress,
                 "  [codex]       {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -290,8 +314,9 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     if want(&opts.only, "agy") {
         let target = home.join(".gemini").join("config").join("GEMINI.md");
         if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run)?;
-            println!(
+            let status = remove_rule_block(&target, opts.dry_run, None)?;
+            progressln!(
+                progress,
                 "  [agy]         {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -301,8 +326,9 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     if want(&opts.only, "claude") {
         let target = home.join(".claude").join("CLAUDE.md");
         if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run)?;
-            println!(
+            let status = remove_rule_block(&target, opts.dry_run, None)?;
+            progressln!(
+                progress,
                 "  [claude]      {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -312,8 +338,9 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     if want(&opts.only, "copilot") {
         let target = home.join(".copilot").join("copilot-instructions.md");
         if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run)?;
-            println!(
+            let status = remove_rule_block(&target, opts.dry_run, None)?;
+            progressln!(
+                progress,
                 "  [copilot]     {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -323,8 +350,9 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     if want(&opts.only, "pi") {
         let target = home.join(".pi").join("agent").join("AGENTS.md");
         if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run)?;
-            println!(
+            let status = remove_rule_block(&target, opts.dry_run, None)?;
+            progressln!(
+                progress,
                 "  [pi]          {status:<9} {}",
                 display_path(&target, &home)
             );
@@ -334,12 +362,10 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     if want(&opts.only, "cursor") {
         let target = home.join(".cursor").join("rules").join("trm.mdc");
         if target.exists() {
-            if !opts.dry_run {
-                let _ = fs::remove_file(&target);
-            }
-            println!(
-                "  [cursor]      {:<9} {}",
-                "removed",
+            let status = remove_rule_block(&target, opts.dry_run, Some(CURSOR_FRONT_MATTER))?;
+            progressln!(
+                progress,
+                "  [cursor]      {status:<9} {}",
                 display_path(&target, &home)
             );
         }
@@ -349,9 +375,11 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
         let hook_path = home.join(".claude").join("hooks").join("trm-rewrite.sh");
         if hook_path.exists() {
             if !opts.dry_run {
-                let _ = fs::remove_file(&hook_path);
+                fs::remove_file(&hook_path)
+                    .map_err(|e| format!("cannot remove {}: {e}", hook_path.display()))?;
             }
-            println!(
+            progressln!(
+                progress,
                 "  [claude-hook] {:<9} {}",
                 "removed",
                 display_path(&hook_path, &home)
@@ -364,7 +392,8 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
         if hooks_path.exists() {
             let status = remove_agy_hook(&hooks_path, opts.dry_run)?;
             if status != "unchanged" {
-                println!(
+                progressln!(
+                    progress,
                     "  [agy-hook]    {status:<9} {}",
                     display_path(&hooks_path, &home)
                 );
@@ -373,9 +402,9 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     }
 
     if opts.dry_run {
-        println!("\n(dry-run: no files were modified)");
+        progressln!(progress, "\n(dry-run: no files were modified)");
     } else {
-        println!("\ntrm rules removed.");
+        progressln!(progress, "\ntrm rules removed.");
     }
 
     Ok(())
@@ -412,7 +441,8 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    fs::write(path, new_content).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    atomic_write(path, new_content.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(status)
 }
 
@@ -425,7 +455,11 @@ fn append_block(existing: &str, block: &str) -> String {
     }
 }
 
-fn remove_rule_block(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+fn remove_rule_block(
+    path: &Path,
+    dry_run: bool,
+    generated_header: Option<&str>,
+) -> Result<&'static str, String> {
     let existing =
         fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let (Some(s), Some(e)) = (existing.find(MARKER_START), existing.find(MARKER_END)) else {
@@ -436,6 +470,10 @@ fn remove_rule_block(path: &Path, dry_run: bool) -> Result<&'static str, String>
     }
 
     let before = existing[..s].trim_end();
+    let before = generated_header
+        .and_then(|header| before.strip_suffix(header))
+        .map(str::trim_end)
+        .unwrap_or(before);
     let after = existing[e + MARKER_END.len()..].trim_start();
     let cleaned = match (before.is_empty(), after.is_empty()) {
         (true, true) => String::new(),
@@ -449,9 +487,18 @@ fn remove_rule_block(path: &Path, dry_run: bool) -> Result<&'static str, String>
     }
 
     if cleaned.is_empty() {
-        fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        let is_symlink = fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
+            .file_type()
+            .is_symlink();
+        if is_symlink {
+            atomic_write(path, b"").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        } else {
+            fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        }
     } else {
-        fs::write(path, cleaned).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        atomic_write(path, cleaned.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok("removed")
 }
@@ -524,7 +571,7 @@ fn upsert_agy_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
         let _ = &mut root;
-        fs::write(path, root.to_pretty_string(2))
+        atomic_write(path, root.to_pretty_string(2).as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok(status)
@@ -546,14 +593,237 @@ fn remove_agy_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
     }
     if entries.is_empty() {
         if !dry_run {
-            let _ = fs::remove_file(path);
+            fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
         }
         Ok("removed")
     } else {
         if !dry_run {
-            fs::write(path, parsed.to_pretty_string(2))
+            atomic_write(path, parsed.to_pretty_string(2).as_bytes())
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         }
         Ok("updated")
+    }
+}
+
+fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, contents, |file, bytes| file.write_all(bytes))
+}
+
+fn atomic_write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    atomic_write_with_mode(path, contents, Some(mode), |file, bytes| {
+        file.write_all(bytes)
+    })
+}
+
+fn atomic_write_with(
+    path: &Path,
+    contents: &[u8],
+    write_contents: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    atomic_write_with_mode(path, contents, None, write_contents)
+}
+
+fn atomic_write_with_mode(
+    path: &Path,
+    contents: &[u8],
+    requested_mode: Option<u32>,
+    write_contents: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let destination = resolve_write_path(path, 0)?;
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let existing_permissions = match fs::metadata(&destination) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if existing_permissions.is_some() {
+        OpenOptions::new().write(true).open(&destination)?;
+    }
+    let existing_mode =
+        requested_mode.or_else(|| existing_permissions.as_ref().map(permissions_mode));
+
+    let (temp_path, mut temp_file) = create_temp_file(parent, existing_mode)?;
+    let write_result = (|| {
+        write_contents(&mut temp_file, contents)?;
+        if let Some(mode) = requested_mode {
+            set_file_mode(&temp_file, mode)?;
+        } else if let Some(permissions) = existing_permissions {
+            temp_file.set_permissions(permissions)?;
+        }
+        temp_file.sync_all()
+    })();
+    drop(temp_file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&temp_path, &destination) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(unix)]
+fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_: &File, _: u32) -> io::Result<()> {
+    Ok(())
+}
+
+fn resolve_write_path(path: &Path, depth: usize) -> io::Result<PathBuf> {
+    if depth >= 40 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many symbolic links",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = fs::read_link(path)?;
+            let target = if target.is_absolute() {
+                target
+            } else {
+                path.parent().unwrap_or_else(|| Path::new(".")).join(target)
+            };
+            resolve_write_path(&target, depth + 1)
+        }
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(error),
+    }
+}
+
+fn create_temp_file(parent: &Path, mode: Option<u32>) -> io::Result<(PathBuf, File)> {
+    for attempt in 0..100 {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = parent.join(format!(
+            ".trm-write-{}-{nonce}-{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode.unwrap_or(0o666));
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create unique temporary file",
+    ))
+}
+
+#[cfg(unix)]
+fn permissions_mode(permissions: &fs::Permissions) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    permissions.mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn permissions_mode(_: &fs::Permissions) -> u32 {
+    0o666
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("trm_install_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_follows_symlinks_and_preserves_target_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = test_dir("symlink");
+        let target = dir.join("rules.md");
+        let link = dir.join("AGENTS.md");
+        fs::write(&target, "old rules").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        atomic_write(&link, b"new rules").unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new rules");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_temp_write_leaves_existing_file_intact_and_cleans_temp() {
+        let dir = test_dir("failed_write");
+        let path = dir.join("rules.md");
+        fs::write(&path, "user rules").unwrap();
+
+        let error = atomic_write_with(&path, b"replacement", |_, _| {
+            Err(io::Error::other("simulated full disk"))
+        });
+
+        assert!(error.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "user rules");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_hook_write_publishes_executable_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_dir("hook_mode");
+        let hook = dir.join("trm-rewrite.sh");
+        atomic_write_mode(&hook, b"#!/bin/sh\n", 0o755).unwrap();
+
+        assert_eq!(
+            fs::metadata(&hook).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_config_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_dir("read_only");
+        let path = dir.join("AGENTS.md");
+        fs::write(&path, "user rules").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let result = atomic_write(&path, b"replacement");
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "user rules");
+        let _ = fs::remove_dir_all(dir);
     }
 }

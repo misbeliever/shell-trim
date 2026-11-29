@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 use crate::cli::InspectOptions;
 use crate::json::{JsonParser, JsonValue};
@@ -19,9 +19,7 @@ pub fn run(opts: &InspectOptions) -> Result<(), String> {
 
     let theme = Theme::detect();
     let rendered = render_report(&raw, &theme)?;
-    io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))
+    crate::output::write(rendered.as_bytes())
 }
 
 fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {

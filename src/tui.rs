@@ -77,7 +77,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         let frame = render_frame(
             &theme, tab, label, None, scroll, paused, cols, rows, &stats, &aud, &ctx,
         );
-        print!("{frame}");
+        crate::output::write_flush(frame.as_bytes())?;
         return Ok(());
     }
 
@@ -187,8 +187,13 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 }
                 painted.push_str("\x1b[J\x1b[?2026l");
                 let mut out = io::stdout();
-                let _ = out.write_all(painted.as_bytes());
-                let _ = out.flush();
+                let closed = out
+                    .write_all(painted.as_bytes())
+                    .and_then(|()| out.flush())
+                    .is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe);
+                if closed {
+                    break;
+                }
                 last_frame = frame;
             }
             needs_redraw = false;

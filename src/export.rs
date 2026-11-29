@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
 
 use crate::audit;
 use crate::cli::{ExportOptions, ReportSince};
@@ -268,9 +267,7 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
             stats.large_passthroughs.len()
         );
     } else {
-        io::stdout()
-            .write_all(out.as_bytes())
-            .map_err(|e| format!("write failed: {e}"))?;
+        crate::output::write(out.as_bytes())?;
     }
 
     Ok(())

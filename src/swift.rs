@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
@@ -42,9 +42,7 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     };
 
     let out_bytes = rendered.len();
-    io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
+    crate::output::write(rendered.as_bytes())?;
 
     if opts.log_stats {
         let key = format!("{bin}:{subcmd}");

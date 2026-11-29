@@ -2,10 +2,13 @@
 
 ## Steps
 
-1. **Check build & tests**
+1. **Check build, tests & README commands**
    ```sh
    make fmt && make lint && make test
    ```
+   - Build the release binary and check `./target/release/trm --version` and `--help`.
+   - Smoke-test the README's `trm` command examples against that binary; update examples if command syntax or output changed.
+   - Check the release binary size (`du -h target/release/trm`) against the previous release and investigate unexpected growth.
 2. **Bump version & changelog**
    - Update `version` in `Cargo.toml` and run `cargo check` so `Cargo.lock` updates.
    - Add a top `## vX.Y.Z — Short Title` section to `CHANGELOG.md`.
@@ -20,6 +23,7 @@
    - builds `macos-arm64`, `macos-x86_64`, and `linux-x86_64` tarballs + `.sha256` files,
    - publishes the GitHub Release from the matching `CHANGELOG.md` section, and
    - updates `Formula/trm.rb` in [`misbeliever/homebrew-tap`](https://github.com/misbeliever/homebrew-tap).
+   After the workflow completes, verify all three platform tarballs and checksums are attached. Compare tarball sizes with the previous release and investigate unexpected changes.
 
 4. *(Optional)* Reinstall locally: `make install`
 

@@ -608,6 +608,17 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                 }
             }
             depth += delta;
+            if lang == Language::Rust && delta > 0 {
+                // Keep a grouped Rust use statement together across its member lines.
+                let mut balance = delta;
+                while balance > 0 && i + 1 < lines.len() {
+                    i += 1;
+                    let next_delta = brace_info[i].0;
+                    depth += next_delta;
+                    balance += next_delta;
+                    import_end = i;
+                }
+            }
             i += 1;
             continue;
         } else if !trimmed.is_empty() {
@@ -1050,6 +1061,7 @@ fn brace_reverse_paren_delta(trimmed: &str) -> i32 {
 }
 
 fn extract_import_name(trimmed: &str) -> String {
+    let is_rust_use = trimmed.starts_with("use ") || trimmed.starts_with("pub use ");
     let s = trimmed
         .trim_start_matches("@testable ")
         .trim_start_matches("pub ")
@@ -1064,6 +1076,14 @@ fn extract_import_name(trimmed: &str) -> String {
         return from
             .trim_matches(|c| c == '"' || c == '\'' || c == ';')
             .to_string();
+    }
+    if is_rust_use {
+        if let Some((prefix, _)) = s.split_once("::{") {
+            return prefix.trim().to_string();
+        }
+        if s.contains('{') {
+            return String::new();
+        }
     }
     s.split_whitespace()
         .next()

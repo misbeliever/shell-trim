@@ -218,7 +218,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             &overlaps,
             &heavy_skills,
             opts.all,
-        );
+        )?;
         return Ok(());
     }
 
@@ -228,14 +228,18 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
     } else {
         "turn-0 rules, skills & MCP configs (offline)"
     };
-    println!("{}", t.header_rule("trm audit --context", subtitle));
-    println!("\n{}", t.bold("Turn-0 tax by agent:"));
+    outln!("{}", t.header_rule("trm audit --context", subtitle));
+    outln!("\n{}", t.bold("Turn-0 tax by agent:"));
     if agent_taxes.is_empty() {
-        println!("  (no configured agents detected)");
+        outln!("  (no configured agents detected)");
     } else {
-        println!(
+        outln!(
             "  {:<13} {:>7}  {:>7}  {:>7}  {:>9}",
-            "agent", "rules", "skills", "mcp", "total"
+            "agent",
+            "rules",
+            "skills",
+            "mcp",
+            "total"
         );
         for row in &agent_taxes {
             let mcp_cell = if opts.probe_mcp {
@@ -243,7 +247,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             } else {
                 "-".to_string()
             };
-            println!(
+            outln!(
                 "  {:<13} {:>7}  {:>7}  {:>7}  {:>9}",
                 row.agent,
                 fmt_compact(row.rules_tok),
@@ -253,9 +257,9 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             );
         }
     }
-    println!();
+    outln!();
 
-    println!(
+    outln!(
         "{}",
         t.bold(&format!(
             "Always-on rules ({} files, {} tok):",
@@ -264,12 +268,12 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         ))
     );
     if rules.is_empty() {
-        println!("  (none detected)");
+        outln!("  (none detected)");
     } else {
         let rule_cap = if opts.all { rules.len() } else { 12 };
         for r in rules.iter().take(rule_cap) {
             let tag = if r.has_trm { " [trm]" } else { "" };
-            println!(
+            outln!(
                 "  {:<12} {:>6} tok   {}{tag}",
                 r.agent,
                 fmt_compact(r.tokens),
@@ -277,7 +281,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             );
         }
         if !opts.all && rules.len() > 12 {
-            println!(
+            outln!(
                 "  ... +{} more rules (use --all to list all)",
                 rules.len() - 12
             );
@@ -286,10 +290,10 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
 
     let finding_limit = if opts.all { usize::MAX } else { 10 };
     if !large_rules.is_empty() {
-        println!("\n{}", t.bold("Large always-on rule files"));
-        println!("  Review these startup rules for detail that can move to a reference file.");
+        outln!("\n{}", t.bold("Large always-on rule files"));
+        outln!("  Review these startup rules for detail that can move to a reference file.");
         for rule in large_rules.iter().take(finding_limit) {
-            println!(
+            outln!(
                 "  {:>6} tok   {}",
                 fmt_compact(rule.tokens),
                 display_path(&rule.path, &home)
@@ -297,9 +301,9 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         }
     }
     if !overlaps.is_empty() {
-        println!("\n{}", t.bold("Repeated global and repo rule blocks"));
+        outln!("\n{}", t.bold("Repeated global and repo rule blocks"));
         for overlap in overlaps.iter().take(finding_limit) {
-            println!(
+            outln!(
                 "  {:>6} tok   {}:{} and {}:{}",
                 fmt_compact(overlap.tokens),
                 display_path(&overlap.global.path, &home),
@@ -310,10 +314,10 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         }
     }
     if !heavy_skills.is_empty() {
-        println!("\n{}", t.bold("Large skill bodies (loaded on demand)"));
-        println!("  Consider moving reference material into files read only when needed.");
+        outln!("\n{}", t.bold("Large skill bodies (loaded on demand)"));
+        outln!("  Consider moving reference material into files read only when needed.");
         for skill in heavy_skills.iter().take(finding_limit) {
-            println!(
+            outln!(
                 "  {:>6} tok   {}",
                 fmt_compact(skill.body_tokens),
                 display_path(&skill.path, &home)
@@ -324,10 +328,10 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         .into_iter()
         .any(|count| count > finding_limit)
     {
-        println!("  Use --all to see the remaining findings.");
+        outln!("  Use --all to see the remaining findings.");
     }
 
-    println!(
+    outln!(
         "\n{}",
         t.bold(&format!(
             "Skills metadata ({} enabled skills, {} tok frontmatter):",
@@ -336,7 +340,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         ))
     );
     if !disabled_plugins.is_empty() {
-        println!(
+        outln!(
             "  (skipped {} disabled plugins: {})",
             disabled_plugins.len(),
             disabled_plugins.join(", ")
@@ -356,10 +360,10 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                 skill_scan.skipped_excluded
             ));
         }
-        println!("  (skipped {})", notes.join(", "));
+        outln!("  (skipped {})", notes.join(", "));
     }
     if skills.is_empty() {
-        println!("  (none detected)");
+        outln!("  (none detected)");
     } else {
         let mut by_src: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
         for s in &skills {
@@ -373,9 +377,9 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             .collect();
         src_rows.sort_by_key(|r| std::cmp::Reverse(r.2));
 
-        println!("  By source:");
+        outln!("  By source:");
         for (src, cnt, tok) in src_rows {
-            println!(
+            outln!(
                 "    {:<28} {:>3} skills  {:>6} tok",
                 src,
                 cnt,
@@ -383,10 +387,10 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             );
         }
 
-        println!("  Skills:");
+        outln!("  Skills:");
         let skill_cap = if opts.all { skills.len() } else { 8 };
         for s in skills.iter().take(skill_cap) {
-            println!(
+            outln!(
                 "    {:<28} {:>6} tok   {}",
                 s.source,
                 fmt_compact(s.tokens),
@@ -394,19 +398,19 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             );
         }
         if !opts.all && skills.len() > 8 {
-            println!(
+            outln!(
                 "    ... +{} more skills (use --all to list all)",
                 skills.len() - 8
             );
         }
     }
 
-    println!(
+    outln!(
         "\n{}",
         t.bold(&format!("MCP servers ({} configured):", probed.len()))
     );
     if probed.is_empty() {
-        println!("  (none detected)");
+        outln!("  (none detected)");
     } else {
         for (srv, probe) in &probed {
             let src = display_path(&srv.source, &home);
@@ -418,9 +422,13 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                     let tok = p
                         .schema_tokens
                         .map_or("-".to_string(), |n| format!("{} tok", fmt_compact(n)));
-                    println!(
+                    outln!(
                         "  {:<12} {:<20} {:>9}  {:>9}  [{}]  ({src})",
-                        srv.agent, srv.name, tools, tok, p.status
+                        srv.agent,
+                        srv.name,
+                        tools,
+                        tok,
+                        p.status
                     );
                 }
                 None => {
@@ -428,22 +436,22 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                         McpTransport::Stdio { command, .. } => format!("stdio: {command}"),
                         McpTransport::Remote { .. } => "remote".to_string(),
                     };
-                    println!("  {:<12} {:<20} {:<22} ({src})", srv.agent, srv.name, kind);
+                    outln!("  {:<12} {:<20} {:<22} ({src})", srv.agent, srv.name, kind);
                 }
             }
         }
         if !opts.probe_mcp {
-            println!(
+            outln!(
                 "  Tip: run `trm audit --context --probe-mcp` to measure exact MCP schema tokens."
             );
         }
     }
 
     if !top_tools.is_empty() {
-        println!("\n{}", t.bold("Top heaviest MCP tools:"));
+        outln!("\n{}", t.bold("Top heaviest MCP tools:"));
         let tool_cap = if opts.all { top_tools.len() } else { 10 };
         for (name, tok) in top_tools.iter().take(tool_cap) {
-            println!("  {:>6} tok   {name}", fmt_compact(*tok));
+            outln!("  {:>6} tok   {name}", fmt_compact(*tok));
         }
     }
 
@@ -1498,16 +1506,16 @@ fn print_json(
     overlaps: &[RuleOverlap<'_>],
     heavy_skills: &[&SkillItem],
     show_all: bool,
-) {
-    println!("{{");
-    println!("  \"total_tokens_est\": {total_tokens},");
-    println!("  \"rules_tokens_est\": {rules_tokens},");
-    println!("  \"skills_tokens_est\": {skills_tokens},");
-    println!("  \"mcp_tokens_est\": {mcp_tokens},");
-    println!("  \"by_agent\": [");
+) -> Result<(), String> {
+    outln!("{{");
+    outln!("  \"total_tokens_est\": {total_tokens},");
+    outln!("  \"rules_tokens_est\": {rules_tokens},");
+    outln!("  \"skills_tokens_est\": {skills_tokens},");
+    outln!("  \"mcp_tokens_est\": {mcp_tokens},");
+    outln!("  \"by_agent\": [");
     for (i, a) in agent_taxes.iter().enumerate() {
         let comma = if i + 1 < agent_taxes.len() { "," } else { "" };
-        println!(
+        outln!(
             "    {{\"agent\": {}, \"rules_tokens_est\": {}, \"skills_tokens_est\": {}, \"mcp_tokens_est\": {}, \"total_tokens_est\": {}}}{comma}",
             json_string(a.agent),
             a.rules_tok,
@@ -1516,11 +1524,11 @@ fn print_json(
             a.total(),
         );
     }
-    println!("  ],");
-    println!("  \"rules\": [");
+    outln!("  ],");
+    outln!("  \"rules\": [");
     for (i, r) in rules.iter().enumerate() {
         let comma = if i + 1 < rules.len() { "," } else { "" };
-        println!(
+        outln!(
             "    {{\"agent\": {}, \"path\": {}, \"bytes\": {}, \"tokens_est\": {}, \"has_trm\": {}}}{comma}",
             json_string(&r.agent),
             json_string(&r.path),
@@ -1529,19 +1537,19 @@ fn print_json(
             r.has_trm,
         );
     }
-    println!("  ],");
+    outln!("  ],");
     let disabled_json: Vec<String> = disabled_plugins.iter().map(|s| json_string(s)).collect();
-    println!("  \"disabled_plugins\": [{}],", disabled_json.join(", "));
-    println!("  \"skills_count\": {},", skills.len());
+    outln!("  \"disabled_plugins\": [{}],", disabled_json.join(", "));
+    outln!("  \"skills_count\": {},", skills.len());
     let skill_limit = if show_all {
         skills.len()
     } else {
         skills.len().min(20)
     };
-    println!("  \"skills\": [");
+    outln!("  \"skills\": [");
     for (i, s) in skills.iter().take(skill_limit).enumerate() {
         let comma = if i + 1 < skill_limit { "," } else { "" };
-        println!(
+        outln!(
             "    {{\"agent\": {}, \"source\": {}, \"name\": {}, \"bytes\": {}, \"tokens_est\": {}}}{comma}",
             json_string(&s.agent),
             json_string(&s.source),
@@ -1550,7 +1558,7 @@ fn print_json(
             s.tokens,
         );
     }
-    println!("  ],");
+    outln!("  ],");
     let finding_limit = if show_all { usize::MAX } else { 10 };
     let large_rule_json = large_rules
         .iter()
@@ -1579,13 +1587,13 @@ fn print_json(
             )
         })
         .collect::<Vec<_>>();
-    println!("  \"large_rule_files\": [{}],", large_rule_json.join(", "));
-    println!("  \"repeated_rule_blocks\": [{}],", overlap_json.join(", "));
-    println!(
+    outln!("  \"large_rule_files\": [{}],", large_rule_json.join(", "));
+    outln!("  \"repeated_rule_blocks\": [{}],", overlap_json.join(", "));
+    outln!(
         "  \"heavy_skill_bodies\": [{}],",
         heavy_skill_json.join(", ")
     );
-    println!("  \"mcp_servers\": [");
+    outln!("  \"mcp_servers\": [");
     for (i, (srv, probe)) in probed.iter().enumerate() {
         let comma = if i + 1 < probed.len() { "," } else { "" };
         let tools_json = probe
@@ -1599,29 +1607,30 @@ fn print_json(
         let status_json = probe
             .as_ref()
             .map_or("null".into(), |p| json_string(&p.status));
-        println!(
+        outln!(
             "    {{\"agent\": {}, \"name\": {}, \"source\": {}, \"tools\": {tools_json}, \"schema_tokens_est\": {tok_json}, \"status\": {status_json}}}{comma}",
             json_string(&srv.agent),
             json_string(&srv.name),
             json_string(&srv.source),
         );
     }
-    println!("  ],");
+    outln!("  ],");
     let tool_limit = if show_all {
         top_tools.len()
     } else {
         top_tools.len().min(15)
     };
-    println!("  \"top_mcp_tools\": [");
+    outln!("  \"top_mcp_tools\": [");
     for (i, (name, tok)) in top_tools.iter().take(tool_limit).enumerate() {
         let comma = if i + 1 < tool_limit { "," } else { "" };
-        println!(
+        outln!(
             "    {{\"tool\": {}, \"tokens_est\": {tok}}}{comma}",
             json_string(name)
         );
     }
-    println!("  ]");
-    println!("}}");
+    outln!("  ]");
+    outln!("}}");
+    Ok(())
 }
 
 #[cfg(test)]

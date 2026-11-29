@@ -46,36 +46,36 @@ pub fn run() -> Result<(), String> {
     let t = Theme::detect();
     let home = Config::home_dir();
 
-    println!(
+    outln!(
         "{}",
         t.header_rule("trm doctor", "environment & rules health check")
     );
 
     // 1. Dependencies in PATH
-    println!("\n{}", t.bold("Binaries:"));
+    outln!("\n{}", t.bold("Binaries:"));
     for bin in ["trm", "rg", "git", "swift", "cargo"] {
         let ok = Command::new("which")
             .arg(bin)
             .output()
             .is_ok_and(|o| o.status.success());
         let badge = if ok { t.green("ok ") } else { t.amber("n/a") };
-        println!("  [{badge}] {bin}");
+        outln!("  [{badge}] {bin}");
     }
 
     // 2. Agent rule files
-    println!("\n{}", t.bold("Agent Rules:"));
+    outln!("\n{}", t.bold("Agent Rules:"));
     for (agent, path) in agent_rule_files(&home) {
         let (status, trm_cnt) = rule_status(&path);
         match status {
-            "not_installed" => println!("  [{}] {:<12} not installed", t.dim("---"), agent),
-            "unreadable" => println!("  [{}] {:<12} unreadable", t.red("err"), agent),
-            "installed" => println!("  [{}] {:<12} installed cleanly", t.green("ok "), agent),
-            "needs_fix" => println!(
+            "not_installed" => outln!("  [{}] {:<12} not installed", t.dim("---"), agent),
+            "unreadable" => outln!("  [{}] {:<12} unreadable", t.red("err"), agent),
+            "installed" => outln!("  [{}] {:<12} installed cleanly", t.green("ok "), agent),
+            "needs_fix" => outln!(
                 "  [{}] {:<12} duplicate markers (trm={trm_cnt}) — run 'trm install'",
                 t.amber("fix"),
                 agent
             ),
-            _ => println!(
+            _ => outln!(
                 "  [{}] {:<12} file exists, no trm block — run 'trm install'",
                 t.amber("off"),
                 agent
@@ -89,26 +89,26 @@ pub fn run() -> Result<(), String> {
         let settings_wired = fs::read_to_string(home.join(".claude/settings.json"))
             .is_ok_and(|s| s.contains("trm-rewrite.sh"));
         if executable && settings_wired {
-            println!(
+            outln!(
                 "  [{}] {:<12} installed & active in settings.json",
                 t.green("ok "),
                 "claude hook"
             );
         } else if !executable {
-            println!(
+            outln!(
                 "  [{}] {:<12} not executable — run 'trm install --hook'",
                 t.amber("fix"),
                 "claude hook"
             );
         } else {
-            println!(
+            outln!(
                 "  [{}] {:<12} script installed (not wired in ~/.claude/settings.json)",
                 t.amber("off"),
                 "claude hook"
             );
         }
     } else {
-        println!(
+        outln!(
             "  [{}] {:<12} not installed (optional: 'trm install --hook')",
             t.dim("---"),
             "claude hook"
@@ -119,13 +119,13 @@ pub fn run() -> Result<(), String> {
     if agy_hooks_path.exists()
         && fs::read_to_string(&agy_hooks_path).is_ok_and(|s| s.contains("trm-rewrite"))
     {
-        println!(
+        outln!(
             "  [{}] {:<12} active in ~/.gemini/config/hooks.json",
             t.green("ok "),
             "agy hook"
         );
     } else {
-        println!(
+        outln!(
             "  [{}] {:<12} not installed (optional: 'trm install --hook --only agy')",
             t.dim("---"),
             "agy hook"
@@ -133,11 +133,11 @@ pub fn run() -> Result<(), String> {
     }
 
     // 3. Config & telemetry
-    println!("\n{}", t.bold("Config & Telemetry:"));
+    outln!("\n{}", t.bold("Config & Telemetry:"));
     let cfg_path = Config::path();
     let cfg = Config::load();
     if cfg_path.exists() {
-        println!(
+        outln!(
             "  [{}] config: {} (outline>{}L, rg max={}/{})",
             t.green("ok "),
             cfg_path.display(),
@@ -146,7 +146,7 @@ pub fn run() -> Result<(), String> {
             cfg.rg_per_file
         );
     } else {
-        println!(
+        outln!(
             "  [{}] config: defaults (outline>{}L, rg max={}/{}) — optional {}",
             t.dim("def"),
             cfg.outline_lines,
@@ -161,13 +161,13 @@ pub fn run() -> Result<(), String> {
         let lines = fs::read_to_string(&log_path)
             .map(|s| s.lines().count())
             .unwrap_or(0);
-        println!(
+        outln!(
             "  [{}] telemetry: {} ({lines} events)",
             t.green("ok "),
             log_path.display()
         );
     } else {
-        println!(
+        outln!(
             "  [{}] telemetry: not created yet ({})",
             t.dim("---"),
             log_path.display()

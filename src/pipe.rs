@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 use crate::cli::PipeOptions;
 use crate::json::{JsonParser, JsonValue};
@@ -20,9 +20,7 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     let is_binary = raw_bytes_vec[..sniff].contains(&0);
 
     if opts.raw {
-        io::stdout()
-            .write_all(&raw_bytes_vec)
-            .map_err(|e| format!("write failed: {e}"))?;
+        crate::output::write(&raw_bytes_vec)?;
         if opts.log_stats {
             let total_lines = raw_bytes_vec.iter().filter(|&&b| b == b'\n').count().max(1);
             let kind = if is_binary { "binary" } else { "text" };
@@ -43,9 +41,7 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
 
     if is_binary {
         let msg = format!("[trm: binary stdin ({raw_bytes} B) — skipped]\n");
-        io::stdout()
-            .write_all(msg.as_bytes())
-            .map_err(|e| format!("write failed: {e}"))?;
+        crate::output::write(msg.as_bytes())?;
         return Ok(());
     }
 
@@ -54,14 +50,10 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
 
     let (rendered, kind, eff_mode) = trim_piped(&raw_str, opts);
     let (out_bytes, final_mode) = if rendered.len() >= raw_bytes {
-        io::stdout()
-            .write_all(&raw_bytes_vec)
-            .map_err(|e| format!("write failed: {e}"))?;
+        crate::output::write(&raw_bytes_vec)?;
         (raw_bytes, "raw")
     } else {
-        io::stdout()
-            .write_all(rendered.as_bytes())
-            .map_err(|e| format!("write failed: {e}"))?;
+        crate::output::write(rendered.as_bytes())?;
         (rendered.len(), eff_mode)
     };
 

@@ -78,15 +78,11 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
 
     let out_bytes = match trimmed_opt {
         Some(ref rendered) => {
-            io::stdout()
-                .write_all(rendered.as_bytes())
-                .map_err(|e| format!("write failed: {e}"))?;
+            crate::output::write(rendered.as_bytes())?;
             rendered.len()
         }
         None => {
-            io::stdout()
-                .write_all(&output.stdout)
-                .map_err(|e| format!("write failed: {e}"))?;
+            crate::output::write(&output.stdout)?;
             raw_bytes
         }
     };
@@ -208,9 +204,7 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         compact.len()
     };
 
-    io::stdout()
-        .write_all(compact.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
+    crate::output::write(compact.as_bytes())?;
 
     if opts.log_stats {
         let eff = if compact.len() < baseline_bytes {
@@ -397,9 +391,7 @@ fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     let out_bytes = output.stdout.len();
-    io::stdout()
-        .write_all(&output.stdout)
-        .map_err(|e| format!("write failed: {e}"))?;
+    crate::output::write(&output.stdout)?;
 
     if opts.log_stats {
         // Estimate verbose git log baseline (~3.5x oneline: commit hash + Author + Date + blank lines)

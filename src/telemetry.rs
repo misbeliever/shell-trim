@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::{LineRange, StatsOptions};
+use crate::config::Config;
 use crate::style::{self, Cell, Theme};
 
 #[derive(Debug, Clone)]
@@ -232,20 +233,35 @@ enum StatsLoad {
 pub(crate) fn load_session_cmd_timestamps(
     cutoff: Option<u64>,
 ) -> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
+    flush_fallback_into_primary();
+    let fallback_lock = telemetry_lock(true);
+    let include_fallback = fallback_lock.is_some() || fallback_log_path().is_none();
+    let _lock = fallback_lock.or_else(|| primary_telemetry_lock(true));
+    let Some(_lock) = _lock else {
+        return std::collections::HashMap::new();
+    };
     let mut index: std::collections::HashMap<(String, String), Vec<(u64, String)>> =
         std::collections::HashMap::new();
     let mut raw = String::new();
     let lp = primary_log_path();
-    if lp.exists()
-        && let Ok(s) = fs::read_to_string(&lp)
-    {
+    if let Some(s) = read_log(&lp) {
         raw.push_str(&s);
     }
-    if let Some(fb) = fallback_log_path()
-        && fb.exists()
-        && let Ok(s) = fs::read_to_string(&fb)
-    {
-        raw.push_str(&s);
+    if include_fallback {
+        for path in migrated_log_paths() {
+            if let Some(s) = read_log(&path) {
+                raw.push_str(&s);
+            }
+        }
+        for path in [fallback_log_path(), legacy_fallback_log_path()]
+            .into_iter()
+            .flatten()
+            .chain(claimed_fallback_paths())
+        {
+            if let Some(s) = read_log(&path) {
+                raw.push_str(&s);
+            }
+        }
     }
     for ev in raw
         .lines()
@@ -272,19 +288,33 @@ fn compute_stats(
     reread_window_secs: u64,
 ) -> StatsLoad {
     flush_fallback_into_primary();
+    let fallback_lock = telemetry_lock(true);
+    let include_fallback = fallback_lock.is_some() || fallback_log_path().is_none();
+    let _lock = fallback_lock.or_else(|| primary_telemetry_lock(true));
+    let Some(_lock) = _lock else {
+        return StatsLoad::EmptyLog;
+    };
     let lp = primary_log_path();
     let fb = fallback_log_path();
     let mut raw = String::new();
-    if lp.exists()
-        && let Ok(s) = fs::read_to_string(&lp)
-    {
+    if let Some(s) = read_log(&lp) {
         raw.push_str(&s);
     }
-    if let Some(ref f) = fb
-        && f.exists()
-        && let Ok(s) = fs::read_to_string(f)
-    {
-        raw.push_str(&s);
+    if include_fallback {
+        for path in migrated_log_paths() {
+            if let Some(s) = read_log(&path) {
+                raw.push_str(&s);
+            }
+        }
+        for path in [fb, legacy_fallback_log_path()]
+            .into_iter()
+            .flatten()
+            .chain(claimed_fallback_paths())
+        {
+            if let Some(s) = read_log(&path) {
+                raw.push_str(&s);
+            }
+        }
     }
     if raw.trim().is_empty() {
         return StatsLoad::EmptyLog;
@@ -393,9 +423,12 @@ fn compute_stats(
 
         let coverage = if is_symbol {
             // Symbol events record the full-file baseline and bytes actually returned.
-            next.out_bytes as f64 / next.raw_bytes.max(1) as f64
+            Some(next.out_bytes as f64 / next.raw_bytes.max(1) as f64)
         } else {
             range_coverage(next.range.as_deref(), e.total_lines)
+        };
+        let Some(coverage) = coverage else {
+            continue;
         };
         let outline_followup = is_read && e.eff_mode == "outline";
         let drilldown = outline_followup && coverage < 0.85;
@@ -570,6 +603,9 @@ pub(crate) fn detect_agent() -> String {
     if non_empty_env("CURSOR_AGENT").is_some() || non_empty_env("CURSOR_TRACE_ID").is_some() {
         return "cursor".into();
     }
+    if non_empty_env("OPENCODE_SESSION_ID").is_some() {
+        return "opencode".into();
+    }
     if non_empty_env("AIDER_MODEL").is_some() {
         return "aider".into();
     }
@@ -587,6 +623,7 @@ pub(crate) fn detect_session() -> Option<String> {
         .or_else(|| non_empty_env("CLAUDE_CODE_SESSION_ID"))
         .or_else(|| non_empty_env("COPILOT_SESSION_ID"))
         .or_else(|| non_empty_env("PI_SESSION_ID"))
+        .or_else(|| non_empty_env("OPENCODE_SESSION_ID"))
 }
 
 fn detect_provider_and_model() -> (String, String) {
@@ -669,8 +706,7 @@ fn primary_log_path() -> PathBuf {
     if let Ok(p) = env::var("TRM_LOG_PATH") {
         return PathBuf::from(p);
     }
-    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home)
+    Config::home_dir()
         .join(".local")
         .join("share")
         .join("trm")
@@ -681,55 +717,348 @@ fn fallback_log_path() -> Option<PathBuf> {
     if env::var("TRM_LOG_PATH").is_ok() {
         return None;
     }
+    Some(PathBuf::from(format!("/tmp/trm-telemetry-{}", effective_uid())).join("events.jsonl"))
+}
+
+fn legacy_fallback_log_path() -> Option<PathBuf> {
+    if env::var("TRM_LOG_PATH").is_ok() {
+        return None;
+    }
     let user = env::var("USER").unwrap_or_else(|_| "default".into());
     Some(PathBuf::from(format!("/tmp/trm-events-{user}.jsonl")))
 }
 
-fn append_line(path: &PathBuf, line: &str) -> bool {
-    if let Some(parent) = path.parent()
+fn claimed_fallback_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let Some(fallback) = fallback_log_path() else {
+        return paths;
+    };
+    if let Some(parent) = fallback.parent()
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        paths.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("events.jsonl.")
+                    && name.to_string_lossy().ends_with(".flushing")
+            })
+        }));
+    }
+    if let Some(legacy) = legacy_fallback_log_path()
+        && let Some(parent) = legacy.parent()
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        let prefix = format!(
+            "{}.",
+            legacy.file_name().unwrap_or_default().to_string_lossy()
+        );
+        paths.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with(&prefix)
+                    && name.to_string_lossy().ends_with(".flushing")
+            })
+        }));
+    }
+    paths
+}
+
+fn migrated_log_paths() -> Vec<PathBuf> {
+    migrated_log_paths_for(
+        primary_log_path().parent(),
+        env::var("TRM_LOG_PATH").is_err(),
+    )
+}
+
+fn migrated_log_paths_for(dir: Option<&Path>, enabled: bool) -> Vec<PathBuf> {
+    if !enabled {
+        return Vec::new();
+    }
+    dir.map_or_else(Vec::new, migrated_log_paths_in)
+}
+
+fn migrated_log_paths_in(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("events.migrated-")
+                    && name.to_string_lossy().ends_with(".jsonl")
+            })
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid has no preconditions and does not access memory.
+    unsafe { geteuid() }
+}
+
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
+}
+
+fn prepare_log_path(path: &Path) -> bool {
+    if env::var("TRM_LOG_PATH").is_err()
+        && path == primary_log_path()
+        && let Some(default_dir) = path.parent()
+    {
+        return prepare_private_dir(default_dir);
+    }
+    if fallback_log_path().as_deref() == Some(path) {
+        return path.parent().is_some_and(prepare_private_dir);
+    }
+    if env::var("TRM_LOG_PATH").is_ok()
+        && let Some(parent) = path.parent()
         && fs::create_dir_all(parent).is_err()
     {
         return false;
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        return writeln!(file, "{line}").is_ok();
-    }
-    false
+    true
 }
 
-/// If sandboxed agents wrote to `/tmp/trm-events-<user>.jsonl`, flush those lines
-/// into the persistent primary log whenever the primary log is writable.
-/// Uses an atomic `rename` to claim the fallback file so concurrent readers
-/// (e.g. `trm ui` + another command) can never flush the same events twice.
-fn flush_fallback_into_primary() {
-    let Some(fb) = fallback_log_path() else {
-        return;
-    };
-    if !fb.exists() {
-        return;
+fn prepare_private_dir(path: &Path) -> bool {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    if builder.create(path).is_err() && !path.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.uid() != effective_uid() {
+            return false;
+        }
+        if fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn open_log(path: &Path) -> Option<File> {
+    if !prepare_log_path(path) {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(if cfg!(target_os = "macos") {
+                0x100
+            } else {
+                0x20000
+            });
+    }
+    let file = options.open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.uid() != effective_uid() {
+            return None;
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .ok()?;
+    }
+    Some(file)
+}
+
+fn read_log(path: &Path) -> Option<String> {
+    if !prepare_log_path(path)
+        || !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(if cfg!(target_os = "macos") {
+            0x100 | 0x4
+        } else {
+            0x20000 | 0x800
+        });
+    }
+    let mut file = options.open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.uid() != effective_uid() {
+            return None;
+        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .ok()?;
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some(content)
+}
+
+#[cfg(unix)]
+fn owned_regular_file(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == effective_uid())
+}
+
+#[cfg(test)]
+fn claim_legacy_fallback(path: &Path, claimed: &Path) -> bool {
+    if !owned_regular_file(path) || fs::rename(path, claimed).is_err() {
+        return false;
+    }
+    owned_regular_file(claimed)
+}
+
+#[cfg(not(unix))]
+fn owned_regular_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn append_line(path: &Path, line: &str) -> bool {
+    let lock = if path == primary_log_path() {
+        telemetry_lock(false).or_else(|| primary_telemetry_lock(false))
+    } else {
+        telemetry_lock(false)
+    };
+    let Some(_lock) = lock else {
+        return false;
+    };
+    open_log(path).is_some_and(|mut file| writeln!(file, "{line}").is_ok())
+}
+
+fn move_fallback(fallback: &Path, dir: &Path) -> bool {
+    if !owned_regular_file(fallback) {
+        return false;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let migrated = dir.join(format!(
+        "events.migrated-{}-{nonce}.jsonl",
+        std::process::id()
+    ));
+    if fs::rename(fallback, &migrated).is_err() {
+        return false;
+    }
+    if !owned_regular_file(&migrated) {
+        let _ = fs::rename(&migrated, fallback);
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::set_permissions(&migrated, fs::Permissions::from_mode(0o600)).is_err() {
+            let _ = fs::rename(&migrated, fallback);
+            return false;
+        }
+    }
+    true
+}
+
+struct TelemetryLock(File);
+
+impl Drop for TelemetryLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            flock(self.0.as_raw_fd(), 8);
+        }
+    }
+}
+
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+fn telemetry_lock(shared: bool) -> Option<TelemetryLock> {
     let primary = primary_log_path();
-    if let Some(parent) = primary.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
-        return;
+    let Some(fallback) = fallback_log_path() else {
+        return primary_telemetry_lock_for(&primary, env::var("TRM_LOG_PATH").is_err(), shared);
+    };
+    let dir = fallback.parent()?;
+    if !prepare_private_dir(dir) {
+        return None;
     }
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&primary) else {
+    lock_file(dir.join(".telemetry.lock"), shared)
+}
+
+fn primary_telemetry_lock(shared: bool) -> Option<TelemetryLock> {
+    let primary = primary_log_path();
+    primary_telemetry_lock_for(&primary, env::var("TRM_LOG_PATH").is_err(), shared)
+}
+
+fn primary_telemetry_lock_for(
+    primary: &Path,
+    private_default_dir: bool,
+    shared: bool,
+) -> Option<TelemetryLock> {
+    let parent = primary.parent()?;
+    let ready = if private_default_dir {
+        prepare_private_dir(parent)
+    } else {
+        fs::create_dir_all(parent).is_ok()
+    };
+    if !ready {
+        return None;
+    }
+    lock_file(parent.join(".events.lock"), shared)
+}
+
+fn lock_file(path: PathBuf, shared: bool) -> Option<TelemetryLock> {
+    let file = open_log(&path)?;
+    #[cfg(unix)]
+    {
+        if unsafe { flock(file.as_raw_fd(), if shared { 1 } else { 2 }) } != 0 {
+            return None;
+        }
+    }
+    Some(TelemetryLock(file))
+}
+
+/// Move fallback logs into separate permanent files. Readers use the same lock,
+/// so each event is visible in exactly one location throughout the move.
+fn flush_fallback_into_primary() {
+    let Some(_) = fallback_log_path() else {
         return;
     };
-    let claimed = fb.with_extension(format!("jsonl.{}.flushing", std::process::id()));
-    if fs::rename(&fb, &claimed).is_err() {
+    let primary = primary_log_path();
+    let Some(_lock) = telemetry_lock(false) else {
+        return;
+    };
+    if !prepare_log_path(&primary) {
         return;
     }
-    if let Ok(content) = fs::read_to_string(&claimed)
-        && !content.trim().is_empty()
-        && file.write_all(content.as_bytes()).is_err()
-    {
-        // Best-effort restore if write failed after claim
-        let _ = fs::rename(&claimed, &fb);
-        return;
+    let Some(dir) = primary.parent() else { return };
+    for fallback in [fallback_log_path(), legacy_fallback_log_path()] {
+        let Some(fallback) = fallback else { continue };
+        // Legacy paths are verified before and after the rename; EXDEV leaves source intact.
+        move_fallback(&fallback, dir);
     }
-    let _ = fs::remove_file(&claimed);
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -891,15 +1220,11 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     let fb = fallback_log_path();
 
     if opts.reset {
-        if lp.exists() {
-            let _ = fs::remove_file(&lp);
-        }
-        if let Some(ref f) = fb
-            && f.exists()
-        {
-            let _ = fs::remove_file(f);
-        }
-        println!("trm stats reset ({})", lp.display());
+        let Some(_lock) = telemetry_lock(false) else {
+            return Err("could not lock telemetry logs for reset".into());
+        };
+        reset_telemetry_files(&lp, fb.as_deref())?;
+        outln!("trm stats reset ({})", lp.display());
         return Ok(());
     }
 
@@ -911,18 +1236,18 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     ) {
         StatsLoad::EmptyLog => {
             if opts.json {
-                println!("{{\"events\":0,\"gross_saved_tokens\":0,\"net_saved_tokens\":0}}");
+                outln!("{{\"events\":0,\"gross_saved_tokens\":0,\"net_saved_tokens\":0}}");
             } else {
-                println!("No telemetry recorded yet ({}).", lp.display());
-                println!("Run 'trm read <file>' to start tracking savings.");
+                outln!("No telemetry recorded yet ({}).", lp.display());
+                outln!("Run 'trm read <file>' to start tracking savings.");
             }
             return Ok(());
         }
         StatsLoad::EmptyFiltered => {
             if opts.json {
-                println!("{{\"events\":0,\"gross_saved_tokens\":0,\"net_saved_tokens\":0}}");
+                outln!("{{\"events\":0,\"gross_saved_tokens\":0,\"net_saved_tokens\":0}}");
             } else {
-                println!("No events in selected window/filter.");
+                outln!("No events in selected window/filter.");
             }
             return Ok(());
         }
@@ -937,7 +1262,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     let now = now_secs();
 
     if opts.json {
-        println!(
+        outln!(
             "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}}}",
             snap.events_count,
             total_raw_bytes,
@@ -959,23 +1284,23 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     }
 
     let theme = Theme::detect();
-    println!(
+    outln!(
         "{}",
         theme.header_rule("trm stats", &format!("{} commands", snap.events_count))
     );
-    println!(
+    outln!(
         "  {:<16} {:>9} tokens  {}",
         theme.dim("Raw input:"),
         fmt_num(snap.raw_tokens),
         theme.dim(&format!("({})", crate::style::fmt_bytes(total_raw_bytes)))
     );
-    println!(
+    outln!(
         "  {:<16} {:>9} tokens  {}",
         theme.dim("Trimmed output:"),
         fmt_num(snap.out_tokens),
         theme.dim(&format!("({})", crate::style::fmt_bytes(total_out_bytes)))
     );
-    println!(
+    outln!(
         "  {:<16} {:>9} tokens  {}  {}",
         theme.dim("Gross saved:"),
         fmt_signed(snap.gross_saved),
@@ -987,7 +1312,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     } else {
         fmt_num(snap.wasted_tokens)
     };
-    println!(
+    outln!(
         "  {:<16} {:>9} tokens  {}",
         theme.dim("Re-read waste:"),
         waste_str,
@@ -996,7 +1321,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.misses_count, snap.drilldowns
         ))
     );
-    println!(
+    outln!(
         "  {:<16} {:>9} tokens  {}  {}",
         theme.bold("Net saved:"),
         theme.bold(&fmt_signed(snap.net_saved)),
@@ -1005,46 +1330,48 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     );
 
     if snap.delta_stubs > 0 {
-        println!(
+        outln!(
             "  Delta stubs: {} ({} --raw follow-ups)",
-            snap.delta_stubs, snap.delta_raw_followups
+            snap.delta_stubs,
+            snap.delta_raw_followups
         );
     }
 
     if snap.by_cmd.len() > 1 {
-        print_bucket_table(&theme, "By command", "cmd", &snap.by_cmd);
+        print_bucket_table(&theme, "By command", "cmd", &snap.by_cmd)?;
     }
 
-    print_bucket_table(&theme, "By mode", "mode", &snap.by_mode);
+    print_bucket_table(&theme, "By mode", "mode", &snap.by_mode)?;
 
     if opts.by_agent || snap.by_agent.len() > 1 {
-        print_bucket_table(&theme, "By agent", "agent", &snap.by_agent);
+        print_bucket_table(&theme, "By agent", "agent", &snap.by_agent)?;
     }
 
     let has_known_model = snap.by_model.keys().any(|k| k != "unknown");
     if opts.by_model || has_known_model {
-        print_bucket_table(&theme, "By model", "provider/model", &snap.by_model);
+        print_bucket_table(&theme, "By model", "provider/model", &snap.by_model)?;
     }
 
     if opts.by_lang {
-        print_bucket_table(&theme, "By language", "lang", &snap.by_lang);
+        print_bucket_table(&theme, "By language", "lang", &snap.by_lang)?;
         for (lang, bucket) in &snap.by_lang {
             if let Some(rate) = bucket.outline_drilldown_pct() {
-                println!(
+                outln!(
                     "  {lang} outline drill-down rate: {rate:.1}% (targeted {}, possible misses {})",
-                    bucket.drilldowns, bucket.outline_misses
+                    bucket.drilldowns,
+                    bucket.outline_misses
                 );
             }
         }
     }
 
     if opts.misses {
-        println!(
+        outln!(
             "\nPossible trim misses (raw or full follow-up within {}s):",
             opts.reread_window_secs
         );
         if snap.misses.is_empty() {
-            println!("  None detected.");
+            outln!("  None detected.");
         } else {
             for m in snap.misses.iter().rev().take(20) {
                 let rng = m.followup_range.as_deref().unwrap_or("full");
@@ -1053,7 +1380,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                 } else {
                     m.agent.clone()
                 };
-                println!(
+                outln!(
                     "  - {:>7} [{}] {} [{} -> raw({}) after {}s, -{} tok]",
                     fmt_age(m.ts, now),
                     who,
@@ -1070,9 +1397,9 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     if opts.recommend {
         let repeated = repeated_operations(&events);
         if !repeated.is_empty() {
-            println!("\nRepeated operations by output tokens:");
+            outln!("\nRepeated operations by output tokens:");
             for op in repeated.iter().take(10) {
-                println!(
+                outln!(
                     "{}",
                     format_repeated_operation(
                         &short_path(op.path),
@@ -1086,23 +1413,73 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             }
         }
         let hints = collect_recommendations(&events, &snap, crate::config::Config::load().delta);
-        println!("\nRecommendations:");
+        outln!("\nRecommendations:");
         if events.len() < 10 {
-            println!(
+            outln!(
                 "  (low sample size: {} commands — collect 20+ commands for reliable tuning)",
                 events.len()
             );
         }
         if hints.is_empty() {
-            println!("  All metrics look healthy — no threshold adjustments needed.");
+            outln!("  All metrics look healthy — no threshold adjustments needed.");
         } else {
             for h in hints {
-                println!("  - {h}");
+                outln!("  - {h}");
             }
         }
     }
 
     Ok(())
+}
+
+fn reset_telemetry_files(primary: &Path, fallback: Option<&Path>) -> Result<(), String> {
+    remove_if_present(primary)?;
+    if fallback.is_none() {
+        return Ok(());
+    }
+    if !env::var("TRM_LOG_PATH").is_ok()
+        && let Some(dir) = primary.parent()
+    {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry
+                        .map_err(|e| format!("could not list telemetry logs: {e}"))?
+                        .path();
+                    if path.file_name().is_some_and(|name| {
+                        name.to_string_lossy().starts_with("events.migrated-")
+                            && name.to_string_lossy().ends_with(".jsonl")
+                    }) {
+                        remove_if_present(&path)?;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not list telemetry logs: {e}")),
+        }
+    }
+    remove_if_present(fallback.unwrap())?;
+    if let Some(legacy) = legacy_fallback_log_path() {
+        remove_if_present(&legacy)?;
+    }
+    for claimed in claimed_fallback_paths() {
+        if owned_regular_file(&claimed) {
+            remove_if_present(&claimed)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::remove_file(path)
+            .map_err(|e| format!("could not remove telemetry log {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "could not inspect telemetry log {}: {e}",
+            path.display()
+        )),
+    }
 }
 
 fn collect_recommendations(
@@ -1524,8 +1901,13 @@ fn find_json_str_value(line: &str, key_quoted: &str) -> Option<String> {
     Some(val)
 }
 
-fn print_bucket_table(theme: &Theme, title: &str, col_name: &str, map: &BTreeMap<String, Bucket>) {
-    println!("\n{}", theme.bold(&format!("{title}:")));
+fn print_bucket_table(
+    theme: &Theme,
+    title: &str,
+    col_name: &str,
+    map: &BTreeMap<String, Bucket>,
+) -> Result<(), String> {
+    outln!("\n{}", theme.bold(&format!("{title}:")));
     let mut rows_sorted: Vec<(&String, &Bucket)> = map.iter().collect();
     rows_sorted.sort_by_key(|a| std::cmp::Reverse(a.1.raw_tokens));
 
@@ -1566,23 +1948,22 @@ fn print_bucket_table(theme: &Theme, title: &str, col_name: &str, map: &BTreeMap
     }
 
     for line in style::render_table(theme, headers, &table_rows) {
-        println!("{line}");
+        outln!("{line}");
     }
+    Ok(())
 }
 
-fn range_coverage(range: Option<&str>, total_lines: usize) -> f64 {
+fn range_coverage(range: Option<&str>, total_lines: usize) -> Option<f64> {
     if total_lines == 0 {
-        return 1.0;
+        return None;
     }
     let Some(r_str) = range else {
-        return 1.0;
+        return Some(1.0);
     };
-    let Ok(r) = LineRange::parse(r_str) else {
-        return 1.0;
-    };
+    let r = LineRange::parse(r_str).ok()?;
     let end = r.end.unwrap_or(total_lines).min(total_lines);
     let span = end.saturating_sub(r.start) + 1;
-    (span as f64) / (total_lines as f64)
+    Some(span as f64 / total_lines as f64)
 }
 
 fn pct(saved: isize, total: usize) -> f64 {
@@ -1646,6 +2027,11 @@ fn serialize_event(e: &Event) -> String {
         None => "null".to_string(),
     };
     let fp_json = e.fp.as_deref().map_or_else(|| "null".to_string(), jstr);
+    let total_lines_json = if e.total_lines == 0 {
+        "null".to_string()
+    } else {
+        e.total_lines.to_string()
+    };
     format!(
         "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}}}",
         e.ts,
@@ -1659,7 +2045,7 @@ fn serialize_event(e: &Event) -> String {
         jstr(&e.req_mode),
         jstr(&e.eff_mode),
         range_json,
-        e.total_lines,
+        total_lines_json,
         e.raw_bytes,
         e.out_bytes,
         e.raw_tokens,
@@ -1707,7 +2093,10 @@ fn parse_event(line: &str) -> Option<Event> {
             .get("range")
             .and_then(JsonValue::as_str)
             .map(str::to_string),
-        total_lines: obj.get("total_lines").and_then(JsonValue::as_u64)? as usize,
+        total_lines: obj
+            .get("total_lines")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0) as usize,
         raw_bytes: obj.get("raw_bytes").and_then(JsonValue::as_u64)? as usize,
         out_bytes: obj.get("out_bytes").and_then(JsonValue::as_u64)? as usize,
         raw_tokens: obj.get("raw_tokens").and_then(JsonValue::as_u64)? as usize,
@@ -1718,6 +2107,210 @@ fn parse_event(line: &str) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_slice_totals_serialize_as_null_and_skip_coverage() {
+        let event = Event {
+            ts: 1,
+            cmd: "read".into(),
+            agent: "codex".into(),
+            session: None,
+            provider: "unknown".into(),
+            model: "unknown".into(),
+            path: "large.log".into(),
+            fp: None,
+            lang: "text".into(),
+            req_mode: "auto".into(),
+            eff_mode: "raw".into(),
+            range: Some("tail:5".into()),
+            total_lines: 0,
+            raw_bytes: 10,
+            out_bytes: 10,
+            raw_tokens: 2,
+            out_tokens: 2,
+        };
+        let json = serialize_event(&event);
+        assert!(json.contains("\"total_lines\":null"));
+        assert_eq!(parse_event(&json).unwrap().total_lines, 0);
+        assert_eq!(range_coverage(Some("1-5"), 0), None);
+        assert_eq!(range_coverage(Some("tail:5"), 10_000), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_log_open_creates_and_repairs_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = env::temp_dir().join(format!("trm_log_privacy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let private_dir = dir.join("trm");
+        fs::create_dir(&private_dir).unwrap();
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_private_dir(&private_dir));
+        assert_eq!(fs::metadata(&private_dir).unwrap().mode() & 0o777, 0o700);
+
+        let path = private_dir.join("events.jsonl");
+        {
+            let mut file = open_log(&path).unwrap();
+            writeln!(file, "old event").unwrap();
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        {
+            let mut file = open_log(&path).unwrap();
+            assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+            writeln!(file, "new event").unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old event\nnew event\n");
+        assert_eq!(fs::metadata(&path).unwrap().uid(), effective_uid());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_log_open_rejects_symlink_without_touching_target() {
+        let dir = env::temp_dir().join(format!("trm_log_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let link = dir.join("events.jsonl");
+        fs::write(&target, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_log(&link).is_none());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_fallback_log_rejects_symlink_without_touching_target() {
+        let dir = env::temp_dir().join(format!("trm_fallback_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let link = dir.join("events.jsonl");
+        fs::write(&target, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!append_line(&link, "event"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_fallback_symlink_is_not_claimed() {
+        let dir = env::temp_dir().join(format!("trm_legacy_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let legacy = dir.join("legacy.jsonl");
+        let claimed = dir.join("legacy.jsonl.claimed");
+        fs::write(&target, "keep me\n").unwrap();
+        std::os::unix::fs::symlink(&target, &legacy).unwrap();
+        assert!(!claim_legacy_fallback(&legacy, &claimed));
+        assert!(
+            fs::symlink_metadata(&legacy)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!claimed.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_migration_is_one_atomic_permanent_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!("trm_atomic_migration_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("fallback.jsonl");
+        fs::write(&source, "{\"event\":1}\n").unwrap();
+
+        assert!(move_fallback(&source, &dir));
+        assert!(!source.exists());
+        let migrated = migrated_log_paths_in(&dir);
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(fs::read_to_string(&migrated[0]).unwrap(), "{\"event\":1}\n");
+        assert_eq!(
+            fs::metadata(&migrated[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_migration_leaves_symlink_source_and_target_untouched() {
+        let dir = env::temp_dir().join(format!("trm_atomic_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.jsonl");
+        let source = dir.join("fallback.jsonl");
+        fs::write(&target, "keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+
+        assert!(!move_fallback(&source, &dir));
+        assert!(
+            fs::symlink_metadata(&source)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
+        assert!(migrated_log_paths_in(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_override_does_not_discover_default_migrated_logs() {
+        let dir = env::temp_dir().join(format!("trm_migrated_override_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("events.migrated-old.jsonl"), "default history\n").unwrap();
+
+        assert!(migrated_log_paths_for(Some(&dir), false).is_empty());
+        assert_eq!(migrated_log_paths_for(Some(&dir), true).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn primary_lock_creates_fresh_private_home_before_locking() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = env::temp_dir().join(format!("trm_fresh_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let primary = home.join(".local/share/trm/events.jsonl");
+        let _lock = primary_telemetry_lock_for(&primary, true, false).unwrap();
+        assert_eq!(
+            fs::metadata(primary.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let mut file = open_log(&primary).unwrap();
+        writeln!(file, "first event").unwrap();
+        assert_eq!(fs::read_to_string(&primary).unwrap(), "first event\n");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn reset_reports_file_deletion_errors() {
+        let dir = env::temp_dir().join(format!("trm_reset_error_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("events.jsonl");
+        fs::create_dir(&primary).unwrap();
+
+        assert!(reset_telemetry_files(&primary, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn per_language_token_estimation_scales_as_expected() {

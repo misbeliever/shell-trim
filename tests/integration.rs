@@ -1,6 +1,8 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
+use std::thread;
 
 fn trm_bin() -> &'static str {
     env!("CARGO_BIN_EXE_trm")
@@ -416,6 +418,89 @@ fn head_tail_and_max_chars_work() {
     assert!(ts.contains("\"line\":20"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quoted_home_path_expands_in_read_command() {
+    let home = temp_dir("tilde_home");
+    fs::write(home.join(".zshrc"), "quoted home file\n").unwrap();
+
+    let output = Command::new(trm_bin())
+        .env_remove("TRM_HOME")
+        .env("HOME", &home)
+        .args(["read", "~/.zshrc", "--raw", "--no-stats"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "quoted home file\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn head_and_tail_read_named_pipes() {
+    let dir = temp_dir("named_pipe_slices");
+    let fifo = dir.join("events.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for (args, expected) in [
+        (vec!["head", "-n", "2"], "one\ntwo\n"),
+        (vec!["tail", "-n", "2"], "two\nthree\n"),
+    ] {
+        let writer_path = fifo.clone();
+        let writer = thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new()
+                .write(true)
+                .open(writer_path)
+                .unwrap();
+            pipe.write_all(b"one\ntwo\nthree\n").unwrap();
+        });
+        let output = Command::new(trm_bin())
+            .args(args)
+            .arg(&fifo)
+            .arg("--no-stats")
+            .output()
+            .unwrap();
+        writer.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tail_streams_procfs_files_that_reject_end_seek() {
+    let output = Command::new(trm_bin())
+        .args(["tail", "-n", "2", "/proc/self/status", "--no-stats"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().lines().count(), 2);
 }
 
 #[test]
@@ -1114,6 +1199,10 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
     let fake_home = temp_dir("cfg_doc");
     fs::create_dir_all(fake_home.join(".cursor")).unwrap();
     fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    let cursor_rules = fake_home.join(".cursor/rules/trm.mdc");
+    fs::create_dir_all(cursor_rules.parent().unwrap()).unwrap();
+    let user_cursor_rules = "# User-authored Cursor rules\n";
+    fs::write(&cursor_rules, user_cursor_rules).unwrap();
 
     // Custom config.toml sets outline_lines = 10
     let cfg = fake_home.join("custom.toml");
@@ -1147,7 +1236,9 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
         .output()
         .unwrap();
     assert!(inst.status.success());
-    assert!(fake_home.join(".cursor/rules/trm.mdc").exists());
+    let installed_cursor_rules = fs::read_to_string(&cursor_rules).unwrap();
+    assert!(installed_cursor_rules.contains(user_cursor_rules));
+    assert!(installed_cursor_rules.contains("<!-- trm:start -->"));
     let hook = fake_home.join(".claude/hooks/trm-rewrite.sh");
     assert!(hook.exists());
 
@@ -1211,10 +1302,48 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
         .output()
         .unwrap();
     assert!(uninst.status.success());
-    assert!(!fake_home.join(".cursor/rules/trm.mdc").exists());
+    assert_eq!(
+        fs::read_to_string(&cursor_rules).unwrap(),
+        user_cursor_rules
+    );
     assert!(!fake_home.join(".claude/hooks/trm-rewrite.sh").exists());
 
     let _ = fs::remove_dir_all(&fake_home);
+
+    let generated_home = temp_dir("cursor_generated_only");
+    fs::create_dir_all(generated_home.join(".cursor")).unwrap();
+    let generated_install = Command::new(trm_bin())
+        .env("TRM_HOME", &generated_home)
+        .args(["install", "--only", "cursor"])
+        .output()
+        .unwrap();
+    assert!(generated_install.status.success());
+    let generated_rules = generated_home.join(".cursor/rules/trm.mdc");
+    assert!(generated_rules.exists());
+
+    let generated_reinstall = Command::new(trm_bin())
+        .env("TRM_HOME", &generated_home)
+        .args(["install", "--only", "cursor"])
+        .output()
+        .unwrap();
+    assert!(generated_reinstall.status.success());
+    let generated_content = fs::read_to_string(&generated_rules).unwrap();
+    assert_eq!(
+        generated_content
+            .matches("description: Always use trm")
+            .count(),
+        1
+    );
+    assert_eq!(generated_content.matches("<!-- trm:start -->").count(), 1);
+
+    let generated_uninstall = Command::new(trm_bin())
+        .env("TRM_HOME", &generated_home)
+        .args(["uninstall", "--only", "cursor"])
+        .output()
+        .unwrap();
+    assert!(generated_uninstall.status.success());
+    assert!(!generated_rules.exists());
+    let _ = fs::remove_dir_all(&generated_home);
 }
 
 #[test]
@@ -3184,4 +3313,157 @@ fn telemetry_opt_out_preserves_existing_events() {
     assert_eq!(fs::read_to_string(&log).unwrap(), "existing log\n");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Spawn `cmd`, read a single line, then close the read end while the child
+/// still has output to write. Asserts the child itself exits 0 with no stderr.
+/// Checking only the pipeline status would hide this when `pipefail` is off.
+fn assert_closes_cleanly(mut cmd: Command) {
+    use std::io::{BufRead, BufReader, Read};
+
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(!line.is_empty(), "expected at least one line of output");
+        // Dropping `reader` closes the pipe; the next write gets EPIPE.
+    }
+
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+
+    assert!(
+        status.success(),
+        "trm must exit 0 after the reader closes the pipe, got {status:?} (stderr: {stderr:?})"
+    );
+    assert!(
+        stderr.is_empty(),
+        "trm must not report a broken pipe, got stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn broken_pipe_stops_silently_with_success_status() {
+    let dir = temp_dir("broken_pipe");
+    let big = dir.join("big.log");
+    let mut content = String::with_capacity(2 * 1024 * 1024);
+    for i in 0..120_000 {
+        content.push_str(&format!(
+            "log line {i} with some padding to grow the file\n"
+        ));
+    }
+    fs::write(&big, &content).unwrap();
+
+    // Explicit write + flush path (`emit_and_log`).
+    let mut read_cmd = Command::new(trm_bin());
+    read_cmd.env("TRM_NO_TELEMETRY", "1").args([
+        "read",
+        big.to_str().unwrap(),
+        "--raw",
+        "--no-stats",
+    ]);
+    assert_closes_cleanly(read_cmd);
+
+    // Raw stdin passthrough path.
+    let mut pipe_cmd = Command::new(trm_bin());
+    pipe_cmd
+        .env("TRM_NO_TELEMETRY", "1")
+        .arg("pipe")
+        .stdin(std::process::Stdio::from(fs::File::open(&big).unwrap()));
+    assert_closes_cleanly(pipe_cmd);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_and_uninstall_finish_all_agents_when_stdout_closed() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let home = temp_dir("install_closed_stdout");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    let run = |args: &[&str]| -> (std::process::ExitStatus, String) {
+        // A socket pair whose reader is already gone: the first progress write
+        // fails with EPIPE before any agent is updated.
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let mut child = Command::new(trm_bin())
+            .env("TRM_HOME", &home)
+            .env("TRM_NO_TELEMETRY", "1")
+            .args(args)
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = child.wait().unwrap();
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        (status, stderr)
+    };
+
+    let codex = home.join(".codex").join("AGENTS.md");
+    let claude = home.join(".claude").join("CLAUDE.md");
+
+    // Both agents must be updated even though every progress write fails.
+    let (status, stderr) = run(&["install"]);
+    assert!(status.success(), "install failed: {stderr}");
+    assert!(stderr.is_empty(), "install wrote to stderr: {stderr}");
+    for target in [&codex, &claude] {
+        let text = fs::read_to_string(target).unwrap();
+        assert!(
+            text.contains("<!-- trm:start -->"),
+            "rules missing from {}",
+            target.display()
+        );
+    }
+
+    // Same for uninstall.
+    let (status, stderr) = run(&["uninstall"]);
+    assert!(status.success(), "uninstall failed: {stderr}");
+    assert!(stderr.is_empty(), "uninstall wrote to stderr: {stderr}");
+    for target in [&codex, &claude] {
+        let still_installed = target
+            .exists()
+            .then(|| fs::read_to_string(target).unwrap())
+            .is_some_and(|text| text.contains("<!-- trm:start -->"));
+        assert!(
+            !still_installed,
+            "rules still present in {}",
+            target.display()
+        );
+    }
+
+    // A real filesystem failure after stdout closed must still exit nonzero.
+    fs::create_dir_all(&claude).unwrap();
+    let (status, stderr) = run(&["install"]);
+    assert!(!status.success(), "install must fail on a filesystem error");
+    assert!(
+        stderr.contains("CLAUDE.md"),
+        "expected a claude path error, got: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
 }

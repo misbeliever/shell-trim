@@ -339,7 +339,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
 
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
-        println!(
+        outln!(
             "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1}}}",
             files_scanned,
             total.trm_read,
@@ -368,7 +368,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
 
     let theme = Theme::detect();
     let adopt_pct = total.adoption_pct();
-    println!(
+    outln!(
         "{}",
         theme.header_rule(
             "trm audit",
@@ -380,11 +380,11 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         )
     );
     if let Some(ts) = cutoff {
-        println!("  Since: Unix timestamp {ts} (UTC, inclusive)");
+        outln!("  Since: Unix timestamp {ts} (UTC, inclusive)");
     } else {
-        println!("  Since: all retained history");
+        outln!("  Since: all retained history");
     }
-    println!(
+    outln!(
         "  {:<21} {:>6}  {}  {}  {}",
         theme.bold("Adopted (trm):"),
         theme.bold(&total.adopted().to_string()),
@@ -395,7 +395,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.trm_read, total.trm_rg, total.trm_fs, total.trm_git, total.trm_build
         ))
     );
-    println!(
+    outln!(
         "  {:<21} {:>6}  {}",
         theme.dim("Bypassed (read):"),
         total.read_bypasses(),
@@ -404,7 +404,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.cat, total.head, total.tail, total.sed_read
         ))
     );
-    println!(
+    outln!(
         "  {:<21} {:>6}  {}",
         theme.dim("Bypassed (search/fs):"),
         total.search_bypasses() + total.fs_bypasses(),
@@ -413,7 +413,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.rg, total.grep, total.ls, total.find
         ))
     );
-    println!(
+    outln!(
         "  {:<21} {:>6}  {}",
         theme.dim("Bypassed (git/build):"),
         total.git + total.build_bypasses(),
@@ -424,20 +424,20 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     );
 
     if !by_agent.is_empty() {
-        print_audit_table(&theme, "By agent", "agent", &by_agent);
+        print_audit_table(&theme, "By agent", "agent", &by_agent)?;
     }
 
     let has_known_model = by_model
         .keys()
         .any(|k| !k.ends_with("/unknown") && k != "unknown");
     if opts.by_model || (has_known_model && by_model.len() > 1) {
-        print_audit_table(&theme, "By agent/model", "agent/model", &by_model);
+        print_audit_table(&theme, "By agent/model", "agent/model", &by_model)?;
     }
 
     if opts.bypasses {
-        println!("\nRecent bypassed commands:");
+        outln!("\nRecent bypassed commands:");
         if samples.is_empty() {
-            println!("  None found.");
+            outln!("  None found.");
         } else {
             samples.sort_by_key(|s| s.ts.unwrap_or(0));
             for s in samples.iter().rev().take(20) {
@@ -453,9 +453,12 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
                 let age =
                     s.ts.map(|t| format!("{:>7} ", crate::telemetry::fmt_age(t, now)))
                         .unwrap_or_default();
-                println!(
+                outln!(
                     "  - {age}[{}/{}] ({}) {}",
-                    s.agent, s.model, s.kind, preview
+                    s.agent,
+                    s.model,
+                    s.kind,
+                    preview
                 );
             }
         }
@@ -469,14 +472,14 @@ fn print_audit_table(
     title: &str,
     col_name: &str,
     map: &BTreeMap<String, AuditBucket>,
-) {
-    println!("\n{}", theme.bold(&format!("{title}:")));
+) -> Result<(), String> {
+    outln!("\n{}", theme.bold(&format!("{title}:")));
     let mut rows_sorted: Vec<(&String, &AuditBucket)> =
         map.iter().filter(|(_, b)| b.total() > 0).collect();
     rows_sorted.sort_by_key(|a| std::cmp::Reverse(a.1.total()));
     if rows_sorted.is_empty() {
-        println!("  (no tracked commands)");
-        return;
+        outln!("  (no tracked commands)");
+        return Ok(());
     }
 
     let headers: &[(&str, bool)] = &[
@@ -530,8 +533,9 @@ fn print_audit_table(
     }
 
     for line in style::render_table(theme, headers, &table_rows) {
-        println!("{line}");
+        outln!("{line}");
     }
+    Ok(())
 }
 
 fn file_passes_cutoff(path: &Path, cutoff: Option<u64>) -> bool {

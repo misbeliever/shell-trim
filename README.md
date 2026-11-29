@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/rust-2024-F97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/dependencies-0-10B981?style=flat-square" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/binary-~1.1%20MB-1F2937?style=flat-square" alt="Binary Size" />
+  <img src="https://img.shields.io/badge/binary-~1.3%20MB-1F2937?style=flat-square" alt="Binary Size" />
   <img src="https://img.shields.io/badge/os-macOS%20%7C%20Linux-3B82F6?style=flat-square" alt="macOS and Linux" />
   <img src="https://img.shields.io/badge/agents-Codex%20%7C%20Antigravity%20%7C%20Claude%20%7C%20Copilot%20%7C%20Pi%20%7C%20Cursor-0D1117?style=flat-square" alt="Supported Agents" />
   <img src="https://img.shields.io/badge/license-MIT-6366F1?style=flat-square" alt="MIT License" />
@@ -99,7 +99,9 @@ trm read logs/app.log --tail 30
 
 # Multi-file reads & explicit mode overrides
 trm read src/a.rs src/b.rs
-trm read src/big.ts --outline | --minimal | --aggressive | --raw
+# Choose one explicit mode
+trm read src/big.ts --outline
+# Or use --minimal, --aggressive, or --raw
 ```
 
 **How `auto` mode stays edit-safe:**

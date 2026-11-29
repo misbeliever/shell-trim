@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.3.1 — Reliability, Security & Read Performance
+
+### Fixes
+
+- **OpenCode attribution**. Detect OpenCode sessions so telemetry labels its `trm` calls as OpenCode rather than the terminal emulator.
+- **Quoted home paths**. `trm read`, its aliases, `map`, `export`, and `inspect` expand `~` and `~/…` in path arguments, even when quoted.
+- **Rust outline import previews**. Grouped `use` statements count as one import and show their path prefix, including when the group spans multiple lines.
+- **Broken pipes**. Output-only commands such as `trm read` stop early and exit successfully without printing to stderr when the reader closes the pipe. Both writes and explicit flushes handle broken pipes.
+- **Install and uninstall**. `trm install` and `trm uninstall` stop printing progress when stdout closes and continue applying changes to the remaining agents. Filesystem errors still reach stderr and cause a nonzero exit.
+- **Atomic config updates**. `trm install` and `trm uninstall` write replacements for agent rules and hook settings before atomically swapping them into place. A failed write leaves the original intact. Updates preserve symlinks and respect read-only configs. Claude’s hook is executable as soon as it is installed.
+
+### Security
+
+- **Private telemetry logs**. On macOS and Linux, `trm` uses owner-only permissions for its telemetry directories (`0700`) and logs (`0600`), tightens permissions on existing user-owned logs, and refuses to follow log symlinks. Temporary logs use a private per-user directory and move into permanent storage when an atomic rename is possible. `trm stats --reset` also clears fallback and migrated logs and reports deletion errors.
+
+### Performance
+
+- **Faster head and tail on large files**. `trm head` stops after the requested lines. `trm tail` scans backward on seekable files and keeps only the last requested lines when streaming from stdin, named pipes, or files that reject an end seek. Absolute tail line numbers still require scanning the preceding lines.
+
 ## v0.3.0 — Repo Map, Delta Reads, Accurate Misses & Context Audit
 - **Cargo formatting checks**: summarize rustfmt diffs by file and keep diagnostics and the exit status. Use `--raw` for the full diff.
 - **Repository map**: show entry points, directory counts, and selected top-level declarations for a repo or subdirectory within an adjustable output budget.

@@ -415,9 +415,30 @@ fn parse_map(args: &[String]) -> Result<Command, String> {
             .ok_or("--budget must be an integer of at least 32")?;
     }
     Ok(Command::Map(MapOptions {
-        dir: dir.unwrap_or_else(|| ".".into()),
+        dir: expand_home_path(&dir.unwrap_or_else(|| ".".into())),
         budget,
     }))
+}
+
+fn expand_home_path(path: &str) -> String {
+    expand_home_path_with_home(path, std::env::var("HOME").ok().as_deref())
+}
+
+fn expand_home_path_with_home(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|home| !home.is_empty()) else {
+        return path.to_string();
+    };
+    if path == "~" {
+        home.to_string()
+    } else if path.starts_with("~/") {
+        format!("{home}{}", &path[1..])
+    } else {
+        path.to_string()
+    }
+}
+
+fn expand_home_paths(paths: Vec<String>) -> Vec<String> {
+    paths.iter().map(|path| expand_home_path(path)).collect()
 }
 
 fn parse_read(args: &[String]) -> Result<Command, String> {
@@ -581,7 +602,7 @@ fn parse_read(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Read(ReadOptions {
-        paths,
+        paths: expand_home_paths(paths),
         mode,
         range,
         symbol,
@@ -763,7 +784,7 @@ fn parse_export(args: &[String]) -> Result<Command, String> {
 
     Ok(Command::Export(ExportOptions {
         since,
-        out_path,
+        out_path: out_path.as_deref().map(expand_home_path),
         redact,
         anon,
     }))
@@ -832,7 +853,9 @@ fn parse_inspect(args: &[String]) -> Result<Command, String> {
         }
     }
     let path = path.ok_or("missing report path (usage: trm inspect <report.json|->)")?;
-    Ok(Command::Inspect(InspectOptions { path }))
+    Ok(Command::Inspect(InspectOptions {
+        path: expand_home_path(&path),
+    }))
 }
 
 fn parse_install(args: &[String], uninstall: bool) -> Result<Command, String> {
@@ -1114,7 +1137,7 @@ fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
         }
     }
     Ok(Command::Read(ReadOptions {
-        paths,
+        paths: expand_home_paths(paths),
         mode: ReadMode::Auto,
         range: None,
         symbol: None,
@@ -1177,7 +1200,7 @@ fn parse_head_tail_alias(args: &[String], is_tail: bool) -> Result<Command, Stri
     }
     let count = count.max(1);
     Ok(Command::Read(ReadOptions {
-        paths,
+        paths: expand_home_paths(paths),
         mode: ReadMode::Auto,
         range: None,
         symbol: None,
@@ -1260,7 +1283,7 @@ fn parse_sed_alias(args: &[String]) -> Result<Command, String> {
     };
 
     Ok(Command::Read(ReadOptions {
-        paths,
+        paths: expand_home_paths(paths),
         mode: ReadMode::Auto,
         range: Some(range),
         symbol: None,
@@ -1406,6 +1429,34 @@ mod tests {
         assert!(LineRange::parse("0-10").is_err());
         assert!(LineRange::parse("50-10").is_err());
         assert!(LineRange::parse("").is_err());
+    }
+
+    #[test]
+    fn home_expansion_is_limited_to_exact_tilde_path_prefixes() {
+        assert_eq!(
+            expand_home_path_with_home("~", Some("/tmp/home")),
+            "/tmp/home"
+        );
+        assert_eq!(
+            expand_home_path_with_home("~/.zshrc", Some("/tmp/home")),
+            "/tmp/home/.zshrc"
+        );
+        assert_eq!(
+            expand_home_path_with_home("~otheruser/.zshrc", Some("/tmp/home")),
+            "~otheruser/.zshrc"
+        );
+        assert_eq!(expand_home_path_with_home("-", Some("/tmp/home")), "-");
+        assert_eq!(expand_home_path_with_home("~/x", None), "~/x");
+
+        let Ok(Command::Search(search)) = parse(&s(&["rg", "~/.zshrc"])) else {
+            panic!("expected Search");
+        };
+        assert_eq!(search.rg_args, vec!["~/.zshrc"]);
+
+        let Ok(Command::Git(git)) = parse(&s(&["git", "-C", "~/repo", "status"])) else {
+            panic!("expected Git");
+        };
+        assert_eq!(git.args, vec!["-C", "~/repo", "status"]);
     }
 
     #[test]

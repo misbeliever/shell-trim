@@ -59,9 +59,7 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     };
 
     let out_bytes = rendered.len();
-    io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
+    crate::output::write(rendered.as_bytes())?;
 
     if opts.log_stats {
         let req_mode = if opts.raw {
@@ -217,9 +215,7 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     };
 
     let out_bytes = rendered.len();
-    io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|e| format!("write failed: {e}"))?;
+    crate::output::write(rendered.as_bytes())?;
 
     if opts.log_stats {
         let req_mode = if opts.raw {

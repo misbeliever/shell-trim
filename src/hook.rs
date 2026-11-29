@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 use crate::json::{JsonParser, JsonValue, json_string};
 
@@ -42,11 +42,7 @@ pub fn run(target: HookTarget) -> Result<(), String> {
 
     let out = render_hook_output(target, &input);
     if !out.is_empty() {
-        let mut stdout = io::stdout();
-        stdout
-            .write_all(out.as_bytes())
-            .and_then(|_| stdout.write_all(b"\n"))
-            .map_err(|e| format!("write failed: {e}"))?;
+        crate::output::write_flush(format!("{out}\n").as_bytes())?;
     }
     Ok(())
 }
