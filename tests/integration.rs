@@ -714,7 +714,6 @@ fn file_aliases_treat_everything_after_double_dash_as_a_file() {
         &["tail", "--no-stats", "--"][..],
         &["head", "--no-stats", "--"],
         &["cat", "--no-stats", "--"],
-        &["sed", "--no-stats", "-n", "1p", "--"],
     ] {
         let out = trm_command()
             .args(args)
@@ -727,6 +726,129 @@ fn file_aliases_treat_everything_after_double_dash_as_a_file() {
         for expected in ["one", "two", "three"] {
             assert!(text.contains(expected), "{args:?}: {text}");
         }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn head_tail_and_sed_match_the_real_tools_byte_for_byte() {
+    let dir = temp_dir("slice_parity");
+    let ten: String = (1..=10).map(|i| format!("{i}\n")).collect();
+    fs::write(dir.join("f"), &ten).unwrap();
+    fs::write(dir.join("g"), "a\nb\n").unwrap();
+    // Invalid UTF-8 on an unterminated last line, and a NUL byte
+    fs::write(dir.join("bytes"), b"ok\ncaf\xe9").unwrap();
+    fs::write(dir.join("nul"), b"a\0b\n").unwrap();
+    let log = dir.join("events.jsonl");
+    for (tool, args) in [
+        ("sed", &["-n", "9p", "g"][..]),
+        ("sed", &["-n", "1,2p", "bytes"]),
+        ("sed", &["-n", "1p", "missing"]),
+        ("head", &["-n", "2", "bytes"]),
+        ("head", &["nul"]),
+        ("head", &["missing"]),
+        ("tail", &["-n", "1", "bytes"]),
+        ("tail", &["nul"]),
+        ("tail", &["missing"]),
+        ("head", &["f"]),
+        ("head", &["-n", "3", "f"]),
+        ("head", &["-2", "f"]),
+        ("head", &["-c", "5", "f"]),
+        ("head", &["-n", "0", "f"]),
+        ("head", &["-q", "-n2", "f", "g"]),
+        ("head", &["-n", "2", "f", "g"]),
+        ("tail", &["f"]),
+        ("tail", &["-n3", "f"]),
+        ("tail", &["-n", "+8", "f"]),
+        ("tail", &["-c", "5", "f"]),
+        ("tail", &["-r", "f"]),
+        ("sed", &["-n", "2,4p", "f"]),
+        ("sed", &["-n", "7,$p", "f"]),
+        ("sed", &["-n", "1p;9p", "f"]),
+        ("sed", &["-n", "-e", "1p", "-e", "9p", "f"]),
+        ("sed", &["-n", "5,3p", "f"]),
+        ("sed", &["-n", "$p", "f"]),
+        ("sed", &["-n", "/7/p", "f"]),
+        ("sed", &["-n", "1p", "f", "g"]),
+        ("sed", &["s/1/x/", "f"]),
+    ] {
+        let real = Command::new(tool)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        // Recording statistics copies the output through trm; --no-stats does not
+        for record in [false, true] {
+            let mut command = if record {
+                telemetry_command(&log)
+            } else {
+                trm_command()
+            };
+            command.arg(tool);
+            if !record {
+                command.arg("--no-stats");
+            }
+            command.args(args).current_dir(&dir);
+            let ours = command.output().unwrap();
+            assert_eq!(ours.stdout, real.stdout, "stdout: {tool} {args:?}");
+            assert_eq!(ours.stderr, real.stderr, "stderr: {tool} {args:?}");
+            assert_eq!(
+                ours.status.code(),
+                real.status.code(),
+                "exit: {tool} {args:?}"
+            );
+        }
+    }
+    let events = fs::read_to_string(&log).unwrap();
+    assert!(events.contains("\"range\":\"tail:1\""), "{events}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn head_tail_and_sed_expand_quoted_home_paths() {
+    let dir = temp_dir("slice_home");
+    fs::write(dir.join("input"), "first\n").unwrap();
+    for args in [
+        &["head", "-n", "1", "~/input"][..],
+        &["head", "~/input", "~/input"],
+        &["tail", "-n", "1", "--", "~/input"],
+        &["sed", "-n", "1p", "~/input"],
+    ] {
+        let out = trm_command().args(args).env("HOME", &dir).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("first"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_option_values_that_look_like_trm_flags_are_kept() {
+    let dir = temp_dir("slice_flag_values");
+    fs::write(dir.join("--no-stats"), "1p\n").unwrap();
+    fs::write(dir.join("input"), "first\nsecond\n").unwrap();
+    for (tool, args) in [
+        ("sed", &["-n", "-f", "--no-stats", "input"][..]),
+        ("head", &["-n", "--raw", "input"]),
+        ("tail", &["-c", "--all", "input"]),
+    ] {
+        let real = Command::new(tool)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let ours = trm_command()
+            .arg(tool)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(ours.stdout, real.stdout, "stdout: {tool} {args:?}");
+        assert_eq!(ours.stderr, real.stderr, "stderr: {tool} {args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "{tool} {args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }

@@ -182,6 +182,14 @@ impl Default for PipeOptions {
 }
 
 #[derive(Debug, Clone)]
+pub struct NativeOptions {
+    pub program: &'static str,
+    pub args: Vec<String>,
+    /// (file, range) of a simple slice, recorded in telemetry
+    pub slice: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SearchOptions {
     /// Invoked as `trm grep`: run the real grep, not ripgrep.
     pub grep: bool,
@@ -242,8 +250,8 @@ pub enum Command {
     Read(ReadOptions),
     Map(MapOptions),
     Search(SearchOptions),
-    /// `tail -f`: handed to the real tail unchanged
-    Follow(Vec<String>),
+    /// `head`, `tail` and `sed`: always the real tool
+    Native(NativeOptions),
     Swift(&'static str, ExecTrimOptions),
     Cargo(ExecTrimOptions),
     Git(ExecTrimOptions),
@@ -1212,166 +1220,141 @@ pub(crate) fn is_follow_flag(arg: &str) -> bool {
         || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['f', 'F']))
 }
 
-fn parse_head_tail_alias(args: &[String], is_tail: bool) -> Result<Command, String> {
-    let (flags, files) = split_at_double_dash(args);
-    if is_tail && flags.iter().any(|a| is_follow_flag(a)) {
-        let mut native: Vec<String> = flags
-            .iter()
-            .filter(|a| *a != "--no-stats")
-            .cloned()
-            .collect();
-        // The `--` and the files after it go through untouched
-        native.extend_from_slice(&args[flags.len()..]);
-        return Ok(Command::Follow(native));
-    }
-    let mut paths = Vec::new();
-    let mut count: usize = 10;
+/// A form trm fully understands, so it knows which arguments are files.
+struct SimpleSlice {
+    /// Positions of the file operands in the arguments
+    files: Vec<usize>,
+    range: String,
+}
+
+/// The real tool. trm takes its own flags from the start of the command, and from
+/// elsewhere only in a form it understands: anywhere else they may be an option's value.
+fn native_command(
+    program: &'static str,
+    args: &[String],
+    trm_flags: &[&str],
+    simple: Option<SimpleSlice>,
+) -> Result<Command, String> {
+    let (flags, _) = split_at_double_dash(args);
+    let is_trm = |a: &String| trm_flags.contains(&a.as_str());
+    let leading = flags.iter().take_while(|a| is_trm(a)).count();
+    let files = simple.as_ref().map_or(&[][..], |s| &s.files);
+    let mut native = Vec::with_capacity(args.len());
     let mut log_stats = true;
-    let mut i = 0;
-    while i < flags.len() {
-        let a = flags[i].as_str();
-        match a {
-            "-n" | "--lines" => {
-                i += 1;
-                let v = flags.get(i).ok_or("missing value for -n")?;
-                count = v
-                    .trim_start_matches('+')
-                    .parse()
-                    .map_err(|_| format!("invalid line count '{v}'"))?;
-            }
-            "--no-stats" => log_stats = false,
-            s if s.starts_with("-n") && s.len() > 2 => {
-                count = s[2..]
-                    .trim_start_matches('+')
-                    .parse()
-                    .map_err(|_| format!("invalid line count '{s}'"))?;
-            }
-            s if s.starts_with('-')
-                && s.len() > 1
-                && s[1..].bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                count = s[1..]
-                    .parse()
-                    .map_err(|_| format!("invalid line count '{s}'"))?;
-            }
-            s if s.starts_with('-') && s != "-" => {}
-            s => paths.push(s.to_string()),
-        }
-        i += 1;
-    }
-    paths.extend_from_slice(files);
-    if paths.is_empty() {
-        if !std::io::stdin().is_terminal() {
-            paths.push("-".to_string());
+    for (i, a) in args.iter().enumerate() {
+        if i < flags.len() && is_trm(a) && (i < leading || simple.is_some()) {
+            log_stats &= a != "--no-stats";
+        } else if files.contains(&i) {
+            native.push(expand_home_path(a));
         } else {
-            return Err(format!(
-                "trm {}: missing <file>",
-                if is_tail { "tail" } else { "head" }
-            ));
+            native.push(a.clone());
         }
     }
-    let count = count.max(1);
-    Ok(Command::Read(ReadOptions {
-        paths: expand_home_paths(paths),
-        mode: ReadMode::Auto,
-        range: None,
-        symbol: None,
-        head: (!is_tail).then_some(count),
-        tail: is_tail.then_some(count),
-        max_lines: None,
-        max_chars: None,
-        line_numbers: false,
-        lang_override: None,
-        log_stats,
-        delta: false,
+    let slice = simple
+        .as_ref()
+        .filter(|s| log_stats && s.files.len() <= 1)
+        .map(|s| {
+            let path = s
+                .files
+                .first()
+                .map_or("-".into(), |&i| expand_home_path(&args[i]));
+            (path, s.range.clone())
+        });
+    Ok(Command::Native(NativeOptions {
+        program,
+        args: native,
+        slice,
     }))
 }
 
-fn parse_sed_alias(args: &[String]) -> Result<Command, String> {
-    // Supports `trm sed -n '880,960p' file`, `trm sed -n '42p' file`, `trm sed -n '100,$p' file`
-    let mut expr: Option<String> = None;
-    let mut paths = Vec::new();
-    let mut log_stats = true;
-    let mut i = 0;
-    let (flags, operands) = split_at_double_dash(args);
-    while i < flags.len() {
-        let a = flags[i].as_str();
-        match a {
-            "-n" | "--quiet" | "--silent" => {}
-            "-e" => {
-                i += 1;
-                let v = flags.get(i).ok_or("missing expression for -e")?;
-                expr = Some(v.clone());
-            }
-            "--no-stats" => log_stats = false,
-            s if s.starts_with('-') && s != "-" => {}
-            s => {
-                if expr.is_none() {
-                    expr = Some(s.to_string());
-                } else {
-                    paths.push(s.to_string());
-                }
-            }
-        }
-        i += 1;
-    }
+/// A plain positive number: `+8`, `-2` and `0` mean something else to head and tail.
+fn line_number(s: &str) -> Option<usize> {
+    s.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| s.parse().ok())
+        .flatten()
+        .filter(|&n| n > 0)
+}
 
-    let mut operands = operands.iter().cloned();
-    let expr = expr.or_else(|| operands.next());
-    paths.extend(operands);
-    let expr = expr.ok_or("trm sed: missing range expression (e.g. '1,80p')")?;
-    if paths.is_empty() {
-        return Err("trm sed: missing <file>".into());
-    }
+/// trm's flags on `head` and `tail`: these slices are always exact.
+const HEAD_TAIL_TRM_FLAGS: &[&str] = &["--no-stats", "--raw", "--all"];
 
-    // Parse sed print expression like `880,960p`, `42p`, `100,$p`, `1,50p;51q`
-    let first_part = expr.split(';').next().unwrap_or(&expr).trim();
-    let clean = first_part.trim_end_matches('p').trim();
-    let range = if let Some((a, b)) = clean.split_once(',') {
-        let start: usize = a
-            .trim()
-            .parse()
-            .map_err(|_| format!("trm sed: unsupported expression '{expr}'"))?;
-        let end = if b.trim() == "$" {
-            None
-        } else {
-            Some(
-                b.trim()
-                    .parse::<usize>()
-                    .map_err(|_| format!("trm sed: unsupported expression '{expr}'"))?,
-            )
+/// The form `-n N`, `-nN` or `-N` followed by files; `None` for anything else.
+fn head_tail_slice(args: &[String], is_tail: bool) -> Option<SimpleSlice> {
+    let (flags, _) = split_at_double_dash(args);
+    let mut files = Vec::new();
+    let mut count: usize = 10;
+    let mut flags_iter = flags.iter().map(String::as_str).enumerate();
+    while let Some((i, a)) = flags_iter.next() {
+        let number = match a {
+            _ if HEAD_TAIL_TRM_FLAGS.contains(&a) => continue,
+            "-n" | "--lines" => flags_iter.next().map(|(_, n)| n),
+            _ if a.starts_with("-n") => Some(&a[2..]),
+            _ if a.starts_with('-') && a != "-" => Some(&a[1..]),
+            _ => {
+                files.push(i);
+                continue;
+            }
         };
-        if start == 0 {
-            return Err("line numbers are 1-based".into());
-        }
-        LineRange { start, end }
+        count = number.and_then(line_number)?;
+    }
+    files.extend(flags.len() + 1..args.len());
+    let range = if is_tail {
+        format!("tail:{count}")
     } else {
-        let n: usize = clean
-            .parse()
-            .map_err(|_| format!("trm sed: unsupported expression '{expr}'"))?;
-        if n == 0 {
-            return Err("line numbers are 1-based".into());
-        }
-        LineRange {
-            start: n,
-            end: Some(n),
+        format!("1-{count}")
+    };
+    Some(SimpleSlice { files, range })
+}
+
+fn parse_head_tail_alias(args: &[String], is_tail: bool) -> Result<Command, String> {
+    native_command(
+        if is_tail { "tail" } else { "head" },
+        args,
+        HEAD_TAIL_TRM_FLAGS,
+        head_tail_slice(args, is_tail),
+    )
+}
+
+/// `42p`, `880,960p` or `100,$p`.
+fn sed_print_range(expr: &str) -> Option<LineRange> {
+    let body = expr.strip_suffix('p')?;
+    let (start, end) = match body.split_once(',') {
+        Some((a, "$")) => (line_number(a)?, None),
+        Some((a, b)) => (line_number(a)?, Some(line_number(b)?)),
+        None => {
+            let n = line_number(body)?;
+            (n, Some(n))
         }
     };
+    end.is_none_or(|end| end >= start)
+        .then_some(LineRange { start, end })
+}
 
-    Ok(Command::Read(ReadOptions {
-        paths: expand_home_paths(paths),
-        mode: ReadMode::Auto,
-        range: Some(range),
-        symbol: None,
-        head: None,
-        tail: None,
-        max_lines: None,
-        max_chars: None,
-        line_numbers: false,
-        lang_override: None,
-        log_stats,
-        delta: false,
-    }))
+/// The form `-n <range>p <file>`.
+fn sed_slice(args: &[String]) -> Option<SimpleSlice> {
+    let end = split_at_double_dash(args).0.len();
+    let words: Vec<(usize, &str)> = args
+        .iter()
+        .map(String::as_str)
+        .enumerate()
+        .filter(|&(i, a)| i > end || (i < end && a != "--no-stats"))
+        .collect();
+    let [(_, "-n"), (_, expr), (file, path)] = words[..] else {
+        return None;
+    };
+    // Before `--`, a word starting with `-` is an option, not the file
+    if file < end && path.starts_with('-') && path != "-" {
+        return None;
+    }
+    Some(SimpleSlice {
+        files: vec![file],
+        range: sed_print_range(expr)?.format(),
+    })
+}
+
+fn parse_sed_alias(args: &[String]) -> Result<Command, String> {
+    native_command("sed", args, &["--no-stats"], sed_slice(args))
 }
 
 fn parse_report_since(input: &str) -> Result<ReportSince, String> {
@@ -1537,27 +1520,24 @@ mod tests {
 
     #[test]
     fn drop_in_aliases_parse_sed_head_tail_and_duration() {
-        let Ok(Command::Read(sed_opts)) = parse(&s(&["sed", "-n", "10,30p", "src/main.rs"])) else {
-            panic!("expected Read for sed -n");
-        };
-        assert_eq!(
-            sed_opts.range,
-            Some(LineRange {
-                start: 10,
-                end: Some(30)
-            })
-        );
-        assert_eq!(sed_opts.paths, vec!["src/main.rs"]);
-
-        let Ok(Command::Read(head_opts)) = parse(&s(&["head", "-n", "25", "a.rs"])) else {
-            panic!("expected Read for head");
-        };
-        assert_eq!(head_opts.head, Some(25));
-
-        let Ok(Command::Read(tail_opts)) = parse(&s(&["tail", "-15", "a.rs"])) else {
-            panic!("expected Read for tail");
-        };
-        assert_eq!(tail_opts.tail, Some(15));
+        for (args, slice) in [
+            (
+                &["sed", "-n", "10,30p", "a.rs"][..],
+                Some(("a.rs", "10-30")),
+            ),
+            (&["head", "-n", "25", "a.rs"], Some(("a.rs", "1-25"))),
+            (&["tail", "-15", "a.rs"], Some(("a.rs", "tail:15"))),
+            (&["tail", "-n", "+8", "a.rs"], None),
+            (&["head", "a.rs", "b.rs"], None),
+            (&["sed", "-n", "1p;9p", "a.rs"], None),
+        ] {
+            let Ok(Command::Native(native)) = parse(&s(args)) else {
+                panic!("expected Native for {args:?}");
+            };
+            let got = native.slice.as_ref().map(|(p, r)| (p.as_str(), r.as_str()));
+            assert_eq!(got, slice, "{args:?}");
+            assert_eq!(native.args, &args[1..], "{args:?}");
+        }
 
         assert_eq!(parse_duration("all").unwrap(), None);
         assert_eq!(parse_duration("24h").unwrap(), Some(86_400));

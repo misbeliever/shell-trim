@@ -3,8 +3,9 @@ use std::fs;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
 
-use crate::cli::{LineRange, ReadMode, ReadOptions};
+use crate::cli::{LineRange, NativeOptions, ReadMode, ReadOptions};
 use crate::config::Config;
 use crate::filter::{self, FilterStrength, FilteredItem};
 use crate::lang::Language;
@@ -28,6 +29,67 @@ pub(crate) fn is_agent_instruction(path: &str) -> bool {
             .iter()
             .any(|known| name.eq_ignore_ascii_case(known))
         })
+}
+
+/// Run the real `head`, `tail` or `sed`, so bytes, errors and exit codes are its own.
+/// A simple slice is copied through trm only to record its size.
+pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
+    let mut cmd = Command::new(opts.program);
+    cmd.args(&opts.args);
+    let Some((path, range)) = &opts.slice else {
+        return crate::output::exec_native(cmd);
+    };
+    let failed = |e: io::Error| format!("failed to run {}: {e}", opts.program);
+    let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(failed)?;
+    let mut stdout = child.stdout.take().ok_or("stdout not captured")?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut bytes = 0usize;
+    let copied = loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => {
+                bytes += n;
+                if let Err(e) = crate::output::write_flush(&buf[..n]) {
+                    break Err(e);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(failed(e)),
+        }
+    };
+    if copied.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(failed)?;
+    copied?;
+
+    if status.success() {
+        let (path, lang) = log_identity(path);
+        telemetry::log_read_event(
+            &path,
+            lang.name(),
+            "auto",
+            "raw",
+            Some(range.clone()),
+            0,
+            bytes,
+            bytes,
+        );
+    }
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// The path a read is recorded under, with its detected language.
+fn log_identity(path: &str) -> (String, Language) {
+    let lang = Language::detect(path, None);
+    let path = if path == "-" {
+        "<stdin>".to_string()
+    } else {
+        fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string())
+    };
+    (path, lang)
 }
 
 pub fn run(opts: &ReadOptions) -> Result<(), String> {
@@ -812,15 +874,8 @@ fn emit_and_log(
     crate::output::write_flush(rendered.as_bytes())?;
 
     if log_stats {
-        let canonical_path = if path == "-" {
-            "<stdin>".to_string()
-        } else {
-            fs::canonicalize(Path::new(path))
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.to_string())
-        };
         telemetry::log_read_event(
-            &canonical_path,
+            &log_identity(path).0,
             lang.name(),
             req_mode,
             eff_mode,

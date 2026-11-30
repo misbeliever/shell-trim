@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Native line and byte selection**. `trm head`, `trm tail`, and `trm sed` use the platform tools to preserve output bytes, diagnostics, and exit status. This covers byte counts, start-relative line counts such as `tail -n +8`, and multi-command sed scripts. Simple slices retain telemetry and quoted home-path expansion.
+
 ## v0.3.6 — Native Grep Compatibility and Streaming Tail
 
 ### Fixes
