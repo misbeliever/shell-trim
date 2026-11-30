@@ -4,7 +4,7 @@
 
 ### Fixes
 
-- **Test telemetry isolation**. Integration tests keep fixture activity out of the normal telemetry log. Tests that check telemetry record events in temporary logs.
+- **Test telemetry isolation**. Integration tests keep fixture activity out of the normal telemetry log, including commands launched by the Claude hook fixture. Dashboard and export tests use temporary logs so their results are independent of the user's telemetry.
 
 ## v0.3.3 — Actionable Recommendations & TUI
 

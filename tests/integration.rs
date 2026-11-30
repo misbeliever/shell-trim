@@ -1131,7 +1131,11 @@ fn ls_find_and_ui_once_work() {
     assert!(fnd_s.contains("app.rs"), "got: {fnd_s}");
     assert!(!fnd_s.contains(".git/HEAD"), "should hide .git: {fnd_s}");
 
-    let ui = trm_command().args(["ui", "--once"]).output().unwrap();
+    let ui = trm_command()
+        .env("TRM_LOG_PATH", dir.join("events.jsonl"))
+        .args(["ui", "--once"])
+        .output()
+        .unwrap();
     assert!(ui.status.success());
     let ui_s = String::from_utf8(ui.stdout).unwrap();
     assert!(ui_s.contains("1 Overview"), "got: {ui_s}");
@@ -1333,6 +1337,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
         use std::io::Write;
         let mut child = Command::new(&hook)
             .env("PATH", &test_path)
+            .env("TRM_NO_TELEMETRY", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -3419,6 +3424,7 @@ fn export_keeps_all_bypasses_past_200_and_anon_hides_operands() {
 
     let out = trm_command()
         .env("TRM_HOME", &dir)
+        .env("TRM_LOG_PATH", dir.join("events.jsonl"))
         .args(["export", "--anon"])
         .output()
         .unwrap();
