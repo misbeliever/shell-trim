@@ -475,28 +475,148 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// Where trm's block starts and ends, or `None` without any marker. Anything but
+/// one start followed by one end, each alone on its line and outside code blocks, is
+/// refused: guessing could delete the user's text.
+fn find_rule_block(content: &str, path: &Path) -> Result<Option<(usize, usize)>, String> {
+    let starts: Vec<usize> = content.match_indices(MARKER_START).map(|m| m.0).collect();
+    let ends: Vec<usize> = content.match_indices(MARKER_END).map(|m| m.0).collect();
+    // Column 0 only: an indented marker is an example in a code block or list
+    let alone = |&at: &usize| {
+        let line = content[at..].split('\n').next().unwrap_or("").trim_end();
+        (at == 0 || content[..at].ends_with('\n')) && (line == MARKER_START || line == MARKER_END)
+    };
+    let inline = !starts.iter().chain(&ends).all(alone);
+    match (&starts[..], &ends[..]) {
+        ([], []) => Ok(None),
+        _ if starts
+            .iter()
+            .chain(&ends)
+            .any(|&at| inside_code_fence(&content[..at])) =>
+        {
+            Err(format!(
+                "{} has a trm marker inside a ``` or ~~~ code block; file left unchanged. \
+                 Close the block, or reword the example, then retry",
+                path.display()
+            ))
+        }
+        _ if inline => Err(format!(
+            "{} mentions a trm marker inside other text; file left unchanged. \
+             Put each marker of the real block on its own line and remove or reword other mentions, then retry",
+            path.display()
+        )),
+        (&[s], &[e]) if s < e => Ok(Some((s, e + MARKER_END.len()))),
+        _ => Err(format!(
+            "{} has damaged trm markers ({} '{MARKER_START}', {} '{MARKER_END}'); file left unchanged. \
+             Keep exactly one of each, start before end, or remove them all, then retry",
+            path.display(),
+            starts.len(),
+            ends.len()
+        )),
+    }
+}
+
+/// Whether the end of `before` is inside an open Markdown code fence.
+fn inside_code_fence(before: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in before.lines() {
+        // Four or more spaces (or a tab) make it code text, not a delimiter
+        let body = line.trim_start_matches(' ');
+        if line.len() - body.len() > 3 {
+            continue;
+        }
+        let line = body.trim_end();
+        let Some(mark) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let rest = line.trim_start_matches(mark);
+        let length = line.len() - rest.len();
+        if length < 3 {
+            continue;
+        }
+        match open {
+            // Backticks after the opening run make it inline code, not a fence
+            None if mark == '~' || !rest.contains('`') => open = Some((mark, length)),
+            Some((m, n)) if m == mark && length >= n && rest.is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
+/// Save the original bytes beside `target` in a new owner-only file, so an edit based
+/// on a misread block can be undone. Never overwrites an earlier backup.
+fn back_up(target: &Path, original: &[u8]) -> Result<(), String> {
+    let failed = |e: io::Error| {
+        format!(
+            "cannot back up {}: {e}; file left unchanged",
+            target.display()
+        )
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut attempt = 0u32;
+    let (path, mut file) = loop {
+        let mut name = target.as_os_str().to_owned();
+        name.push(format!(".trm-backup-{stamp}-{attempt}"));
+        let path = PathBuf::from(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => break (path, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(failed(e)),
+        }
+    };
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Err(e) = file
+        .write_all(original)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| File::open(parent)?.sync_all())
+    {
+        let _ = fs::remove_file(&path);
+        return Err(failed(e));
+    }
+    Progress::new().line(format_args!("    backup: {}", path.display()));
+    Ok(())
+}
+
 fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static str, String> {
-    let existing = if path.exists() {
-        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    // Resolve symlinks once: the read, backup and write must use the same file
+    let target = resolve_write_path(path, 0)
+        .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    let existing = if target.exists() {
+        fs::read_to_string(&target).map_err(|e| format!("cannot read {}: {e}", path.display()))?
     } else {
         String::new()
     };
 
-    let (new_content, status) =
-        if let (Some(s), Some(e)) = (existing.find(MARKER_START), existing.find(MARKER_END)) {
-            if e >= s {
-                let end_pos = e + MARKER_END.len();
-                let updated = format!("{}{}{}", &existing[..s], block, &existing[end_pos..]);
-                if updated == existing {
-                    return Ok("unchanged");
-                }
-                (updated, "updated")
-            } else {
-                (append_block(&existing, block), "installed")
+    let (new_content, status) = match find_rule_block(&existing, path)? {
+        Some((s, end)) => {
+            let updated = format!("{}{}{}", &existing[..s], block, &existing[end..]);
+            if updated == existing {
+                return Ok("unchanged");
             }
-        } else {
-            (append_block(&existing, block), "installed")
-        };
+            (updated, "updated")
+        }
+        None if inside_code_fence(&existing) => {
+            return Err(format!(
+                "{} ends inside an unclosed ``` or ~~~ code block; file left unchanged. \
+                 Close the block, then retry",
+                path.display()
+            ));
+        }
+        None => (append_block(&existing, block), "installed"),
+    };
 
     if dry_run {
         return Ok(status);
@@ -506,7 +626,10 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    atomic_write(path, new_content.as_bytes())
+    if status == "updated" {
+        back_up(&target, existing.as_bytes())?;
+    }
+    atomic_write(&target, new_content.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(status)
 }
@@ -525,21 +648,20 @@ fn remove_rule_block(
     dry_run: bool,
     generated_header: Option<&str>,
 ) -> Result<&'static str, String> {
+    let target = resolve_write_path(path, 0)
+        .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
     let existing =
-        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let (Some(s), Some(e)) = (existing.find(MARKER_START), existing.find(MARKER_END)) else {
+        fs::read_to_string(&target).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let Some((s, end)) = find_rule_block(&existing, path)? else {
         return Ok("absent");
     };
-    if e < s {
-        return Ok("absent");
-    }
 
     let before = existing[..s].trim_end();
     let before = generated_header
         .and_then(|header| before.strip_suffix(header))
         .map(str::trim_end)
         .unwrap_or(before);
-    let after = existing[e + MARKER_END.len()..].trim_start();
+    let after = existing[end..].trim_start();
     let cleaned = match (before.is_empty(), after.is_empty()) {
         (true, true) => String::new(),
         (true, false) => format!("{after}\n"),
@@ -551,18 +673,21 @@ fn remove_rule_block(
         return Ok("removed");
     }
 
+    back_up(&target, existing.as_bytes())?;
+
     if cleaned.is_empty() {
         let is_symlink = fs::symlink_metadata(path)
             .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
             .file_type()
             .is_symlink();
         if is_symlink {
-            atomic_write(path, b"").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            atomic_write(&target, b"")
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         } else {
             fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
         }
     } else {
-        atomic_write(path, cleaned.as_bytes())
+        atomic_write(&target, cleaned.as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok("removed")

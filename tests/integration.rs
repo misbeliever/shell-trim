@@ -536,6 +536,224 @@ fn tail_streams_procfs_files_that_reject_end_seek() {
 }
 
 #[test]
+fn install_and_uninstall_refuse_damaged_markers_without_touching_the_file() {
+    const START: &str = "<!-- trm:start -->";
+    const END: &str = "<!-- trm:end -->";
+    let home = temp_dir("damaged_markers");
+    let rules = home.join(".claude/CLAUDE.md");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    for damaged in [
+        format!("{START}\nMY NOTES\n"),
+        format!("MY NOTES\n{END}\n"),
+        format!("{END}\nMY NOTES\n{START}\n"),
+        format!("{START}\nMY NOTES\n{START}\nold\n{END}\n"),
+        format!("{START}\nold\n{END}\nMY NOTES\n{END}\n"),
+        format!("{START}\nold\n{END}\nMY NOTES\n{START}\nold\n{END}\n"),
+        // Inline mentions are the user's text, not a block
+        format!("Markers `{START}` and MY NOTES and `{END}` wrap the block.\n"),
+        format!("{START} MY NOTES {END}\n"),
+        format!("see {START}\r\nMY NOTES\r\n{END}\r\n"),
+        format!("{START}\nMY NOTES\n{END} trailing\n"),
+        format!("only `{START}` mentioned\n"),
+        // Examples in code blocks, even with each marker on its own line
+        format!("~~~markdown\n{START}\nMY NOTES\n{END}\n~~~\n"),
+        format!("```\n{START}\nMY NOTES\n{END}\n```\n"),
+        format!("````md\n```\n{START}\nMY NOTES\n{END}\n````\n"),
+        format!("~~~\n```\n~~~~ not closed\n{START}\nMY NOTES\n{END}\n"),
+        format!("  ```md\r\n{START}\r\nMY NOTES\r\n{END}\r\n  ```\r\n"),
+        format!("text\n\n    {START}\n    MY NOTES\n    {END}\n"),
+        // An indented delimiter does not close a fence
+        format!("~~~\n    ~~~\n{START}\nMY NOTES\n{END}\n~~~\n"),
+        format!("```\n\t```\n{START}\nMY NOTES\n{END}\n```\n"),
+    ] {
+        fs::write(&rules, &damaged).unwrap();
+        for args in [
+            &["install"][..],
+            &["install", "--dry-run"],
+            &["install"],
+            &["uninstall"],
+        ] {
+            let out = trm_command()
+                .args(args)
+                .args(["--only", "claude"])
+                .env("TRM_HOME", &home)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?} accepted {damaged:?}");
+            assert!(err.contains("CLAUDE.md"), "{err}");
+            assert_eq!(fs::read_to_string(&rules).unwrap(), damaged, "{args:?}");
+        }
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// `~/.claude/CLAUDE.md` as a symlink to `dotfiles/<name>`, holding a managed block.
+#[cfg(unix)]
+fn symlinked_rules(label: &str, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let home = temp_dir(label);
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join("dotfiles")).unwrap();
+    let target = home.join("dotfiles").join(name);
+    fs::write(&target, managed_rules("one")).unwrap();
+    std::os::unix::fs::symlink(&target, home.join(".claude/CLAUDE.md")).unwrap();
+    (home, target)
+}
+
+#[cfg(unix)]
+fn managed_rules(body: &str) -> String {
+    format!("MY NOTES\r\n<!-- trm:start -->\n{body}\n<!-- trm:end -->\nno final newline")
+}
+
+#[cfg(unix)]
+fn run_on_claude_rules(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    trm_command()
+        .args(args)
+        .args(["--only", "claude"])
+        .env("TRM_HOME", home)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn backups_beside(target: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".trm-backup-"))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn rule_block_edits_keep_a_private_backup_of_every_original() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (home, target) = symlinked_rules("rule_backups", "rules.md");
+    let mut originals = Vec::new();
+    for (args, body) in [
+        ("install", "one"),
+        ("install", "two"),
+        ("uninstall", "three"),
+    ] {
+        fs::write(&target, managed_rules(body)).unwrap();
+        let dry = run_on_claude_rules(&home, &[args, "--dry-run"]);
+        assert!(dry.status.success());
+        assert_eq!(backups_beside(&target).len(), originals.len(), "dry run");
+
+        let before = backups_beside(&target);
+        let out = run_on_claude_rules(&home, &[args]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        originals.push(managed_rules(body));
+        let added: Vec<_> = backups_beside(&target)
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .collect();
+        assert_eq!(added.len(), 1, "{args} {body}");
+        assert_eq!(fs::read(&added[0]).unwrap(), managed_rules(body).as_bytes());
+        let mode = fs::metadata(&added[0]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "backup must be private");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let name = added[0].file_name().unwrap().to_str().unwrap();
+        assert!(printed.contains(name), "{printed}");
+
+        // A repeated run changes nothing and backs up nothing
+        assert!(run_on_claude_rules(&home, &[args]).status.success());
+        assert_eq!(backups_beside(&target).len(), originals.len(), "no-op");
+    }
+    // Every older backup still holds the bytes it was made from
+    let mut kept: Vec<_> = backups_beside(&target)
+        .iter()
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    kept.sort();
+    originals.sort();
+    assert_eq!(kept, originals);
+    let link = home.join(".claude/CLAUDE.md");
+    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_backup_leaves_the_rule_file_unchanged() {
+    // The target name fits the filesystem limit; its longer backup name does not
+    let (home, target) = symlinked_rules("rule_backup_failure", &"r".repeat(250));
+    for command in ["install", "uninstall"] {
+        let out = run_on_claude_rules(&home, &[command]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{command}");
+        assert!(err.contains("cannot back up"), "{err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), managed_rules("one"));
+        assert!(backups_beside(&target).is_empty());
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn install_does_not_append_a_block_inside_an_unclosed_fence() {
+    let home = temp_dir("unclosed_fence");
+    let rules = home.join(".claude/CLAUDE.md");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    for unclosed in [
+        "MY NOTES\n```sh\nls\n",
+        "~~~\nMY NOTES",
+        "~~~\n    ~~~\nMY NOTES\n",
+    ] {
+        fs::write(&rules, unclosed).unwrap();
+        for (args, succeeds) in [
+            (&["install"][..], false),
+            (&["install", "--dry-run"], false),
+            // Nothing to remove
+            (&["uninstall"], true),
+        ] {
+            let out = trm_command()
+                .args(args)
+                .args(["--only", "claude"])
+                .env("TRM_HOME", &home)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), succeeds, "{args:?} {unclosed:?}");
+            assert_eq!(fs::read_to_string(&rules).unwrap(), unclosed, "{args:?}");
+        }
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn install_updates_a_real_block_that_follows_closed_code_fences() {
+    let home = temp_dir("fenced_then_block");
+    let rules = home.join(".claude/CLAUDE.md");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let before = "```sh\nls\n```\n~~~\nx\n~~~~\n``` inline ``` code\n";
+    fs::write(
+        &rules,
+        format!("{before}<!-- trm:start -->\nold\n<!-- trm:end -->\n"),
+    )
+    .unwrap();
+    let out = trm_command()
+        .args(["install", "--only", "claude"])
+        .env("TRM_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = fs::read_to_string(&rules).unwrap();
+    assert!(
+        after.starts_with(before) && after.contains("MANDATORY"),
+        "{after}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn install_and_uninstall_preserve_existing_user_rules() {
     let fake_home = temp_dir("install_home");
     fs::create_dir_all(fake_home.join(".codex")).unwrap();
