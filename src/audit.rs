@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::cli::AuditOptions;
+use crate::json::JsonParser;
 use crate::style::{self, Cell, Theme};
 
 #[derive(Debug, Default, Clone)]
@@ -306,11 +308,153 @@ fn load_summary_inner(
     }
 }
 
+fn codex_usage(line: &str) -> Option<(Option<u64>, [u64; 3])> {
+    if !line.contains("\"total_token_usage\"") {
+        return None;
+    }
+    let record = JsonParser::parse(line).ok()?;
+    let payload = record.get("payload")?;
+    if record.get("type")?.as_str()? != "event_msg"
+        || payload.get("type")?.as_str()? != "token_count"
+    {
+        return None;
+    }
+    let usage = payload.get("info")?.get("total_token_usage")?;
+    let counter = |key| {
+        let value = usage.get(key)?.as_f64()?;
+        (value >= 0.0 && value.fract() == 0.0 && value < u64::MAX as f64).then_some(value as u64)
+    };
+    let input = counter("input_tokens")?;
+    let cached = counter("cached_input_tokens")?;
+    let output = counter("output_tokens")?;
+    let timestamp = record
+        .get("timestamp")
+        .and_then(|value| value.as_str())
+        .and_then(parse_iso8601_utc);
+    Some((timestamp, [input.checked_sub(cached)?, cached, output]))
+}
+
+fn format_usage_tokens(tokens: u128) -> String {
+    let digits = tokens.to_string();
+    let mut exact = String::new();
+    for (index, digit) in digits.bytes().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            exact.push(',');
+        }
+        exact.push(char::from(digit));
+    }
+
+    let (unit, suffix) = match tokens {
+        0..1_000_000 => return exact,
+        1_000_000..999_995_000 => (1_000_000, 'M'),
+        _ => (1_000_000_000, 'B'),
+    };
+    let hundredth = unit / 100;
+    let rounded = tokens / hundredth + u128::from(tokens % hundredth >= hundredth / 2);
+    format!("{}.{:02}{suffix} ({exact})", rounded / 100, rounded % 100)
+}
+
+fn run_cost_audit(opts: &AuditOptions, cutoff: Option<u64>) -> Result<(), String> {
+    let dir = match env::var("TRM_AUDIT_DIR") {
+        Ok(custom) => custom.strip_prefix("codex:").map(PathBuf::from),
+        Err(_) => Some(
+            env::var_os("CODEX_HOME")
+                .filter(|home| !home.is_empty())
+                .map_or_else(
+                    || crate::config::Config::home_dir().join(".codex"),
+                    PathBuf::from,
+                )
+                .join("sessions"),
+        ),
+    };
+    let mut files = Vec::new();
+    if let Some(dir) = dir {
+        collect_jsonl_files(&dir, None, &mut files);
+    }
+
+    let mut totals = [0u128; 3];
+    let mut files_with_usage = 0;
+    let mut files_unreadable = 0;
+    for path in &files {
+        let Ok(file) = fs::File::open(path) else {
+            files_unreadable += 1;
+            continue;
+        };
+        let mut previous = [0; 3];
+        let mut in_window = false;
+        for line in BufReader::new(file).lines() {
+            let Ok(line) = line else {
+                files_unreadable += 1;
+                break;
+            };
+            let Some((timestamp, counters)) = codex_usage(&line) else {
+                continue;
+            };
+            // A repeated snapshot adds zero. Keep the previous baseline if counters regress.
+            if counters
+                .iter()
+                .zip(previous)
+                .any(|(&current, prior)| current < prior)
+            {
+                continue;
+            }
+            if cutoff.is_none_or(|cutoff| timestamp.is_some_and(|ts| ts >= cutoff)) {
+                for ((total, current), prior) in totals.iter_mut().zip(counters).zip(previous) {
+                    *total += u128::from(current - prior);
+                }
+                in_window = true;
+            }
+            previous = counters;
+        }
+        files_with_usage += usize::from(in_window);
+    }
+
+    let [uncached, cached, output] = totals;
+    let input = uncached + cached;
+    let files_scanned = files.len();
+    if opts.json {
+        let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
+        let usage = if files_with_usage == 0 {
+            "null".to_string()
+        } else {
+            format!(
+                "{{\"input_tokens\":{input},\"cached_input_tokens\":{cached},\"uncached_input_tokens\":{uncached},\"output_tokens\":{output}}}"
+            )
+        };
+        outln!(
+            "{{\"agent\":\"codex\",\"since_cutoff_unix_secs\":{cutoff_json},\"files_scanned\":{files_scanned},\"files_with_usage\":{files_with_usage},\"files_unreadable\":{files_unreadable},\"usage\":{usage}}}"
+        );
+    } else {
+        outln!("Codex token usage recorded in transcripts");
+        if let Some(ts) = cutoff {
+            outln!("  Since: Unix timestamp {ts} (UTC, inclusive)");
+        } else {
+            outln!("  Since: all retained history");
+        }
+        outln!("  Transcripts with usage in range: {files_with_usage}/{files_scanned}");
+        if files_unreadable > 0 {
+            outln!("  Transcripts with read errors: {files_unreadable}");
+        }
+        if files_with_usage == 0 {
+            outln!("  No recorded usage found in range.");
+        } else {
+            outln!("  Total input tokens:    {}", format_usage_tokens(input));
+            outln!("  Cached input tokens:   {}", format_usage_tokens(cached));
+            outln!("  Uncached input tokens: {}", format_usage_tokens(uncached));
+            outln!("  Output tokens:         {}", format_usage_tokens(output));
+        }
+    }
+    Ok(())
+}
+
 pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     if opts.context {
         return crate::context_audit::run(opts);
     }
     let cutoff = opts.since.cutoff(crate::telemetry::now_secs());
+    if opts.cost {
+        return run_cost_audit(opts, cutoff);
+    }
     let (by_agent, by_model, mut samples, _, files_scanned, now) = scan_sessions(
         cutoff,
         opts.since.excludes_undated(),

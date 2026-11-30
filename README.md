@@ -244,6 +244,9 @@ trm audit -s 24h -m
 # Inspect the exact legacy commands agents are still running
 trm audit -s 24h -b
 
+# Report recorded Codex token usage over the last 24h
+trm audit --cost -s 24h
+
 # Audit turn-0 rule, skill & MCP config bloat (--probe-mcp queries stdio MCP schemas live)
 trm audit --context
 trm audit --context --probe-mcp
@@ -254,6 +257,8 @@ trm export --since 2026-11-28 --anon -o trm-anon.json
 # Render a compact terminal summary from any exported JSON report
 trm inspect trm-anon.json
 ```
+
+`trm audit --cost` reports total input, cached input, uncached input, and output tokens from Codex transcript counters. It counts increases in each transcript, uses the snapshot timestamp for the cutoff, and supports `--json`. The totals cover retained transcript data. Forks or copies with shared recorded history may overlap, so use this report for diagnosis. Billing data is needed to determine dollar cost.
 
 Use `-s 'Heading name'` to read a Markdown section, `-s 'key'` for an outlined JSON or YAML key, or `-r START-END` for exact lines. Large YAML mappings also list immediate child paths such as `jobs.build`; `-s jobs.build` returns that exact block. `trm stats --by-lang` and `trm inspect` show the outline drill-down rate for each language with observed outcomes. The rate is targeted follow-ups divided by targeted follow-ups plus possible outline misses. The comparison uses the existing retry window, so it excludes outlines without a matched follow-up.
 

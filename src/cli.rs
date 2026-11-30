@@ -152,6 +152,7 @@ impl ReportSince {
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
     pub since: ReportSince,
+    pub cost: bool,
     pub agent_filter: Option<String>,
     pub by_model: bool,
     pub bypasses: bool,
@@ -327,6 +328,7 @@ AUDIT OPTIONS:
   -b, --bypasses         list recent bypassed cat/head/tail/sed/rg/grep commands
   -j, --json             output audit as JSON
       --context          audit turn-0 token bloat across rules, skills & MCP configs
+      --cost             report recorded Codex transcript token usage
       --probe-mcp        probe stdio MCP servers for exact tool schema tokens
       --all              show all rules, skills & tools in --context output
 
@@ -693,6 +695,7 @@ fn parse_stats(args: &[String]) -> Result<Command, String> {
 
 fn parse_audit(args: &[String]) -> Result<Command, String> {
     let mut since = ReportSince::Relative(Some(7 * 86_400));
+    let mut cost = false;
     let mut agent_filter: Option<String> = None;
     let mut by_model = false;
     let mut bypasses = false;
@@ -726,6 +729,7 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
             "-b" | "--bypasses" => bypasses = true,
             "-j" | "--json" => json = true,
             "--context" => context = true,
+            "--cost" => cost = true,
             "--all" => all = true,
             "--probe-mcp" => {
                 context = true;
@@ -736,8 +740,20 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
+    if cost && (by_model || bypasses || context || all) {
+        return Err("--cost supports --since, --json, and --agent codex".into());
+    }
+    if cost
+        && agent_filter
+            .as_deref()
+            .is_some_and(|agent| agent != "codex")
+    {
+        return Err("--cost supports only Codex transcripts".into());
+    }
+
     Ok(Command::Audit(AuditOptions {
         since,
+        cost,
         agent_filter,
         by_model,
         bypasses,

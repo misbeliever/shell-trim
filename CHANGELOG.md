@@ -4,6 +4,8 @@
 
 ### Features
 
+- **Codex token usage audit**. `trm audit --cost` reports recorded total input, cached input, uncached input, and output tokens from local Codex transcripts. Supports `--since` and `--json` and reports when usage data is missing.
+
 - **Repository map telemetry**. Record estimated tokens from the overview emitted by `trm map` as orientation cost, separate from net trimming savings. Earlier map events count as usage with unknown cost.
 
 ## v0.3.4 — Claude Hook Setup

@@ -3277,6 +3277,78 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
 }
 
 #[test]
+fn audit_cost_reports_codex_usage_deltas_within_the_cutoff() {
+    let dir = temp_dir("audit_cost");
+    let snapshot = |date, input, cached, output| {
+        format!(
+            r#"{{"timestamp":"2026-03-{date}T00:00:00.123Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output}}},"last_token_usage":{{"input_tokens":999}}}}}}}}"#
+        )
+    };
+    fs::write(
+        dir.join("first.jsonl"),
+        [
+            snapshot("01", 100, 25, 10),
+            snapshot("02", 150, 45, 12),
+            snapshot("02", 150, 45, 12),
+            snapshot("02", 100, 25, 10),
+            snapshot("03", 200, 80, 14),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("second.jsonl"), snapshot("02", 60, 10, 4)).unwrap();
+    fs::write(
+        dir.join("missing.jsonl"),
+        r#"{"type":"event_msg","payload":{"type":"token_count","info":null}}"#,
+    )
+    .unwrap();
+
+    let run = |since| {
+        let output = trm_command()
+            .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
+            .args(["audit", "--cost", "--json", "--since", since])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let report = run("2026-03-02");
+    for field in [
+        "\"files_scanned\":3",
+        "\"files_with_usage\":2",
+        r#""usage":{"input_tokens":160,"cached_input_tokens":65,"uncached_input_tokens":95,"output_tokens":8}"#,
+    ] {
+        assert!(report.contains(field), "{report}");
+    }
+
+    let report = run("2026-03-04");
+    assert!(report.contains("\"files_with_usage\":0"), "{report}");
+    assert!(report.contains("\"usage\":null"), "{report}");
+
+    fs::write(
+        dir.join("first.jsonl"),
+        snapshot("05", 1_250_000_000, 199_083_791, 999_995_000),
+    )
+    .unwrap();
+    let output = trm_command()
+        .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
+        .args(["audit", "--cost", "--since", "2026-03-05"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let report = String::from_utf8(output.stdout).unwrap();
+    for total in [
+        "1.25B (1,250,000,000)",
+        "199.08M (199,083,791)",
+        "1.05B (1,050,916,209)",
+        "1.00B (999,995,000)",
+    ] {
+        assert!(report.contains(total), "{report}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn repo_map_records_output_cost_separately_from_savings() {
     let dir = temp_dir("repo_map_cost");
     let log_dir = temp_dir("repo_map_cost_log");
