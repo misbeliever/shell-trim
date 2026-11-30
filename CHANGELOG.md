@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.4 — Claude Hook Setup
 
 ### Features
 
