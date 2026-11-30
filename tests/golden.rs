@@ -6,6 +6,12 @@ fn trm_bin() -> &'static str {
     env!("CARGO_BIN_EXE_trm")
 }
 
+fn trm_command() -> Command {
+    let mut command = Command::new(trm_bin());
+    command.env("TRM_NO_TELEMETRY", "1");
+    command
+}
+
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -13,7 +19,7 @@ fn fixtures_dir() -> PathBuf {
 }
 
 fn run_trm(args: &[&str]) -> Vec<u8> {
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(args)
         .output()

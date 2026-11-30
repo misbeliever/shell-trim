@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Test telemetry isolation**. Integration tests keep fixture activity out of the normal telemetry log. Tests that check telemetry record events in temporary logs.
+
 ## v0.3.3 — Actionable Recommendations & TUI
 
 ### Features

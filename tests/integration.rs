@@ -8,6 +8,20 @@ fn trm_bin() -> &'static str {
     env!("CARGO_BIN_EXE_trm")
 }
 
+fn trm_command() -> Command {
+    let mut command = Command::new(trm_bin());
+    command.env("TRM_NO_TELEMETRY", "1");
+    command
+}
+
+fn telemetry_command(log: &std::path::Path) -> Command {
+    let mut command = Command::new(trm_bin());
+    command
+        .env("TRM_LOG_PATH", log)
+        .env_remove("TRM_NO_TELEMETRY");
+    command
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("trm_test_{}_{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&dir);
@@ -21,14 +35,7 @@ fn stats_reads_existing_telemetry_when_lock_is_unavailable() {
     let source = dir.join("input.txt");
     let log = dir.join("events.jsonl");
     fs::write(&source, "example input\n").unwrap();
-    let run = |args: &[&str]| {
-        Command::new(trm_bin())
-            .env("TRM_LOG_PATH", &log)
-            .env_remove("TRM_NO_TELEMETRY")
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| telemetry_command(&log).args(args).output().unwrap();
     assert!(
         run(&["read", source.to_str().unwrap(), "--raw"])
             .status
@@ -74,7 +81,7 @@ struct Client {
 "#;
     fs::write(&file, src).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .args(["read", file.to_str().unwrap(), "--minimal", "--no-stats"])
         .output()
         .unwrap();
@@ -90,7 +97,7 @@ struct Client {
     assert!(!stdout.contains("inline comment"));
 
     // Aggressive strips doc comments and MARK too
-    let agg = Command::new(trm_bin())
+    let agg = trm_command()
         .args(["read", file.to_str().unwrap(), "--aggressive", "--no-stats"])
         .output()
         .unwrap();
@@ -118,7 +125,7 @@ fn swift_outline_extracts_types_marks_and_line_ranges() {
     src.push_str("    private func reset() {\n        print(\"hi\")\n    }\n}\n");
     fs::write(&file, &src).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
         .output()
         .unwrap();
@@ -153,7 +160,7 @@ class Runner:
 "#;
     fs::write(&file, src).unwrap();
 
-    let min = Command::new(trm_bin())
+    let min = trm_command()
         .args(["read", file.to_str().unwrap(), "--minimal", "--no-stats"])
         .output()
         .unwrap();
@@ -164,7 +171,7 @@ class Runner:
     assert!(!min_s.contains("# strip me"));
     assert!(!min_s.contains("# inner comment"));
 
-    let agg = Command::new(trm_bin())
+    let agg = trm_command()
         .args(["read", file.to_str().unwrap(), "--aggressive", "--no-stats"])
         .output()
         .unwrap();
@@ -172,7 +179,7 @@ class Runner:
     assert!(!agg_s.contains("Keeps docstring"));
     assert!(agg_s.contains("http://x/#frag"));
 
-    let outline = Command::new(trm_bin())
+    let outline = trm_command()
         .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
         .output()
         .unwrap();
@@ -199,7 +206,7 @@ fn range_slicing_and_auto_mode_thresholds() {
     fs::write(&file, &src).unwrap();
 
     // Auto mode on >300 line Rust file -> outline
-    let auto_out = Command::new(trm_bin())
+    let auto_out = trm_command()
         .args(["read", file.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
@@ -209,7 +216,7 @@ fn range_slicing_and_auto_mode_thresholds() {
     assert!(auto_s.contains("pub fn fn_0()"));
 
     // Explicit range -> raw (keeps comments & exact content; -L adds line numbers)
-    let range_out = Command::new(trm_bin())
+    let range_out = trm_command()
         .args([
             "read",
             file.to_str().unwrap(),
@@ -235,7 +242,7 @@ fn binary_file_is_safely_skipped() {
     let file = dir.join("blob.bin");
     fs::write(&file, [0x89, b'P', b'N', b'G', 0x00, 0x01, 0x02]).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .args(["read", file.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
@@ -262,40 +269,35 @@ fn telemetry_tracks_gross_net_drilldowns_and_misses() {
     fs::write(&file, &src).unwrap();
 
     // 1. Outline read (auto on >300 lines)
-    let r1 = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let r1 = telemetry_command(&log)
         .args(["read", file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(r1.status.success());
 
     // 2. Targeted raw slice (<50% of file) -> outline drill-down, NOT a miss!
-    let r2 = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let r2 = telemetry_command(&log)
         .args(["read", file.to_str().unwrap(), "-r", "3-15"])
         .output()
         .unwrap();
     assert!(r2.status.success());
 
     // 3. Minimal read followed immediately by full raw read -> trim miss!
-    let r3 = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let r3 = telemetry_command(&log)
         .args(["read", file.to_str().unwrap(), "--minimal"])
         .output()
         .unwrap();
     assert!(r3.status.success());
 
     for _ in 0..2 {
-        let reread = Command::new(trm_bin())
-            .env("TRM_LOG_PATH", &log)
+        let reread = telemetry_command(&log)
             .args(["read", file.to_str().unwrap(), "--raw"])
             .output()
             .unwrap();
         assert!(reread.status.success());
     }
 
-    let stats = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let stats = telemetry_command(&log)
         .args(["stats", "--json"])
         .output()
         .unwrap();
@@ -324,8 +326,7 @@ fn telemetry_scopes_misses_per_agent_and_model() {
     fs::write(&file, &src).unwrap();
 
     // Codex reads minimal
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .env("TRM_AGENT", "codex")
         .env("TRM_MODEL", "openai/gpt-5.4")
         .args(["read", file.to_str().unwrap(), "--minimal"])
@@ -333,16 +334,14 @@ fn telemetry_scopes_misses_per_agent_and_model() {
         .unwrap();
 
     // Antigravity reads raw right after -> must NOT count as a miss for Codex!
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .env("TRM_AGENT", "antigravity")
         .env("TRM_MODEL", "google/gemini-pro")
         .args(["read", file.to_str().unwrap(), "--raw"])
         .output()
         .unwrap();
 
-    let stats_no_miss = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let stats_no_miss = telemetry_command(&log)
         .args(["stats", "--json"])
         .output()
         .unwrap();
@@ -353,16 +352,14 @@ fn telemetry_scopes_misses_per_agent_and_model() {
     );
 
     // Now Codex itself re-reads raw -> SHOULD count as 1 miss for Codex only
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .env("TRM_AGENT", "codex")
         .env("TRM_MODEL", "openai/gpt-5.4")
         .args(["read", file.to_str().unwrap(), "--raw"])
         .output()
         .unwrap();
 
-    let codex_stats = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let codex_stats = telemetry_command(&log)
         .args(["stats", "--agent", "codex", "--json"])
         .output()
         .unwrap();
@@ -370,8 +367,7 @@ fn telemetry_scopes_misses_per_agent_and_model() {
     assert!(j2.contains("\"events\":2"), "got: {j2}");
     assert!(j2.contains("\"trim_misses\":1"), "got: {j2}");
 
-    let agy_stats = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let agy_stats = telemetry_command(&log)
         .args(["stats", "--agent", "antigravity", "--json"])
         .output()
         .unwrap();
@@ -392,7 +388,7 @@ fn audit_counts_adoption_and_ignores_pipes_heredocs_and_sed_edits() {
     ];
     fs::write(&log, lines.join("\n")).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
         .args(["audit", "--since", "all", "--json"])
         .output()
@@ -425,7 +421,7 @@ fn head_tail_and_max_chars_work() {
     }
     fs::write(&file, lines.join("\n")).unwrap();
 
-    let h = Command::new(trm_bin())
+    let h = trm_command()
         .args([
             "read",
             file.to_str().unwrap(),
@@ -443,7 +439,7 @@ fn head_tail_and_max_chars_work() {
     assert!(hs.contains("\"line\":1"));
     assert!(hs.contains("… [+"));
 
-    let t = Command::new(trm_bin())
+    let t = trm_command()
         .args(["read", file.to_str().unwrap(), "--tail", "2", "--no-stats"])
         .output()
         .unwrap();
@@ -461,7 +457,7 @@ fn quoted_home_path_expands_in_read_command() {
     let home = temp_dir("tilde_home");
     fs::write(home.join(".zshrc"), "quoted home file\n").unwrap();
 
-    let output = Command::new(trm_bin())
+    let output = trm_command()
         .env_remove("TRM_HOME")
         .env("HOME", &home)
         .args(["read", "~/.zshrc", "--raw", "--no-stats"])
@@ -505,7 +501,7 @@ fn head_and_tail_read_named_pipes() {
                 .unwrap();
             pipe.write_all(b"one\ntwo\nthree\n").unwrap();
         });
-        let output = Command::new(trm_bin())
+        let output = trm_command()
             .args(args)
             .arg(&fifo)
             .arg("--no-stats")
@@ -526,7 +522,7 @@ fn head_and_tail_read_named_pipes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tail_streams_procfs_files_that_reject_end_seek() {
-    let output = Command::new(trm_bin())
+    let output = trm_command()
         .args(["tail", "-n", "2", "/proc/self/status", "--no-stats"])
         .output()
         .unwrap();
@@ -550,7 +546,7 @@ fn install_and_uninstall_preserve_existing_user_rules() {
     fs::write(&codex_rules, "# My existing Codex rules\nKeep me!\n").unwrap();
 
     // Install
-    let inst = Command::new(trm_bin())
+    let inst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["install"])
         .output()
@@ -564,7 +560,7 @@ fn install_and_uninstall_preserve_existing_user_rules() {
     assert!(fake_home.join(".claude/CLAUDE.md").exists());
 
     // Idempotent second install
-    let inst2 = Command::new(trm_bin())
+    let inst2 = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["install"])
         .output()
@@ -573,7 +569,7 @@ fn install_and_uninstall_preserve_existing_user_rules() {
     assert_eq!(fs::read_to_string(&codex_rules).unwrap(), codex_after);
 
     // Uninstall cleanly removes only trm block & files
-    let uninst = Command::new(trm_bin())
+    let uninst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["uninstall"])
         .output()
@@ -606,8 +602,7 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
     }
 
     // Grouped & capped search (default per-file=6)
-    let out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let out = telemetry_command(&log)
         .env("TRM_AGENT", "codex")
         .args(["rg", "needle", dir.to_str().unwrap()])
         .output()
@@ -618,7 +613,7 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
     assert!(s.contains("… (+7 more)"), "expected per-file cap: {s}");
 
     // Alias `trm grep` with --max-chars
-    let g = Command::new(trm_bin())
+    let g = trm_command()
         .args([
             "grep",
             "--max-chars",
@@ -635,8 +630,7 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
 
     // Follow-up `--all` on same pattern by same agent -> counts as 1 trim miss
     for _ in 0..2 {
-        let all = Command::new(trm_bin())
-            .env("TRM_LOG_PATH", &log)
+        let all = telemetry_command(&log)
             .env("TRM_AGENT", "codex")
             .args(["rg", "--all", "needle", dir.to_str().unwrap()])
             .output()
@@ -644,8 +638,7 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
         assert!(all.status.success());
     }
 
-    let stats = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let stats = telemetry_command(&log)
         .args(["stats", "--json"])
         .output()
         .unwrap();
@@ -665,7 +658,7 @@ fn audit_tracks_rg_and_grep_adoption_without_counting_piped_grep() {
     ];
     fs::write(&log, lines.join("\n")).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
         .args(["audit", "--since", "all", "--json"])
         .output()
@@ -692,7 +685,7 @@ fn symbol_jump_and_multi_file_read_work() {
     fs::write(&f2, "let beta = 99\n").unwrap();
 
     // Symbol jump extracts only targetOp raw body
-    let sym = Command::new(trm_bin())
+    let sym = trm_command()
         .args(["read", f1.to_str().unwrap(), "-s", "targetOp", "--no-stats"])
         .output()
         .unwrap();
@@ -703,7 +696,7 @@ fn symbol_jump_and_multi_file_read_work() {
     assert!(!ss.contains("otherOp"), "should not include sibling: {ss}");
 
     // Multi-file read emits headers and both contents
-    let multi = Command::new(trm_bin())
+    let multi = trm_command()
         .args([
             "read",
             f1.to_str().unwrap(),
@@ -742,16 +735,14 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
         }
         fs::write(&file, &src).unwrap();
 
-        let _ = Command::new(trm_bin())
-            .env("TRM_LOG_PATH", &log)
+        let _ = telemetry_command(&log)
             .env("TRM_CONFIG", &config)
             .env("TRM_AGENT", "codex")
             .args(["read", file.to_str().unwrap()])
             .output()
             .unwrap();
         if file_idx < 4 {
-            let _ = Command::new(trm_bin())
-                .env("TRM_LOG_PATH", &log)
+            let _ = telemetry_command(&log)
                 .env("TRM_CONFIG", &config)
                 .env("TRM_AGENT", "codex")
                 .args(["read", file.to_str().unwrap(), "--raw"])
@@ -759,8 +750,7 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
                 .unwrap();
         }
         if file_idx == 0 {
-            let _ = Command::new(trm_bin())
-                .env("TRM_LOG_PATH", &log)
+            let _ = telemetry_command(&log)
                 .env("TRM_CONFIG", &config)
                 .env("TRM_AGENT", "codex")
                 .args(["read", file.to_str().unwrap()])
@@ -782,8 +772,7 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
         vec!["read", small_file.to_str().unwrap()],
         vec!["read", small_file.to_str().unwrap(), "--raw"],
     ] {
-        let _ = Command::new(trm_bin())
-            .env("TRM_LOG_PATH", &log)
+        let _ = telemetry_command(&log)
             .env("TRM_CONFIG", &config)
             .env("TRM_AGENT", "codex")
             .args(args)
@@ -799,15 +788,13 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
     fs::write(&block_file, block_src).unwrap();
     for i in 0..5 {
         let query = format!("token{i}");
-        let _ = Command::new(trm_bin())
-            .env("TRM_LOG_PATH", &log)
+        let _ = telemetry_command(&log)
             .args(["rg", &query, block_file.to_str().unwrap(), "--block"])
             .output()
             .unwrap();
     }
 
-    let out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let out = telemetry_command(&log)
         .env("TRM_CONFIG", &config)
         .args(["stats", "--recommend"])
         .output()
@@ -837,7 +824,7 @@ fn copilot_and_pi_install_uninstall_and_audit() {
     fs::create_dir_all(fake_home.join(".pi/agent")).unwrap();
 
     // Install into Copilot + Pi
-    let inst = Command::new(trm_bin())
+    let inst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["install"])
         .output()
@@ -847,7 +834,7 @@ fn copilot_and_pi_install_uninstall_and_audit() {
     assert!(fake_home.join(".pi/agent/AGENTS.md").exists());
 
     // Uninstall cleanly removes both
-    let uninst = Command::new(trm_bin())
+    let uninst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["uninstall"])
         .output()
@@ -864,7 +851,7 @@ fn copilot_and_pi_install_uninstall_and_audit() {
         r#"{"type":"tool.execution_start","data":{"toolName":"bash","arguments":{"command":"trm read Foo.swift && cat Bar.swift"},"model":"kimi-k3"}}"#,
     )
     .unwrap();
-    let c_audit = Command::new(trm_bin())
+    let c_audit = trm_command()
         .env(
             "TRM_AUDIT_DIR",
             format!("copilot:{}", copilot_logs.display()),
@@ -884,7 +871,7 @@ fn copilot_and_pi_install_uninstall_and_audit() {
         r#"{"type":"message","message":{"role":"assistant","model":"claude-sonnet","content":[{"type":"toolCall","id":"1","name":"bash","arguments":{"command":"trm rg foo src/ && rg bar src/"}}]}}"#,
     )
     .unwrap();
-    let p_audit = Command::new(trm_bin())
+    let p_audit = trm_command()
         .env("TRM_AUDIT_DIR", format!("pi:{}", pi_logs.display()))
         .args(["audit", "--since", "all", "--json"])
         .output()
@@ -918,10 +905,11 @@ fn cargo_retries_match_only_the_previous_same_invocation() {
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
     let run = |cwd: &std::path::Path, args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .current_dir(cwd)
             .env("PATH", &dir)
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_AGENT", "codex")
             .env("TRM_SESSION", "cargo_retry")
             .args(args)
@@ -978,7 +966,7 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
     // Use an isolated CARGO_TARGET_DIR so the nested `cargo test` never re-links
     // `target/debug/trm` while sibling integration tests are executing it in parallel.
     let target_dir = temp_dir("cargo_trim_target");
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("CARGO_TARGET_DIR", &target_dir)
         .args(["cargo", "test", "--bin", "trm", "--no-stats"])
         .output()
@@ -1020,8 +1008,7 @@ fn stats_resolves_unknown_model_from_session_transcript() {
     // Write an event with model="unknown" and session=session_id
     let sample = fake_home.join("Sample.swift");
     fs::write(&sample, "let a = 1\n").unwrap();
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .env("TRM_AGENT", "antigravity")
         .env("TRM_SESSION", session_id)
         .env_remove("TRM_MODEL")
@@ -1030,8 +1017,7 @@ fn stats_resolves_unknown_model_from_session_transcript() {
         .output()
         .unwrap();
 
-    let stats = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let stats = telemetry_command(&log)
         .env("TRM_HOME", &fake_home)
         .args(["stats", "--by-model"])
         .output()
@@ -1052,28 +1038,28 @@ fn prefix_aliases_cat_head_tail_sed_work() {
     let file = dir.join("lines.txt");
     fs::write(&file, "L1\nL2\nL3\nL4\nL5\n").unwrap();
 
-    let sed = Command::new(trm_bin())
+    let sed = trm_command()
         .args(["sed", "-n", "2,4p", file.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
     assert!(sed.status.success());
     assert_eq!(String::from_utf8(sed.stdout).unwrap(), "L2\nL3\nL4\n");
 
-    let head = Command::new(trm_bin())
+    let head = trm_command()
         .args(["head", "-n", "2", file.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
     assert!(head.status.success());
     assert_eq!(String::from_utf8(head.stdout).unwrap(), "L1\nL2\n");
 
-    let tail = Command::new(trm_bin())
+    let tail = trm_command()
         .args(["tail", "-n", "2", file.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
     assert!(tail.status.success());
     assert_eq!(String::from_utf8(tail.stdout).unwrap(), "L4\nL5\n");
 
-    let cat = Command::new(trm_bin())
+    let cat = trm_command()
         .args(["cat", file.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
@@ -1098,7 +1084,7 @@ fn audit_filters_commands_by_per_line_timestamp() {
     ];
     fs::write(&log, lines.join("\n")).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
         .args(["audit", "--since", "1h", "--json"])
         .output()
@@ -1128,7 +1114,7 @@ fn ls_find_and_ui_once_work() {
     fs::write(dir.join(".git/config"), "[core]\n").unwrap();
     fs::write(dir.join(".git/objects/abc123"), "blob\n").unwrap();
 
-    let ls = Command::new(trm_bin())
+    let ls = trm_command()
         .args(["ls", "-la", dir.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
@@ -1136,7 +1122,7 @@ fn ls_find_and_ui_once_work() {
     let ls_s = String::from_utf8(ls.stdout).unwrap();
     assert!(ls_s.contains("dirs ("), "got: {ls_s}");
 
-    let fnd = Command::new(trm_bin())
+    let fnd = trm_command()
         .args(["find", dir.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
@@ -1145,10 +1131,7 @@ fn ls_find_and_ui_once_work() {
     assert!(fnd_s.contains("app.rs"), "got: {fnd_s}");
     assert!(!fnd_s.contains(".git/HEAD"), "should hide .git: {fnd_s}");
 
-    let ui = Command::new(trm_bin())
-        .args(["ui", "--once"])
-        .output()
-        .unwrap();
+    let ui = trm_command().args(["ui", "--once"]).output().unwrap();
     assert!(ui.status.success());
     let ui_s = String::from_utf8(ui.stdout).unwrap();
     assert!(ui_s.contains("1 Overview"), "got: {ui_s}");
@@ -1169,7 +1152,7 @@ fn rg_auto_expands_focused_matches_to_enclosing_block() {
     .unwrap();
 
     // 1 match -> auto-expands to the enclosing `computeSpecial` function body!
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .args(["rg", "secret", dir.to_str().unwrap(), "--no-stats"])
         .output()
         .unwrap();
@@ -1214,8 +1197,7 @@ fn stats_tracks_mid_session_model_switch_by_timestamp() {
     );
     fs::write(&log, format!("{ev1}\n{ev2}\n")).unwrap();
 
-    let stats = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let stats = telemetry_command(&log)
         .env("TRM_HOME", &fake_home)
         .args(["stats", "--by-model"])
         .output()
@@ -1245,7 +1227,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
         "// strip me\nlet a = #\"keep // and /* inside raw */\"#\nlet b = 2 // trailing\n",
     )
     .unwrap();
-    let sw = Command::new(trm_bin())
+    let sw = trm_command()
         .args([
             "read",
             swift_file.to_str().unwrap(),
@@ -1266,7 +1248,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
         "// drop\nconst S: &str = r#\"http://x /* keep */\"#;\n",
     )
     .unwrap();
-    let rs = Command::new(trm_bin())
+    let rs = trm_command()
         .args(["read", rs_file.to_str().unwrap(), "--minimal", "--no-stats"])
         .output()
         .unwrap();
@@ -1281,7 +1263,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
         "// comment\nconst re = /https?:\\/\\/[a-z/*]+/gi; // inline\n",
     )
     .unwrap();
-    let js = Command::new(trm_bin())
+    let js = trm_command()
         .args(["read", js_file.to_str().unwrap(), "--minimal", "--no-stats"])
         .output()
         .unwrap();
@@ -1316,7 +1298,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
     src.push_str("}\n");
     fs::write(&swift_file, &src).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("TRM_CONFIG", &cfg)
         .args(["read", swift_file.to_str().unwrap(), "--no-stats"])
         .output()
@@ -1328,7 +1310,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
     );
 
     // Install with Cursor + Claude --hook, verify doctor passes, then uninstall
-    let inst = Command::new(trm_bin())
+    let inst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["install", "--hook"])
         .output()
@@ -1381,7 +1363,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
         "piped cmd must not be rewritten: {piped}"
     );
 
-    let doc = Command::new(trm_bin())
+    let doc = trm_command()
         .env("TRM_HOME", &fake_home)
         .env("TRM_CONFIG", &cfg)
         .args(["doctor"])
@@ -1394,7 +1376,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
     assert!(doc_s.contains("claude hook"), "got: {doc_s}");
     assert!(doc_s.contains("script installed"), "got: {doc_s}");
 
-    let uninst = Command::new(trm_bin())
+    let uninst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["uninstall"])
         .output()
@@ -1410,7 +1392,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
 
     let generated_home = temp_dir("cursor_generated_only");
     fs::create_dir_all(generated_home.join(".cursor")).unwrap();
-    let generated_install = Command::new(trm_bin())
+    let generated_install = trm_command()
         .env("TRM_HOME", &generated_home)
         .args(["install", "--only", "cursor"])
         .output()
@@ -1419,7 +1401,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
     let generated_rules = generated_home.join(".cursor/rules/trm.mdc");
     assert!(generated_rules.exists());
 
-    let generated_reinstall = Command::new(trm_bin())
+    let generated_reinstall = trm_command()
         .env("TRM_HOME", &generated_home)
         .args(["install", "--only", "cursor"])
         .output()
@@ -1434,7 +1416,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
     );
     assert_eq!(generated_content.matches("<!-- trm:start -->").count(), 1);
 
-    let generated_uninstall = Command::new(trm_bin())
+    let generated_uninstall = trm_command()
         .env("TRM_HOME", &generated_home)
         .args(["uninstall", "--only", "cursor"])
         .output()
@@ -1468,7 +1450,7 @@ fn multi_symbol_and_fuzzy_symbol_fallback_work() {
     .unwrap();
 
     // Multi-symbol `-s startSession,cancelRecording` returns both raw bodies in 1 call
-    let multi = Command::new(trm_bin())
+    let multi = trm_command()
         .args([
             "read",
             f.to_str().unwrap(),
@@ -1488,7 +1470,7 @@ fn multi_symbol_and_fuzzy_symbol_fallback_work() {
     );
 
     // Fuzzy fallback when `-s finishRecording` misses exact name
-    let miss = Command::new(trm_bin())
+    let miss = trm_command()
         .args([
             "read",
             f.to_str().unwrap(),
@@ -1524,7 +1506,7 @@ fn plain_log_deduplicates_consecutive_identical_lines() {
     content.push_str("INFO connected\n");
     fs::write(&log_file, &content).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .args([
             "read",
             log_file.to_str().unwrap(),
@@ -1558,7 +1540,7 @@ fn raw_slices_preserve_crlf_line_endings() {
     fs::write(&file, src).unwrap();
 
     // -r slice must preserve exact \r\n bytes
-    let range = Command::new(trm_bin())
+    let range = trm_command()
         .args(["read", file.to_str().unwrap(), "-r", "2-3", "--no-stats"])
         .output()
         .unwrap();
@@ -1566,14 +1548,14 @@ fn raw_slices_preserve_crlf_line_endings() {
     assert_eq!(range.stdout, b"    let x = 1;\r\n}\r\n");
 
     // --head and --tail must preserve \r\n
-    let head = Command::new(trm_bin())
+    let head = trm_command()
         .args(["read", file.to_str().unwrap(), "--head", "2", "--no-stats"])
         .output()
         .unwrap();
     assert!(head.status.success());
     assert_eq!(head.stdout, b"fn alpha() {\r\n    let x = 1;\r\n");
 
-    let tail = Command::new(trm_bin())
+    let tail = trm_command()
         .args(["read", file.to_str().unwrap(), "--tail", "2", "--no-stats"])
         .output()
         .unwrap();
@@ -1581,7 +1563,7 @@ fn raw_slices_preserve_crlf_line_endings() {
     assert_eq!(tail.stdout, b"    let y = 2;\r\n}\r\n");
 
     // --raw must be byte-for-byte identical to the file
-    let raw = Command::new(trm_bin())
+    let raw = trm_command()
         .args(["read", file.to_str().unwrap(), "--raw", "--no-stats"])
         .output()
         .unwrap();
@@ -1589,7 +1571,7 @@ fn raw_slices_preserve_crlf_line_endings() {
     assert_eq!(raw.stdout, src.as_bytes());
 
     // -s symbol jump must preserve \r\n on the returned raw code lines
-    let sym = Command::new(trm_bin())
+    let sym = trm_command()
         .args(["read", file.to_str().unwrap(), "-s", "beta", "--no-stats"])
         .output()
         .unwrap();
@@ -1600,7 +1582,7 @@ fn raw_slices_preserve_crlf_line_endings() {
     );
 
     // --outline still works cleanly on CRLF files
-    let outline = Command::new(trm_bin())
+    let outline = trm_command()
         .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
         .output()
         .unwrap();
@@ -1620,7 +1602,7 @@ fn small_find_still_hides_git_and_noisy_paths() {
     fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
 
     // Default `trm find` must hide .git even when output is tiny
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .current_dir(&dir)
         .args(["find", ".", "--no-stats"])
         .output()
@@ -1631,7 +1613,7 @@ fn small_find_still_hides_git_and_noisy_paths() {
     assert!(!s.contains(".git"), "small find leaked .git: {s}");
 
     // `--all` should include .git
-    let all = Command::new(trm_bin())
+    let all = trm_command()
         .current_dir(&dir)
         .args(["find", "--all", ".", "--no-stats"])
         .output()
@@ -1666,7 +1648,7 @@ class Service:
     fs::write(&file, src).unwrap();
 
     // Outline range for `top` must start at L3 (@functools.lru_cache) and `ping` at L12 (@staticmethod)
-    let outline = Command::new(trm_bin())
+    let outline = trm_command()
         .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
         .output()
         .unwrap();
@@ -1676,7 +1658,7 @@ class Service:
     assert!(out_s.contains("L12-14|     def ping():"), "got: {out_s}");
 
     // `-s top` must include both decorators and the function body
-    let sym = Command::new(trm_bin())
+    let sym = trm_command()
         .args(["read", file.to_str().unwrap(), "-s", "top", "--no-stats"])
         .output()
         .unwrap();
@@ -1729,7 +1711,7 @@ fn git_diff_trailing_all_and_raw_return_full_diff() {
     }
     fs::write(&file, &updated).unwrap();
 
-    let capped = Command::new(trm_bin())
+    let capped = trm_command()
         .current_dir(&dir)
         .args(["git", "diff", "--no-stats"])
         .output()
@@ -1743,7 +1725,7 @@ fn git_diff_trailing_all_and_raw_return_full_diff() {
     assert!(!capped_s.contains("added_line_150"));
 
     // Following the hint: `trm git diff --all` must NOT return empty output
-    let all = Command::new(trm_bin())
+    let all = trm_command()
         .current_dir(&dir)
         .args(["git", "diff", "--all", "--no-stats"])
         .output()
@@ -1756,7 +1738,7 @@ fn git_diff_trailing_all_and_raw_return_full_diff() {
     );
 
     // Following the hint: `trm git diff --raw` must return full unified diff, not git --raw format
-    let raw = Command::new(trm_bin())
+    let raw = trm_command()
         .current_dir(&dir)
         .args(["git", "diff", "--raw", "--no-stats"])
         .output()
@@ -1792,7 +1774,7 @@ export class Foo {
 ";
     fs::write(&file, src).unwrap();
 
-    let sym = Command::new(trm_bin())
+    let sym = trm_command()
         .args(["read", file.to_str().unwrap(), "-s", "Foo", "--no-stats"])
         .output()
         .unwrap();
@@ -1805,7 +1787,7 @@ export class Foo {
     );
     assert!(sym_s.contains("export class Foo {"), "got: {sym_s}");
 
-    let method = Command::new(trm_bin())
+    let method = trm_command()
         .args(["read", file.to_str().unwrap(), "-s", "list", "--no-stats"])
         .output()
         .unwrap();
@@ -1832,7 +1814,7 @@ export class Panel {
 ",
     )
     .unwrap();
-    let on_click = Command::new(trm_bin())
+    let on_click = trm_command()
         .args([
             "read",
             ts_member.to_str().unwrap(),
@@ -1867,7 +1849,7 @@ final class ViewModel {
 ",
     )
     .unwrap();
-    let tap = Command::new(trm_bin())
+    let tap = trm_command()
         .args([
             "read",
             swift_member.to_str().unwrap(),
@@ -1897,7 +1879,7 @@ fn trm_rg_searches_piped_stdin_instead_of_directory() {
     let dir = temp_dir("rg_stdin");
     fs::write(dir.join("disk.txt"), "beta_from_disk\n").unwrap();
 
-    let mut child = Command::new(trm_bin())
+    let mut child = trm_command()
         .current_dir(&dir)
         .args(["rg", "beta", "--no-stats"])
         .stdin(Stdio::piped())
@@ -1928,7 +1910,7 @@ fn trm_rg_searches_piped_stdin_instead_of_directory() {
     );
 
     // Multi-match piped input: must omit `<stdin> (N)` header and still cap matches
-    let mut multi = Command::new(trm_bin())
+    let mut multi = trm_command()
         .current_dir(&dir)
         .args(["rg", "hit", "--no-stats"])
         .stdin(Stdio::piped())
@@ -1965,7 +1947,7 @@ fn piped_stdin_works_for_head_tail_and_go_symbol_includes_doc_comments() {
     use std::process::Stdio;
 
     // Piped `trm head -n 2` and `trm tail -n 1` with no file argument
-    let mut head = Command::new(trm_bin())
+    let mut head = trm_command()
         .args(["head", "-n", "2", "--no-stats"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1980,7 +1962,7 @@ fn piped_stdin_works_for_head_tail_and_go_symbol_includes_doc_comments() {
     assert!(head_out.status.success());
     assert_eq!(String::from_utf8(head_out.stdout).unwrap(), "one\ntwo\n");
 
-    let mut tail = Command::new(trm_bin())
+    let mut tail = trm_command()
         .args(["tail", "-n", "1", "--no-stats"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2024,7 +2006,7 @@ func (t *T) M() int {
     )
     .unwrap();
 
-    let sum = Command::new(trm_bin())
+    let sum = trm_command()
         .args(["read", file.to_str().unwrap(), "-s", "Sum", "--no-stats"])
         .output()
         .unwrap();
@@ -2044,7 +2026,7 @@ func (t *T) M() int {
         "pulled detached comment: {sum_s}"
     );
 
-    let t_sym = Command::new(trm_bin())
+    let t_sym = trm_command()
         .args(["read", file.to_str().unwrap(), "-s", "T", "--no-stats"])
         .output()
         .unwrap();
@@ -2073,14 +2055,12 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
     }
     fs::write(&src_file, &src).unwrap();
 
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .env("TRM_AGENT", "codex")
         .args(["read", src_file.to_str().unwrap(), "--minimal"])
         .output()
         .unwrap();
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .env("TRM_AGENT", "codex")
         .args(["read", src_file.to_str().unwrap(), "--raw"])
         .output()
@@ -2103,9 +2083,10 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
     .unwrap();
 
     let report_path = dir.join("report.json");
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("TRM_HOME", &fake_home)
         .env("TRM_LOG_PATH", &log)
+        .env("TRM_NO_TELEMETRY", "0")
         .env("TRM_AUDIT_DIR", format!("codex:{}", audit_dir.display()))
         .args([
             "export",
@@ -2159,7 +2140,7 @@ fn markdown_auto_outline_uses_bytes_and_preserves_full_instruction_reads() {
     let structured = format!("# First\n{prose}\n## Second\n{prose}\n## Third\n{prose}\n");
     fs::write(&doc, &structured).unwrap();
     let run = |path: &std::path::Path, args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .env("TRM_CONFIG", &config)
             .args(["read", path.to_str().unwrap(), "--no-stats"])
             .args(args)
@@ -2247,7 +2228,7 @@ fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
     fs::write(&file, &first).unwrap();
 
     let run = |session: &str, args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .current_dir(&dir)
             .env("TRM_HOME", &dir)
             .env("TRM_CONFIG", &config)
@@ -2331,7 +2312,7 @@ fn delta_reads_fall_back_when_home_cache_is_unwritable() {
     let content = "A line worth remembering in the fallback cache.\n".repeat(8);
     fs::write(dir.join("notes.txt"), &content).unwrap();
     let run = |flag: &str| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .current_dir(&dir)
             .env("TRM_HOME", &dir)
             .env("TRM_CONFIG", dir.join("config.toml"))
@@ -2374,10 +2355,11 @@ fn reports_outline_drilldown_rate_for_targeted_headings_and_full_retries() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .env("TRM_HOME", &dir)
             .env("TRM_CONFIG", dir.join("config.toml"))
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_AGENT", "codex")
             .env("TRM_SESSION", "outline-rate")
             .args(args)
@@ -2425,7 +2407,7 @@ fn structured_data_auto_outline_uses_bytes_and_keeps_unicode_previews() {
         let path = dir.join(name);
         fs::write(&path, &content).unwrap();
         let run = |args: &[&str]| {
-            let out = Command::new(trm_bin())
+            let out = trm_command()
                 .env("TRM_CONFIG", &config)
                 .args(["read", path.to_str().unwrap(), "--no-stats"])
                 .args(args)
@@ -2482,9 +2464,10 @@ fn auto_yaml_with_too_few_outline_entries_does_not_count_as_outline() {
     )
     .unwrap();
 
-    let read = Command::new(trm_bin())
+    let read = trm_command()
         .env("TRM_CONFIG", &config)
         .env("TRM_LOG_PATH", &log)
+        .env("TRM_NO_TELEMETRY", "0")
         .env_remove("TRM_NO_TELEMETRY")
         .args(["read", file.to_str().unwrap()])
         .output()
@@ -2509,7 +2492,7 @@ fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
     let validate_advertised_paths = |path: &std::path::Path| {
         let content = fs::read_to_string(path).unwrap();
         let source_lines: Vec<_> = content.lines().collect();
-        let outlined = Command::new(trm_bin())
+        let outlined = trm_command()
             .args(["read", path.to_str().unwrap(), "--outline", "--no-stats"])
             .output()
             .unwrap();
@@ -2520,7 +2503,7 @@ fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
         );
         let outlined = String::from_utf8(outlined.stdout).unwrap();
         let outlined_len = outlined.len();
-        let raw = Command::new(trm_bin())
+        let raw = trm_command()
             .args(["read", path.to_str().unwrap(), "--raw", "--no-stats"])
             .output()
             .unwrap();
@@ -2541,7 +2524,7 @@ fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
             let (start, end) = range.split_once('-').unwrap_or((range, range));
             let start: usize = start.parse().unwrap();
             let end: usize = end.parse().unwrap();
-            let selected = Command::new(trm_bin())
+            let selected = trm_command()
                 .args(["read", path.to_str().unwrap(), "-s", symbol, "--no-stats"])
                 .output()
                 .unwrap();
@@ -2594,8 +2577,7 @@ fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
         vec!["read", workflow.to_str().unwrap(), "--outline"],
         vec!["read", workflow.to_str().unwrap(), "-s", "jobs.build"],
     ] {
-        let run = Command::new(trm_bin())
-            .env("TRM_LOG_PATH", &log)
+        let run = telemetry_command(&log)
             .env("TRM_AGENT", "codex")
             .env("TRM_SESSION", "yaml-symbol-drilldown")
             .env_remove("TRM_NO_TELEMETRY")
@@ -2604,8 +2586,7 @@ fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
             .unwrap();
         assert!(run.status.success());
     }
-    let stats = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let stats = telemetry_command(&log)
         .args(["stats", "--json"])
         .output()
         .unwrap();
@@ -2625,7 +2606,7 @@ fn yaml_symbol_lookup_prefers_a_complete_comma_containing_path() {
     )
     .unwrap();
     let run = |symbol: &str| {
-        let output = Command::new(trm_bin())
+        let output = trm_command()
             .args(["read", file.to_str().unwrap(), "-s", symbol, "--no-stats"])
             .output()
             .unwrap();
@@ -2657,22 +2638,19 @@ fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
     // 1. Small file -> auto passthrough ("pass")
     let small_file = dir.join("small.txt");
     fs::write(&small_file, "line 1\nline 2\n").unwrap();
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .args(["read", small_file.to_str().unwrap()])
         .output()
         .unwrap();
 
     // 2. Ranged read -> "slice"
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .args(["read", small_file.to_str().unwrap(), "-r", "1-2"])
         .output()
         .unwrap();
 
     // 3. Explicit --raw -> "raw"
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .args(["read", small_file.to_str().unwrap(), "--raw"])
         .output()
         .unwrap();
@@ -2686,14 +2664,12 @@ fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
         ));
     }
     fs::write(&md_file, &md).unwrap();
-    let _ = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let _ = telemetry_command(&log)
         .args(["read", md_file.to_str().unwrap()])
         .output()
         .unwrap();
 
-    let stats_out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let stats_out = telemetry_command(&log)
         .args(["stats", "--since", "all"])
         .output()
         .unwrap();
@@ -2703,8 +2679,7 @@ fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
     assert!(s.contains("pass"), "expected pass in By mode: {s}");
     assert!(s.contains("raw"), "expected explicit raw in By mode: {s}");
 
-    let exp_out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let exp_out = telemetry_command(&log)
         .args(["export", "--since", "all"])
         .output()
         .unwrap();
@@ -2732,8 +2707,7 @@ fn minified_json_triggers_byte_guard_in_auto_and_passes_raw() {
     assert!(payload.len() > 12_288);
     fs::write(&min_file, &payload).unwrap();
 
-    let auto_out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let auto_out = telemetry_command(&log)
         .args(["read", min_file.to_str().unwrap()])
         .output()
         .unwrap();
@@ -2750,8 +2724,7 @@ fn minified_json_triggers_byte_guard_in_auto_and_passes_raw() {
         auto_str.len()
     );
 
-    let raw_out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let raw_out = telemetry_command(&log)
         .args(["read", min_file.to_str().unwrap(), "--raw"])
         .output()
         .unwrap();
@@ -2804,9 +2777,10 @@ fn git_show_trims_commit_diff_and_passes_blob_raw() {
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "update"]);
 
-    let show_out = Command::new(trm_bin())
+    let show_out = trm_command()
         .current_dir(&dir)
         .env("TRM_LOG_PATH", &log)
+        .env("TRM_NO_TELEMETRY", "0")
         .args(["git", "show", "HEAD"])
         .output()
         .unwrap();
@@ -2823,9 +2797,10 @@ fn git_show_trims_commit_diff_and_passes_blob_raw() {
         "lockfile diff must be skipped: {show_str}"
     );
 
-    let blob_out = Command::new(trm_bin())
+    let blob_out = trm_command()
         .current_dir(&dir)
         .env("TRM_LOG_PATH", &log)
+        .env("TRM_NO_TELEMETRY", "0")
         .args(["git", "show", "HEAD:main.rs"])
         .output()
         .unwrap();
@@ -2853,22 +2828,20 @@ fn export_then_inspect_round_trips_report_file() {
     }
     fs::write(&sample, &code).unwrap();
 
-    let read_out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let read_out = telemetry_command(&log)
         .args(["read", sample.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(read_out.status.success());
 
-    let exp_out = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let exp_out = telemetry_command(&log)
         .args(["export", "--since", "all", "-o", report.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(exp_out.status.success());
     assert!(report.exists());
 
-    let inspect_out = Command::new(trm_bin())
+    let inspect_out = trm_command()
         .args(["inspect", report.to_str().unwrap()])
         .output()
         .unwrap();
@@ -2896,8 +2869,7 @@ fn pipe_summarizes_json_and_collapses_logs() {
         .collect();
     let json_input = format!("[{}]", items.join(","));
 
-    let mut child = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let mut child = telemetry_command(&log)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -2923,8 +2895,7 @@ fn pipe_summarizes_json_and_collapses_logs() {
         logs.push_str(&format!("2026-11-27T12:00:{:02} INFO tick\n", i % 60));
     }
     logs.push_str("2026-11-27T12:02:00 ERROR fatal failure\n");
-    let mut child2 = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let mut child2 = telemetry_command(&log)
         .args(["pipe"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2958,7 +2929,7 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
     let hooks_file = gemini_cfg.join("hooks.json");
     fs::write(&hooks_file, "{\n  \"other-hook\": {\"Stop\": []}\n}\n").unwrap();
 
-    let inst = Command::new(trm_bin())
+    let inst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["install", "--hook", "--only", "antigravity"])
         .output()
@@ -2979,7 +2950,7 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
     );
 
     // Uninstall removes only trm-rewrite
-    let uninst = Command::new(trm_bin())
+    let uninst = trm_command()
         .env("TRM_HOME", &fake_home)
         .args(["uninstall", "--only", "antigravity"])
         .output()
@@ -2996,7 +2967,7 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
     );
 
     // Direct `trm hook agy` execution
-    let mut agy = Command::new(trm_bin())
+    let mut agy = trm_command()
         .args(["hook", "agy"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -3011,7 +2982,7 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
     assert!(agy_out.contains("trm cat README.md"), "got: {agy_out}");
 
     // Direct `trm hook claude` execution
-    let mut claude = Command::new(trm_bin())
+    let mut claude = trm_command()
         .args(["hook", "claude"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -3063,9 +3034,10 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
     }
     fs::write(&log, events).unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .env("TRM_HOME", &dir)
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
             .args(args)
             .output()
             .unwrap();
@@ -3104,6 +3076,8 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
 #[test]
 fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
     let dir = temp_dir("repo_map");
+    let scratch_log = dir.join("scratch.jsonl");
+    fs::write(&scratch_log, "existing events\n").unwrap();
     for folder in ["src", "tests", "target"] {
         fs::create_dir_all(dir.join(folder)).unwrap();
     }
@@ -3121,8 +3095,9 @@ fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
     fs::write(dir.join("target/generated.rs"), "pub fn generated() {}\n").unwrap();
 
     let run = |args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .current_dir(&dir)
+            .env("TRM_LOG_PATH", &scratch_log)
             .args(args)
             .output()
             .unwrap();
@@ -3183,6 +3158,10 @@ fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
         tracked.contains("PublicType") && !tracked.contains("worker_entry"),
         "{tracked}"
     );
+    assert_eq!(
+        fs::read_to_string(&scratch_log).unwrap(),
+        "existing events\n"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3216,7 +3195,7 @@ fn context_audit_flags_repeated_rules_and_keeps_skill_bodies_out_of_startup_tota
     let metadata = "---\r\nname: example\r\ndescription: Example skill.\r\n---\r\n";
     fs::write(&skill, metadata).unwrap();
     let audit = |extra: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .current_dir(&repo)
             .env("TRM_HOME", &home)
             .args(["audit", "--context", "--agent", "codex"])
@@ -3283,7 +3262,7 @@ fn audit_context_offline_and_export_anon() {
     )
     .unwrap();
 
-    let ctx_out = Command::new(trm_bin())
+    let ctx_out = trm_command()
         .env("TRM_HOME", &dir)
         .args(["audit", "--context"])
         .output()
@@ -3301,15 +3280,13 @@ fn audit_context_offline_and_export_anon() {
     let big_md = "Prose line with enough bytes to exceed 300 tokens in telemetry.\n".repeat(40);
     fs::write(&secret_file, &big_md).unwrap();
 
-    let r = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let r = telemetry_command(&log)
         .args(["read", secret_file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(r.status.success());
 
-    let exp = Command::new(trm_bin())
-        .env("TRM_LOG_PATH", &log)
+    let exp = telemetry_command(&log)
         .args(["export", "--since", "all", "--anon"])
         .output()
         .unwrap();
@@ -3337,7 +3314,7 @@ fn install_dry_run_leaves_user_config_untouched() {
     fs::write(&gemini_md, orig_md).unwrap();
     fs::write(&hooks_json, orig_hooks).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("TRM_HOME", &dir)
         .args(["install", "--hook", "--dry-run"])
         .output()
@@ -3361,7 +3338,7 @@ fn pipe_raw_preserves_binary_and_non_utf8_bytes() {
     use std::process::Stdio;
 
     for payload in [b"A\0B".as_slice(), b"A\xffB".as_slice()] {
-        let mut child = Command::new(trm_bin())
+        let mut child = trm_command()
             .args(["pipe", "--raw", "--no-stats"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -3373,7 +3350,7 @@ fn pipe_raw_preserves_binary_and_non_utf8_bytes() {
         assert_eq!(out.stdout, payload, "raw pipe altered bytes");
     }
 
-    let mut child = Command::new(trm_bin())
+    let mut child = trm_command()
         .args(["pipe", "--no-stats"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3404,7 +3381,7 @@ fn git_status_z_passes_through_nul_delimited_bytes() {
         .unwrap();
     assert!(git_out.status.success());
 
-    let trm_out = Command::new(trm_bin())
+    let trm_out = trm_command()
         .current_dir(&dir)
         .args(["git", "--no-stats", "status", "-z"])
         .output()
@@ -3440,7 +3417,7 @@ fn export_keeps_all_bypasses_past_200_and_anon_hides_operands() {
     }
     fs::write(claude_proj.join("session.jsonl"), lines).unwrap();
 
-    let out = Command::new(trm_bin())
+    let out = trm_command()
         .env("TRM_HOME", &dir)
         .args(["export", "--anon"])
         .output()
@@ -3502,9 +3479,10 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
     fs::write(&log, events).unwrap();
 
     let run = |args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .env("TRM_HOME", &dir)
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_AUDIT_DIR", format!("claude:{}", audit_dir.display()))
             .args(args)
             .output()
@@ -3584,7 +3562,7 @@ fn telemetry_opt_out_preserves_existing_events() {
     fs::write(&src, "fn main() {}\n").unwrap();
     fs::write(&log, "existing log\n").unwrap();
 
-    let output = Command::new(trm_bin())
+    let output = trm_command()
         .env("TRM_NO_TELEMETRY", "1")
         .env("TRM_LOG_PATH", &log)
         .args(["read", src.to_str().unwrap()])
@@ -3650,7 +3628,7 @@ fn broken_pipe_stops_silently_with_success_status() {
     fs::write(&big, &content).unwrap();
 
     // Explicit write + flush path (`emit_and_log`).
-    let mut read_cmd = Command::new(trm_bin());
+    let mut read_cmd = trm_command();
     read_cmd.env("TRM_NO_TELEMETRY", "1").args([
         "read",
         big.to_str().unwrap(),
@@ -3660,7 +3638,7 @@ fn broken_pipe_stops_silently_with_success_status() {
     assert_closes_cleanly(read_cmd);
 
     // Raw stdin passthrough path.
-    let mut pipe_cmd = Command::new(trm_bin());
+    let mut pipe_cmd = trm_command();
     pipe_cmd
         .env("TRM_NO_TELEMETRY", "1")
         .arg("pipe")
@@ -3687,7 +3665,7 @@ fn install_and_uninstall_finish_all_agents_when_stdout_closed() {
         // fails with EPIPE before any agent is updated.
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(reader);
-        let mut child = Command::new(trm_bin())
+        let mut child = trm_command()
             .env("TRM_HOME", &home)
             .env("TRM_NO_TELEMETRY", "1")
             .args(args)
@@ -3799,10 +3777,11 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
     contents.push('\n');
     fs::write(&log, contents).unwrap();
     let run = |args: &[&str]| {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .env("TRM_HOME", &dir)
             .env("TRM_AUDIT_DIR", format!("codex:{}", transcripts.display()))
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
             .args(args)
             .output()
             .unwrap();
@@ -3861,9 +3840,10 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
     )
     .unwrap();
     for (range, expected) in [("1-50", "line 1"), ("40-60", "line 40")] {
-        let out = Command::new(trm_bin())
+        let out = trm_command()
             .env("TRM_HOME", &dir)
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_SESSION", "truncation")
             .env_remove("TRM_NO_TELEMETRY")
             .args([
@@ -3904,10 +3884,11 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     }
 
     let run = |session: &str, args: &[&str]| {
-        let output = Command::new(trm_bin())
+        let output = trm_command()
             .current_dir(&dir)
             .env("TRM_HOME", &dir)
             .env("TRM_LOG_PATH", &log)
+            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_SESSION", session)
             .env_remove("TRM_NO_TELEMETRY")
             .args(args)
