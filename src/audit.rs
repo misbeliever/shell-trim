@@ -1722,14 +1722,14 @@ mod tests {
             ReadCmdKind::Cargo
         );
 
-        // Partial chain: `grep --include=... && rg token src` only rewrites `rg`, NOT `grep`
-        let chain = "grep --include=*.rs token src && rg token src";
+        // Partial chain: `egrep ... && rg token src` only rewrites `rg`, NOT `egrep`
+        let chain = "egrep token src && rg token src";
         assert_eq!(
             promote_if_hook_rewritten(
                 "agy",
                 ReadCmdKind::Grep,
                 chain,
-                "grep --include=*.rs token src",
+                "egrep token src",
                 Some("sess-1"),
                 Some(1_000),
                 &mut events,

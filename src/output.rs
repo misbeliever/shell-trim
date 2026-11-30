@@ -7,6 +7,7 @@
 //! Every other I/O error is still reported with its message.
 
 use std::io::{self, Write};
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static PIPE_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -99,4 +100,21 @@ macro_rules! outln {
     ($($arg:tt)*) => {
         $crate::output::line(format_args!($($arg)*))?
     };
+}
+
+/// Become the real tool, so streaming, signals and exit codes are exactly its own.
+pub(crate) fn exec_native(mut cmd: Command) -> Result<ExitCode, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = cmd.exec();
+        Err(format!("failed to run {:?}: {error}", cmd.get_program()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd
+            .status()
+            .map_err(|e| format!("failed to run {:?}: {e}", cmd.get_program()))?;
+        Ok(ExitCode::from(status.code().unwrap_or(2) as u8))
+    }
 }

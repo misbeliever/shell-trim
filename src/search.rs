@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -17,6 +17,9 @@ const BLOCK_FALLBACK_RADIUS: usize = 8;
 const BLOCK_TOTAL_LINE_CAP: usize = 120;
 
 pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
+    if opts.grep {
+        return run_grep(opts);
+    }
     let is_files_mode = opts.rg_args.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -113,6 +116,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             raw_bytes
         };
         telemetry::log_search_event(
+            "rg",
             &query_key,
             &opts.rg_args,
             req_mode,
@@ -124,6 +128,153 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::from(code as u8))
+}
+
+/// grep's flags, pattern syntax and file selection differ from ripgrep's, so run the
+/// real tool. Its output may feed a script, so it is intercepted and cut only when a limit
+/// is asked for and every flag is known to be safe to shorten.
+fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
+    let req_mode = if opts.raw {
+        "raw"
+    } else if opts.all {
+        "all"
+    } else {
+        "auto"
+    };
+    let log = |eff_mode: &str, lines: usize, raw_bytes: usize, out_bytes: usize| {
+        if opts.log_stats {
+            telemetry::log_search_event(
+                "grep",
+                &extract_query_key(&opts.rg_args),
+                &opts.rg_args,
+                req_mode,
+                eff_mode,
+                lines,
+                raw_bytes,
+                out_bytes,
+            );
+        }
+    };
+    let limited = (opts.max_total.is_some() || opts.max_chars.is_some())
+        && !opts.raw
+        && !opts.all
+        && is_shortenable_grep(opts.rg_args.iter().map(String::as_str));
+    if !limited {
+        // Sizes are unknown: grep writes straight to our stdout
+        log("raw", 0, 0, 0);
+        let mut cmd = Command::new("grep");
+        cmd.args(&opts.rg_args);
+        return crate::output::exec_native(cmd);
+    }
+
+    // grep holds output back when writing to a pipe unless told otherwise
+    let mut cmd = Command::new("grep");
+    cmd.arg("--line-buffered")
+        .args(&opts.rg_args)
+        .stdout(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run grep: {e}"))?;
+    let stdout = child.stdout.take().ok_or("grep stdout not captured")?;
+    let sizes = stream_capped(
+        BufReader::new(stdout),
+        opts.max_total.unwrap_or(usize::MAX),
+        opts.max_chars.unwrap_or(usize::MAX),
+    );
+    if sizes.is_err() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed to wait for grep: {e}"))?;
+    let (lines, raw_bytes, out_bytes) = sizes?;
+
+    if raw_bytes > 0 {
+        let eff_mode = if out_bytes < raw_bytes {
+            "grouped"
+        } else {
+            "raw"
+        };
+        log(eff_mode, lines, raw_bytes, out_bytes);
+    }
+
+    // grep uses 1 for "no match", so death by signal must report 2
+    Ok(ExitCode::from(status.code().unwrap_or(2) as u8))
+}
+
+/// Print each line as it arrives, so a search that times out still shows its matches.
+/// Returns (input lines, input bytes, output bytes).
+fn stream_capped(
+    mut input: impl BufRead,
+    max_total: usize,
+    max_chars: usize,
+) -> Result<(usize, usize, usize), String> {
+    let (mut lines, mut raw_bytes, mut out_bytes) = (0usize, 0usize, 0usize);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = input
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("failed to read grep output: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        lines += 1;
+        raw_bytes += read;
+        if lines > max_total {
+            continue;
+        }
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        // Short and binary lines keep their original bytes
+        let cut = (text.len() > max_chars && !text.contains(&0))
+            .then(|| truncate_clean(&String::from_utf8_lossy(text), max_chars) + "\n")
+            .filter(|cut| cut.len() < line.len());
+        let shown = cut.as_ref().map_or(&line[..], |cut| cut.as_bytes());
+        crate::output::write_flush(shown)?;
+        out_bytes += shown.len();
+    }
+    let omitted = lines.saturating_sub(max_total);
+    if omitted > 0 {
+        let notice = format!("[trm: +{omitted} more lines — pass --all]\n");
+        crate::output::write_flush(notice.as_bytes())?;
+        out_bytes += notice.len();
+    }
+    Ok((lines, raw_bytes, out_bytes))
+}
+
+/// grep output may be shortened only when every flag just selects files or lines.
+/// Anything else, known or not, runs exactly like grep. Shared with the hook.
+pub(crate) fn is_shortenable_grep<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if ["--include=", "--exclude=", "--exclude-dir="]
+            .iter()
+            .any(|p| arg.starts_with(p))
+        {
+            continue;
+        }
+        let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            continue; // pattern, path, or stdin
+        };
+        let letters = flags.trim_end_matches(|c: char| c.is_ascii_digit());
+        let count = &flags[letters.len()..];
+        let context = letters.strip_suffix(['A', 'B', 'C']);
+        let switches = context.unwrap_or(letters);
+        if !switches.chars().all(|c| "rRniwxEFHIsv".contains(c)) {
+            return false;
+        }
+        let count_ok = match context {
+            Some(_) if count.is_empty() => args
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+            Some(_) => true,
+            None => count.is_empty(),
+        };
+        if !count_ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn raw_str_line_count(bytes: &[u8]) -> usize {
@@ -508,4 +659,40 @@ fn truncate_clean(s: &str, max_chars: usize) -> String {
     }
     let omitted = trimmed.len().saturating_sub(end);
     format!("{}… [+{omitted} chars]", &trimmed[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortens_grep_only_for_known_safe_flags() {
+        let ok = |s: &str| is_shortenable_grep(s.split_whitespace());
+        for safe in [
+            "foo f",
+            "-rniwxEFHIsv foo .",
+            "-R -A 3 -B2 -rnC 4 foo .",
+            "--include=*.rs --exclude=a --exclude-dir=t -r foo .",
+        ] {
+            assert!(ok(safe), "{safe}");
+        }
+        for exact in [
+            "-o x f",
+            "-c x f",
+            "-rl x .",
+            "-L x f",
+            "-e -- -o f",
+            "-- x f",
+            "--line-buffered x f",
+            "--count x f",
+            "--include *.rs x f",
+            "-z x f",
+            "-f p f",
+            "-m1 x f",
+            "-A x f",
+            "-5 x f",
+        ] {
+            assert!(!ok(exact), "{exact}");
+        }
+    }
 }

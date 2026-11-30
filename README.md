@@ -117,8 +117,10 @@ trm read src/big.ts --outline
 
 ---
 
-### `trm rg` (alias: `trm grep`) — Grouped Search + Auto-Block Expansion
-Both commands wrap ripgrep and accept its flags (`-i`, `-F`, `-w`, `-g`, `-t`, `-C`, `--files`, `-l`, `-c`). Ripgrep uses `-E` for `--encoding` and supports regex alternation by default. For `grep -E 'foo|bar' path`, use `trm rg 'foo|bar' path`.
+### `trm rg` — Grouped Search + Auto-Block Expansion
+`trm rg` wraps ripgrep and accepts its flags (`-i`, `-F`, `-w`, `-g`, `-t`, `-C`, `--files`, `-l`, `-c`).
+
+`trm grep` runs the real `grep`, so flags, patterns and searched files behave exactly as in `grep`. Its output is exact unless you ask for a limit with `--max N` or `--max-chars N`, and a limit applies only when every flag is on the safe list: `-r -R -n -i -w -x -E -F -H -I -s -v`, `-A/-B/-C N`, `--include=`, `--exclude=`, `--exclude-dir=`. Any other flag (`-c`, `-l`, `-o`, `-e`, `--line-buffered`, …) runs exactly like `grep`, streaming included. The `--hook` rewrite touches only safe-list `grep` commands with no pipe or redirect, where the output goes straight to the agent, and adds both limits (`--all` to opt out). Shortened matches are printed as they arrive, so a search that times out still shows them; the omitted-line count follows when `grep` finishes. `tail -f` is always handed to the real `tail`. `trm` options work before or after the pattern and paths, but directly after a `grep` flag they are passed to `grep` as that flag's value. The grouping and block expansion below apply to `trm rg` only.
 
 - **Broad searches (> 3 hits):** grouped by file, trimmed indentation, capped at 6/file & 50 total (180 chars/line).
 - **Focused searches (1–3 hits):** automatically expands each match to its **enclosing function/method body** (or `±8` raw lines) so agents can edit in **1 tool call instead of `rg` → `read`**.

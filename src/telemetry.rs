@@ -1293,7 +1293,9 @@ pub fn command_fingerprint(program: &str, args: &[String]) -> Option<String> {
     Some(format!("{hash:016x}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn log_search_event(
+    engine: &str,
     query_key: &str,
     args: &[String],
     req_mode: &str,
@@ -1305,7 +1307,7 @@ pub fn log_search_event(
     log_cmd_event(
         "rg",
         query_key,
-        command_fingerprint("rg", args),
+        command_fingerprint(engine, args),
         "search",
         req_mode,
         eff_mode,

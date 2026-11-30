@@ -1,6 +1,9 @@
 use std::io::{self, Read};
 
+use crate::cli::is_follow_flag;
+use crate::config::Config;
 use crate::json::{JsonParser, JsonValue, json_string};
+use crate::search::is_shortenable_grep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookTarget {
@@ -97,11 +100,13 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
 
     for part in parts {
         let s = part.trim();
-        if should_wrap(s) {
-            new_parts.push(format!("trm {s}"));
-            changed = true;
-        } else {
-            new_parts.push(s.to_string());
+        let wrapped = should_wrap(s).then(|| format!("trm {s}"));
+        match limit_grep(wrapped.as_deref().unwrap_or(s)).or(wrapped) {
+            Some(new) => {
+                new_parts.push(new);
+                changed = true;
+            }
+            None => new_parts.push(s.to_string()),
         }
     }
 
@@ -110,6 +115,26 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Pipes and redirects never get this far, so this grep output goes straight to the
+/// agent and can be shortened when its flags are known to be safe.
+fn limit_grep(cmd: &str) -> Option<String> {
+    let args = cmd.strip_prefix("trm grep ")?;
+    let chosen = args.split_whitespace().any(|a| {
+        matches!(a, "--all" | "--raw" | "--max" | "--max-chars")
+            || a.starts_with("--max=")
+            || a.starts_with("--max-chars=")
+    });
+    if chosen || !is_shortenable_grep(args.split_whitespace()) {
+        return None;
+    }
+    let cfg = Config::load();
+    Some(format!(
+        "trm grep --max {} --max-chars {} {args}",
+        cfg.rg_max_total,
+        cfg.rg_max_chars.max(20)
+    ))
 }
 
 fn split_and_outside_quotes(cmd: &str) -> Option<Vec<String>> {
@@ -128,6 +153,12 @@ fn split_and_outside_quotes(cmd: &str) -> Option<Vec<String>> {
             } else if ch == q {
                 quote = None;
             }
+        } else if ch == '\\' {
+            // An escaped quote must not open a string that would hide a later pipe
+            buf.push(ch);
+            buf.extend(chars.next());
+        } else if ch == '$' && chars.peek() == Some(&'\'') {
+            return None; // $'…' has its own escaping rules
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
             buf.push(ch);
@@ -158,17 +189,12 @@ fn should_wrap(seg: &str) -> bool {
     if !PREFIXES.iter().any(|p| seg.starts_with(p)) {
         return false;
     }
-    if seg.starts_with("grep ")
-        && [
-            "--include",
-            "--exclude",
-            "--exclude-dir",
-            "--exclude-from",
-            "--line-buffered",
-        ]
-        .iter()
-        .any(|f| seg.contains(f))
+    if let Some(args) = seg.strip_prefix("grep ")
+        && !is_shortenable_grep(args.split_whitespace())
     {
+        return false;
+    }
+    if seg.starts_with("tail ") && seg.split_whitespace().any(is_follow_flag) {
         return false;
     }
     if seg.starts_with("find ")
@@ -258,11 +284,38 @@ mod tests {
             rewrite_shell_command("rg \"foo|bar\" src/"),
             Some("trm rg \"foo|bar\" src/".to_string())
         );
-        assert_eq!(
-            rewrite_shell_command("grep -rnE \"unwrap|panic\" src --include=*.rs"),
-            None
-        );
         assert_eq!(rewrite_shell_command("trm rg foo src/"), None);
+    }
+
+    #[test]
+    fn limits_grep_only_when_output_reaches_the_agent() {
+        for cmd in [
+            "grep -rnE \"unwrap|panic\" src --include=*.rs",
+            "trm grep -rn foo .",
+        ] {
+            let out = rewrite_shell_command(cmd).unwrap();
+            assert!(out.starts_with("trm grep --max "), "{out}");
+            assert!(out.contains(" --max-chars "), "{out}");
+            assert!(out.ends_with(cmd.split_once("grep ").unwrap().1), "{out}");
+        }
+        for cmd in [
+            "grep foo . | wc -l",
+            "trm grep foo . > out.txt",
+            "grep a\\\"b f | grep c\\\"d",
+            "grep $'a\\'b' f | wc -l",
+            "trm grep --all foo .",
+            "trm grep foo . --raw",
+            "trm grep --max 5 foo .",
+            "grep -e -- -o f",
+            "trm grep -o foo f",
+            "grep --line-buffered x log",
+            "grep -c foo f",
+            "tail -f log",
+            "tail -n 5 -F log",
+            "tail --follow=name log",
+        ] {
+            assert_eq!(rewrite_shell_command(cmd), None, "{cmd}");
+        }
     }
 
     #[test]

@@ -183,6 +183,8 @@ impl Default for PipeOptions {
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
+    /// Invoked as `trm grep`: run the real grep, not ripgrep.
+    pub grep: bool,
     pub rg_args: Vec<String>,
     pub all: bool,
     pub raw: bool,
@@ -240,6 +242,8 @@ pub enum Command {
     Read(ReadOptions),
     Map(MapOptions),
     Search(SearchOptions),
+    /// `tail -f`: handed to the real tail unchanged
+    Follow(Vec<String>),
     Swift(&'static str, ExecTrimOptions),
     Cargo(ExecTrimOptions),
     Git(ExecTrimOptions),
@@ -263,7 +267,8 @@ trm — fast, language-aware shell output trimmer for AI coding agents
 USAGE:
   trm read <file|-> [files...] [options]   (aliases: trm cat|head|tail|sed -n)
   trm map [dir] [--budget N]              repo shape and declarations (default: 600 estimated tokens)
-  trm rg [options] <rg-args...>            (alias: trm grep)
+  trm rg [options] <rg-args...>            grouped ripgrep search
+  trm grep [options] <grep-args...>        real grep, exact unless --max/--max-chars
   trm swift [options] <args...>            trim swift build/test output (also: trm swiftc)
   trm cargo [options] <args...>            trim cargo build/check/clippy/test output
   trm git [options] <args...>              compact git status/diff/log/show output
@@ -297,7 +302,10 @@ READ OPTIONS:
       --delta            skip unchanged recent full reads in the same session
       --no-stats         do not record telemetry for this invocation
 
-SEARCH OPTIONS (trm rg / trm grep):
+SEARCH OPTIONS (trm rg / trm grep; grep ignores --block and --per-file, and
+reads an option right after one of its own flags as that flag's value.
+The defaults below apply to rg. grep output is cut only when you set a limit
+and its flags are among -rRniwxEFHIsv, -A/-B/-C, --include=, --exclude[-dir]=):
       --all              disable match caps (show all matches, grouped)
       --block            expand matches to enclosing function/context block (auto for 1-3 hits)
       --no-block         disable auto block expansion on 1-3 hits
@@ -306,7 +314,7 @@ SEARCH OPTIONS (trm rg / trm grep):
       --max-chars <N>    truncate matched lines longer than N chars (default: 180)
       --raw              pass through raw rg output unmodified
       --no-stats         do not record telemetry
-  (all other flags and paths are passed straight to rg)
+  (all other flags and paths are passed straight to rg or grep)
 
 STATS OPTIONS:
   -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: all)
@@ -368,7 +376,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "head" => parse_head_tail_alias(&args[1..], false),
         "tail" => parse_head_tail_alias(&args[1..], true),
         "sed" => parse_sed_alias(&args[1..]),
-        "rg" | "grep" => parse_search(&args[1..]),
+        "rg" => parse_search(&args[1..], false),
+        "grep" => parse_search(&args[1..], true),
         "swift" => parse_exec_trim(&args[1..], AllFlagMode::LeadingOnly, |o| {
             Command::Swift("swift", o)
         }),
@@ -930,7 +939,7 @@ fn validate_install_target(s: &str) -> Result<(), String> {
     }
 }
 
-fn parse_search(args: &[String]) -> Result<Command, String> {
+fn parse_search(args: &[String], grep: bool) -> Result<Command, String> {
     if args.is_empty() {
         return Err("missing search pattern (e.g. 'trm rg pattern [path]')".into());
     }
@@ -945,9 +954,17 @@ fn parse_search(args: &[String]) -> Result<Command, String> {
 
     let mut i = 0;
     let mut passthrough_rest = false;
+    let mut after_grep_flag = false;
     while i < args.len() {
         let a = args[i].as_str();
         if passthrough_rest {
+            rg_args.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        // After a grep flag the next argument may be its value, whatever it looks like
+        if std::mem::take(&mut after_grep_flag) && a != "--" {
+            after_grep_flag = a.starts_with('-');
             rg_args.push(args[i].clone());
             i += 1;
             continue;
@@ -957,7 +974,7 @@ fn parse_search(args: &[String]) -> Result<Command, String> {
                 passthrough_rest = true;
                 rg_args.push(args[i].clone());
             }
-            "-h" | "--help" if rg_args.is_empty() => return Ok(Command::Help),
+            "-h" | "--help" if !grep && rg_args.is_empty() => return Ok(Command::Help),
             "--all" => all = true,
             "--raw" => raw = true,
             "--block" => block = Some(true),
@@ -1002,7 +1019,18 @@ fn parse_search(args: &[String]) -> Result<Command, String> {
                 }
                 max_chars = Some(n);
             }
-            _ => rg_args.push(args[i].clone()),
+            // The next argument is the pattern, even if it looks like a trm option
+            "-e" | "--regexp" if !grep => {
+                rg_args.push(args[i].clone());
+                if let Some(pattern) = args.get(i + 1) {
+                    rg_args.push(pattern.clone());
+                    i += 1;
+                }
+            }
+            _ => {
+                rg_args.push(args[i].clone());
+                after_grep_flag = grep && a.starts_with('-');
+            }
         }
         i += 1;
     }
@@ -1012,6 +1040,7 @@ fn parse_search(args: &[String]) -> Result<Command, String> {
     }
 
     Ok(Command::Search(SearchOptions {
+        grep,
         rg_args,
         all,
         raw,
@@ -1133,11 +1162,20 @@ fn parse_ui(args: &[String]) -> Result<Command, String> {
     Ok(Command::Ui(UiOptions { since_label, once }))
 }
 
+/// Splits at the first `--`: options and trm flags come before it, files after.
+fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
+    match args.iter().position(|a| a == "--") {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[]),
+    }
+}
+
 fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
     let mut paths = Vec::new();
     let mut line_numbers = false;
     let mut log_stats = true;
-    for a in args {
+    let (flags, files) = split_at_double_dash(args);
+    for a in flags {
         match a.as_str() {
             "-n" | "-b" => line_numbers = true,
             "--no-stats" => log_stats = false,
@@ -1145,6 +1183,7 @@ fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
             s => paths.push(s.to_string()),
         }
     }
+    paths.extend_from_slice(files);
     if paths.is_empty() {
         if !std::io::stdin().is_terminal() {
             paths.push("-".to_string());
@@ -1168,17 +1207,33 @@ fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
     }))
 }
 
+pub(crate) fn is_follow_flag(arg: &str) -> bool {
+    arg.starts_with("--follow")
+        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['f', 'F']))
+}
+
 fn parse_head_tail_alias(args: &[String], is_tail: bool) -> Result<Command, String> {
+    let (flags, files) = split_at_double_dash(args);
+    if is_tail && flags.iter().any(|a| is_follow_flag(a)) {
+        let mut native: Vec<String> = flags
+            .iter()
+            .filter(|a| *a != "--no-stats")
+            .cloned()
+            .collect();
+        // The `--` and the files after it go through untouched
+        native.extend_from_slice(&args[flags.len()..]);
+        return Ok(Command::Follow(native));
+    }
     let mut paths = Vec::new();
     let mut count: usize = 10;
     let mut log_stats = true;
     let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
+    while i < flags.len() {
+        let a = flags[i].as_str();
         match a {
             "-n" | "--lines" => {
                 i += 1;
-                let v = args.get(i).ok_or("missing value for -n")?;
+                let v = flags.get(i).ok_or("missing value for -n")?;
                 count = v
                     .trim_start_matches('+')
                     .parse()
@@ -1204,6 +1259,7 @@ fn parse_head_tail_alias(args: &[String], is_tail: bool) -> Result<Command, Stri
         }
         i += 1;
     }
+    paths.extend_from_slice(files);
     if paths.is_empty() {
         if !std::io::stdin().is_terminal() {
             paths.push("-".to_string());
@@ -1237,13 +1293,14 @@ fn parse_sed_alias(args: &[String]) -> Result<Command, String> {
     let mut paths = Vec::new();
     let mut log_stats = true;
     let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
+    let (flags, operands) = split_at_double_dash(args);
+    while i < flags.len() {
+        let a = flags[i].as_str();
         match a {
             "-n" | "--quiet" | "--silent" => {}
             "-e" => {
                 i += 1;
-                let v = args.get(i).ok_or("missing expression for -e")?;
+                let v = flags.get(i).ok_or("missing expression for -e")?;
                 expr = Some(v.clone());
             }
             "--no-stats" => log_stats = false,
@@ -1259,6 +1316,9 @@ fn parse_sed_alias(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
+    let mut operands = operands.iter().cloned();
+    let expr = expr.or_else(|| operands.next());
+    paths.extend(operands);
     let expr = expr.ok_or("trm sed: missing range expression (e.g. '1,80p')")?;
     if paths.is_empty() {
         return Err("trm sed: missing <file>".into());

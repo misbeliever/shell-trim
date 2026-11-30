@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Native grep compatibility**. `trm grep` uses the platform's grep for native flags, regular expressions, and recursive file selection. It preserves streaming and exact output by default, with optional caps for ordinary matches. The hook applies caps only to supported search forms, and telemetry distinguishes grep retries from ripgrep retries. `trm rg` continues to provide grouped search and block expansion.
+- **File aliases**. `trm tail -f` and `-F` stream through native tail. `trm cat`, `head`, `tail`, and `sed -n` accept filenames that look like flags after `--`.
+
 ## v0.3.5 — Codex Token Usage and Map Telemetry
 
 ### Features

@@ -42,6 +42,11 @@ fn main() -> ExitCode {
         ),
         Ok(cli::Command::Read(opts)) => finish(read::run(&opts), "trm read", 1),
         Ok(cli::Command::Search(opts)) => finish_code(search::run(&opts), "trm rg", 2),
+        Ok(cli::Command::Follow(args)) => {
+            let mut tail = std::process::Command::new("tail");
+            tail.args(args);
+            finish_code(output::exec_native(tail), "trm tail", 1)
+        }
         Ok(cli::Command::Swift(bin, opts)) => {
             finish_code(swift::run(bin, &opts), &format!("trm {bin}"), 2)
         }

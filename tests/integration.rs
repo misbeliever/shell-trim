@@ -619,6 +619,7 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
             "--max-chars",
             "60",
             "--no-stats",
+            "-r",
             "wide",
             dir.to_str().unwrap(),
         ])
@@ -645,6 +646,263 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
     let sj = String::from_utf8(stats.stdout).unwrap();
     assert!(sj.contains("\"events\":3"), "got: {sj}");
     assert!(sj.contains("\"trim_misses\":1"), "got: {sj}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_pattern_after_e_is_not_read_as_a_trm_option() {
+    let dir = temp_dir("rg_e_pattern");
+    fs::write(dir.join("flags.txt"), "--raw\n").unwrap();
+    let out = trm_command()
+        .args(["rg", "--no-stats", "-e", "--raw", "flags.txt"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--raw"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_grep_and_tail_follow_print_before_input_ends() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = temp_dir("streaming");
+    fs::write(dir.join("log"), "x first\n").unwrap();
+    for args in [
+        &["grep", "--no-stats", "--max", "1", "--line-buffered", "x"][..],
+        &["grep", "--no-stats", "--max", "5", "x"],
+        &["tail", "-f", "log"],
+    ] {
+        let mut child = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"x first\n").unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+        });
+        let line = rx.recv_timeout(Duration::from_secs(10));
+        let running = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        reader.join().unwrap();
+        assert_eq!(line.as_deref(), Ok("x first\n"), "{args:?}");
+        assert!(running, "{args:?} exited early");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_aliases_treat_everything_after_double_dash_as_a_file() {
+    let dir = temp_dir("double_dash");
+    fs::write(dir.join("first.log"), "one\n").unwrap();
+    fs::write(dir.join("--follow.log"), "two\n").unwrap();
+    fs::write(dir.join("--no-stats"), "three\n").unwrap();
+    for args in [
+        &["tail", "--no-stats", "--"][..],
+        &["head", "--no-stats", "--"],
+        &["cat", "--no-stats", "--"],
+        &["sed", "--no-stats", "-n", "1p", "--"],
+    ] {
+        let out = trm_command()
+            .args(args)
+            .args(["first.log", "--follow.log", "--no-stats"])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        for expected in ["one", "two", "three"] {
+            assert!(text.contains(expected), "{args:?}: {text}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grep_and_rg_never_share_a_retry_fingerprint() {
+    let dir = temp_dir("engine_fingerprint");
+    let log = dir.join("events.jsonl");
+    fs::write(dir.join("f"), "needle\n").unwrap();
+    for engine in ["rg", "grep"] {
+        let status = telemetry_command(&log)
+            .args([engine, "needle", "f"])
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success());
+    }
+    let text = fs::read_to_string(&log).unwrap();
+    let prints: Vec<&str> = text
+        .lines()
+        .map(|l| {
+            l.split("\"fp\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(prints.len(), 2, "{text}");
+    assert_ne!(prints[0], prints[1]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn grep_matches_native_stdio_and_status_without_ripgrep_on_path() {
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+
+    let dir = temp_dir("grep_only_path");
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    symlink("/usr/bin/grep", bin.join("grep")).unwrap();
+    fs::write(dir.join("matches"), "--\n".repeat(60)).unwrap();
+
+    for (args, stdin, code) in [
+        (&["-n", "needle"][..], &b"needle\nother\n"[..], 0),
+        (&["-n", "needle"][..], &b""[..], 1),
+        (&["needle", "missing"][..], &b""[..], 2),
+        (&["-e", "--", "-o", "matches"][..], &b""[..], 0),
+    ] {
+        let run = |mut command: Command| {
+            let mut child = command
+                .args(args)
+                .current_dir(&dir)
+                .env("PATH", &bin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(stdin).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let native = run(Command::new("grep"));
+        let mut command = trm_command();
+        command.args(["grep", "--max", "1"]);
+        let wrapped = run(command);
+        assert_eq!(native.status.code(), Some(code), "{args:?}");
+        assert_eq!(wrapped.status, native.status, "{args:?}");
+        assert_eq!(wrapped.stdout, native.stdout, "{args:?}");
+        assert_eq!(wrapped.stderr, native.stderr, "{args:?}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn grep_matches_real_grep_and_caps_only_on_request() {
+    let dir = temp_dir("grep_parity");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/a.txt"), "alpha secret\nfoo(1)\nbar\n").unwrap();
+    fs::write(dir.join(".gitignore"), "ignored.env\n").unwrap();
+    fs::write(dir.join("ignored.env"), "secret=1\n").unwrap();
+    fs::write(dir.join(".hidden"), "secret=2\n").unwrap();
+
+    for args in [
+        &["-r", "secret", "."][..],
+        &["-rn", "secret", "."],
+        &["-h", "foo", "src/a.txt"],
+        &["-E", "foo|bar", "src/a.txt"],
+        &["foo(", "src/a.txt"],
+        &["-c", "nomatch", "src/a.txt"],
+    ] {
+        let real = Command::new("grep")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let ours = trm_command()
+            .args(["grep", "--no-stats"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(ours.stdout, real.stdout, "stdout for {args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "code for {args:?}");
+    }
+
+    fs::write(dir.join("many.txt"), "needle\n".repeat(60)).unwrap();
+    fs::write(dir.join("flags.txt"), "--raw\n--all\n--no-stats\n").unwrap();
+    fs::write(dir.join("dashes.txt"), "--\n".repeat(60)).unwrap();
+    let names: Vec<String> = (0..60).map(|i| format!("n{i:02}.dat")).collect();
+    for name in &names {
+        fs::write(dir.join(name), "needle\n".repeat(60)).unwrap();
+    }
+    let mut exact: Vec<Vec<&str>> = vec![
+        vec!["-e", "--raw", "flags.txt"],
+        vec!["-e", "--all", "flags.txt"],
+        vec!["--regexp", "--no-stats", "flags.txt"],
+        vec!["--", "--raw", "flags.txt"],
+        vec!["-o", "needle", "many.txt"],
+        vec!["-e", "--", "-o", "dashes.txt"],
+    ];
+    for flag in ["-c", "-l", "-rc", "--count", "--files-with-matches"] {
+        let mut args = vec![flag, "needle"];
+        args.extend(names.iter().map(String::as_str));
+        exact.push(args);
+    }
+    for args in exact {
+        let real = Command::new("grep")
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let ours = trm_command()
+            .args(["grep", "--no-stats", "--max", "5"])
+            .args(&args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(ours.stdout, real.stdout, "stdout for {:?}", &args[..2]);
+        assert_eq!(ours.status.code(), real.status.code());
+    }
+    let capped = trm_command()
+        .args(["grep", "--no-stats", "--max", "50", "needle", "many.txt"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(capped.stdout).unwrap();
+    assert!(text.contains("[trm: +10 more lines"), "got: {text}");
+
+    let unlimited = trm_command()
+        .args(["grep", "--no-stats", "needle", "many.txt"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(unlimited.stdout, "needle\n".repeat(60).into_bytes());
+
+    // trm options still work after the pattern and paths, and after an `-e` value
+    for args in [
+        &["needle", "many.txt", "--all"][..],
+        &["-e", "needle", "many.txt", "--raw"],
+        &["--all", "-n", "needle", "many.txt"],
+    ] {
+        let full = trm_command()
+            .args(["grep", "--no-stats"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(full.status.success(), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&full.stdout).lines().count(), 60);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

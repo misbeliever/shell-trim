@@ -27,7 +27,8 @@ const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
 NEVER run raw `cat`, `head`, `tail`, `sed -n`, `rg`, `grep`, `ls`, `find`, `git status/diff/log`, `swift`, `swiftc`, or `cargo` — ALWAYS prefix with `trm`:
 - Read: `trm cat <f>`, `trm sed -n 'A,Bp' <f>`, `trm head/tail -n N <f>`, or `trm read <f> [-r A-B | -s <sym> | -c 300]`
-- Search, FS, Git & Build: `trm rg <pat>`, `trm ls`/`find`, `trm git status|diff|log`, `trm swift`/`swiftc`/`cargo` (`--all` or `--raw` for full)";
+- Search, FS, Git & Build: `trm rg <pat>`, `trm ls`/`find`, `trm git status|diff|log`, `trm swift`/`swiftc`/`cargo` (`--all` or `--raw` for full)
+- `trm grep` is exact; prefer `trm rg` to search, or add `--max 50` to shorten";
 
 const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 # Optional Claude Code PreToolUse hook installed by `trm install --hook`.
