@@ -705,7 +705,7 @@ fn render_kpi_header(
                 format!("{} tok", style::fmt_compact(stats.wasted_tokens)),
                 t.dim("1-call rg:"),
                 t.green(&stats.turns_saved.to_string()),
-                t.dim("Turn-0:"),
+                t.dim("Context:"),
                 t.cyan(&turn0_str),
                 t.dim("7d:"),
                 t.green(&sparkline(&stats.daily_saved))
@@ -786,7 +786,7 @@ fn render_kpi_header(
     } else {
         (t.dim("none"), t.dim("0 skills · 0 mcp"))
     };
-    let card4 = make_card(t, card_w, "TURN-0 TAX", &t0_top, &t0_sub);
+    let card4 = make_card(t, card_w, "INITIAL CONTEXT", &t0_top, &t0_sub);
 
     (0..card1.len())
         .map(|i| format!("{} {} {} {}", card1[i], card2[i], card3[i], card4[i]))
@@ -844,18 +844,18 @@ fn render_overview_tab(
 ) {
     let recommendation_count = stats.recommendations.actions.len();
     body.push(if recommendation_count == 0 {
-        t.dim("Actionable recommendations: 0  ·  press 6 to review")
+        t.dim("Recommendations: 0  ·  press 6 to view")
     } else {
         t.amber(&format!(
-            "Actionable recommendations: {recommendation_count}  ·  press 6 to review"
+            "Recommendations: {recommendation_count}  ·  press 6 to view"
         ))
     });
     body.push(String::new());
 
     let mut left_col = Vec::new();
-    left_col.push(t.bold("By Command:"));
+    left_col.push(t.bold("Tool output and savings by command:"));
     if stats.by_cmd.is_empty() {
-        left_col.push(t.dim("  No trm telemetry recorded in this window yet."));
+        left_col.push(t.dim("  No trm telemetry in this window."));
     } else {
         let mut rows_v: Vec<_> = stats.by_cmd.iter().collect();
         rows_v.sort_by_key(|a| std::cmp::Reverse(a.1.raw_tokens));
@@ -865,7 +865,7 @@ fn render_overview_tab(
             ("raw_tok", true),
             ("out_tok", true),
             ("miss", true),
-            ("net%", false),
+            ("output saved %", false),
         ];
         let table_rows: Vec<Vec<Cell>> = rows_v
             .into_iter()
@@ -897,7 +897,7 @@ fn render_overview_tab(
     }
 
     let mut right_col = Vec::new();
-    right_col.push(t.bold("Audit Adoption by Agent/Model:"));
+    right_col.push(t.bold("Command adoption by agent/model:"));
     if aud.by_model.is_empty() {
         right_col.push(t.dim("  No agent session logs found in this window."));
     } else {
@@ -951,14 +951,14 @@ fn render_agents_tab(
     stats: &StatsSnapshot,
     body: &mut Vec<String>,
 ) {
-    body.push(t.bold("Token Savings by Agent:"));
+    body.push(t.bold("Tool output and savings by agent:"));
     let headers_a: &[(&str, bool)] = &[
         ("agent", false),
         ("calls", true),
         ("raw_tok", true),
         ("out_tok", true),
         ("miss", true),
-        ("net%", false),
+        ("output saved %", false),
     ];
     let rows_a: Vec<Vec<Cell>> = stats
         .by_agent
@@ -989,12 +989,12 @@ fn render_agents_tab(
     body.extend(style::render_table(t, headers_a, &rows_a));
 
     body.push(String::new());
-    body.push(t.bold("Token Savings by Provider/Model:"));
+    body.push(t.bold("Tool output and savings by provider/model:"));
     let headers_m: &[(&str, bool)] = &[
         ("provider/model", false),
         ("calls", true),
         ("saved", true),
-        ("net%", false),
+        ("output saved %", false),
     ];
     let rows_m: Vec<Vec<Cell>> = stats
         .by_model
@@ -1043,9 +1043,9 @@ fn render_misses_tab(
         }
     }
     body.push(String::new());
-    body.push(t.bold("Recent Bypassed Legacy Commands (from session logs):"));
+    body.push(t.bold("Detected bypasses (from session logs):"));
     if aud.recent_bypasses.is_empty() {
-        body.push(t.green("  Zero bypasses in this window!"));
+        body.push(t.green("  No bypasses detected in this window."));
     } else {
         for b in &aud.recent_bypasses {
             body.push(format!(
@@ -1057,11 +1057,11 @@ fn render_misses_tab(
     }
     body.push(String::new());
     body.push(t.bold(&format!(
-        "Large Untrimmed Passthroughs (>={} tok, auto):",
+        "Large untrimmed automatic outputs (>= {} tokens):",
         telemetry::LARGE_PASSTHROUGH_MIN_TOKENS
     )));
     if stats.large_passthroughs.is_empty() {
-        body.push(t.green("  None — all large auto outputs were trimmed."));
+        body.push(t.green("  No large outputs passed through untrimmed."));
     } else {
         let now = telemetry::now_secs();
         let max_line = w.saturating_sub(6);
@@ -1138,7 +1138,7 @@ fn render_recommendations_tab(
         let detail_w = w.saturating_sub(list_w + 3);
         let mut list = vec![t.bold(&format!("Recommendations ({})", report.actions.len()))];
         if report.actions.is_empty() {
-            list.push(t.dim("  No threshold changes suggested."));
+            list.push(t.dim("  No recommendations for this window."));
         }
         for (idx, rec) in report.actions.iter().enumerate() {
             let marker = if idx == selected {
@@ -1197,7 +1197,7 @@ fn render_recommendations_tab(
     } else {
         body.push(t.bold(&format!("Recommendations ({})", report.actions.len())));
         if report.actions.is_empty() {
-            body.push(t.dim("  No threshold changes suggested."));
+            body.push(t.dim("  No recommendations for this window."));
         }
         for (idx, rec) in report.actions.iter().enumerate() {
             let marker = if idx == selected {
@@ -1227,9 +1227,9 @@ fn append_working_well(
         return;
     }
     body.push(String::new());
-    body.push(t.bold("Working well:"));
+    body.push(t.bold("Low retry rates:"));
     for item in items {
-        let line = format!("{} — {}", item.title, item.evidence);
+        let line = format!("{}: {}", item.title, item.evidence);
         body.extend(
             wrap_words(&line, width.saturating_sub(2))
                 .into_iter()
@@ -1265,13 +1265,13 @@ fn render_live_tab(
     body: &mut Vec<String>,
 ) {
     let hdr = if paused {
-        "Live Event Feed (PAUSED — press 'p' to resume):"
+        "Live events. Paused. Press 'p' to resume."
     } else {
-        "Live Event Feed (auto-refreshes every 2s — press 'p' to pause):"
+        "Live events. Refreshes every 2s. Press 'p' to pause."
     };
     body.push(t.bold(hdr));
     if stats.recent_events.is_empty() {
-        body.push(t.dim("  Waiting for trm commands..."));
+        body.push(t.dim("  No trm events in this window."));
     } else {
         let now = telemetry::now_secs();
         let (agent_w, mode_w) = if w < 95 {
@@ -1307,7 +1307,7 @@ fn render_live_tab(
 }
 
 fn render_context_tab(t: &Theme, ctx: &ContextSnapshot, body: &mut Vec<String>) {
-    body.push(t.bold("Turn-0 Tax by Agent (offline — press 'r' to rescan):"));
+    body.push(t.bold("Initial context by agent (press 'r' to rescan):"));
     if ctx.by_agent.is_empty() {
         body.push(t.dim("  No agent rules or skills detected."));
     } else {
@@ -1335,7 +1335,7 @@ fn render_context_tab(t: &Theme, ctx: &ContextSnapshot, body: &mut Vec<String>) 
 
     body.push(String::new());
     body.push(t.bold(&format!(
-        "Enabled Skills by Source ({} skills):",
+        "Enabled skills by source ({}):",
         ctx.enabled_skills
     )));
     if !ctx.disabled_plugins.is_empty() {
@@ -1352,7 +1352,7 @@ fn render_context_tab(t: &Theme, ctx: &ContextSnapshot, body: &mut Vec<String>) 
         )));
     }
     if ctx.skills_by_source.is_empty() {
-        body.push(t.dim("  No enabled skills detected."));
+        body.push(t.dim("  No enabled skills found."));
     } else {
         let headers: &[(&str, bool)] = &[("source", false), ("skills", true), ("tokens", true)];
         let rows: Vec<Vec<Cell>> = ctx
@@ -1371,11 +1371,11 @@ fn render_context_tab(t: &Theme, ctx: &ContextSnapshot, body: &mut Vec<String>) 
 
     body.push(String::new());
     body.push(t.bold(&format!(
-        "Configured MCP Servers ({}):",
+        "Configured MCP servers ({}):",
         ctx.mcp_servers.len()
     )));
     if ctx.mcp_servers.is_empty() {
-        body.push(t.dim("  None detected."));
+        body.push(t.dim("  No MCP servers found."));
     } else {
         let headers: &[(&str, bool)] = &[("agent", false), ("server", false), ("transport", false)];
         let rows: Vec<Vec<Cell>> = ctx
@@ -1391,7 +1391,7 @@ fn render_context_tab(t: &Theme, ctx: &ContextSnapshot, body: &mut Vec<String>) 
             .collect();
         body.extend(style::render_table(t, headers, &rows));
         body.push(
-            t.dim("  Tip: run `trm audit --context --probe-mcp` for live MCP schema tokens."),
+            t.dim("  For live MCP schema token counts, run `trm audit --context --probe-mcp`."),
         );
     }
 }
@@ -1488,7 +1488,7 @@ mod tests {
             &ctx,
         );
         assert!(overview.contains("NET SAVED"));
-        assert!(overview.contains("TURN-0 TAX"));
+        assert!(overview.contains("INITIAL CONTEXT"));
         assert!(overview.contains("agy: 3.0K tok"));
         assert!(overview.contains("[24h]"));
         assert!(overview.contains("→7d…"));
@@ -1497,7 +1497,7 @@ mod tests {
             &t, 4, "24h", None, 0, 0, false, true, 120, 30, &stats, &aud, &ctx,
         );
         assert!(context.contains("[PAUSED]"));
-        assert!(context.contains("Turn-0 Tax by Agent"));
+        assert!(context.contains("Initial context by agent"));
         assert!(context.contains("node_repl"));
 
         // Long plugin list + 60-col terminal must leave 1-col right margin (< 60) and stay <= rows
@@ -1563,10 +1563,7 @@ mod tests {
         let overview = render_frame(
             &t, 0, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,
         );
-        assert!(
-            overview.contains("Actionable recommendations: 1"),
-            "got: {overview}"
-        );
+        assert!(overview.contains("Recommendations: 1"), "got: {overview}");
 
         let list = render_frame(
             &t, 5, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,

@@ -55,6 +55,13 @@ impl JsonValue {
         }
     }
 
+    pub(crate) fn as_array_mut(&mut self) -> Option<&mut Vec<JsonValue>> {
+        match self {
+            JsonValue::Array(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_object(&self) -> Option<&[(String, JsonValue)]> {
         match self {
             JsonValue::Object(entries) => Some(entries.as_slice()),

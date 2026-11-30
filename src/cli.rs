@@ -338,7 +338,7 @@ EXPORT OPTIONS (trm export / trm report):
 
 INSTALL / UNINSTALL OPTIONS:
       --only <target>    limit to: codex | agy | claude | copilot | pi | cursor
-      --hook             also install Claude Code PreToolUse rewrite helper script
+      --hook             install/register Claude Code Bash and Antigravity hooks
       --dry-run          preview changes without modifying files
 
 AUTO MODE HEURISTICS:

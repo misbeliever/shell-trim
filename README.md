@@ -74,7 +74,7 @@ install -m 755 target/release/trm ~/.local/bin/trm
 
 </details>
 
-`trm install` inserts a compact, fenced `<!-- trm:start --> ... <!-- trm:end -->` block into your detected agent rule files (`~/.codex/AGENTS.md`, `~/.gemini/config/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`, `~/.pi/agent/AGENTS.md`, `~/.cursor/rules/trm.mdc`) without touching your existing rules. Pass `--hook` to also install zero-token `PreToolUse` rewrite hooks for **Antigravity (`agy`)** (`~/.gemini/config/hooks.json`) and **Claude Code** (`~/.claude/hooks/trm-rewrite.sh`). Remove cleanly anytime with `trm uninstall`.
+`trm install` inserts a compact, fenced `<!-- trm:start --> ... <!-- trm:end -->` block into your detected agent rule files (`~/.codex/AGENTS.md`, `~/.gemini/config/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`, `~/.pi/agent/AGENTS.md`, `~/.cursor/rules/trm.mdc`) without touching your existing rules. Pass `--hook` to also install the Antigravity (`agy`) hook in `~/.gemini/config/hooks.json` and opt in to the Claude Code Bash `PreToolUse` hook: an executable helper at `~/.claude/hooks/trm-rewrite.sh`, registered in `~/.claude/settings.json`. Review configured hooks in Claude Code with `/hooks`. `trm uninstall` removes trm's own entries and helper.
 
 ---
 
@@ -118,7 +118,8 @@ trm read src/big.ts --outline
 ---
 
 ### `trm rg` (alias: `trm grep`) — Grouped Search + Auto-Block Expansion
-Wraps real `rg` and forwards all standard flags (`-i`, `-F`, `-w`, `-g`, `-t`, `-C`, `--files`, `-l`, `-c`).
+Both commands wrap ripgrep and accept its flags (`-i`, `-F`, `-w`, `-g`, `-t`, `-C`, `--files`, `-l`, `-c`). Ripgrep uses `-E` for `--encoding` and supports regex alternation by default. For `grep -E 'foo|bar' path`, use `trm rg 'foo|bar' path`.
+
 - **Broad searches (> 3 hits):** grouped by file, trimmed indentation, capped at 6/file & 50 total (180 chars/line).
 - **Focused searches (1–3 hits):** automatically expands each match to its **enclosing function/method body** (or `±8` raw lines) so agents can edit in **1 tool call instead of `rg` → `read`**.
 
@@ -273,7 +274,7 @@ Adoption and bypasses come from local agent transcripts, which can predate your 
 trm install --dry-run            # preview changes
 trm install                      # upsert fenced rule block across detected agents
 trm install --only cursor        # target: codex | agy | claude | copilot | pi | cursor
-trm install --hook               # install PreToolUse hooks (Antigravity hooks.json + Claude helper script)
+trm install --hook               # install/register PreToolUse hooks for Antigravity and Claude Code
 trm doctor                       # verify PATH, agent rules, hooks, config & telemetry
 trm uninstall                    # cleanly remove only the trm block & hooks
 ```

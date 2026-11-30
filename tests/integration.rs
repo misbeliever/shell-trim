@@ -2990,6 +2990,222 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
 }
 
 #[test]
+fn claude_hook_recognizes_legacy_command_alongside_sibling_handlers() {
+    let home = temp_dir("claude_legacy_hook");
+    let claude = home.join(".claude");
+    let settings = claude.join("settings.json");
+    fs::create_dir_all(&claude).unwrap();
+    let legacy = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"keep-bash","type":"command"},{"command":"~/.claude/hooks/trm-rewrite.sh","type":"command"}]}]}}"#;
+    fs::write(&settings, legacy).unwrap();
+    let run = |args: &[&str]| {
+        let output = trm_command()
+            .env("TRM_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let doctor = run(&["doctor"]);
+    assert!(
+        doctor.contains("configured for PreToolUse/Bash"),
+        "{doctor}"
+    );
+    assert!(
+        !doctor.contains("not configured for PreToolUse/Bash"),
+        "{doctor}"
+    );
+    run(&["install", "--hook", "--only", "claude"]);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), legacy);
+    run(&["uninstall", "--only", "claude"]);
+    let remaining = fs::read_to_string(&settings).unwrap();
+    assert!(remaining.contains("keep-bash"), "{remaining}");
+    assert!(!remaining.contains("trm-rewrite.sh"), "{remaining}");
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn claude_hook_install_merges_settings_idempotently_and_uninstall_removes_only_its_entry() {
+    let home = temp_dir("claude_settings_hook");
+    let claude = home.join(".claude");
+    let settings = claude.join("settings.json");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        &settings,
+        r#"{"theme":"dark","safe_number":9007199254740992,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"trm-rewrite.sh"}]}],"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"keep-write"}]},{"matcher":"Bash","hooks":[{"type":"command","command":"keep-bash"}]}]}}"#,
+    )
+    .unwrap();
+    let hook = claude.join("hooks/trm-rewrite.sh");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let doctor = trm_command()
+        .env("TRM_HOME", &home)
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success());
+    let doctor = String::from_utf8(doctor.stdout).unwrap();
+    assert!(
+        doctor.contains("script installed and executable"),
+        "{doctor}"
+    );
+    assert!(
+        doctor.contains("not configured for PreToolUse/Bash"),
+        "{doctor}"
+    );
+
+    let install = || {
+        trm_command()
+            .env("TRM_HOME", &home)
+            .args(["install", "--hook", "--only", "claude"])
+            .output()
+            .unwrap()
+    };
+    assert!(install().status.success());
+    let merged = fs::read_to_string(&settings).unwrap();
+    assert!(merged.contains("\"theme\": \"dark\""), "{merged}");
+    assert!(
+        merged.contains("\"safe_number\": 9007199254740992"),
+        "{merged}"
+    );
+    assert!(merged.contains("keep-write"), "{merged}");
+    assert!(merged.contains("keep-bash"), "{merged}");
+    assert!(merged.contains("\"matcher\": \"Bash\""), "{merged}");
+    assert!(merged.contains("trm-rewrite.sh"), "{merged}");
+    assert_eq!(
+        merged.matches(&format!("'{}'", hook.display())).count(),
+        1,
+        "{merged}"
+    );
+    assert!(hook.exists());
+
+    assert!(install().status.success());
+    assert_eq!(fs::read_to_string(&settings).unwrap(), merged);
+
+    let doctor = trm_command()
+        .env("TRM_HOME", &home)
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success());
+    let doctor = String::from_utf8(doctor.stdout).unwrap();
+    assert!(doctor.contains("claude hook            script"), "{doctor}");
+    assert!(doctor.contains("script installed"), "{doctor}");
+    assert!(
+        doctor.contains("configured for PreToolUse/Bash"),
+        "{doctor}"
+    );
+    assert!(!doctor.contains("active"), "{doctor}");
+
+    let dry_run = trm_command()
+        .env("TRM_HOME", &home)
+        .args(["uninstall", "--hook", "--only", "claude", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success());
+    assert_eq!(fs::read_to_string(&settings).unwrap(), merged);
+    assert!(hook.exists());
+
+    let uninstall = trm_command()
+        .env("TRM_HOME", &home)
+        .args(["uninstall", "--only", "claude"])
+        .output()
+        .unwrap();
+    assert!(uninstall.status.success());
+    let remaining = fs::read_to_string(&settings).unwrap();
+    assert!(remaining.contains("\"theme\": \"dark\""), "{remaining}");
+    assert!(
+        remaining.contains("\"safe_number\": 9007199254740992"),
+        "{remaining}"
+    );
+    assert!(
+        remaining.contains("\"command\": \"trm-rewrite.sh\""),
+        "{remaining}"
+    );
+    assert!(remaining.contains("keep-write"), "{remaining}");
+    assert!(remaining.contains("keep-bash"), "{remaining}");
+    assert!(
+        !remaining.contains(&format!("'{}'", hook.display())),
+        "{remaining}"
+    );
+    assert!(!hook.exists());
+
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn claude_hook_rejects_bad_settings_before_touching_files() {
+    for (name, contents) in [
+        ("malformed", r#"{"hooks":{"PreToolUse":["#),
+        ("wrong_shape", r#"{"hooks":{"PreToolUse":{}}}"#),
+        ("duplicate_hooks", r#"{"hooks":{},"hooks":{}}"#),
+        (
+            "duplicate_events",
+            r#"{"hooks":{"PreToolUse":[],"PreToolUse":[]}}"#,
+        ),
+        ("rounded_number", r#"{"setting":9007199254740993}"#),
+        ("overflow_number", r#"{"setting":1e400}"#),
+        ("leading_zero", r#"{"setting":01}"#),
+        ("invalid_whitespace", "\u{000b}{\"setting\":1}"),
+        ("unpaired_surrogate", r#"{"setting":"\uD800"}"#),
+    ] {
+        let home = temp_dir(&format!("claude_settings_{name}"));
+        let claude = home.join(".claude");
+        let settings = claude.join("settings.json");
+        let hook_dir = claude.join("hooks");
+        let hook = hook_dir.join("trm-rewrite.sh");
+        fs::create_dir_all(&hook_dir).unwrap();
+        fs::write(&settings, contents).unwrap();
+        fs::write(&hook, "user script\n").unwrap();
+        fs::write(claude.join("CLAUDE.md"), "user rules\n").unwrap();
+
+        let doctor = trm_command()
+            .env("TRM_HOME", &home)
+            .args(["doctor"])
+            .output()
+            .unwrap();
+        assert!(doctor.status.success());
+        assert!(
+            String::from_utf8_lossy(&doctor.stdout).contains("cannot verify settings"),
+            "{}",
+            String::from_utf8_lossy(&doctor.stdout)
+        );
+
+        let result = trm_command()
+            .env("TRM_HOME", &home)
+            .args(["install", "--hook", "--only", "claude"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{name} settings should fail");
+        assert_eq!(fs::read_to_string(&settings).unwrap(), contents);
+        assert_eq!(fs::read_to_string(&hook).unwrap(), "user script\n");
+        assert_eq!(
+            fs::read_to_string(claude.join("CLAUDE.md")).unwrap(),
+            "user rules\n"
+        );
+        let result = trm_command()
+            .env("TRM_HOME", &home)
+            .args(["uninstall", "--only", "claude"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{name} uninstall should fail");
+        assert_eq!(fs::read_to_string(&settings).unwrap(), contents);
+        assert_eq!(fs::read_to_string(&hook).unwrap(), "user script\n");
+        let _ = fs::remove_dir_all(home);
+    }
+}
+
+#[test]
 fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
     let dir = temp_dir("repeated_operations");
     let log = dir.join("events.jsonl");
@@ -3287,6 +3503,23 @@ fn audit_context_offline_and_export_anon() {
 }
 
 #[test]
+fn claude_hook_install_creates_user_settings_when_missing() {
+    let home = temp_dir("claude_settings_new");
+    let install = trm_command()
+        .env("TRM_HOME", &home)
+        .args(["install", "--hook", "--only", "claude"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+    let settings = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("\"PreToolUse\""), "{settings}");
+    assert!(settings.contains("\"matcher\": \"Bash\""), "{settings}");
+    assert!(settings.contains("trm-rewrite.sh"), "{settings}");
+    assert!(home.join(".claude/hooks/trm-rewrite.sh").exists());
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
 fn install_dry_run_leaves_user_config_untouched() {
     let dir = temp_dir("install_dry_run");
     let gemini_cfg = dir.join(".gemini").join("config");
@@ -3296,10 +3529,13 @@ fn install_dry_run_leaves_user_config_untouched() {
 
     let gemini_md = gemini_cfg.join("GEMINI.md");
     let hooks_json = gemini_cfg.join("hooks.json");
+    let claude_settings = claude_dir.join("settings.json");
     let orig_md = "# Existing user rules\n";
     let orig_hooks = r#"{"hooks":{"PreToolUse":[{"name":"existing"}]}}"#;
+    let orig_settings = r#"{"theme":"dark"}"#;
     fs::write(&gemini_md, orig_md).unwrap();
     fs::write(&hooks_json, orig_hooks).unwrap();
+    fs::write(&claude_settings, orig_settings).unwrap();
 
     let out = trm_command()
         .env("TRM_HOME", &dir)
@@ -3314,6 +3550,7 @@ fn install_dry_run_leaves_user_config_untouched() {
     );
     assert_eq!(fs::read_to_string(&gemini_md).unwrap(), orig_md);
     assert_eq!(fs::read_to_string(&hooks_json).unwrap(), orig_hooks);
+    assert_eq!(fs::read_to_string(&claude_settings).unwrap(), orig_settings);
     assert!(!claude_dir.join("hooks").join("trm-rewrite.sh").exists());
 
     let _ = fs::remove_dir_all(&dir);

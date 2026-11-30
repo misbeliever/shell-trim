@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Features
+
+- **Claude Code hook setup**. `trm install --hook` registers the Bash `PreToolUse` hook in Claude Code settings and preserves existing hooks. `trm doctor` reports script installation and hook configuration separately. `trm uninstall` removes the `trm` registration and script.
+
 ### Fixes
 
 - **Test telemetry isolation**. Integration tests keep fixture activity out of the normal telemetry log, including commands launched by the Claude hook fixture. Tests that record telemetry explicitly opt in and use the same private temporary log for recording and reporting. Dashboard and export fixtures also use temporary logs.

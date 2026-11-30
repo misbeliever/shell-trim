@@ -85,34 +85,44 @@ pub fn run() -> Result<(), String> {
 
     let hook_path = home.join(".claude/hooks/trm-rewrite.sh");
     if hook_path.exists() {
-        let executable = is_executable(&hook_path);
-        let settings_wired = fs::read_to_string(home.join(".claude/settings.json"))
-            .is_ok_and(|s| s.contains("trm-rewrite.sh"));
-        if executable && settings_wired {
+        if is_executable(&hook_path) {
             outln!(
-                "  [{}] {:<12} installed & active in settings.json",
+                "  [{}] {:<22} script installed and executable",
                 t.green("ok "),
-                "claude hook"
-            );
-        } else if !executable {
-            outln!(
-                "  [{}] {:<12} not executable — run 'trm install --hook'",
-                t.amber("fix"),
                 "claude hook"
             );
         } else {
             outln!(
-                "  [{}] {:<12} script installed (not wired in ~/.claude/settings.json)",
-                t.amber("off"),
+                "  [{}] {:<22} script installed but not executable — run 'trm install --hook'",
+                t.amber("fix"),
                 "claude hook"
             );
         }
     } else {
         outln!(
-            "  [{}] {:<12} not installed (optional: 'trm install --hook')",
+            "  [{}] {:<22} script not installed (optional: 'trm install --hook')",
             t.dim("---"),
             "claude hook"
         );
+    }
+
+    let claude_settings_path = home.join(".claude/settings.json");
+    match crate::install::claude_hook_configured(&claude_settings_path, &hook_path) {
+        Ok(true) => outln!(
+            "  [{}] {:<22} configured for PreToolUse/Bash in settings.json",
+            t.green("ok "),
+            "claude hook settings"
+        ),
+        Ok(false) => outln!(
+            "  [{}] {:<22} not configured for PreToolUse/Bash — run 'trm install --hook'",
+            t.dim("---"),
+            "claude hook settings"
+        ),
+        Err(error) => outln!(
+            "  [{}] {:<22} cannot verify settings: {error}",
+            t.amber("fix"),
+            "claude hook settings"
+        ),
     }
 
     let agy_hooks_path = home.join(".gemini/config/hooks.json");
