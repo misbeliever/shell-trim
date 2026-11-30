@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.6 — Native Grep Compatibility and Streaming Tail
 
 ### Fixes
 
