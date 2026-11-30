@@ -905,11 +905,9 @@ fn cargo_retries_match_only_the_previous_same_invocation() {
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
     let run = |cwd: &std::path::Path, args: &[&str]| {
-        let out = trm_command()
+        let out = telemetry_command(&log)
             .current_dir(cwd)
             .env("PATH", &dir)
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_AGENT", "codex")
             .env("TRM_SESSION", "cargo_retry")
             .args(args)
@@ -2088,10 +2086,8 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
     .unwrap();
 
     let report_path = dir.join("report.json");
-    let out = trm_command()
+    let out = telemetry_command(&log)
         .env("TRM_HOME", &fake_home)
-        .env("TRM_LOG_PATH", &log)
-        .env("TRM_NO_TELEMETRY", "0")
         .env("TRM_AUDIT_DIR", format!("codex:{}", audit_dir.display()))
         .args([
             "export",
@@ -2233,12 +2229,10 @@ fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
     fs::write(&file, &first).unwrap();
 
     let run = |session: &str, args: &[&str]| {
-        let out = trm_command()
+        let out = telemetry_command(&log)
             .current_dir(&dir)
             .env("TRM_HOME", &dir)
             .env("TRM_CONFIG", &config)
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_AGENT", "codex")
             .env("TRM_SESSION", session)
             .args(args)
@@ -2360,11 +2354,9 @@ fn reports_outline_drilldown_rate_for_targeted_headings_and_full_retries() {
     )
     .unwrap();
     let run = |args: &[&str]| {
-        let out = trm_command()
+        let out = telemetry_command(&log)
             .env("TRM_HOME", &dir)
             .env("TRM_CONFIG", dir.join("config.toml"))
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_AGENT", "codex")
             .env("TRM_SESSION", "outline-rate")
             .args(args)
@@ -2469,11 +2461,8 @@ fn auto_yaml_with_too_few_outline_entries_does_not_count_as_outline() {
     )
     .unwrap();
 
-    let read = trm_command()
+    let read = telemetry_command(&log)
         .env("TRM_CONFIG", &config)
-        .env("TRM_LOG_PATH", &log)
-        .env("TRM_NO_TELEMETRY", "0")
-        .env_remove("TRM_NO_TELEMETRY")
         .args(["read", file.to_str().unwrap()])
         .output()
         .unwrap();
@@ -2585,7 +2574,6 @@ fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
         let run = telemetry_command(&log)
             .env("TRM_AGENT", "codex")
             .env("TRM_SESSION", "yaml-symbol-drilldown")
-            .env_remove("TRM_NO_TELEMETRY")
             .args(args)
             .output()
             .unwrap();
@@ -2782,10 +2770,8 @@ fn git_show_trims_commit_diff_and_passes_blob_raw() {
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "update"]);
 
-    let show_out = trm_command()
+    let show_out = telemetry_command(&log)
         .current_dir(&dir)
-        .env("TRM_LOG_PATH", &log)
-        .env("TRM_NO_TELEMETRY", "0")
         .args(["git", "show", "HEAD"])
         .output()
         .unwrap();
@@ -2802,10 +2788,8 @@ fn git_show_trims_commit_diff_and_passes_blob_raw() {
         "lockfile diff must be skipped: {show_str}"
     );
 
-    let blob_out = trm_command()
+    let blob_out = telemetry_command(&log)
         .current_dir(&dir)
-        .env("TRM_LOG_PATH", &log)
-        .env("TRM_NO_TELEMETRY", "0")
         .args(["git", "show", "HEAD:main.rs"])
         .output()
         .unwrap();
@@ -3039,10 +3023,8 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
     }
     fs::write(&log, events).unwrap();
     let run = |args: &[&str]| {
-        let out = trm_command()
+        let out = telemetry_command(&log)
             .env("TRM_HOME", &dir)
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .args(args)
             .output()
             .unwrap();
@@ -3485,10 +3467,8 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
     fs::write(&log, events).unwrap();
 
     let run = |args: &[&str]| {
-        let out = trm_command()
+        let out = telemetry_command(&log)
             .env("TRM_HOME", &dir)
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_AUDIT_DIR", format!("claude:{}", audit_dir.display()))
             .args(args)
             .output()
@@ -3783,11 +3763,9 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
     contents.push('\n');
     fs::write(&log, contents).unwrap();
     let run = |args: &[&str]| {
-        let out = trm_command()
+        let out = telemetry_command(&log)
             .env("TRM_HOME", &dir)
             .env("TRM_AUDIT_DIR", format!("codex:{}", transcripts.display()))
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .args(args)
             .output()
             .unwrap();
@@ -3846,12 +3824,9 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
     )
     .unwrap();
     for (range, expected) in [("1-50", "line 1"), ("40-60", "line 40")] {
-        let out = trm_command()
+        let out = telemetry_command(&log)
             .env("TRM_HOME", &dir)
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_SESSION", "truncation")
-            .env_remove("TRM_NO_TELEMETRY")
             .args([
                 "read",
                 source.to_str().unwrap(),
@@ -3890,13 +3865,10 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     }
 
     let run = |session: &str, args: &[&str]| {
-        let output = trm_command()
+        let output = telemetry_command(&log)
             .current_dir(&dir)
             .env("TRM_HOME", &dir)
-            .env("TRM_LOG_PATH", &log)
-            .env("TRM_NO_TELEMETRY", "0")
             .env("TRM_SESSION", session)
-            .env_remove("TRM_NO_TELEMETRY")
             .args(args)
             .output()
             .unwrap();
