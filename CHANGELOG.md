@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.5 — Codex Token Usage and Map Telemetry
 
 ### Features
 
