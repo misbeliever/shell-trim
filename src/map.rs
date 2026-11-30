@@ -111,7 +111,7 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
         "map",
         0,
         0,
-        0,
+        output.len(),
     );
     Ok(())
 }

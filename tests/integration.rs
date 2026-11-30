@@ -3277,6 +3277,45 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
 }
 
 #[test]
+fn repo_map_records_output_cost_separately_from_savings() {
+    let dir = temp_dir("repo_map_cost");
+    let log_dir = temp_dir("repo_map_cost_log");
+    let log = log_dir.join("events.jsonl");
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = \"fixture\"\n").unwrap();
+
+    let run = |args: &[&str]| {
+        let output = telemetry_command(&log)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let map = run(&["map"]);
+    assert!(!map.is_empty());
+    let tokens = (map.len() * 10).div_ceil(42);
+    let event = fs::read_to_string(&log).unwrap();
+    assert!(
+        event.contains(&format!("\"map_output_tokens\":{tokens}}}")),
+        "{event}"
+    );
+    let stats = run(&["stats", "--json", "--since", "all"]);
+    for field in [
+        "\"events\":1",
+        "\"raw_tokens\":0",
+        "\"out_tokens\":0",
+        "\"net_saved_tokens\":0",
+    ] {
+        assert!(stats.contains(field), "{stats}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(log_dir).unwrap();
+}
+
+#[test]
 fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
     let dir = temp_dir("repo_map");
     let scratch_log = dir.join("scratch.jsonl");

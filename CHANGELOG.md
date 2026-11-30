@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Repository map telemetry**. Record estimated tokens from the overview emitted by `trm map` as orientation cost, separate from net trimming savings. Earlier map events count as usage with unknown cost.
+
 ## v0.3.4 — Claude Hook Setup
 
 ### Features

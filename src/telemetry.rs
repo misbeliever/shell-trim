@@ -28,6 +28,7 @@ pub struct Event {
     pub out_bytes: usize,
     pub raw_tokens: usize,
     pub out_tokens: usize,
+    pub map_output_tokens: Option<usize>,
 }
 
 impl Event {
@@ -1263,6 +1264,7 @@ pub fn log_read_event(
         out_bytes,
         raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
         out_tokens: estimate_tokens_for_lang(out_bytes, lang),
+        map_output_tokens: None,
     };
 
     let line = serialize_event(&ev);
@@ -1329,6 +1331,13 @@ pub fn log_cmd_event(
         return;
     }
     let (provider, model) = detect_provider_and_model();
+    // Map output is orientation overhead and has no untrimmed baseline.
+    let map_output_tokens = (cmd == "map").then(|| estimate_tokens_for_lang(out_bytes, lang));
+    let out_bytes = if map_output_tokens.is_some() {
+        0
+    } else {
+        out_bytes
+    };
     let ev = Event {
         ts: now_secs(),
         cmd: cmd.into(),
@@ -1347,6 +1356,7 @@ pub fn log_cmd_event(
         out_bytes,
         raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
         out_tokens: estimate_tokens_for_lang(out_bytes, lang),
+        map_output_tokens,
     };
 
     let line = serialize_event(&ev);
@@ -2385,8 +2395,11 @@ fn serialize_event(e: &Event) -> String {
     } else {
         e.total_lines.to_string()
     };
+    let map_cost_json = e.map_output_tokens.map_or_else(String::new, |tokens| {
+        format!(",\"map_output_tokens\":{tokens}")
+    });
     format!(
-        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}}}",
+        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{map_cost_json}}}",
         e.ts,
         jstr(&e.cmd),
         jstr(&e.agent),
@@ -2454,6 +2467,10 @@ fn parse_event(line: &str) -> Option<Event> {
         out_bytes: obj.get("out_bytes").and_then(JsonValue::as_u64)? as usize,
         raw_tokens: obj.get("raw_tokens").and_then(JsonValue::as_u64)? as usize,
         out_tokens: obj.get("out_tokens").and_then(JsonValue::as_u64)? as usize,
+        map_output_tokens: obj
+            .get("map_output_tokens")
+            .and_then(JsonValue::as_u64)
+            .and_then(|tokens| usize::try_from(tokens).ok()),
     })
 }
 
@@ -2481,6 +2498,7 @@ mod tests {
             out_bytes: 10,
             raw_tokens: 2,
             out_tokens: 2,
+            map_output_tokens: None,
         };
         let json = serialize_event(&event);
         assert!(json.contains("\"total_lines\":null"));
@@ -2701,6 +2719,7 @@ mod tests {
                 out_bytes: 800,
                 raw_tokens: 2000,
                 out_tokens: 200,
+                map_output_tokens: None,
             });
             events.push(Event {
                 fp: None,
@@ -2720,6 +2739,7 @@ mod tests {
                 out_bytes: 300,
                 raw_tokens: 250,
                 out_tokens: 75,
+                map_output_tokens: None,
             });
         }
         let misses = vec![TrimMiss {
@@ -2791,6 +2811,7 @@ mod tests {
                 out_bytes: 500,
                 raw_tokens: 250,
                 out_tokens: 125,
+                map_output_tokens: None,
             };
             misses.push(TrimMiss {
                 ts: event.ts,
@@ -2902,6 +2923,7 @@ mod tests {
             out_bytes: 1200,
             raw_tokens: 300,
             out_tokens: 300,
+            map_output_tokens: None,
         };
         let mut repeats = vec![read.clone(); 6];
         repeats[0].req_mode = "raw".into();
