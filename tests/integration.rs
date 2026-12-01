@@ -6940,3 +6940,97 @@ fn hooks_leave_a_command_alone_when_input_nests_too_deeply() {
         }
     }
 }
+
+#[test]
+fn a_raw_read_prints_as_it_reads() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let mut child = trm_command()
+        .args(["read", "-", "--raw", "--no-stats"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut first = [0u8; 5];
+        stdout.read_exact(&mut first).unwrap();
+        tx.send(first).unwrap();
+        let mut rest = Vec::new();
+        stdout.read_to_end(&mut rest).unwrap();
+        rest
+    });
+    stdin.write_all(&b"line\n".repeat(40_000)).unwrap();
+    let early = rx.recv_timeout(std::time::Duration::from_secs(10));
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(early, Ok(*b"line\n"), "nothing before the input ended");
+    assert_eq!(reader.join().unwrap().len(), 5 * 40_000 - 5);
+}
+
+#[test]
+fn streamed_reads_decode_text_split_between_chunks() {
+    let dir = temp_dir("read_chunks");
+    let file = dir.join("wide.txt");
+    // Multi-byte characters and invalid bytes across every chunk boundary
+    let mut bytes = Vec::new();
+    for i in 0..30_000 {
+        bytes.extend_from_slice(format!("{i} é€😀 ").as_bytes());
+        bytes.extend_from_slice(b"\xf0\x9f\x98 \xff\r\n");
+    }
+    bytes.extend_from_slice(b"no newline \xe2\x82");
+    fs::write(&file, &bytes).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let read = |args: &[&str]| {
+        let out = trm_command()
+            .arg("read")
+            .arg(&file)
+            .args(args)
+            .arg("--no-stats")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(read(&["--raw"]) == format!("{text}\n"));
+    for (range, from, to) in [
+        ("1-1", 0, 1),
+        ("200-9000", 199, 9000),
+        ("29999-", 29998, 30001),
+    ] {
+        let expected: String = lines[from..to].iter().map(|l| format!("{l}\n")).collect();
+        assert!(read(&["-r", range]) == expected, "{range}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_streamed_raw_read_records_the_same_content_as_an_automatic_one() {
+    let dir = temp_dir("raw_delta");
+    let file = dir.join("notes.txt");
+    fs::write(
+        &file,
+        "héllo wörld, long enough to be worth a notice\n".repeat(5),
+    )
+    .unwrap();
+    let run = |flag: &str| {
+        let out = trm_command()
+            .env("TRM_HOME", &dir)
+            .env("TRM_SESSION", "raw_delta")
+            .arg("read")
+            .arg(&file)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("--delta");
+    run("--raw");
+    let again = run("--delta");
+    assert!(again.contains("unchanged since full read"), "{again}");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -18,7 +18,8 @@ pub(crate) struct DeltaRead {
 }
 
 impl DeltaRead {
-    pub(crate) fn load(path: &str, bytes: &[u8], enabled: bool) -> Option<Self> {
+    /// `content` is a `DefaultHasher` over the file's bytes, fed in one or more pieces.
+    pub(crate) fn load(path: &str, content: u64, enabled: bool) -> Option<Self> {
         let dir = Config::home_dir().join(".cache/trm/read-delta-v1");
         let session = telemetry::detect_session()?;
         let path = fs::canonicalize(path).ok()?;
@@ -45,7 +46,7 @@ impl DeltaRead {
             slot,
             fallback,
             key,
-            content: hash(bytes),
+            content,
             previous,
         })
     }

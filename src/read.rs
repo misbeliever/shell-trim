@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -13,6 +14,7 @@ use crate::outline;
 use crate::telemetry;
 
 const BINARY_SNIFF_BYTES: usize = 8192;
+const CHUNK_BYTES: usize = 64 * 1024;
 
 pub(crate) fn is_agent_instruction(path: &str) -> bool {
     Path::new(path)
@@ -118,22 +120,32 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         }
     }
 
-    let raw_bytes_vec = read_input(path)?;
-
-    // Binary file guard
-    let sniff_len = raw_bytes_vec.len().min(BINARY_SNIFF_BYTES);
-    if raw_bytes_vec[..sniff_len].contains(&0) {
-        let msg = format!(
-            "[trm: binary file ({}) — skipped]\n",
-            crate::style::fmt_bytes(raw_bytes_vec.len())
-        );
-        crate::output::write(msg.as_bytes())?;
-        return Ok(());
+    if opts.mode == ReadMode::Raw
+        && opts.range.is_none()
+        && opts.symbol.is_none()
+        && opts.max_lines.is_none()
+        && opts.max_chars.is_none()
+        && !opts.line_numbers
+    {
+        return run_raw_stream(path, opts);
     }
 
-    let content = String::from_utf8_lossy(&raw_bytes_vec);
+    // A symbol is searched for in the whole file; a range only needs its own lines
+    let range = opts.range.filter(|_| opts.symbol.is_none());
+    let input = match range {
+        Some(r) => read_range(path, r)?,
+        None => Input::whole(read_input(path)?),
+    };
+
+    // Binary file guard
+    if input.binary {
+        return skip_binary(input.file_bytes);
+    }
+
+    let content = String::from_utf8_lossy(&input.bytes);
+    // With a range, these are the selected lines only
     let all_lines: Vec<&str> = split_lines_preserving_cr(&content);
-    let total_lines = all_lines.len();
+    let total_lines = input.total_lines.unwrap_or(all_lines.len());
 
     if total_lines == 0 {
         return Ok(());
@@ -143,55 +155,33 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
 
     // Handle -s / --symbol jump (always outputs exact raw lines of matched symbol(s))
     if let Some(ref sym) = opts.symbol {
-        return run_symbol_read(path, &all_lines, raw_bytes_vec.len(), lang, sym, opts);
+        return run_symbol_read(path, &all_lines, input.file_bytes, lang, sym, opts);
     }
 
-    // Resolve effective range from --range, --head, or --tail
-    let effective_range: Option<LineRange> = if let Some(r) = opts.range {
-        Some(r)
-    } else if let Some(n) = opts.head {
-        Some(LineRange {
-            start: 1,
-            end: Some(n.min(total_lines)),
-        })
-    } else if let Some(n) = opts.tail {
-        let start = total_lines.saturating_sub(n) + 1;
-        Some(LineRange {
-            start,
-            end: Some(total_lines),
-        })
-    } else {
-        None
-    };
-
-    // Apply requested range (1-based inclusive)
-    let (slice_start_1based, slice_lines): (usize, &[&str]) = match effective_range {
-        Some(r) => {
-            if r.start > total_lines {
-                return Err(format!(
-                    "range start {} exceeds file length ({} lines)",
-                    r.start, total_lines
-                ));
-            }
-            let start_idx = r.start - 1;
-            let end_idx = r.end.unwrap_or(total_lines).min(total_lines);
-            (r.start, &all_lines[start_idx..end_idx])
-        }
-        None => (1, &all_lines[..]),
-    };
+    // The requested range (1-based inclusive) is what was read
+    if let Some(r) = range
+        && r.start > total_lines
+    {
+        return Err(format!(
+            "range start {} exceeds file length ({} lines)",
+            r.start, total_lines
+        ));
+    }
+    let slice_start_1based = range.map_or(1, |r| r.start);
+    let slice_lines: &[&str] = &all_lines;
 
     // Baseline raw byte count for fair telemetry (the slice if ranged, else whole file)
-    let baseline_bytes = if effective_range.is_some() {
+    let baseline_bytes = if range.is_some() {
         slice_lines.iter().map(|l| l.len() + 1).sum()
     } else {
-        raw_bytes_vec.len()
+        input.file_bytes
     };
 
     // Decide effective mode (honoring optional ~/.config/trm/config.toml thresholds)
     let cfg = Config::load();
     let is_markdown_instruction = lang == Language::Markdown && is_agent_instruction(path);
     let byte_outline = (opts.mode == ReadMode::Auto
-        && effective_range.is_none()
+        && range.is_none()
         && !is_markdown_instruction
         && matches!(lang, Language::Markdown | Language::Json | Language::Yaml)
         && cfg.outline_bytes != 0
@@ -201,7 +191,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         .as_ref()
         .is_some_and(|entries| entries.len() >= 3);
     let is_minified_auto = opts.mode == ReadMode::Auto
-        && effective_range.is_none()
+        && range.is_none()
         && !is_markdown_instruction
         && !outline_by_bytes
         && total_lines <= cfg.small_lines
@@ -212,7 +202,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
 
     let mut eff_mode = match opts.mode {
         ReadMode::Auto => {
-            if effective_range.is_some() || is_markdown_instruction {
+            if range.is_some() || is_markdown_instruction {
                 ReadMode::Raw
             } else if outline_by_bytes {
                 ReadMode::Outline
@@ -257,10 +247,12 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                     lang,
                     FilterStrength::Minimal,
                 );
-                let formatted = format_filtered(&items, opts.line_numbers);
+                let formatted = format_filtered(items, opts.line_numbers);
                 let est_bytes: usize = formatted.iter().map(|l| l.len() + 1).sum();
                 if !opts.line_numbers && est_bytes >= baseline_bytes {
                     eff_mode = ReadMode::Raw;
+                    // Free the unused copy before making another
+                    drop((formatted, clean_slice));
                     format_raw(slice_lines, slice_start_1based, false)
                 } else {
                     formatted
@@ -274,10 +266,12 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                     lang,
                     FilterStrength::Aggressive,
                 );
-                let formatted = format_filtered(&items, opts.line_numbers);
+                let formatted = format_filtered(items, opts.line_numbers);
                 let est_bytes: usize = formatted.iter().map(|l| l.len() + 1).sum();
                 if !opts.line_numbers && est_bytes >= baseline_bytes {
                     eff_mode = ReadMode::Raw;
+                    // Free the unused copy before making another
+                    drop((formatted, clean_slice));
                     format_raw(slice_lines, slice_start_1based, false)
                 } else {
                     formatted
@@ -296,7 +290,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                         lang,
                         FilterStrength::Minimal,
                     );
-                    format_filtered(&items, opts.line_numbers)
+                    format_filtered(items, opts.line_numbers)
                 } else if outlined.is_empty() {
                     vec![format!(
                         "[trm: no outline symbols found in {path} ({total_lines} lines) — use --minimal or --raw]"
@@ -332,7 +326,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
     let delta_read = if eff_mode_label.is_none()
         && eff_mode == ReadMode::Raw
         && matches!(opts.mode, ReadMode::Auto | ReadMode::Raw)
-        && effective_range.is_none()
+        && range.is_none()
         && opts.max_chars.is_none()
         && opts.max_lines.is_none()
         && !opts.line_numbers
@@ -340,7 +334,9 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         && path != "-"
         && (delta_enabled || opts.mode == ReadMode::Raw)
     {
-        crate::read_delta::DeltaRead::load(path, &raw_bytes_vec, delta_enabled)
+        let mut hasher = DefaultHasher::new();
+        hasher.write(&input.bytes);
+        crate::read_delta::DeltaRead::load(path, hasher.finish(), delta_enabled)
     } else {
         None
     };
@@ -376,7 +372,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         lang,
         opts.mode.as_str(),
         eff_mode_label.unwrap_or_else(|| eff_mode.as_str()),
-        effective_range.map(|r| r.format()),
+        range.map(|r| r.format()),
         total_lines,
         baseline_bytes,
         &output_lines,
@@ -384,6 +380,186 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
     )?;
     if let Some(entry) = delta_read {
         entry.remember(telemetry::now_secs());
+    }
+    Ok(())
+}
+
+/// What a read works from: the whole file, or the lines of a range.
+struct Input {
+    bytes: Vec<u8>,
+    /// In the file, when `bytes` is only a part of it
+    total_lines: Option<usize>,
+    file_bytes: usize,
+    binary: bool,
+}
+
+impl Input {
+    fn whole(bytes: Vec<u8>) -> Self {
+        Self {
+            total_lines: None,
+            file_bytes: bytes.len(),
+            binary: bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0),
+            bytes,
+        }
+    }
+}
+
+fn open_input(path: &str) -> io::Result<Box<dyn Read>> {
+    Ok(if path == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(File::open(path)?)
+    })
+}
+
+fn read_failed(path: &str, e: io::Error) -> String {
+    if path == "-" {
+        format!("failed reading stdin: {e}")
+    } else {
+        format!("cannot read '{path}': {e}")
+    }
+}
+
+fn skip_binary(file_bytes: usize) -> Result<(), String> {
+    let msg = format!(
+        "[trm: binary file ({}) — skipped]\n",
+        crate::style::fmt_bytes(file_bytes)
+    );
+    crate::output::write(msg.as_bytes())
+}
+
+/// Scan the file once, keeping only the lines in `range`.
+fn read_range(path: &str, range: LineRange) -> Result<Input, String> {
+    open_input(path)
+        .and_then(|input| scan_range(BufReader::with_capacity(CHUNK_BYTES, input), range))
+        .map_err(|e| read_failed(path, e))
+}
+
+fn scan_range(mut reader: impl BufRead, range: LineRange) -> io::Result<Input> {
+    let end = range.end.unwrap_or(usize::MAX);
+    let mut bytes = Vec::new();
+    let (mut file_bytes, mut newlines) = (0usize, 0usize);
+    let (mut binary, mut mid_line) = (false, false);
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        binary |= prefix_contains_nul(chunk, file_bytes);
+        for piece in chunk.split_inclusive(|&b| b == b'\n') {
+            if (range.start..=end).contains(&(newlines + 1)) {
+                bytes.extend_from_slice(piece);
+            }
+            mid_line = !piece.ends_with(b"\n");
+            newlines += usize::from(!mid_line);
+        }
+        let used = chunk.len();
+        file_bytes += used;
+        reader.consume(used);
+    }
+    Ok(Input {
+        bytes,
+        total_lines: Some(newlines + usize::from(mid_line)),
+        file_bytes,
+        binary,
+    })
+}
+
+/// Where `bytes` can be cut without splitting a UTF-8 character.
+fn whole_chars_len(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let at = bytes.len() - back;
+        let needs = match bytes[at] {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xFF => 4,
+            0x80..=0xBF => continue,
+            _ => break,
+        };
+        return if needs > back { at } else { bytes.len() };
+    }
+    bytes.len()
+}
+
+/// `--raw` of a whole file: copied through in chunks, so memory does not grow with it.
+fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
+    let failed = |e| read_failed(path, e);
+    let mut input = open_input(path).map_err(failed)?;
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    let mut filled = 0;
+    let (mut raw_bytes, mut out_bytes, mut newlines) = (0usize, 0usize, 0usize);
+    let mut last = b'\n';
+    let mut sniffed = false;
+    let mut hasher = DefaultHasher::new();
+    loop {
+        let count = match input.read(&mut buf[filled..]) {
+            Ok(count) => count,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        filled += count;
+        if !sniffed {
+            if filled < BINARY_SNIFF_BYTES && count > 0 {
+                continue;
+            }
+            if prefix_contains_nul(&buf[..filled], 0) {
+                let rest = io::copy(&mut input, &mut io::sink()).map_err(failed)?;
+                return skip_binary(filled + rest as usize);
+            }
+            sniffed = true;
+        }
+        let cut = if count == 0 {
+            filled
+        } else {
+            whole_chars_len(&buf[..filled])
+        };
+        let bytes = &buf[..cut];
+        if let Some(&byte) = bytes.last() {
+            last = byte;
+            hasher.write(bytes);
+            raw_bytes += bytes.len();
+            newlines += bytes.iter().filter(|&&b| b == b'\n').count();
+            let text = String::from_utf8_lossy(bytes);
+            out_bytes += text.len();
+            crate::output::write(text.as_bytes())?;
+        }
+        buf.copy_within(cut..filled, 0);
+        filled -= cut;
+        if count == 0 {
+            break;
+        }
+    }
+    if raw_bytes == 0 {
+        return Ok(());
+    }
+    // Every line ends with a newline, as in the other modes
+    let unfinished = last != b'\n';
+    let ending: &[u8] = if unfinished { b"\n" } else { b"" };
+    out_bytes += ending.len();
+    crate::output::write_flush(ending)?;
+
+    if opts.log_stats {
+        let lang = Language::detect(path, opts.lang_override.as_deref());
+        telemetry::log_read_event(
+            &log_identity(path).0,
+            lang.name(),
+            opts.mode.as_str(),
+            "raw",
+            None,
+            newlines + usize::from(unfinished),
+            raw_bytes,
+            out_bytes,
+        );
+    }
+    if path != "-" && !is_agent_instruction(path) {
+        let delta = opts.delta || Config::load().delta;
+        if let Some(entry) = crate::read_delta::DeltaRead::load(path, hasher.finish(), delta) {
+            entry.remember(telemetry::now_secs());
+        }
     }
     Ok(())
 }
@@ -864,14 +1040,20 @@ fn emit_and_log(
     output_lines: &[String],
     log_stats: bool,
 ) -> Result<(), String> {
-    let mut rendered = String::with_capacity(baseline_bytes.min(65_536));
+    // Written in chunks: a second copy of a large output is not built
+    let mut out_bytes = 0;
+    let mut chunk = String::new();
     for line in output_lines {
-        rendered.push_str(line);
-        rendered.push('\n');
+        chunk.push_str(line);
+        chunk.push('\n');
+        if chunk.len() >= CHUNK_BYTES {
+            out_bytes += chunk.len();
+            crate::output::write(chunk.as_bytes())?;
+            chunk.clear();
+        }
     }
-
-    let out_bytes = rendered.len();
-    crate::output::write_flush(rendered.as_bytes())?;
+    out_bytes += chunk.len();
+    crate::output::write_flush(chunk.as_bytes())?;
 
     if log_stats {
         telemetry::log_read_event(
@@ -928,7 +1110,7 @@ fn format_raw(lines: &[&str], start_line: usize, line_numbers: bool) -> Vec<Stri
         .collect()
 }
 
-fn format_filtered(items: &[FilteredItem], line_numbers: bool) -> Vec<String> {
+fn format_filtered(items: Vec<FilteredItem>, line_numbers: bool) -> Vec<String> {
     let max_num = items
         .iter()
         .map(|it| match it {
@@ -942,7 +1124,7 @@ fn format_filtered(items: &[FilteredItem], line_numbers: bool) -> Vec<String> {
 
     let mut short_gaps = 0;
     let mut formatted: Vec<_> = items
-        .iter()
+        .into_iter()
         .filter_map(|it| {
             Some(match it {
                 FilteredItem::Line { num, text } => {
@@ -953,11 +1135,11 @@ fn format_filtered(items: &[FilteredItem], line_numbers: bool) -> Vec<String> {
                             format!("{num:>width$}| {text}")
                         }
                     } else {
-                        text.clone()
+                        text
                     }
                 }
                 FilteredItem::Omitted { start, end } => {
-                    let count = end.saturating_sub(*start) + 1;
+                    let count = end.saturating_sub(start) + 1;
                     if count < 3 {
                         short_gaps += count;
                         return None;

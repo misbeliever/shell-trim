@@ -60,37 +60,27 @@ pub fn filter_lines(
 /// Collapse runs of >= 3 consecutive identical non-blank lines in plain-text/log files
 /// into a single line annotated with `[×N]`.
 fn dedup_consecutive_lines(items: Vec<FilteredItem>) -> Vec<FilteredItem> {
+    // Lines are moved, not copied: this holds a whole file
     let mut out = Vec::with_capacity(items.len());
-    let mut i = 0;
-    while i < items.len() {
-        if let FilteredItem::Line { num, ref text } = items[i]
+    let mut items = items.into_iter().peekable();
+    while let Some(mut item) = items.next() {
+        if let FilteredItem::Line { text, .. } = &mut item
             && !text.trim().is_empty()
         {
-            let mut j = i + 1;
-            while j < items.len() {
-                if let FilteredItem::Line {
-                    text: ref next_text,
-                    ..
-                } = items[j]
-                    && next_text == text
-                {
-                    j += 1;
-                } else {
-                    break;
-                }
+            let mut repeats = Vec::new();
+            while let Some(next) = items.next_if(
+                |next| matches!(next, FilteredItem::Line { text: next, .. } if next == text),
+            ) {
+                repeats.push(next);
             }
-            let count = j - i;
-            if count >= 3 {
-                out.push(FilteredItem::Line {
-                    num,
-                    text: format!("{text}  [×{count}]"),
-                });
-                i = j;
+            if repeats.len() < 2 {
+                out.push(item);
+                out.append(&mut repeats);
                 continue;
             }
+            text.push_str(&format!("  [×{}]", repeats.len() + 1));
         }
-        out.push(items[i].clone());
-        i += 1;
+        out.push(item);
     }
     out
 }
