@@ -146,6 +146,8 @@ trm rg --no-block "foo" src/      # force compact 1-line list
 ### `trm swift` / `trm swiftc` & `trm cargo` — Build & Test Trimming
 Strips compile progress (`[12/54] Compiling ...`, `Compiling foo v...`) and passing test lines (`Test Case ... passed`, `✔ Test ...`, `test ... ok`), keeping all compiler errors, warnings, failing test assertions, and a crisp summary.
 
+Output from `cargo build`/`check`/`clippy`/`test` and `swift build`/`test` appears as it arrives, on its original stream, so a stalled or killed run has already shown what TRM received. Lines TRM does not recognize are printed. After 30 seconds of silence it shows any unfinished line and the last hidden progress lines; while a line on either stream is unfinished, that notice waits for it to end. `cargo test` and XCTest totals print when the run completes. Tools can hold output back themselves: Cargo's test harness normally prints failure details only when a test binary finishes, and Swift may buffer test results when writing to a pipe. `trm swiftc` is native `swiftc`.
+
 ```bash
 trm swift build
 trm swift test
@@ -175,7 +177,7 @@ trm git show HEAD
 
 **Where wrapper flags go** (`git`, `cargo`, `swift`, `ls`, `find`): `--raw`, `--all` and `--no-stats` are always safe at the start (`trm cargo --raw test`). Later in the command they are taken only where they cannot be a native option's value or an argument to a program being run; otherwise they are passed through unchanged. If the tool's own error then says that flag is not one of its options, trm adds one line to stderr saying to put it first. Other failures, unfamiliar error wording, output saved to a file and passed-through commands get no hint.
 
-**Passthrough builds:** `--raw`, and any `cargo` or `swift` command `trm` does not trim (such as `run`), is the real tool: live output, its own input, streams and exit status. Statistics record the run without sizes.
+**Passthrough builds:** `--raw`, `swiftc`, and any `cargo` or `swift` command `trm` does not trim (such as `run`), is the real tool: live output, its own input, streams and exit status. Statistics record the run without sizes.
 
 ---
 

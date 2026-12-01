@@ -1518,21 +1518,26 @@ fn rejects_flag(line: &str, flag: &str) -> bool {
 
 /// After a native tool's own error: if it rejected a trm flag that was passed through,
 /// say where that flag belongs.
-pub fn hint_after_failure(program: &str, forwarded: &[String], code: i32, stderr: &[u8]) {
+pub fn hint_after_failure(program: &str, rejected: Option<&str>, code: i32) {
     if code == 0 {
         return;
     }
-    let stderr = String::from_utf8_lossy(stderr);
-    let rejected = forwarded
-        .iter()
-        .take_while(|a| *a != "--")
-        .filter(|a| matches!(a.as_str(), "--no-stats" | "--raw" | "--all"))
-        .find(|flag| stderr.lines().any(|line| rejects_flag(line, flag)));
     if let Some(flag) = rejected {
-        // cargo and swift errors are re-emitted on stdout: let them appear first
+        // `cargo fmt` errors are re-emitted on stdout: let them appear first
         let _ = std::io::Write::flush(&mut std::io::stdout());
         eprintln!("trm: if {flag} was meant for trm, put it first: trm {program} {flag} …");
     }
+}
+
+/// Where in `forwarded` the first trm flag is that this error text says was rejected.
+pub fn rejected_flag(forwarded: &[String], stderr: &str) -> Option<usize> {
+    forwarded
+        .iter()
+        .take_while(|a| *a != "--")
+        .position(|flag| {
+            matches!(flag.as_str(), "--no-stats" | "--raw" | "--all")
+                && stderr.lines().any(|line| rejects_flag(line, flag))
+        })
 }
 
 fn git_subcommand(forwarded: &[String]) -> Option<&str> {

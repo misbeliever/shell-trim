@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
+use crate::stream::{Filter, Keep};
 use crate::wrap::{Mode, Tool, combine_streams};
 
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
@@ -22,16 +23,13 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     if opts.raw || !trims {
         return tool.passthrough();
     }
-    tool.run(Mode::Merged, |output, combined| {
-        let success = output.status.success();
-        Some(match subcmd {
-            "test" => trim_cargo_test(combined, success),
-            "fmt" => {
-                let stdout = trim_cargo_fmt(&String::from_utf8_lossy(&output.stdout));
-                combine_streams(stdout.as_bytes(), &output.stderr)
-            }
-            _ => trim_cargo_build(combined, success),
-        })
+    if subcmd != "fmt" {
+        return tool.stream(&mut CargoFilter::new(subcmd == "test"));
+    }
+    // Shortening whole diffs needs the complete output
+    tool.run(Mode::Merged, |output, _| {
+        let stdout = trim_cargo_fmt(&String::from_utf8_lossy(&output.stdout));
+        Some(combine_streams(stdout.as_bytes(), &output.stderr))
     })
 }
 
@@ -97,138 +95,90 @@ fn is_cargo_progress(trimmed: &str) -> bool {
         || trimmed.starts_with("Doc-tests ")
 }
 
-pub fn trim_cargo_build(raw: &str, success: bool) -> String {
-    let mut out = Vec::new();
-    let mut finished_line: Option<&str> = None;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() && out.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with("Finished ") {
-            finished_line = Some(trimmed);
-            continue;
-        }
-        if is_cargo_progress(trimmed) {
-            continue;
-        }
-        out.push(line);
-    }
-
-    // Trim trailing blanks
-    while out.last().is_some_and(|l| l.trim().is_empty()) {
-        out.pop();
-    }
-
-    if let Some(fin) = finished_line {
-        out.push(fin);
-    } else if out.is_empty() && success {
-        out.push("Finished.");
-    }
-
-    if out.is_empty() {
-        return raw.to_string();
-    }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
+/// Hides Cargo's progress and, for `cargo test`, the lines of passing tests.
+/// Anything unfamiliar is shown: it may be all a stalled run says.
+#[derive(Default)]
+struct CargoFilter {
+    test: bool,
+    in_failures: bool,
+    saw_result: bool,
+    passed: usize,
+    failed: usize,
+    ignored: usize,
 }
 
-pub fn trim_cargo_test(raw: &str, success: bool) -> String {
-    let mut out = Vec::new();
-    let mut in_failures_section = false;
-    let mut total_passed = 0usize;
-    let mut total_failed = 0usize;
-    let mut total_ignored = 0usize;
-    let mut saw_result = false;
+impl CargoFilter {
+    fn new(test: bool) -> Self {
+        Self {
+            test,
+            ..Self::default()
+        }
+    }
+}
 
-    for line in raw.lines() {
+impl Filter for CargoFilter {
+    fn line(&mut self, stderr: bool, line: &str) -> Keep {
         let trimmed = line.trim();
-
-        if is_cargo_progress(trimmed) || trimmed.starts_with("Finished ") {
-            continue;
+        if stderr {
+            // Cargo reports progress on stderr only
+            let finished = self.test && trimmed.starts_with("Finished ");
+            return if is_cargo_progress(trimmed) || finished {
+                Keep::Progress
+            } else {
+                Keep::Show
+            };
         }
-        if trimmed.starts_with("running ") && trimmed.ends_with(" tests")
-            || trimmed == "running 0 tests"
-            || trimmed == "running 1 test"
-        {
-            continue;
+        if !self.test {
+            return Keep::Show;
         }
-        if trimmed.starts_with("test ") && trimmed.ends_with("... ok") {
-            continue;
-        }
-        if trimmed.starts_with("test ") && trimmed.ends_with("... ignored") {
-            continue;
-        }
-
         // Aggregate `test result: ok. 15 passed; 0 failed; 0 ignored; ...`
         if trimmed.starts_with("test result:") {
-            saw_result = true;
-            in_failures_section = false;
+            self.saw_result = true;
+            self.in_failures = false;
             if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
-                total_passed += p;
-                total_failed += f;
-                total_ignored += ig;
+                self.passed += p;
+                self.failed += f;
+                self.ignored += ig;
             }
-            continue;
+            return Keep::Progress;
         }
-
-        if trimmed == "failures:" {
-            in_failures_section = true;
-            out.push(line);
-            continue;
+        self.in_failures |= trimmed == "failures:";
+        if self.in_failures {
+            return Keep::Show;
         }
-
-        if in_failures_section {
-            out.push(line);
-            continue;
-        }
-
-        // Keep compiler warnings/errors or failing test lines
-        if !trimmed.is_empty()
-            && (trimmed.starts_with("error")
-                || trimmed.starts_with("warning:")
-                || trimmed.starts_with("-->")
-                || trimmed.contains("FAILED")
-                || !success)
-        {
-            out.push(line);
+        let counting = trimmed.starts_with("running ")
+            && (trimmed.ends_with(" tests") || trimmed.ends_with(" test"));
+        let passing = trimmed.starts_with("test ")
+            && (trimmed.ends_with("... ok") || trimmed.ends_with("... ignored"));
+        // `cargo test -q` marks each passing or ignored test with one character
+        let dots = trimmed.starts_with(['.', 'i'])
+            && trimmed.bytes().all(|b| b"./i 0123456789".contains(&b));
+        if trimmed.is_empty() || counting || passing || dots {
+            Keep::Hide
+        } else {
+            Keep::Show
         }
     }
 
-    while out.last().is_some_and(|l| l.trim().is_empty()) {
-        out.pop();
-    }
-
-    if saw_result {
-        let status = if total_failed == 0 && success {
+    fn summary(&mut self, success: bool, _shown_stdout: bool) -> Option<String> {
+        if !self.saw_result {
+            return None;
+        }
+        let status = if self.failed == 0 && success {
             "ok"
         } else {
             "FAILED"
         };
-        let summary = if total_ignored > 0 {
-            format!(
-                "test result: {status}. {total_passed} passed; {total_failed} failed; {total_ignored} ignored"
-            )
-        } else {
-            format!("test result: {status}. {total_passed} passed; {total_failed} failed")
-        };
-        let mut s = if out.is_empty() {
-            summary
-        } else {
-            format!("{}\n{summary}", out.join("\n"))
-        };
-        s.push('\n');
-        return s;
+        let mut summary = format!(
+            "test result: {status}. {} passed; {} failed",
+            self.passed, self.failed
+        );
+        if self.ignored > 0 {
+            summary.push_str(&format!("; {} ignored", self.ignored));
+        }
+        summary.push('\n');
+        Some(summary)
     }
-
-    if out.is_empty() {
-        return raw.to_string();
-    }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
 }
 
 fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
@@ -254,9 +204,10 @@ fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::filtered;
 
     #[test]
-    fn trim_cargo_build_strips_progress_and_keeps_warnings() {
+    fn cargo_build_hides_progress_and_keeps_warnings() {
         let raw = "\
    Compiling serde v1.0.0
    Checking trm v0.1.0 (/tmp/trm)
@@ -267,7 +218,7 @@ warning: unused variable: `x`
   |         ^
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
 ";
-        let out = trim_cargo_build(raw, true);
+        let out = filtered(&mut CargoFilter::new(false), &[(true, raw)], true);
         assert!(!out.contains("Compiling serde"));
         assert!(!out.contains("Checking trm"));
         assert!(out.contains("warning: unused variable"));
@@ -275,27 +226,31 @@ warning: unused variable: `x`
     }
 
     #[test]
-    fn trim_cargo_test_aggregates_passing_and_keeps_failures() {
-        let passing = "\
+    fn cargo_test_aggregates_passing_and_keeps_failures() {
+        let progress = "\
    Compiling trm v0.1.0
     Finished `test` profile
      Running unittests src/main.rs
+";
+        let passing = "\
 running 2 tests
 test a ... ok
 test b ... ignored
 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
-     Running tests/integration.rs
 running 2 tests
-test c ... ok
-test d ... ok
+..
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ";
-        let out = trim_cargo_test(passing, true);
-        assert_eq!(out, "test result: ok. 3 passed; 0 failed; 1 ignored\n");
+        let pieces = [(true, progress), (false, passing)];
+        assert_eq!(
+            filtered(&mut CargoFilter::new(true), &pieces, true),
+            "test result: ok. 3 passed; 0 failed; 1 ignored\n"
+        );
 
         let failing = "\
 running 2 tests
 test a ... ok
+printed by a test
 test b ... FAILED
 
 failures:
@@ -308,12 +263,14 @@ failures:
 
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 ";
-        let fail_out = trim_cargo_test(failing, false);
-        assert!(!fail_out.contains("test a ... ok"));
-        assert!(fail_out.contains("test b ... FAILED"));
-        assert!(fail_out.contains("panicked at 'boom'"));
-        assert!(fail_out.contains("test result: FAILED. 1 passed; 1 failed"));
+        let out = filtered(&mut CargoFilter::new(true), &[(false, failing)], false);
+        assert!(!out.contains("test a ... ok"));
+        assert!(out.contains("printed by a test"));
+        assert!(out.contains("test b ... FAILED"));
+        assert!(out.contains("panicked at 'boom'"));
+        assert!(out.contains("test result: FAILED. 1 passed; 1 failed\n"));
     }
+
     #[test]
     fn cargo_fmt_summarizes_each_file_once_and_keeps_other_output() {
         let raw = concat!(

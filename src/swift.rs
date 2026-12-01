@@ -1,7 +1,8 @@
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
-use crate::wrap::{Mode, Tool};
+use crate::stream::{Filter, Keep};
+use crate::wrap::Tool;
 
 pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = if bin == "swiftc" {
@@ -17,20 +18,11 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         opts,
         event: Some(("swift", format!("{bin}:{subcmd}"), "swift")),
     };
-    if opts.raw
-        || has_swift_payload_flag(&opts.args)
-        || !matches!(subcmd, "build" | "test" | "swiftc")
-    {
+    // `swiftc` output is its diagnostics or what was asked for: nothing to hide
+    if opts.raw || has_swift_payload_flag(&opts.args) || !matches!(subcmd, "build" | "test") {
         return tool.passthrough();
     }
-    tool.run(Mode::Merged, |output, combined| {
-        let success = output.status.success();
-        Some(if subcmd == "test" {
-            trim_swift_test(combined, success)
-        } else {
-            trim_swift_build(combined, success)
-        })
-    })
+    tool.stream(&mut SwiftFilter::new(subcmd == "test"))
 }
 
 fn has_swift_payload_flag(args: &[String]) -> bool {
@@ -54,13 +46,13 @@ fn is_build_noise(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    // SwiftPM progress lines: `[12/54] Compiling ...`, `[4/10] Linking ...`
-    if trimmed.starts_with('[') && trimmed.contains("] ") {
-        let rest = &trimmed[1..];
-        if let Some((ratio, _)) = rest.split_once(']')
-            && ratio.contains('/')
-            && ratio.bytes().all(|b| b.is_ascii_digit() || b == b'/')
-        {
+    // SwiftPM progress lines: `[12/54] Compiling ...`, `[27 / 50] Demo`, `[Planning ...]`
+    if let Some((inside, _)) = trimmed.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let ratio = inside
+            .split_once('/')
+            .is_some_and(|(done, all)| number(done.trim()) && number(all.trim()));
+        if ratio || inside.starts_with("Planning ") || inside.starts_with("Pre-planning ") {
             return true;
         }
     }
@@ -80,177 +72,85 @@ fn is_build_noise(trimmed: &str) -> bool {
         || trimmed.starts_with("Working copy of ")
 }
 
-fn is_diagnostic_header(line: &str) -> bool {
-    line.contains(": error:")
-        || line.contains(": warning:")
-        || line.contains(": note:")
-        || line.starts_with("error:")
-        || line.starts_with("warning:")
-        || line.starts_with("fatal error:")
+/// Hides SwiftPM's progress and, for `swift test`, the lines of passing tests.
+/// Anything unfamiliar is shown: it may be all a stalled run says.
+#[derive(Default)]
+struct SwiftFilter {
+    test: bool,
+    passed: usize,
+    xctest_summary: Option<String>,
 }
 
-pub fn trim_swift_build(raw: &str, success: bool) -> String {
-    let mut out = Vec::new();
-    let mut in_diag_block = false;
-    let mut diag_context_left = 0usize;
-    let mut summary_line: Option<&str> = None;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("Build complete!") {
-            summary_line = Some(trimmed);
-            in_diag_block = false;
-            continue;
-        }
-        if is_diagnostic_header(trimmed) {
-            out.push(line);
-            in_diag_block = true;
-            diag_context_left = 4; // keep source snippet + caret lines
-            continue;
-        }
-        if in_diag_block && diag_context_left > 0 {
-            if is_build_noise(trimmed) {
-                in_diag_block = false;
-                continue;
-            }
-            out.push(line);
-            diag_context_left -= 1;
-            continue;
-        }
-        if !success && !is_build_noise(trimmed) {
-            out.push(line);
+impl SwiftFilter {
+    fn new(test: bool) -> Self {
+        Self {
+            test,
+            ..Self::default()
         }
     }
-
-    if let Some(sum) = summary_line {
-        out.push(sum);
-    } else if out.is_empty() && success {
-        out.push("Build succeeded.");
-    }
-
-    if out.is_empty() {
-        return raw.to_string();
-    }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
 }
 
-pub fn trim_swift_test(raw: &str, success: bool) -> String {
-    let mut out = Vec::new();
-    let mut in_diag_block = false;
-    let mut diag_context_left = 0usize;
-    let mut in_failing_test = false;
-    let mut xctest_summary: Option<&str> = None;
-    let mut swift_testing_summary: Option<&str> = None;
-    let mut passed_count = 0usize;
-
-    for line in raw.lines() {
+impl Filter for SwiftFilter {
+    fn line(&mut self, _stderr: bool, line: &str) -> Keep {
         let trimmed = line.trim();
-
-        // Swift Testing pass/start lines (`◇ Test ...`, `✔ Test ...`, `◇ Suite ...`, `✔ Suite ...`)
-        if trimmed.starts_with("✔ Test run with ") || trimmed.starts_with("✘ Test run with ") {
-            swift_testing_summary = Some(trimmed);
-            continue;
+        if trimmed.is_empty() {
+            return Keep::Hide;
         }
-        if trimmed.starts_with("◇ ") || trimmed.starts_with("✔ ") {
-            if trimmed.starts_with("✔ Test ") {
-                passed_count += 1;
+        if self.test {
+            // Swift Testing: `◇ Test ... started`, `✔ Test ... passed`, `✔ Test run with ...`
+            if trimmed.starts_with("✔ Test run with ") {
+                return Keep::Show;
             }
-            continue;
-        }
-        if trimmed.starts_with("✘ ") {
-            out.push(line);
-            in_failing_test = true;
-            continue;
-        }
-
-        // XCTest lines
-        if trimmed.starts_with("Test Suite 'All tests' ")
-            || (trimmed.starts_with("Executed ") && trimmed.contains("test"))
-        {
-            if trimmed.starts_with("Executed ") {
-                xctest_summary = Some(trimmed);
+            if trimmed.starts_with("◇ ") {
+                return Keep::Progress;
             }
-            in_failing_test = false;
-            continue;
-        }
-        if trimmed.starts_with("Test Suite '") {
-            in_failing_test = false;
-            continue;
-        }
-        if trimmed.starts_with("Test Case '") {
-            if trimmed.contains(" passed ") {
-                passed_count += 1;
-                in_failing_test = false;
-                continue;
+            if trimmed.starts_with("✔ ") {
+                self.passed += usize::from(trimmed.starts_with("✔ Test "));
+                return Keep::Hide;
             }
-            if trimmed.contains(" started.") {
-                in_failing_test = false;
-                continue;
+            // XCTest: every suite reports `Executed`; the last one is the total
+            if trimmed.starts_with("Executed ") && trimmed.contains("test") {
+                self.xctest_summary = Some(trimmed.to_string());
+                return Keep::Progress;
             }
-            if trimmed.contains(" failed ") {
-                out.push(line);
-                in_failing_test = false;
-                continue;
+            if trimmed.starts_with("Test Suite '") {
+                return Keep::Hide;
+            }
+            if trimmed.starts_with("Test Case '") {
+                if trimmed.contains(" passed ") {
+                    self.passed += 1;
+                    return Keep::Hide;
+                }
+                if trimmed.contains(" started.") {
+                    return Keep::Progress;
+                }
             }
         }
-
-        // Compiler / assertion errors
-        if is_diagnostic_header(trimmed) {
-            out.push(line);
-            in_diag_block = true;
-            diag_context_left = 4;
-            continue;
-        }
-        if in_diag_block && diag_context_left > 0 {
-            if is_build_noise(trimmed) {
-                in_diag_block = false;
-                continue;
-            }
-            out.push(line);
-            diag_context_left -= 1;
-            continue;
-        }
-
-        if is_build_noise(trimmed) || trimmed.starts_with("Build complete!") {
-            continue;
-        }
-
-        if in_failing_test
-            || (!success
-                && (trimmed.contains("XCTAssert")
-                    || trimmed.contains("Expectation failed")
-                    || trimmed.contains("failed -")))
-        {
-            out.push(line);
-        }
+        // Progress starts at the margin; indented text belongs to a diagnostic
+        let noise = !line.starts_with(char::is_whitespace)
+            && (is_build_noise(trimmed) || self.test && trimmed.starts_with("Build complete!"));
+        if noise { Keep::Progress } else { Keep::Show }
     }
 
-    if let Some(s) = xctest_summary {
-        out.push(s);
-    }
-    if let Some(s) = swift_testing_summary {
-        out.push(s);
-    }
-    if out.is_empty() && success {
-        if passed_count > 0 {
-            return format!("All {passed_count} tests passed.\n");
+    fn summary(&mut self, success: bool, shown_stdout: bool) -> Option<String> {
+        if let Some(total) = self.xctest_summary.take() {
+            return Some(format!("{total}\n"));
         }
-        return "Tests passed.\n".to_string();
+        if !self.test || !success || shown_stdout {
+            return None;
+        }
+        Some(if self.passed > 0 {
+            format!("All {} tests passed.\n", self.passed)
+        } else {
+            "Tests passed.\n".to_string()
+        })
     }
-    if out.is_empty() {
-        return raw.to_string();
-    }
-
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::filtered;
 
     #[test]
     fn trims_swift_build_noise_and_keeps_errors() {
@@ -263,11 +163,25 @@ Sources/App.swift:12:9: error: cannot find 'foo' in scope
         ^~~
 [3/12] Linking MurMew
 ";
-        let trimmed = trim_swift_build(raw, false);
+        let trimmed = filtered(&mut SwiftFilter::new(false), &[(false, raw)], false);
         assert!(trimmed.contains("error: cannot find 'foo' in scope"));
         assert!(trimmed.contains("foo()"));
         assert!(!trimmed.contains("[1/12] Compiling"));
         assert!(!trimmed.contains("Building for debugging"));
+    }
+
+    #[test]
+    fn hides_the_newer_swiftpm_progress_lines() {
+        let progress = "\
+[1 / 5]
+[27 / 50]
+[40 / 55] Demo
+[Pre-planning 1 / 66]
+[Planning deferred tasks]
+";
+        let kept = "[error] not progress\n[a / b]\n";
+        let pieces = [(false, progress), (false, kept)];
+        assert_eq!(filtered(&mut SwiftFilter::new(false), &pieces, false), kept);
     }
 
     #[test]
@@ -284,7 +198,7 @@ Sources/Tests.swift:42: error: -[FooTests testTwo] : XCTAssertEqual failed: (\"1
 Test Case '-[FooTests testTwo]' failed (0.003 seconds).
 Executed 2 tests, with 1 failure (0 unexpected) in 0.004 (0.005) seconds
 ";
-        let trimmed = trim_swift_test(raw, false);
+        let trimmed = filtered(&mut SwiftFilter::new(true), &[(false, raw)], false);
         assert!(!trimmed.contains("testOne"));
         assert!(!trimmed.contains("[1/4] Compiling"));
         assert!(trimmed.contains("XCTAssertEqual failed"));

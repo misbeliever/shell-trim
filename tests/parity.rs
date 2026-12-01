@@ -829,7 +829,10 @@ fn build_diagnostics_keep_files_lines_and_status() {
             ],
         ),
     ] {
-        let mut script = String::from("#!/bin/sh\ncat <<'EOF'\n");
+        // `cargo build` reports on stderr; the others report on stdout
+        let to_stderr = (tool, subcommand) == ("cargo", "build");
+        let redirect = if to_stderr { " >&2" } else { "" };
+        let mut script = format!("#!/bin/sh\ncat <<'EOF'{redirect}\n");
         for line in std::iter::once(&noise).chain(facts) {
             script.push_str(line);
             script.push('\n');
@@ -841,8 +844,12 @@ fn build_diagnostics_keep_files_lines_and_status() {
 
         let search = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
         let out = trm_with_path(&dir, &[tool, subcommand], search);
-        // Today trimmed build output arrives on stdout
-        let shown = text(&out.stdout);
+        let (shown, other) = if to_stderr {
+            (text(&out.stderr), text(&out.stdout))
+        } else {
+            (text(&out.stdout), text(&out.stderr))
+        };
+        assert_eq!(other, "", "{tool} {subcommand}");
         assert_eq!(out.status.code(), Some(status), "{tool} {subcommand}");
         for fact in facts {
             assert!(

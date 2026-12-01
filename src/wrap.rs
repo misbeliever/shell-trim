@@ -11,7 +11,7 @@ use crate::telemetry;
 pub(crate) enum Mode {
     /// Trim stdout; stderr passes through as it is
     Stdout,
-    /// Build tools: both streams are trimmed together and printed on stdout
+    /// Both streams are trimmed together and printed on stdout
     Merged,
     /// Like `Stdout`, for a tool asked to end each record with NUL instead of a
     /// newline: `trim` gets the records, and the tool's own output has newlines
@@ -57,6 +57,45 @@ impl Tool<'_> {
         crate::output::exec_native(self.command)
     }
 
+    /// Print the tool's output as it arrives, leaving out the lines `filter` hides.
+    pub(crate) fn stream(
+        mut self,
+        filter: &mut dyn crate::stream::Filter,
+    ) -> Result<ExitCode, String> {
+        let program = self.program;
+        let args = &self.opts.args;
+        // Only which flag was rejected is kept, however much the tool prints
+        let mut rejected: Option<usize> = None;
+        let mut watch = |line: &str| {
+            if let Some(found) = crate::cli::rejected_flag(args, line) {
+                rejected = Some(rejected.map_or(found, |first| first.min(found)));
+            }
+        };
+        let run = crate::stream::run(&mut self.command, filter, &mut watch)
+            .map_err(|e| run_error(program, e))?;
+        let code = run.status.code().unwrap_or(1);
+        let flag = rejected.map(|at| args[at].as_str());
+        crate::cli::hint_after_failure(program, flag, code);
+        if let Some(e) = run.write_error {
+            return Err(format!("write failed: {e}"));
+        }
+        if run.raw_bytes > 0 {
+            let eff_mode = if run.out_bytes < run.raw_bytes {
+                "trimmed"
+            } else {
+                "raw"
+            };
+            self.log(
+                "auto",
+                eff_mode,
+                run.raw_lines.max(1),
+                run.raw_bytes,
+                run.out_bytes,
+            );
+        }
+        Ok(ExitCode::from(code as u8))
+    }
+
     /// Run the tool and print what `trim` returns, if that is shorter than the tool's
     /// own output; otherwise print that output unchanged.
     ///
@@ -67,17 +106,15 @@ impl Tool<'_> {
         trim: impl FnOnce(&Output, &str) -> Option<String>,
     ) -> Result<ExitCode, String> {
         let program = self.program;
-        let output = self.command.output().map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                format!("'{program}' not found in PATH")
-            } else {
-                format!("failed to run {program}: {e}")
-            }
-        })?;
+        let output = self.command.output().map_err(|e| run_error(program, e))?;
         let code = output.status.code().unwrap_or(1);
         let exit = ExitCode::from(code as u8);
-        let hint =
-            || crate::cli::hint_after_failure(program, &self.opts.args, code, &output.stderr);
+        let hint = || {
+            let args = &self.opts.args;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let flag = crate::cli::rejected_flag(args, &stderr).map(|at| args[at].as_str());
+            crate::cli::hint_after_failure(program, flag, code);
+        };
 
         let merged = if mode == Mode::Merged {
             combine_streams(&output.stdout, &output.stderr)
@@ -153,6 +190,14 @@ impl Tool<'_> {
         let lines = String::from_utf8_lossy(counted).lines().count().max(1);
         self.log(req_mode, eff_mode, lines, raw_len, bytes.len());
         Ok(exit)
+    }
+}
+
+fn run_error(program: &str, e: io::Error) -> String {
+    if e.kind() == io::ErrorKind::NotFound {
+        format!("'{program}' not found in PATH")
+    } else {
+        format!("failed to run {program}: {e}")
     }
 }
 

@@ -21,6 +21,7 @@ mod pipe;
 mod read;
 mod read_delta;
 mod search;
+mod stream;
 mod style;
 mod swift;
 mod telemetry;

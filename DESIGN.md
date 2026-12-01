@@ -31,7 +31,7 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 - **Finding:** Benchmarking `trm read` on 74 real Swift files showed that default per-line number padding (` 42|`) added ~10% byte overhead—causing clean files in `minimal` and `raw` mode to **expand by -10.1%** compared to raw `cat`.
 - **Decision:**
   - Make `-L` / `--line-numbers` opt-in for `raw`/`minimal`/`aggressive` (while `outline` always prints `Lstart-end|` ranges and `minimal` gap markers print `Lstart-Lend`).
-  - Enforce a **never-expand guard** across every trimmer (`read`, `rg`, `git`, `swift`, `cargo`, `ls`, `find`): if trimmed output is `>= raw_bytes`, emit raw output transparently.
+  - Enforce a **never-expand guard** across every trimmer (`read`, `rg`, `git`, `swift`, `cargo`, `ls`, `find`): if trimmed output is `>= raw_bytes`, emit raw output transparently. Streamed Cargo and Swift runs are the exception: lines print as they arrive, so they are only ever left out, apart from the totals and the notice after a silence.
 - **Result:** Real Swift codebase savings jumped from **18.6% → 49.8%** (`90.6%` on files > 200 lines) with zero negative-savings reads.
 
 ## 4. Edit-Safe by Default (Avoiding the "Re-Read Tax")
