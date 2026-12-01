@@ -510,7 +510,24 @@ fn compute_stats(
                 e.ts,
                 actor,
                 mode_label,
-                short_path(&e.path),
+                e.location.as_deref().map_or_else(
+                    || short_path(&e.path),
+                    |location| {
+                        let mut label = String::new();
+                        for ch in short_path(location).chars() {
+                            if ch.is_control() {
+                                label.extend(ch.escape_default());
+                            } else {
+                                label.push(ch);
+                            }
+                        }
+                        if e.cmd == "rg" {
+                            label
+                        } else {
+                            format!("{} · {label}", e.path)
+                        }
+                    },
+                ),
                 e.raw_tokens,
                 e.out_tokens,
             )
@@ -1466,12 +1483,35 @@ fn pct(saved: isize, total: usize) -> f64 {
 }
 
 fn short_path(p: &str) -> String {
-    if let Ok(home) = env::var("HOME")
-        && let Some(rest) = p.strip_prefix(&home)
-    {
-        return format!("~{rest}");
+    env::var("HOME")
+        .ok()
+        .and_then(|home| home_relative(p, &home))
+        .unwrap_or_else(|| p.to_string())
+}
+
+fn home_relative(path: &str, home: &str) -> Option<String> {
+    if home.is_empty() {
+        return None;
     }
-    p.to_string()
+    let home = home.trim_end_matches('/');
+    let rest = path.strip_prefix(home)?;
+    (rest.is_empty() || rest.starts_with('/')).then(|| format!("~{rest}"))
+}
+
+#[test]
+fn shortens_only_paths_inside_home() {
+    assert_eq!(
+        home_relative("/Users/alex", "/Users/alex").as_deref(),
+        Some("~")
+    );
+    assert_eq!(
+        home_relative("/Users/alex/project", "/Users/alex/").as_deref(),
+        Some("~/project")
+    );
+    assert_eq!(
+        home_relative("/Users/alex-work/project", "/Users/alex"),
+        None
+    );
 }
 
 pub(crate) fn fmt_age(ts: u64, now: u64) -> String {

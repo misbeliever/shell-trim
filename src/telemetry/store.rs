@@ -16,6 +16,7 @@ pub struct Event {
     pub provider: String,
     pub model: String,
     pub path: String,
+    pub location: Option<String>,
     pub fp: Option<String>,
     pub lang: String,
     pub req_mode: String,
@@ -716,6 +717,7 @@ pub fn log_read_event(
         raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
         out_tokens: estimate_tokens_for_lang(out_bytes, lang),
         map_output_tokens: None,
+        location: None,
     };
 
     let line = serialize_event(&ev);
@@ -969,6 +971,114 @@ pub(super) fn prune_logs(paths: &[PathBuf], limit: usize) -> bool {
     complete
 }
 
+/// Only record paths from search forms whose operands we can identify.
+fn rg_location(cwd: &Path, args: &[String]) -> Option<String> {
+    let mut args = args.iter().map(String::as_str);
+    let mut explicit_pattern = false;
+    let mut positional = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => {
+                positional.extend(args);
+                break;
+            }
+            "-e" | "--regexp" => {
+                args.next()?;
+                explicit_pattern = true;
+            }
+            arg if arg.starts_with("--regexp=") => explicit_pattern = true,
+            "-g" | "--glob" | "-t" | "--type" | "-T" | "--type-not" | "-A" | "-B" | "-C"
+            | "--after-context" | "--before-context" | "--context" => {
+                args.next()?;
+            }
+            "-n"
+            | "--line-number"
+            | "-i"
+            | "--ignore-case"
+            | "-F"
+            | "--fixed-strings"
+            | "-S"
+            | "--smart-case"
+            | "-w"
+            | "--word-regexp"
+            | "-U"
+            | "--multiline"
+            | "--hidden"
+            | "--no-ignore"
+            | "-l"
+            | "--files-with-matches"
+            | "-c"
+            | "--count" => {}
+            arg if arg.starts_with('-') && arg != "-" => return None,
+            _ => positional.push(arg),
+        }
+    }
+    let paths = positional.get(usize::from(!explicit_pattern)..)?;
+    let first = *paths.first()?;
+    let path = if first == "-" {
+        "stdin".to_string()
+    } else {
+        let path = cwd.join(first).canonicalize().ok()?;
+        path.to_str()?.to_string()
+    };
+    Some(if paths.len() > 1 {
+        format!("{path} +{} paths", paths.len() - 1)
+    } else {
+        path
+    })
+}
+
+pub(crate) fn command_location(cmd: &str, args: &[String]) -> Option<String> {
+    if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+        return None;
+    }
+    let cwd = match cmd {
+        "git" | "cargo" => env::current_dir().ok()?,
+        _ => return None,
+    };
+    let path = if cmd == "git" {
+        if env::var_os("GIT_DIR").is_some() || env::var_os("GIT_WORK_TREE").is_some() {
+            return None;
+        }
+        let mut dir = cwd;
+        let (prefix, _) = args.split_at(crate::git_cmd::chdir_prefix_len(args));
+        for pair in prefix.as_chunks::<2>().0 {
+            if !pair[1].is_empty() {
+                dir = dir.join(&pair[1]).canonicalize().ok()?;
+            }
+        }
+        dir.ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .unwrap_or(&dir)
+            .to_path_buf()
+    } else {
+        let mut args = args
+            .iter()
+            .map(String::as_str)
+            .take_while(|arg| *arg != "--");
+        let manifest = args.find_map(|arg| {
+            if arg == "--manifest-path" {
+                Some(None)
+            } else {
+                arg.strip_prefix("--manifest-path=").map(Some)
+            }
+        });
+        if let Some(manifest) = manifest {
+            let path = cwd.join(manifest.or_else(|| args.next())?);
+            if !path.is_file() {
+                return None;
+            }
+            path.parent()?.canonicalize().ok()?
+        } else {
+            cwd.ancestors()
+                .find(|dir| dir.join("Cargo.toml").is_file())
+                .unwrap_or(&cwd)
+                .to_path_buf()
+        }
+    };
+    Some(path.to_str()?.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn log_search_event(
     engine: &str,
@@ -983,6 +1093,12 @@ pub fn log_search_event(
         return;
     }
     let key = fingerprint_key();
+    let cwd = env::current_dir().ok();
+    let location = if engine == "rg" {
+        cwd.as_deref().and_then(|cwd| rg_location(cwd, args))
+    } else {
+        None
+    };
     // Until one cleanup of older search text has fully succeeded, every search retries.
     // The marker is separate from the key: an interrupted cleanup leaves it missing.
     // Named after the log: several custom logs may share one folder
@@ -997,8 +1113,9 @@ pub fn log_search_event(
     log_cmd_event(
         "rg",
         engine,
-        key.zip(env::current_dir().ok())
+        key.zip(cwd)
             .map(|(key, cwd)| search_fingerprint(&key, &cwd, engine, args)),
+        location,
         "search",
         req_mode,
         eff_mode,
@@ -1013,6 +1130,7 @@ pub fn log_cmd_event(
     cmd: &str,
     path: &str,
     fp: Option<String>,
+    location: Option<String>,
     lang: &str,
     req_mode: &str,
     eff_mode: &str,
@@ -1039,6 +1157,7 @@ pub fn log_cmd_event(
         provider,
         model,
         path: path.into(),
+        location,
         fp,
         lang: lang.into(),
         req_mode: req_mode.into(),
@@ -1127,11 +1246,15 @@ pub(super) fn serialize_event(e: &Event) -> String {
     } else {
         e.total_lines.to_string()
     };
+    let location_json = e
+        .location
+        .as_deref()
+        .map_or_else(String::new, |path| format!(",\"location\":{}", jstr(path)));
     let map_cost_json = e.map_output_tokens.map_or_else(String::new, |tokens| {
         format!(",\"map_output_tokens\":{tokens}")
     });
     format!(
-        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{map_cost_json}}}",
+        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{map_cost_json}{location_json}}}",
         e.ts,
         jstr(&e.cmd),
         jstr(&e.agent),
@@ -1180,6 +1303,10 @@ pub(super) fn parse_event(line: &str) -> Option<Event> {
             .unwrap_or("unknown")
             .to_string(),
         path: obj.get("path").and_then(JsonValue::as_str)?.to_string(),
+        location: obj
+            .get("location")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string),
         fp: obj
             .get("fp")
             .and_then(JsonValue::as_str)

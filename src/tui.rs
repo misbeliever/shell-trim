@@ -1291,7 +1291,22 @@ fn render_live_tab(
                 (saved as f64 / *rtok as f64) * 100.0
             };
             let age = telemetry::fmt_age(*ts, now);
-            let target = compact_target(path, target_w);
+            let continued = path.split_once(" · ").filter(|(command, _)| {
+                (command.starts_with("git:") || command.starts_with("cargo:"))
+                    && path.chars().count() > w.saturating_sub(fixed_w)
+            });
+            let command_fits = continued
+                .is_none_or(|(command, _)| command.chars().count() <= w.saturating_sub(fixed_w));
+            let target = continued.map_or_else(
+                || compact_target(path, target_w),
+                |(command, _)| {
+                    if command_fits {
+                        command.into()
+                    } else {
+                        String::new()
+                    }
+                },
+            );
             body.push(format!(
                 "  {} {:<agent_w$} {:<mode_w$} {:>6}->{:<6} {}  {}",
                 t.dim(&format!("{age:>7}")),
@@ -1302,6 +1317,16 @@ fn render_live_tab(
                 t.pct_color(p, &format!("{p:>5.1}%")),
                 truncate(&target, target_w)
             ));
+            if let Some((_, location)) = continued {
+                let mut chars = if command_fits { location } else { path }.chars();
+                loop {
+                    let line: String = chars.by_ref().take(w.saturating_sub(4).max(1)).collect();
+                    if line.is_empty() {
+                        break;
+                    }
+                    body.push(t.dim(&format!("    {line}")));
+                }
+            }
         }
     }
 }
@@ -1457,6 +1482,39 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_live_rows_keep_operations_and_distinct_checkout_paths() {
+        let theme = Theme { color: false };
+        let mut stats = StatsSnapshot::default();
+        stats.recent_events.extend(
+            [
+                ("git:raw", "git:diff", "~/work/shell-trim"),
+                ("cargo:trimmed", "cargo:test", "~/sandbox/shell-trim"),
+            ]
+            .map(|(mode, command, path)| {
+                (
+                    0,
+                    "codex".into(),
+                    mode.into(),
+                    format!("{command} · {path}"),
+                    4,
+                    3,
+                )
+            }),
+        );
+        let mut body = Vec::new();
+        render_live_tab(&theme, 79, false, &stats, &mut body);
+        assert!(body[1].ends_with("git:diff"));
+        assert_eq!(body[2], "    ~/work/shell-trim");
+        assert!(body[3].ends_with("cargo:test"));
+        assert_eq!(body[4], "    ~/sandbox/shell-trim");
+
+        body.clear();
+        render_live_tab(&theme, 130, false, &stats, &mut body);
+        assert_eq!(body.len(), 3);
+        assert!(body[1].ends_with("git:diff · ~/work/shell-trim"));
+    }
 
     #[test]
     fn renders_kpi_cards_and_context_tab_cleanly() {

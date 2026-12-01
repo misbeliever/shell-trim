@@ -45,6 +45,85 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn live_locations_stay_out_of_export_and_search_patterns_stay_out_of_telemetry() {
+    let dir = temp_dir("live_locations").canonicalize().unwrap();
+    let log = dir.join("events.jsonl");
+    let repo = dir.join("private-checkout");
+    let project = dir.join("private-cargo");
+    let source = repo.join("private-search-root");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(source.join("input.txt"), "PRIVATE_SEARCH_PATTERN\n").unwrap();
+    fs::write(project.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"live-location-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for (args, label, location) in [
+        (
+            vec![
+                "rg",
+                "--raw",
+                "-e",
+                "PRIVATE_SEARCH_PATTERN",
+                "private-checkout/private-search-root",
+            ],
+            "rg",
+            &source,
+        ),
+        (
+            vec!["git", "-C", "private-checkout", "status"],
+            "git:status",
+            &repo,
+        ),
+        (
+            vec!["cargo", "check", "--manifest-path=private-cargo/Cargo.toml"],
+            "cargo:check",
+            &project,
+        ),
+    ] {
+        let out = telemetry_command(&log)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let events = fs::read_to_string(&log).unwrap();
+        let event = events.lines().last().unwrap();
+        assert!(event.contains(&format!("\"path\":\"{label}\"")), "{event}");
+        assert!(
+            event.contains(&format!("\"location\":\"{}\"", location.display())),
+            "{event}"
+        );
+        assert!(!events.contains("PRIVATE_SEARCH_PATTERN"), "{events}");
+    }
+    let export = telemetry_command(&log)
+        .args(["export", "--since", "all"])
+        .output()
+        .unwrap();
+    assert!(export.status.success());
+    let report = String::from_utf8(export.stdout).unwrap();
+    for name in ["private-checkout", "private-search-root", "private-cargo"] {
+        assert!(!report.contains(name), "{report}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stats_reads_existing_telemetry_when_lock_is_unavailable() {
     let dir = temp_dir("stats_without_lock");
     let source = dir.join("input.txt");

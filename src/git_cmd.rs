@@ -18,6 +18,15 @@ const LOCKFILES: &[&str] = &[
     "composer.lock",
 ];
 
+pub(crate) fn chdir_prefix_len(args: &[String]) -> usize {
+    args.as_chunks::<2>()
+        .0
+        .iter()
+        .take_while(|pair| pair[0] == "-C")
+        .count()
+        * 2
+}
+
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
 
@@ -39,8 +48,13 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let may_trim_diff = !opts.raw
         && ((subcmd == "diff" && !is_already_compact_diff(&opts.args[1..]))
             || (subcmd == "show" && !is_already_compact_show(&opts.args[1..])));
-    let event = matches!(subcmd, "diff" | "status" | "log" | "show")
-        .then(|| ("git", format!("git:{subcmd}"), "git"));
+    let event = opts
+        .args
+        .get(chdir_prefix_len(&opts.args))
+        .and_then(|verb| {
+            matches!(verb.as_str(), "diff" | "status" | "log" | "show")
+                .then(|| ("git", format!("git:{verb}"), "git"))
+        });
     git_tool(command, opts, event).run(Mode::Stdout, |output, _| {
         if !may_trim_diff {
             return None;

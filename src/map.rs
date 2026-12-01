@@ -106,6 +106,7 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
         "map",
         &root.to_string_lossy(),
         None,
+        None,
         "text",
         "map",
         "map",

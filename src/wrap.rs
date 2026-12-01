@@ -38,6 +38,7 @@ impl Tool<'_> {
                 cmd,
                 key,
                 telemetry::command_fingerprint(self.program, &self.opts.args),
+                telemetry::command_location(cmd, &self.opts.args),
                 lang,
                 req_mode,
                 eff_mode,

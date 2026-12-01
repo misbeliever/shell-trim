@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Features
+
+- **Show command locations in Live**. The last column shows the repository for Git, the project folder for Cargo, and explicit search paths TRM can identify for ripgrep. Narrow Git and Cargo rows wrap the location so same-named checkouts remain distinguishable. The new location field stays in local telemetry and is excluded from exports.
+
 ### Fixes
 
 - **Count paths hidden by `trm find`**. Both the grouped and plain list report how many build and Git paths they omit and point to `--all`. When grouping or filtering with a notice would save no space, TRM prints the complete native result.

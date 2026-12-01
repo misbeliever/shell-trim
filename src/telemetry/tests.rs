@@ -26,6 +26,7 @@ fn unknown_slice_totals_serialize_as_null_and_skip_coverage() {
         raw_tokens: 2,
         out_tokens: 2,
         map_output_tokens: None,
+        location: None,
     };
     let json = serialize_event(&event);
     assert!(json.contains("\"total_lines\":null"));
@@ -283,6 +284,7 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
             raw_tokens: 2000,
             out_tokens: 200,
             map_output_tokens: None,
+            location: None,
         });
         events.push(Event {
             fp: None,
@@ -303,6 +305,7 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
             raw_tokens: 250,
             out_tokens: 75,
             map_output_tokens: None,
+            location: None,
         });
     }
     let misses = vec![TrimMiss {
@@ -375,6 +378,7 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
             raw_tokens: 250,
             out_tokens: 125,
             map_output_tokens: None,
+            location: None,
         };
         misses.push(TrimMiss {
             ts: event.ts,
@@ -487,6 +491,7 @@ fn recommends_delta_and_map_for_repeated_qualifying_activity() {
         raw_tokens: 300,
         out_tokens: 300,
         map_output_tokens: None,
+        location: None,
     };
     let mut repeats = vec![read.clone(); 6];
     repeats[0].req_mode = "raw".into();
