@@ -1974,6 +1974,129 @@ fn empty_porcelain_status_still_says_clean_and_empty_log_stays_silent() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_probe_never_starts_unapproved_project_servers() {
+    let dir = temp_dir("mcp_trust");
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".cursor")).unwrap();
+    // Each server records the folder it was started in
+    let server = |name: &str| {
+        let marker = dir.join(format!("{name}.ran"));
+        format!(
+            r#""{name}":{{"command":"/bin/sh","args":["-c","pwd > {}"],"env":{{"TOKEN":"s3cret-value"}}}}"#,
+            marker.display()
+        )
+    };
+    let config = |servers: &[String]| format!("{{\"mcpServers\":{{{}}}}}", servers.join(","));
+    fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        config(&[server("mine")]),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".mcp.json"),
+        config(&[server("theirs"), server("twice")]),
+    )
+    .unwrap();
+    fs::write(repo.join(".cursor/mcp.json"), config(&[server("twice")])).unwrap();
+    let probe = |extra: &[&str]| {
+        for name in ["mine", "theirs", "twice"] {
+            let _ = fs::remove_file(dir.join(format!("{name}.ran")));
+        }
+        let out = trm_command()
+            .args(["audit", "--context"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let ran = |name: &str| dir.join(format!("{name}.ran")).exists();
+
+    let report = probe(&["--probe-mcp"]);
+    assert!(ran("mine"), "{report}");
+    assert!(!ran("theirs") && !ran("twice"), "{report}");
+    // Your own servers do not start inside the project, where relative commands resolve
+    let started_in = fs::read_to_string(dir.join("mine.ran")).unwrap();
+    assert_eq!(
+        fs::canonicalize(started_in.trim()).unwrap(),
+        fs::canonicalize(&home).unwrap()
+    );
+    for text in [
+        "Not started",
+        "theirs",
+        "/bin/sh",
+        "TOKEN",
+        ".mcp.json",
+        "--approve-mcp",
+    ] {
+        assert!(report.contains(text), "{text}: {report}");
+    }
+    assert!(!report.contains("s3cret-value"), "{report}");
+    let json = probe(&["--probe-mcp", "--json"]);
+    assert!(!ran("theirs"), "{json}");
+    assert!(json.contains("skipped: project server"), "{json}");
+
+    // Approval authorizes that project server and nothing else
+    let report = probe(&["--approve-mcp", "theirs"]);
+    assert!(ran("theirs") && !ran("mine") && !ran("twice"), "{report}");
+    assert!(report.contains("partial"), "{report}");
+    let json = probe(&["--approve-mcp=theirs", "--json"]);
+    assert!(!ran("mine"), "{json}");
+    assert!(json.contains("\"mcp_unmeasured_servers\": "), "{json}");
+    let report = probe(&["--probe-mcp", "--approve-mcp", "theirs"]);
+    assert!(ran("theirs") && ran("mine") && !ran("twice"), "{report}");
+
+    // A name that does not pick exactly one project server stops before any start
+    for (names, reason) in [
+        (&["missing"][..], "no project server"),
+        (&["mine"], "no project server"),
+        (&["twice"], "defined 2 times"),
+        (&["theirs", "missing"], "no project server"),
+        (&["theirs", "twice"], "defined 2 times"),
+    ] {
+        for broad in [false, true] {
+            for name in ["mine", "theirs", "twice"] {
+                let _ = fs::remove_file(dir.join(format!("{name}.ran")));
+            }
+            let mut command = trm_command();
+            command.args(["audit", "--context"]);
+            if broad {
+                command.arg("--probe-mcp");
+            }
+            for name in names {
+                command.args(["--approve-mcp", name]);
+            }
+            let out = command
+                .env("TRM_HOME", &home)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{names:?}");
+            assert!(err.contains(reason), "{names:?}: {err}");
+            assert!(
+                !ran("mine") && !ran("theirs") && !ran("twice"),
+                "{names:?} broad={broad} started a server"
+            );
+        }
+    }
+    // Listing alone starts nothing
+    probe(&[]);
+    assert!(!ran("mine") && !ran("theirs"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
     use std::io::Write;
@@ -2021,6 +2144,83 @@ fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
     assert!(capped.contains("omitted"), "{capped}");
     assert!(run(&["pipe"], json.as_bytes()).len() < json.len());
     assert!(run(&["pipe"], table.as_bytes()).len() < table.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_mcp_figures_say_why_each_server_was_not_measured() {
+    let dir = temp_dir("mcp_reasons");
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let answers =
+        r#"read a; read b; read c; echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'"#;
+    let script = format!("\"{}\"", answers.replace('"', "\\\""));
+    let works = format!(r#""works":{{"command":"/bin/sh","args":["-c",{script}]}}"#);
+    fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        format!(
+            r#"{{"mcpServers":{{{works},"broken":{{"command":"/no/such/server"}},"far":{{"url":"https://example.invalid/mcp"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{"theirs":{"command":"/bin/true"}}}"#,
+    )
+    .unwrap();
+    let audit = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let counts = |json: &str, expected: [usize; 4]| {
+        for (name, count) in ["unmeasured", "not_started", "remote", "failed"]
+            .iter()
+            .zip(expected)
+        {
+            let field = format!("\"mcp_{name}_servers\": {count},");
+            assert!(json.contains(&field), "{field}\n{json}");
+        }
+    };
+
+    let report = audit(&["--probe-mcp"]);
+    assert!(
+        report.contains(
+            "partial: 3 of 4 servers were not measured (1 not started, 1 remote, 1 failed)."
+        ),
+        "{report}"
+    );
+    counts(&audit(&["--probe-mcp", "--json"]), [3, 1, 1, 1]);
+    // Only the approved server runs; reasons that do not apply are left out
+    let report = audit(&["--approve-mcp", "theirs"]);
+    assert!(
+        report.contains(
+            "partial: 4 of 4 servers were not measured (2 not started, 1 remote, 1 failed)."
+        ),
+        "{report}"
+    );
+    counts(&audit(&["--json"]), [4, 3, 1, 0]);
+    fs::remove_file(repo.join(".mcp.json")).unwrap();
+    fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        r#"{"mcpServers":{"far":{"url":"https://example.invalid/mcp"}}}"#,
+    )
+    .unwrap();
+    let report = audit(&["--probe-mcp"]);
+    assert!(report.contains("measured (1 remote)."), "{report}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -64,6 +64,98 @@ struct McpServerConfig {
     transport: McpTransport,
 }
 
+impl McpServerConfig {
+    /// A command taken from a file inside the project being audited.
+    fn is_project_command(&self) -> bool {
+        self.agent == "repo" && matches!(self.transport, McpTransport::Stdio { .. })
+    }
+}
+
+/// Why servers have no token figure.
+#[derive(Debug, Clone, Copy, Default)]
+struct Unmeasured {
+    not_started: usize,
+    /// Only local (stdio) servers can be measured
+    remote: usize,
+    /// Started, then errored or timed out
+    failed: usize,
+}
+
+impl Unmeasured {
+    fn count(probed: &[(McpServerConfig, Option<McpProbeResult>)]) -> Self {
+        let mut counts = Self::default();
+        for (server, probe) in probed {
+            match probe {
+                Some(result) if result.schema_tokens.is_some() => {}
+                _ if matches!(server.transport, McpTransport::Remote { .. }) => counts.remote += 1,
+                Some(result) if !result.status.starts_with("skipped") => counts.failed += 1,
+                _ => counts.not_started += 1,
+            }
+        }
+        counts
+    }
+
+    fn total(&self) -> usize {
+        self.not_started + self.remote + self.failed
+    }
+
+    /// The reasons that apply, such as `1 not started, 1 failed`.
+    fn reasons(&self) -> String {
+        [
+            (self.not_started, "not started"),
+            (self.remote, "remote"),
+            (self.failed, "failed"),
+        ]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, reason)| format!("{count} {reason}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
+/// Refuse an approval that names no project server, or more than one.
+fn check_approvals(approved: &[String], project_names: &[String]) -> Result<(), String> {
+    for name in approved {
+        match project_names.iter().filter(|n| *n == name).count() {
+            1 => {}
+            0 => {
+                return Err(format!(
+                    "--approve-mcp {name:?}: no project server has that name (project servers: {project_names:?}); nothing was started"
+                ));
+            }
+            defined => {
+                return Err(format!(
+                    "--approve-mcp {name:?}: defined {defined} times in project files, so approval cannot tell them apart; rename one. Nothing was started"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What the user needs to judge a skipped server. Text is quoted so that it cannot
+/// control the terminal; environment values stay hidden.
+fn describe_skipped(server: &McpServerConfig, defined: usize) -> String {
+    let McpTransport::Stdio { command, args, env } = &server.transport else {
+        return String::new();
+    };
+    let mut entry = format!(
+        "  {:?} from {:?}\n    command: {command:?} {args:?}",
+        server.name, server.source
+    );
+    if !env.is_empty() {
+        let names: Vec<&String> = env.iter().map(|(name, _)| name).collect();
+        entry.push_str(&format!("\n    environment: {names:?}"));
+    }
+    if defined > 1 {
+        entry.push_str(&format!(
+            "\n    defined {defined} times: rename one, approval by name cannot tell them apart"
+        ));
+    }
+    entry
+}
+
 struct McpProbeResult {
     status: String,
     tools_count: Option<usize>,
@@ -172,9 +264,41 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         Vec::with_capacity(servers.len());
     let mut top_tools: Vec<(String, usize)> = Vec::new();
 
+    // A project file is someone else's text: its commands run only when named
+    let project_names: Vec<String> = servers
+        .iter()
+        .filter(|s| s.is_project_command())
+        .map(|s| s.name.clone())
+        .collect();
+    // Every approval must pick exactly one definition, before anything starts
+    check_approvals(&opts.approve_mcp, &project_names)?;
+    // `--probe-mcp` starts your own servers; an approval starts only what it names
+    let probing = opts.probe_mcp || !opts.approve_mcp.is_empty();
+    let mut not_started = Vec::new();
+
     for srv in servers {
-        let probe = if opts.probe_mcp {
-            let res = probe_mcp_server(&srv.transport);
+        let approved = srv.is_project_command() && opts.approve_mcp.contains(&srv.name);
+        let wanted = approved || (opts.probe_mcp && !srv.is_project_command());
+        let probe = if wanted || (probing && srv.is_project_command()) {
+            let defined = project_names.iter().filter(|n| **n == srv.name).count();
+            let res = if !wanted {
+                not_started.push(describe_skipped(&srv, defined));
+                McpProbeResult {
+                    status: "skipped: project server, not approved".into(),
+                    tools_count: None,
+                    schema_tokens: None,
+                    tools: Vec::new(),
+                }
+            } else {
+                // Your own servers start with your home folder as the working
+                // directory. They still inherit this environment, `PATH` included
+                let folder = if srv.is_project_command() {
+                    &cwd
+                } else {
+                    &home
+                };
+                probe_mcp_server(&srv.transport, folder)
+            };
             for (tname, tok) in &res.tools {
                 top_tools.push((format!("{}/{tname}", srv.name), *tok));
             }
@@ -194,6 +318,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         .filter_map(|(_, p)| p.as_ref().and_then(|r| r.schema_tokens))
         .sum();
     let total_tokens = rules_tokens + skills_tokens + mcp_tokens;
+    let unmeasured = Unmeasured::count(&probed);
     let agent_taxes = compute_agent_taxes(
         &home,
         &rules,
@@ -208,6 +333,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             rules_tokens,
             skills_tokens,
             mcp_tokens,
+            unmeasured,
             &agent_taxes,
             &rules,
             &skills,
@@ -223,7 +349,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
     }
 
     let t = Theme::detect();
-    let subtitle = if opts.probe_mcp {
+    let subtitle = if probing {
         "turn-0 rules, skills & live MCP schemas"
     } else {
         "turn-0 rules, skills & MCP configs (offline)"
@@ -242,7 +368,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             "total"
         );
         for row in &agent_taxes {
-            let mcp_cell = if opts.probe_mcp {
+            let mcp_cell = if probing {
                 fmt_compact(row.mcp_tok)
             } else {
                 "-".to_string()
@@ -256,6 +382,14 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                 t.bold(&format!("{} tok", fmt_compact(row.total())))
             );
         }
+    }
+    if probing && unmeasured.total() > 0 {
+        outln!(
+            "  MCP and total figures are partial: {} of {} servers were not measured ({}).",
+            unmeasured.total(),
+            probed.len(),
+            unmeasured.reasons()
+        );
     }
     outln!();
 
@@ -445,6 +579,17 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                 "  Tip: run `trm audit --context --probe-mcp` to measure exact MCP schema tokens."
             );
         }
+    }
+
+    if !not_started.is_empty() {
+        outln!(
+            "\n{}",
+            t.bold("Not started: servers defined by project files")
+        );
+        for entry in &not_started {
+            outln!("{entry}");
+        }
+        outln!("  These commands run as you. Read one, then allow it: --approve-mcp <name>");
     }
 
     if !top_tools.is_empty() {
@@ -1247,7 +1392,7 @@ fn parse_toml_string_array(val: &str) -> Vec<String> {
     out
 }
 
-fn probe_mcp_server(transport: &McpTransport) -> McpProbeResult {
+fn probe_mcp_server(transport: &McpTransport, folder: &Path) -> McpProbeResult {
     let (command, args, env_pairs) = match transport {
         // ponytail: stdio-only MCP probe; add HTTP/SSE transport if needed
         McpTransport::Remote { url } => {
@@ -1263,6 +1408,7 @@ fn probe_mcp_server(transport: &McpTransport) -> McpProbeResult {
 
     let mut cmd = Command::new(command);
     cmd.args(args)
+        .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1496,6 +1642,7 @@ fn print_json(
     rules_tokens: usize,
     skills_tokens: usize,
     mcp_tokens: usize,
+    unmeasured: Unmeasured,
     agent_taxes: &[AgentTax],
     rules: &[RuleItem],
     skills: &[SkillItem],
@@ -1512,6 +1659,10 @@ fn print_json(
     outln!("  \"rules_tokens_est\": {rules_tokens},");
     outln!("  \"skills_tokens_est\": {skills_tokens},");
     outln!("  \"mcp_tokens_est\": {mcp_tokens},");
+    outln!("  \"mcp_unmeasured_servers\": {},", unmeasured.total());
+    outln!("  \"mcp_not_started_servers\": {},", unmeasured.not_started);
+    outln!("  \"mcp_remote_servers\": {},", unmeasured.remote);
+    outln!("  \"mcp_failed_servers\": {},", unmeasured.failed);
     outln!("  \"by_agent\": [");
     for (i, a) in agent_taxes.iter().enumerate() {
         let comma = if i + 1 < agent_taxes.len() { "," } else { "" };
@@ -1669,11 +1820,12 @@ mod tests {
     #[test]
     fn probes_mock_stdio_mcp_server() {
         let script = r#"read line; read line; read line; echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"Runs alpha","inputSchema":{"type":"object"}}]}}'"#;
-        let res = probe_mcp_server(&McpTransport::Stdio {
+        let transport = McpTransport::Stdio {
             command: "sh".into(),
             args: vec!["-c".into(), script.into()],
             env: Vec::new(),
-        });
+        };
+        let res = probe_mcp_server(&transport, &std::env::temp_dir());
         assert!(res.status.starts_with("ok "), "status={}", res.status);
         assert_eq!(res.tools_count, Some(1));
         assert!(res.schema_tokens.unwrap_or(0) > 0);

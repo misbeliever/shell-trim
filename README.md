@@ -257,7 +257,7 @@ trm audit -s 24h -b
 # Report recorded Codex token usage over the last 24h
 trm audit --cost -s 24h
 
-# Audit turn-0 rule, skill & MCP config bloat (--probe-mcp queries stdio MCP schemas live)
+# Audit turn-0 rule, skill & MCP config bloat (--probe-mcp starts your own stdio MCP servers)
 trm audit --context
 trm audit --context --probe-mcp
 
@@ -273,6 +273,8 @@ trm inspect trm-anon.json
 Use `-s 'Heading name'` to read a Markdown section, `-s 'key'` for an outlined JSON or YAML key, or `-r START-END` for exact lines. Large YAML mappings also list immediate child paths such as `jobs.build`; `-s jobs.build` returns that exact block. `trm stats --by-lang` and `trm inspect` show the outline drill-down rate for each language with observed outcomes. The rate is targeted follow-ups divided by targeted follow-ups plus possible outline misses. The comparison uses the existing retry window, so it excludes outlines without a matched follow-up.
 
 Exported reports include a repeated-operations ranking that `trm inspect` can display. It ranks groups with at least two calls and 300 estimated output tokens, with counts for explicit raw, explicit full, and automatic passthrough requests. File reads group by path, and current command events group by invocation. Older commands group by their recorded labels and may combine different invocations.
+
+**MCP probing runs commands.** `--probe-mcp` starts the stdio MCP servers in your own agent configuration, with your home folder as their working directory; they still inherit your environment, `PATH` included. Servers defined by project files (`.mcp.json`, `.cursor/mcp.json` in the repository or its parents) are **not** started: their command, arguments and environment variable names are listed. `--approve-mcp <name>` starts only that project server, for that run; add `--probe-mcp` to start your own as well. A name that matches no project server, or more than one, is an error and nothing starts. When some servers are not measured, MCP and total figures are marked partial, with how many were not started, are remote (never measured) or failed; `--json` reports the same counts.
 
 The context audit flags always-on rule files of about 1,000 estimated tokens or more and skill bodies of about 2,000 tokens or more. Skill bodies are loaded on demand and are reported separately from startup metadata. The audit also lists repeated global and repo rule blocks for the same agent. It matches text after normalizing whitespace and shows file paths and line numbers. Review the matches before consolidating instructions. Use `--all` for the full list or `--json` for structured findings.
 

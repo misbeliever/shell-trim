@@ -159,6 +159,8 @@ pub struct AuditOptions {
     pub json: bool,
     pub context: bool,
     pub probe_mcp: bool,
+    /// Project-file servers the user allows this run to start
+    pub approve_mcp: Vec<String>,
     pub all: bool,
 }
 
@@ -349,7 +351,8 @@ AUDIT OPTIONS:
   -j, --json             output audit as JSON
       --context          audit turn-0 token bloat across rules, skills & MCP configs
       --cost             report recorded Codex transcript token usage
-      --probe-mcp        probe stdio MCP servers for exact tool schema tokens
+      --probe-mcp        start your own stdio MCP servers to count tool schema tokens
+      --approve-mcp <name>  start only this server from a project file (repeatable)
       --all              show all rules, skills & tools in --context output
 
 EXPORT OPTIONS (trm export / trm report):
@@ -730,6 +733,7 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
     let mut json = false;
     let mut context = false;
     let mut probe_mcp = false;
+    let mut approve_mcp = Vec::new();
     let mut all = false;
 
     let mut i = 0;
@@ -763,6 +767,19 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
                 context = true;
                 probe_mcp = true;
             }
+            "--approve-mcp" => {
+                i += 1;
+                approve_mcp.push(
+                    args.get(i)
+                        .ok_or("missing value for --approve-mcp")?
+                        .clone(),
+                );
+                context = true;
+            }
+            s if s.starts_with("--approve-mcp=") => {
+                approve_mcp.push(s["--approve-mcp=".len()..].to_string());
+                context = true;
+            }
             other => return Err(format!("unknown audit option '{other}'")),
         }
         i += 1;
@@ -788,6 +805,7 @@ fn parse_audit(args: &[String]) -> Result<Command, String> {
         json,
         context,
         probe_mcp,
+        approve_mcp,
         all,
     }))
 }

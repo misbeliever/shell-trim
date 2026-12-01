@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Require explicit approval for project MCP probes**. `trm audit --context --probe-mcp` starts user-configured stdio servers. Use `--approve-mcp <name>` to start a specific project server for that run. Invalid or ambiguous approvals stop before any server starts. Reports identify unmeasured servers so partial schema totals are clear.
+
 - **Preserve records in piped input**. Ambiguous text, including CSV and TSV, passes through by default. Log trimming is opt-in and collapses only identical neighboring lines. Omission notices count the original lines left out and the diagnostics actually shown. Use `--all` or `--raw` for byte-for-byte output.
 
 - **Use native grep in installed agent rules**. The managed block defaults to `trm grep`, gives concise range and symbol examples, and explains when to use `--all` and `--raw`.
