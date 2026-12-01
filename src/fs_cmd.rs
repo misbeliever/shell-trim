@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
-use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
-use crate::telemetry;
+use crate::wrap::{Mode, Tool};
 
 const MAX_LS_ITEMS: usize = 80;
 const MAX_FIND_ITEMS: usize = 80;
@@ -22,77 +21,33 @@ const NOISY_DIRS: &[&str] = &[
 ];
 
 pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    let output = Command::new("ls")
-        .args(&opts.args)
-        .output()
-        .map_err(|e| format!("failed to run ls: {e}"))?;
-
-    if !output.stderr.is_empty() {
-        let _ = io::stderr().write_all(&output.stderr);
-    }
-    let code = output.status.code().unwrap_or(1);
-    crate::cli::hint_after_failure("ls", &opts.args, code, &output.stderr);
-    if output.stdout.is_empty() {
-        return Ok(ExitCode::from(code as u8));
-    }
-
-    let raw_bytes = output.stdout.len();
-    let raw_str = String::from_utf8_lossy(&output.stdout);
-    let total_lines = raw_str.lines().count().max(1);
-
-    // Regrouping several directories would lose which one holds each name
-    let sectioned = has_directory_sections(&output.stdout);
-    let (rendered, eff_mode) = if opts.raw || sectioned {
-        (raw_str.into_owned(), "raw")
-    } else {
+    fs_tool("ls", opts).run(Mode::Stdout, |output, _| {
+        // Regrouping several directories would lose which one holds each name
+        if opts.raw || has_directory_sections(&output.stdout) {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
         let is_long = opts
             .args
             .iter()
             .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('l'));
-        let compact = if is_long {
-            compact_ls_long(&raw_str, opts.all)
+        Some(if is_long {
+            compact_ls_long(&raw, opts.all)
         } else {
-            compact_ls_plain(&raw_str, opts.all)
-        };
-        if compact.len() >= raw_bytes {
-            (raw_str.into_owned(), "raw")
-        } else {
-            (compact, if opts.all { "all" } else { "trimmed" })
-        }
-    };
+            compact_ls_plain(&raw, opts.all)
+        })
+    })
+}
 
-    // Untrimmed output keeps its original bytes
-    let bytes = if eff_mode == "raw" {
-        &output.stdout[..]
-    } else {
-        rendered.as_bytes()
-    };
-    let out_bytes = bytes.len();
-    crate::output::write(bytes)?;
-
-    if opts.log_stats {
-        let req_mode = if opts.raw {
-            "raw"
-        } else if opts.all {
-            "all"
-        } else {
-            "auto"
-        };
-        let key = format_fs_key("ls", &opts.args);
-        telemetry::log_cmd_event(
-            "fs",
-            &key,
-            telemetry::command_fingerprint("ls", &opts.args),
-            "fs",
-            req_mode,
-            eff_mode,
-            total_lines,
-            raw_bytes,
-            out_bytes,
-        );
+fn fs_tool<'a>(program: &'a str, opts: &'a ExecTrimOptions) -> Tool<'a> {
+    let mut command = Command::new(program);
+    command.args(&opts.args);
+    Tool {
+        program,
+        command,
+        opts,
+        event: Some(("fs", format_fs_key(program, &opts.args), "fs")),
     }
-
-    Ok(ExitCode::from(code as u8))
 }
 
 /// Whether `ls` printed `directory:` headers, as it does for several directories or `-R`.
@@ -205,75 +160,19 @@ fn format_ls_groups(dirs: &[String], files: &[String], show_all: bool) -> String
 }
 
 pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    let output = Command::new("find")
-        .args(&opts.args)
-        .output()
-        .map_err(|e| format!("failed to run find: {e}"))?;
-
-    if !output.stderr.is_empty() {
-        let _ = io::stderr().write_all(&output.stderr);
-    }
-    let code = output.status.code().unwrap_or(1);
-    crate::cli::hint_after_failure("find", &opts.args, code, &output.stderr);
-    if output.stdout.is_empty() {
-        return Ok(ExitCode::from(code as u8));
-    }
-
-    let raw_bytes = output.stdout.len();
-    let raw_str = String::from_utf8_lossy(&output.stdout);
-    let total_lines = raw_str.lines().count().max(1);
-
-    // NUL-separated output (`-print0`) is data for another tool: never regroup it
-    let (rendered, eff_mode) = if opts.raw || output.stdout.contains(&0) {
-        (raw_str.into_owned(), "raw")
-    } else {
-        let compact = compact_find_output(&raw_str, opts.all);
-        if compact.len() < raw_bytes {
-            (compact, if opts.all { "all" } else { "trimmed" })
-        } else if !opts.all {
-            let filtered = filter_noisy_find_lines(&raw_str);
-            if filtered.len() < raw_bytes {
-                (filtered, "trimmed")
-            } else {
-                (raw_str.into_owned(), "raw")
-            }
-        } else {
-            (raw_str.into_owned(), "raw")
+    fs_tool("find", opts).run(Mode::Stdout, |output, _| {
+        // NUL-separated output (`-print0`) is data for another tool: never regroup it
+        if opts.raw || output.stdout.contains(&0) {
+            return None;
         }
-    };
-
-    // Untrimmed output keeps its original bytes
-    let bytes = if eff_mode == "raw" {
-        &output.stdout[..]
-    } else {
-        rendered.as_bytes()
-    };
-    let out_bytes = bytes.len();
-    crate::output::write(bytes)?;
-
-    if opts.log_stats {
-        let req_mode = if opts.raw {
-            "raw"
-        } else if opts.all {
-            "all"
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let compact = compact_find_output(&raw, opts.all);
+        if compact.len() < output.stdout.len() || opts.all {
+            Some(compact)
         } else {
-            "auto"
-        };
-        let key = format_fs_key("find", &opts.args);
-        telemetry::log_cmd_event(
-            "fs",
-            &key,
-            telemetry::command_fingerprint("find", &opts.args),
-            "fs",
-            req_mode,
-            eff_mode,
-            total_lines,
-            raw_bytes,
-            out_bytes,
-        );
-    }
-
-    Ok(ExitCode::from(code as u8))
+            Some(filter_noisy_find_lines(&raw))
+        }
+    })
 }
 
 pub fn compact_find_output(raw: &str, show_all: bool) -> String {

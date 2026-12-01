@@ -1,8 +1,7 @@
-use std::io;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
-use crate::telemetry;
+use crate::wrap::{Mode, Tool};
 
 pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = if bin == "swiftc" {
@@ -10,80 +9,28 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     } else {
         opts.args.first().map(|s| s.as_str()).unwrap_or("")
     };
-    // Nothing to trim: the real tool, with its own streams, input and exit status
+    let mut command = Command::new(bin);
+    command.args(&opts.args);
+    let tool = Tool {
+        program: bin,
+        command,
+        opts,
+        event: Some(("swift", format!("{bin}:{subcmd}"), "swift")),
+    };
     if opts.raw
         || has_swift_payload_flag(&opts.args)
         || !matches!(subcmd, "build" | "test" | "swiftc")
     {
-        if opts.log_stats {
-            // Sizes are unknown: the tool writes straight to our streams
-            telemetry::log_cmd_event(
-                "swift",
-                &format!("{bin}:{subcmd}"),
-                telemetry::command_fingerprint(bin, &opts.args),
-                "swift",
-                if opts.raw { "raw" } else { "auto" },
-                "raw",
-                0,
-                0,
-                0,
-            );
-        }
-        let mut cmd = Command::new(bin);
-        cmd.args(&opts.args);
-        return crate::output::exec_native(cmd);
+        return tool.passthrough();
     }
-
-    let output = Command::new(bin).args(&opts.args).output().map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            format!("'{bin}' not found in PATH")
+    tool.run(Mode::Merged, |output, combined| {
+        let success = output.status.success();
+        Some(if subcmd == "test" {
+            trim_swift_test(combined, success)
         } else {
-            format!("failed to run {bin}: {e}")
-        }
-    })?;
-
-    let code = output.status.code().unwrap_or(1);
-    let combined = crate::cargo_cmd::combine_streams(&output.stdout, &output.stderr);
-    if combined.is_empty() {
-        crate::cli::hint_after_failure(bin, &opts.args, code, &output.stderr);
-        return Ok(ExitCode::from(code as u8));
-    }
-
-    let raw_bytes = combined.len();
-    let (rendered, eff_mode) = {
-        let trimmed = match subcmd {
-            "test" => trim_swift_test(&combined, code == 0),
-            "build" | "swiftc" => trim_swift_build(&combined, code == 0),
-            _ => combined.clone(),
-        };
-        if trimmed.len() >= raw_bytes {
-            (combined.clone(), "raw")
-        } else {
-            (trimmed, "trimmed")
-        }
-    };
-
-    let out_bytes = rendered.len();
-    crate::output::write(rendered.as_bytes())?;
-    crate::cli::hint_after_failure(bin, &opts.args, code, &output.stderr);
-
-    if opts.log_stats {
-        let key = format!("{bin}:{subcmd}");
-        let total_lines = combined.lines().count().max(1);
-        telemetry::log_cmd_event(
-            "swift",
-            &key,
-            telemetry::command_fingerprint(bin, &opts.args),
-            "swift",
-            "auto",
-            eff_mode,
-            total_lines,
-            raw_bytes,
-            out_bytes,
-        );
-    }
-
-    Ok(ExitCode::from(code as u8))
+            trim_swift_build(combined, success)
+        })
+    })
 }
 
 fn has_swift_payload_flag(args: &[String]) -> bool {

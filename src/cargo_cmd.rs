@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
-use std::io;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
-use crate::telemetry;
+use crate::wrap::{Mode, Tool, combine_streams};
 
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
@@ -12,84 +11,28 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         "fmt" => opts.args.iter().any(|arg| arg == "--check"),
         _ => false,
     };
-    // Nothing to trim: the real tool, with its own streams, input and exit status
+    let mut command = Command::new("cargo");
+    command.args(&opts.args);
+    let tool = Tool {
+        program: "cargo",
+        command,
+        opts,
+        event: Some(("cargo", format!("cargo:{subcmd}"), "rust")),
+    };
     if opts.raw || !trims {
-        if opts.log_stats {
-            // Sizes are unknown: cargo writes straight to our streams
-            telemetry::log_cmd_event(
-                "cargo",
-                &format!("cargo:{subcmd}"),
-                telemetry::command_fingerprint("cargo", &opts.args),
-                "rust",
-                if opts.raw { "raw" } else { "auto" },
-                "raw",
-                0,
-                0,
-                0,
-            );
-        }
-        let mut cmd = Command::new("cargo");
-        cmd.args(&opts.args);
-        return crate::output::exec_native(cmd);
+        return tool.passthrough();
     }
-
-    let output = Command::new("cargo")
-        .args(&opts.args)
-        .output()
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                "'cargo' not found in PATH".to_string()
-            } else {
-                format!("failed to run cargo: {e}")
-            }
-        })?;
-
-    let code = output.status.code().unwrap_or(1);
-    let combined = combine_streams(&output.stdout, &output.stderr);
-    if combined.is_empty() {
-        crate::cli::hint_after_failure("cargo", &opts.args, code, &output.stderr);
-        return Ok(ExitCode::from(code as u8));
-    }
-
-    let raw_bytes = combined.len();
-    let (rendered, eff_mode) = {
-        let trimmed = match subcmd {
-            "test" => trim_cargo_test(&combined, code == 0),
-            "build" | "check" | "clippy" | "b" | "c" => trim_cargo_build(&combined, code == 0),
+    tool.run(Mode::Merged, |output, combined| {
+        let success = output.status.success();
+        Some(match subcmd {
+            "test" => trim_cargo_test(combined, success),
             "fmt" => {
                 let stdout = trim_cargo_fmt(&String::from_utf8_lossy(&output.stdout));
                 combine_streams(stdout.as_bytes(), &output.stderr)
             }
-            _ => combined.clone(),
-        };
-        if trimmed.len() >= raw_bytes {
-            (combined.clone(), "raw")
-        } else {
-            (trimmed, "trimmed")
-        }
-    };
-
-    let out_bytes = rendered.len();
-    crate::output::write(rendered.as_bytes())?;
-    crate::cli::hint_after_failure("cargo", &opts.args, code, &output.stderr);
-
-    if opts.log_stats {
-        let key = format!("cargo:{subcmd}");
-        let total_lines = combined.lines().count().max(1);
-        telemetry::log_cmd_event(
-            "cargo",
-            &key,
-            telemetry::command_fingerprint("cargo", &opts.args),
-            "rust",
-            "auto",
-            eff_mode,
-            total_lines,
-            raw_bytes,
-            out_bytes,
-        );
-    }
-
-    Ok(ExitCode::from(code as u8))
+            _ => trim_cargo_build(combined, success),
+        })
+    })
 }
 
 fn trim_cargo_fmt(raw: &str) -> String {
@@ -136,20 +79,6 @@ fn trim_cargo_fmt(raw: &str) -> String {
         ));
     }
     summary
-}
-
-pub(crate) fn combine_streams(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut s = String::with_capacity(stdout.len() + stderr.len() + 1);
-    if !stdout.is_empty() {
-        s.push_str(&String::from_utf8_lossy(stdout));
-    }
-    if !stderr.is_empty() {
-        if !s.is_empty() && !s.ends_with('\n') {
-            s.push('\n');
-        }
-        s.push_str(&String::from_utf8_lossy(stderr));
-    }
-    s
 }
 
 fn is_cargo_progress(trimmed: &str) -> bool {

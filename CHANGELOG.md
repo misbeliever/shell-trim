@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Maintenance
+
+- **Share command execution and separate telemetry storage**. Git, file commands, Cargo, and Swift use a common runner for output handling and usage recording. Telemetry storage and retention now live apart from statistics and reporting.
+
 ### Fixes
 
 - **Test tagged releases before publishing**. Publishing requires locked Cargo tests on macOS and Linux and successful builds for all release targets. Release builds use the lockfile, and all release workflow actions are pinned to full commit SHAs.

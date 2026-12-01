@@ -1,8 +1,7 @@
-use std::io::{self, Write};
 use std::process::{Command, ExitCode, Stdio};
 
 use crate::cli::ExecTrimOptions;
-use crate::telemetry;
+use crate::wrap::{Mode, Tool};
 
 const MAX_DIFF_LINES_PER_FILE: usize = 120;
 
@@ -35,92 +34,35 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         return run_compact_log(opts);
     }
 
-    let output = Command::new("git")
-        .stdin(Stdio::inherit())
-        .args(&opts.args)
-        .output()
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                "'git' not found in PATH".to_string()
-            } else {
-                format!("failed to run git: {e}")
-            }
-        })?;
-
-    if !output.stderr.is_empty() {
-        let _ = io::stderr().write_all(&output.stderr);
-    }
-
-    let code = output.status.code().unwrap_or(1);
-    crate::cli::hint_after_failure("git", &opts.args, code, &output.stderr);
-    if output.stdout.is_empty() {
-        return Ok(ExitCode::from(code as u8));
-    }
-
-    let raw_bytes = output.stdout.len();
-
+    let mut command = Command::new("git");
+    command.stdin(Stdio::inherit()).args(&opts.args);
     let may_trim_diff = !opts.raw
         && ((subcmd == "diff" && !is_already_compact_diff(&opts.args[1..]))
             || (subcmd == "show" && !is_already_compact_show(&opts.args[1..])));
-
-    let (trimmed_opt, eff_mode) = if may_trim_diff {
-        let raw_str = String::from_utf8_lossy(&output.stdout);
-        let should_trim = subcmd == "diff"
-            || raw_str.starts_with("diff --git ")
-            || raw_str.contains("\ndiff --git ");
-        if should_trim {
-            let trimmed = trim_git_diff(&raw_str, opts.all);
-            if trimmed.len() >= raw_bytes {
-                (None, "raw")
-            } else {
-                (Some(trimmed), if opts.all { "all" } else { "trimmed" })
-            }
-        } else {
-            (None, "raw")
+    let event = matches!(subcmd, "diff" | "status" | "log" | "show")
+        .then(|| ("git", format!("git:{subcmd}"), "git"));
+    git_tool(command, opts, event).run(Mode::Stdout, |output, _| {
+        if !may_trim_diff {
+            return None;
         }
-    } else {
-        (None, "raw")
-    };
-
-    let out_bytes = match trimmed_opt {
-        Some(ref rendered) => {
-            crate::output::write(rendered.as_bytes())?;
-            rendered.len()
-        }
-        None => {
-            crate::output::write(&output.stdout)?;
-            raw_bytes
-        }
-    };
-
-    if opts.log_stats && matches!(subcmd, "diff" | "status" | "log" | "show") {
-        let key = format!("git:{subcmd}");
-        let req_mode = if opts.raw {
-            "raw"
-        } else if opts.all {
-            "all"
-        } else {
-            "auto"
-        };
-        let total_lines = raw_bytes_lines(&output.stdout);
-        telemetry::log_cmd_event(
-            "git",
-            &key,
-            telemetry::command_fingerprint("git", &opts.args),
-            "git",
-            req_mode,
-            eff_mode,
-            total_lines,
-            raw_bytes,
-            out_bytes,
-        );
-    }
-
-    Ok(ExitCode::from(code as u8))
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let has_diff =
+            subcmd == "diff" || raw.starts_with("diff --git ") || raw.contains("\ndiff --git ");
+        has_diff.then(|| trim_git_diff(&raw, opts.all))
+    })
 }
 
-fn raw_bytes_lines(b: &[u8]) -> usize {
-    b.iter().filter(|&&x| x == b'\n').count().max(1)
+fn git_tool<'a>(
+    command: Command,
+    opts: &'a ExecTrimOptions,
+    event: Option<(&'a str, String, &'a str)>,
+) -> Tool<'a> {
+    Tool {
+        program: "git",
+        command,
+        opts,
+        event,
+    }
 }
 
 fn has_short_status_flag(args: &[String]) -> bool {
@@ -186,47 +128,19 @@ fn is_already_compact_show(args: &[String]) -> bool {
 }
 
 fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    let extra_args = &opts.args[1..];
-    let porcelain = Command::new("git")
-        .arg("status")
-        .args(["--porcelain=v1", "-b"])
-        .args(extra_args)
-        .output()
-        .map_err(|e| format!("failed to run git status: {e}"))?;
-
-    if !porcelain.stderr.is_empty() {
-        let _ = io::stderr().write_all(&porcelain.stderr);
-    }
-    let code = porcelain.status.code().unwrap_or(1);
-    crate::cli::hint_after_failure("git", &opts.args, code, &porcelain.stderr);
-    if code != 0 {
-        return Ok(ExitCode::from(code as u8));
-    }
-
-    let raw_porcelain = String::from_utf8_lossy(&porcelain.stdout);
-    let mut compact = format_porcelain_status(&raw_porcelain);
-    for state in operations_in_progress() {
-        compact.push_str(&format!("state: {state} in progress\n"));
-    }
-
-    crate::output::write(compact.as_bytes())?;
-
-    if opts.log_stats {
-        // The full output is never produced, so no savings are claimed
-        telemetry::log_cmd_event(
-            "git",
-            "git:status",
-            telemetry::command_fingerprint("git", &opts.args),
-            "git",
-            "auto",
-            "trimmed",
-            compact.lines().count().max(1),
-            compact.len(),
-            compact.len(),
-        );
-    }
-
-    Ok(ExitCode::SUCCESS)
+    let mut command = Command::new("git");
+    command
+        .args(["status", "--porcelain=v1", "-b"])
+        .args(&opts.args[1..]);
+    let event = Some(("git", "git:status".to_string(), "git"));
+    // The full output is never produced, so no savings are claimed
+    git_tool(command, opts, event).run(Mode::Summary, |output, _| {
+        let mut compact = format_porcelain_status(&String::from_utf8_lossy(&output.stdout));
+        for state in operations_in_progress() {
+            compact.push_str(&format!("state: {state} in progress\n"));
+        }
+        Some(compact)
+    })
 }
 
 /// What porcelain output leaves out: an unfinished merge, rebase and the like.
@@ -336,42 +250,13 @@ fn format_group(label: &str, items: &[String], cap: usize) -> String {
 }
 
 fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    let extra_args = &opts.args[1..];
-    let mut cmd = Command::new("git");
-    cmd.args(["log", "--oneline", "-n", "20"]).args(extra_args);
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run git log: {e}"))?;
-    if !output.stderr.is_empty() {
-        let _ = io::stderr().write_all(&output.stderr);
-    }
-    let code = output.status.code().unwrap_or(1);
-    crate::cli::hint_after_failure("git", &opts.args, code, &output.stderr);
-    if code != 0 || output.stdout.is_empty() {
-        return Ok(ExitCode::from(code as u8));
-    }
-
-    let out_bytes = output.stdout.len();
-    crate::output::write(&output.stdout)?;
-
-    if opts.log_stats {
-        // The full log is never produced, so no savings are claimed
-        let lines = raw_bytes_lines(&output.stdout);
-        telemetry::log_cmd_event(
-            "git",
-            "git:log",
-            telemetry::command_fingerprint("git", &opts.args),
-            "git",
-            "auto",
-            "trimmed",
-            lines,
-            out_bytes,
-            out_bytes,
-        );
-    }
-
-    Ok(ExitCode::SUCCESS)
+    let mut command = Command::new("git");
+    command
+        .args(["log", "--oneline", "-n", "20"])
+        .args(&opts.args[1..]);
+    let event = Some(("git", "git:log".to_string(), "git"));
+    // The full log is never produced, so no savings are claimed
+    git_tool(command, opts, event).run(Mode::Summary, |_, _| None)
 }
 
 fn is_lockfile(path: &str) -> bool {

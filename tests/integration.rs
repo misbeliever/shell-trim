@@ -1935,6 +1935,46 @@ fn compact_status_and_log_count_as_use_but_claim_no_savings() {
 }
 
 #[test]
+fn empty_porcelain_status_still_says_clean_and_empty_log_stays_silent() {
+    let dir = temp_dir("empty_summaries");
+    let log = dir.join("events.jsonl");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "a@b"],
+        &["config", "user.name", "a"],
+        &["config", "commit.gpgsign", "false"],
+        &["commit", "-qm", "base", "--allow-empty"],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let events = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+
+    // Without the branch line, a clean tree gives git nothing to print
+    assert_eq!(run(&["git", "status", "--no-branch"]), "clean\n");
+    assert_eq!(events(), 1);
+
+    assert_eq!(run(&["git", "log", "--grep=no-such-commit"]), "");
+    assert_eq!(events(), 1, "a log with no commits is not recorded");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");
     let log = dir.join("events.jsonl");
