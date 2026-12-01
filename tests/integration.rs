@@ -7243,3 +7243,318 @@ fn ls_forms_that_are_not_shortened_become_ls_itself() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_counts_each_claude_tool_call_once() {
+    let dir = temp_dir("audit_repeats");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let log = dir.join("events.jsonl");
+    let session = "22222222-aaaa-bbbb-cccc-000000000002";
+    // A Claude row holding Bash calls; `id` is empty for a row that has none
+    let row = |kind: &str, calls: &[(&str, &str)]| {
+        let content: Vec<String> = calls
+            .iter()
+            .map(|(id, command)| {
+                let id = if id.is_empty() {
+                    String::new()
+                } else {
+                    format!("\"id\":\"{id}\",")
+                };
+                format!(
+                    "{{\"type\":\"tool_use\",{id}\"name\":\"Bash\",\"input\":{{\"command\":\"{command}\"}}}}"
+                )
+            })
+            .collect();
+        format!(
+            "{{\"type\":\"{kind}\",\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{}]}}}}\n",
+            content.join(",")
+        )
+    };
+    let pair = [("a", "cat one.txt"), ("b", "cat two.txt")];
+    let first = row("assistant", &pair)
+        // The same calls, stored again as the request that was sent
+        + &row("api-request-blob", &pair)
+        + &row("api-request-blob", &pair[..1])
+        // Another call with the same text is its own call
+        + &row("assistant", &[("c", "cat one.txt")])
+        // Without an id, nothing says two rows are one call
+        + &row("assistant", &[("", "ls")])
+        + &row("assistant", &[("", "ls")]);
+    fs::write(transcripts.join(format!("{session}.jsonl")), first).unwrap();
+    // A resumed session repeats earlier calls in a new file
+    fs::write(
+        transcripts.join("resumed.jsonl"),
+        row("assistant", &[("a", "cat one.txt"), ("d", "cat three.txt")]),
+    )
+    .unwrap();
+    let out = telemetry_command(&log)
+        .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+        .args(["audit", "--since", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report = String::from_utf8(out.stdout).unwrap();
+    for count in ["\"cat\":4", "\"ls\":2", "\"bypasses\":6", "\"total\":6"] {
+        assert!(report.contains(count), "{count}: {report}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_credits_a_resumed_call_to_the_session_that_ran_it() {
+    let dir = temp_dir("audit_resumed");
+    let work = dir.join("work");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(work.join("f"), "alpha\n").unwrap();
+    let cwd = fs::canonicalize(&work).unwrap();
+    let sessions = [
+        "33333333-aaaa-bbbb-cccc-000000000001",
+        "99999999-aaaa-bbbb-cccc-000000000009",
+    ];
+    // Either file may be read first, so each session takes a turn as the original
+    for (original, resumed) in [(sessions[0], sessions[1]), (sessions[1], sessions[0])] {
+        // A resumed copy may keep the call's time or carry its own, later one
+        for resumed_hour in [0, 1] {
+            let log = dir.join("events.jsonl");
+            let _ = fs::remove_file(&log);
+            // What the hook runs for `grep alpha f`, recorded under the original only
+            let hooked = telemetry_command(&log)
+                .env("TRM_AGENT", "claude")
+                .env("TRM_SESSION", original)
+                .args(["grep", "--max", "50", "--max-chars", "180", "alpha", "f"])
+                .current_dir(&work)
+                .output()
+                .unwrap();
+            assert!(hooked.status.success());
+            let event = fs::read_to_string(&log).unwrap();
+            let (_, rest) = event.split_once(",\"cmd\"").unwrap();
+            fs::write(&log, format!("{{\"ts\":1577836805,\"cmd\"{rest}")).unwrap();
+
+            for (session, hour) in [(original, 0), (resumed, resumed_hour)] {
+                let row = format!(
+                    "{{\"cwd\":\"{}\",\"timestamp\":\"2020-01-01T0{hour}:00:00Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"shared\",\"name\":\"Bash\",\"input\":{{\"command\":\"grep alpha f\"}}}}]}}}}\n",
+                    cwd.display()
+                );
+                fs::write(transcripts.join(format!("{session}.jsonl")), row).unwrap();
+            }
+            let out = telemetry_command(&log)
+                .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+                .args(["audit", "--since", "all", "--json"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let report = String::from_utf8(out.stdout).unwrap();
+            for count in ["\"adopted\":1", "\"bypasses\":0", "\"total\":1"] {
+                assert!(
+                    report.contains(count),
+                    "{original} first, resumed hour {resumed_hour}, {count}: {report}"
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` for a time in seconds since 1970.
+fn iso_utc(secs: u64) -> String {
+    let (mut year, mut days) = (1970u64, secs / 86_400);
+    let leap = |y: u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    while days >= 365 + u64::from(leap(year)) {
+        days -= 365 + u64::from(leap(year));
+        year += 1;
+    }
+    let february = 28 + u64::from(leap(year));
+    let mut month = 1;
+    for length in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if days < length {
+            break;
+        }
+        days -= length;
+        month += 1;
+    }
+    let time = secs % 86_400;
+    format!(
+        "{year:04}-{month:02}-{:02}T{:02}:{:02}:{:02}Z",
+        days + 1,
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
+}
+
+#[test]
+fn audit_applies_the_cutoff_to_when_a_repeated_call_first_ran() {
+    let dir = temp_dir("audit_cutoff_repeats");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let log = dir.join("events.jsonl");
+    // A row for one Bash call; without a time it is a stored request
+    let row = |id: &str, time: Option<&str>| {
+        let time = time.map_or_else(
+            || "\"type\":\"api-request-blob\",".to_string(),
+            |t| format!("\"type\":\"assistant\",\"timestamp\":\"{t}\","),
+        );
+        format!(
+            "{{{time}\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"cat {id}.txt\"}}}}]}}}}\n"
+        )
+    };
+    let audit = |since: &str| {
+        let out = telemetry_command(&log)
+            .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+            .args(["audit", "--since", since, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{since}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let counted = |report: &str, total: usize| {
+        let field = format!("\"total\":{total},");
+        assert!(report.contains(&field), "{field}: {report}");
+    };
+    let write = |name: &str, rows: String| fs::write(transcripts.join(name), rows).unwrap();
+
+    // The original may be read before or after its resumed copy
+    for (original, resumed) in [("1.jsonl", "2.jsonl"), ("2.jsonl", "1.jsonl")] {
+        write(original, row("a", Some("2020-01-01T00:00:00Z")));
+        write(resumed, row("a", Some("2020-01-01T01:00:00Z")));
+        counted(&audit("2020-01-01T00:30:00Z"), 0);
+        counted(&audit("2020-01-01T00:00:00Z"), 1);
+
+        // A stored request takes its neighbor's time only if no copy has its own
+        let earlier = row("z", Some("2019-01-01T00:00:00Z"));
+        write(original, row("a", Some("2020-01-01T01:00:00Z")));
+        write(resumed, earlier.clone() + &row("a", None));
+        counted(&audit("2020-01-01T00:30:00Z"), 1);
+        write(original, row("a", Some("2020-01-01T00:00:00Z")));
+        write(
+            resumed,
+            row("y", Some("2020-01-01T02:00:00Z")) + &row("a", None),
+        );
+        counted(&audit("2020-01-01T00:30:00Z"), 1); // only `y`
+    }
+
+    // A relative window skips old files, but not the calls they were first to record
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let old = now - 3 * 86_400;
+    write("1.jsonl", row("b", Some(&iso_utc(old))));
+    write(
+        "2.jsonl",
+        row("b", Some(&iso_utc(now - 60))) + &row("c", Some(&iso_utc(now - 60))),
+    );
+    // Reading old files must not add what only they hold, dated or not
+    write("3.jsonl", row("d", None));
+    write("4.jsonl", row("e", Some(&iso_utc(now - 60))));
+    for name in ["1.jsonl", "3.jsonl", "4.jsonl"] {
+        fs::File::options()
+            .write(true)
+            .open(transcripts.join(name))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(old))
+            .unwrap();
+    }
+    let report = audit("1d");
+    counted(&report, 1); // only `c`
+    assert!(report.contains("\"files_scanned\":1,"), "{report}");
+    counted(&audit("7d"), 4);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_gives_each_hook_event_to_the_command_that_made_it() {
+    let dir = temp_dir("audit_event_owner");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let log = dir.join("events.jsonl");
+    fs::write(dir.join("f"), "x\n").unwrap();
+    // One real record, to be moved to any time and session
+    let made = telemetry_command(&log)
+        .env("TRM_AGENT", "claude")
+        .env("TRM_SESSION", "template")
+        .args(["git", "--version"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let status = telemetry_command(&log)
+        .env("TRM_AGENT", "claude")
+        .env("TRM_SESSION", "template")
+        .args(["read", "f"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let template = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("\"cmd\":\"read\""))
+        .unwrap()
+        .to_string();
+    let (_, rest) = template.split_once(",\"cmd\"").unwrap();
+    // 2020-01-01T00:00:00Z
+    let start = 1_577_836_800u64;
+    let event = |second: u64, session: &str| {
+        let line = format!("{{\"ts\":{},\"cmd\"{rest}", start + second);
+        line.replace(
+            "\"session\":\"template\"",
+            &format!("\"session\":\"{session}\""),
+        ) + "\n"
+    };
+    let row = |id: &str, second: u64| {
+        format!(
+            "{{\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"cat f\"}}}}]}}}}\n",
+            iso_utc(start + second)
+        )
+    };
+    let audit = |files: &[(&str, String)], events: String, since: u64| {
+        let _ = fs::remove_dir_all(&transcripts);
+        fs::create_dir_all(&transcripts).unwrap();
+        for (name, rows) in files {
+            fs::write(transcripts.join(name), rows).unwrap();
+        }
+        fs::write(&log, events).unwrap();
+        let out = telemetry_command(&log)
+            .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+            .args(["audit", "--since", &iso_utc(start + since), "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // A call before the window keeps the event it made, even one recorded inside it
+    let report = audit(
+        &[("s1.jsonl", row("before", 0) + &row("inside", 20))],
+        event(15, "s1") + &event(25, "s1"),
+        10,
+    );
+    assert!(report.contains("\"adopted\":1,\"bypasses\":0"), "{report}");
+    let report = audit(
+        &[("s1.jsonl", row("before", 0) + &row("inside", 5))],
+        event(15, "s1"),
+        3,
+    );
+    assert!(report.contains("\"adopted\":0,\"bypasses\":1"), "{report}");
+
+    // A call two sessions hold leaves the one-session call its only possible event
+    for (resumed, own) in [("s1", "s2"), ("s2", "s1")] {
+        let report = audit(
+            &[
+                (&format!("{own}.jsonl"), row("shared", 0) + &row("only", 5)),
+                (&format!("{resumed}.jsonl"), row("shared", 0)),
+            ],
+            event(10, own) + &event(30, resumed),
+            0,
+        );
+        assert!(
+            report.contains("\"adopted\":2,\"bypasses\":0"),
+            "{own}: {report}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

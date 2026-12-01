@@ -95,17 +95,12 @@ pub(super) fn reset_logs() -> Result<PathBuf, String> {
 /// Index of logged `trm` executions keyed by `(session_id, cmd)` -> sorted `(ts, identity)`
 /// entries: the search fingerprint for `rg`, otherwise the logged path.
 /// Used by `audit` to recognize pre-hook raw commands that `trm hook` rewrote at runtime.
-pub(crate) fn load_session_cmd_timestamps(
-    cutoff: Option<u64>,
-) -> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
+pub(crate) fn load_session_cmd_timestamps()
+-> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
     let raw = read_all_logs();
     let mut index: std::collections::HashMap<(String, String), Vec<(u64, String)>> =
         std::collections::HashMap::new();
-    for ev in raw
-        .lines()
-        .filter_map(parse_event)
-        .filter(|e| cutoff.is_none_or(|c| e.ts >= c))
-    {
+    for ev in raw.lines().filter_map(parse_event) {
         // A search is identified by its fingerprint; without one it matches no call
         let identity = if ev.cmd == "rg" { ev.fp } else { Some(ev.path) };
         if let (Some(sid), Some(identity)) = (ev.session, identity) {

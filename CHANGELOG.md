@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Count each Claude tool call once in `trm audit`**. Repeated records with the same call ID count once, including copies in resumed transcripts. The audit applies the time window to the original call and can match hook telemetry from its original session. This corrects inflated command counts and some false bypasses in earlier reports.
+
 ## v0.3.9 — Native Output Parity and Streaming Reads
 
 ### Features

@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
+use std::hash::Hash;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -139,28 +140,21 @@ fn scan_sessions(
     let mut samples: Vec<BypassSample> = Vec::new();
     let mut files_scanned = 0usize;
     let mut runner_candidates = BTreeMap::new();
-    let mut hook_events = crate::telemetry::load_session_cmd_timestamps(cutoff);
+    let mut calls = Calls::default();
+    // Every event: a call before the cutoff still claims its own
+    let hook_events = crate::telemetry::load_session_cmd_timestamps();
 
     let want_agent = |name: &str| -> bool { agent_filter.is_none_or(|f| f == name) };
 
     if let Ok(custom) = env::var("TRM_AUDIT_DIR") {
         if let Some((agent, dir)) = custom.split_once(':') {
-            let mut files = Vec::new();
-            collect_jsonl_files(Path::new(dir), file_cutoff, &mut files);
-            for f in files {
-                files_scanned += 1;
-                scan_file(
-                    agent,
-                    &f,
-                    cutoff,
-                    exclude_undated,
-                    &mut hook_events,
-                    &mut by_agent,
-                    &mut by_model,
-                    &mut samples,
-                    &mut runner_candidates,
-                );
-            }
+            files_scanned += scan_dir(
+                agent,
+                Path::new(dir),
+                file_cutoff,
+                exclude_undated,
+                &mut calls,
+            );
         }
     } else {
         let dirs: &[(&str, PathBuf)] = &[
@@ -171,22 +165,7 @@ fn scan_sessions(
         ];
         for (agent, dir) in dirs {
             if want_agent(agent) && dir.exists() {
-                let mut files = Vec::new();
-                collect_jsonl_files(dir, file_cutoff, &mut files);
-                for f in files {
-                    files_scanned += 1;
-                    scan_file(
-                        agent,
-                        &f,
-                        cutoff,
-                        exclude_undated,
-                        &mut hook_events,
-                        &mut by_agent,
-                        &mut by_model,
-                        &mut samples,
-                        &mut runner_candidates,
-                    );
-                }
+                files_scanned += scan_dir(agent, dir, file_cutoff, exclude_undated, &mut calls);
             }
         }
         if want_agent("agy") {
@@ -203,22 +182,27 @@ fn scan_sessions(
                         .join("transcript.jsonl");
                     if transcript.exists() && file_passes_cutoff(&transcript, file_cutoff) {
                         files_scanned += 1;
-                        scan_file(
-                            "agy",
-                            &transcript,
-                            cutoff,
-                            exclude_undated,
-                            &mut hook_events,
-                            &mut by_agent,
-                            &mut by_model,
-                            &mut samples,
-                            &mut runner_candidates,
-                        );
+                        scan_file("agy", &transcript, true, exclude_undated, &mut calls);
                     }
                 }
             }
         }
     }
+
+    // Only now is it known when each call first ran. A call that only old files hold
+    // stays out, as those files do
+    for call in &mut calls.all {
+        let early = cutoff.is_some_and(|c| call.ts.map_or(exclude_undated, |ts| ts < c));
+        call.counted = call.recent && !early;
+    }
+    count_calls(
+        &calls.all,
+        &hook_events,
+        &mut by_agent,
+        &mut by_model,
+        &mut samples,
+        &mut runner_candidates,
+    );
 
     (
         by_agent,
@@ -808,27 +792,76 @@ fn event_matches_sub_cmd(
     }
 }
 
-fn consume_hook_event(
-    hook_events: &mut std::collections::HashMap<(String, String), Vec<(u64, String)>>,
-    sid: &str,
+/// Telemetry events by `(session, command)`, each list in time order.
+type HookEvents = HashMap<(String, String), Vec<(u64, String)>>;
+
+/// An event is recorded when a run ends, at most this long after its call.
+const EVENT_WINDOW_SECS: u64 = 60;
+
+/// The events that could be the record of this command, earliest first. Never one
+/// from before the call, which would belong to an earlier command.
+fn matching_events<'a>(
+    events: &'a HookEvents,
+    sessions: &[String],
     expected_cmd: &str,
     sub_cmd: &str,
     cwd: Option<&str>,
     call_ts: u64,
-) -> bool {
-    let key = (sid.to_string(), expected_cmd.to_string());
-    if let Some(entries) = hook_events.get_mut(&key) {
-        // Telemetry is logged after execution completes (`ev_ts >= call_ts`), so never
-        // match backwards into an earlier command's event; also verify query/subcmd identity.
-        let hi = call_ts.saturating_add(60);
-        if let Some(pos) = entries.iter().position(|(t, path)| {
-            *t >= call_ts && *t <= hi && event_matches_sub_cmd(expected_cmd, path, sub_cmd, cwd)
-        }) {
-            entries.remove(pos);
-            return true;
+) -> Vec<(&'a (String, String), usize)> {
+    let latest = call_ts.saturating_add(EVENT_WINDOW_SECS);
+    let mut found = Vec::new();
+    for session in sessions {
+        let key = (session.clone(), expected_cmd.to_string());
+        let Some((key, entries)) = events.get_key_value(&key) else {
+            continue;
+        };
+        let first = entries.partition_point(|(t, _)| *t < call_ts);
+        for (at, (t, identity)) in entries.iter().enumerate().skip(first) {
+            if *t > latest {
+                break;
+            }
+            if event_matches_sub_cmd(expected_cmd, identity, sub_cmd, cwd) {
+                found.push((*t, key, at));
+            }
         }
     }
-    false
+    found.sort_by_key(|&(t, ..)| t);
+    found.into_iter().map(|(_, key, at)| (key, at)).collect()
+}
+
+/// Give each item at most one event it wants, and each event to at most one item, so
+/// that as many items as possible get one. Earlier items are served first and never
+/// lose theirs, though it may be exchanged for another they want.
+fn assign<E: Copy + Eq + Hash>(wants: &[Vec<E>]) -> Vec<bool> {
+    let mut holder: HashMap<E, usize> = HashMap::new();
+    let mut held: Vec<Option<E>> = vec![None; wants.len()];
+    for start in 0..wants.len() {
+        // Search for a free event, moving holders to others they want
+        let mut reached: HashMap<E, usize> = HashMap::new();
+        let mut queue = VecDeque::from([start]);
+        'search: while let Some(item) = queue.pop_front() {
+            for &event in &wants[item] {
+                if reached.contains_key(&event) {
+                    continue;
+                }
+                reached.insert(event, item);
+                if let Some(&other) = holder.get(&event) {
+                    queue.push_back(other);
+                    continue;
+                }
+                let mut free = event;
+                loop {
+                    let taker = reached[&free];
+                    holder.insert(free, taker);
+                    match held[taker].replace(free) {
+                        Some(given_up) => free = given_up,
+                        None => break 'search,
+                    }
+                }
+            }
+        }
+    }
+    held.iter().map(Option::is_some).collect()
 }
 
 fn explicit_trm_telemetry_cmd(kind: ReadCmdKind, sub_cmd: &str) -> Option<&'static str> {
@@ -857,21 +890,9 @@ fn explicit_trm_telemetry_cmd(kind: ReadCmdKind, sub_cmd: &str) -> Option<&'stat
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn promote_if_hook_rewritten(
-    agent: &str,
-    kind: ReadCmdKind,
-    raw_cmd: &str,
-    sub_cmd: &str,
-    session_id: Option<&str>,
-    cwd: Option<&str>,
-    ts: Option<u64>,
-    hook_events: &mut std::collections::HashMap<(String, String), Vec<(u64, String)>>,
-) -> ReadCmdKind {
-    if !matches!(agent, "agy" | "antigravity" | "claude") {
-        return kind;
-    }
-    let (expected_cmd, promoted) = match kind {
+/// What a command counts as, if the hook rewrote it and left this telemetry.
+fn hooked_form(kind: ReadCmdKind) -> Option<(&'static str, ReadCmdKind)> {
+    Some(match kind {
         ReadCmdKind::Cat | ReadCmdKind::Head | ReadCmdKind::Tail | ReadCmdKind::SedRead => {
             ("read", ReadCmdKind::TrmRead)
         }
@@ -880,35 +901,143 @@ fn promote_if_hook_rewritten(
         ReadCmdKind::Git => ("git", ReadCmdKind::TrmGit),
         ReadCmdKind::Swift => ("swift", ReadCmdKind::TrmBuild),
         ReadCmdKind::Cargo => ("cargo", ReadCmdKind::TrmBuild),
-        _ => return kind,
-    };
-    let (Some(sid), Some(call_ts)) = (session_id, ts) else {
-        return kind;
-    };
-    // Both the full command AND this individual segment must be rewritten by the hook.
-    if crate::hook::rewrite_shell_command(raw_cmd).is_none()
-        || crate::hook::rewrite_shell_command(sub_cmd).is_none()
-    {
-        return kind;
-    }
-    if consume_hook_event(hook_events, sid, expected_cmd, sub_cmd, cwd, call_ts) {
-        return promoted;
-    }
-    kind
+        _ => return None,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_file(
+/// The `(call, segment)` pairs the hook turned into `trm` runs. All calls take part,
+/// counted or not, so that none is credited with another's event.
+fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(usize, usize)> {
+    // (whether it needs the hook, when, which segment) and the events it could be
+    let mut wanting = Vec::new();
+    for (index, call) in calls.iter().enumerate() {
+        let (true, Some(call_ts)) = (
+            matches!(call.agent.as_str(), "agy" | "antigravity" | "claude"),
+            call.ts,
+        ) else {
+            continue;
+        };
+        for (part, (kind, sub_cmd)) in classify_shell_command(&call.cmd).iter().enumerate() {
+            // Explicit `trm` calls claim first, so one can never mask a nearby bypass
+            let (needs_hook, expected_cmd) =
+                if let Some(cmd) = explicit_trm_telemetry_cmd(*kind, sub_cmd) {
+                    (false, cmd)
+                } else if let Some((cmd, _)) = hooked_form(*kind)
+                    // Both the full command and this segment must be rewritable
+                    && crate::hook::rewrite_shell_command(&call.cmd).is_some()
+                    && crate::hook::rewrite_shell_command(sub_cmd).is_some()
+                {
+                    (true, cmd)
+                } else {
+                    continue;
+                };
+            let found = matching_events(
+                events,
+                &call.sessions,
+                expected_cmd,
+                sub_cmd,
+                call.cwd.as_deref(),
+                call_ts,
+            );
+            if !found.is_empty() {
+                wanting.push(((needs_hook, call_ts, index, part), found));
+            }
+        }
+    }
+    wanting.sort_by_key(|(order, _)| *order);
+    let (order, wants): (Vec<_>, Vec<_>) = wanting.into_iter().unzip();
+    order
+        .into_iter()
+        .zip(assign(&wants))
+        .filter(|((needs_hook, ..), served)| *needs_hook && *served)
+        .map(|((_, _, index, part), _)| (index, part))
+        .collect()
+}
+
+/// A shell command an agent ran.
+struct Call {
+    agent: String,
+    ts: Option<u64>,
+    /// Whether `ts` is the row's own time, not that of a row before it
+    timed: bool,
+    /// Whether a file new enough for the report holds the call
+    recent: bool,
+    /// Whether the report counts it
+    counted: bool,
+    model: String,
+    cmd: String,
+    cwd: Option<String>,
+    /// Every session whose transcript holds the call: telemetry may name any of them
+    sessions: Vec<String>,
+}
+
+#[derive(Default)]
+struct Calls {
+    all: Vec<Call>,
+    /// Where each call with an ID sits in `all`
+    by_id: HashMap<String, usize>,
+}
+
+impl Calls {
+    /// Count a call once. A repeat adds its session, and the earliest timed copy says
+    /// when and where the call was made, whichever file is read first.
+    fn add(&mut self, id: Option<String>, call: Call) {
+        let Some(id) = id else {
+            self.all.push(call);
+            return;
+        };
+        let Some(&at) = self.by_id.get(&id) else {
+            self.by_id.insert(id, self.all.len());
+            self.all.push(call);
+            return;
+        };
+        let known = &mut self.all[at];
+        known.recent |= call.recent;
+        for session in &call.sessions {
+            if !known.sessions.contains(session) {
+                known.sessions.push(session.clone());
+            }
+        }
+        // A row's own time beats a borrowed one; then the earlier wins
+        let better = call.ts.is_some_and(|ts| {
+            known
+                .ts
+                .is_none_or(|old| (!call.timed, ts) < (!known.timed, old))
+        });
+        if better {
+            known.ts = call.ts;
+            known.timed = call.timed;
+            known.model = call.model;
+            known.cmd = call.cmd;
+            known.cwd = call.cwd.or_else(|| known.cwd.take());
+        } else if known.cwd.is_none() {
+            known.cwd = call.cwd;
+        }
+    }
+}
+
+/// Scan a folder of transcripts, returning how many are new enough for the report.
+fn scan_dir(
     agent: &str,
-    path: &Path,
-    cutoff: Option<u64>,
+    dir: &Path,
+    file_cutoff: Option<u64>,
     exclude_undated: bool,
-    hook_events: &mut std::collections::HashMap<(String, String), Vec<(u64, String)>>,
-    by_agent: &mut BTreeMap<String, AuditBucket>,
-    by_model: &mut BTreeMap<String, AuditBucket>,
-    samples: &mut Vec<BypassSample>,
-    runner_candidates: &mut BTreeMap<&'static str, usize>,
-) {
+    calls: &mut Calls,
+) -> usize {
+    // Claude copies calls between files: an older one may hold a call's first record
+    let read_cutoff = file_cutoff.filter(|_| agent != "claude");
+    let mut files = Vec::new();
+    collect_jsonl_files(dir, read_cutoff, &mut files);
+    let mut recent_files = 0;
+    for file in &files {
+        let recent = file_passes_cutoff(file, file_cutoff);
+        recent_files += usize::from(recent);
+        scan_file(agent, file, recent, exclude_undated, calls);
+    }
+    recent_files
+}
+
+fn scan_file(agent: &str, path: &Path, recent: bool, exclude_undated: bool, calls: &mut Calls) {
     let Ok(content) = fs::read_to_string(path) else {
         return;
     };
@@ -916,7 +1045,6 @@ fn scan_file(
     let session_id = session_id_for_transcript(agent, path);
     let mut current_model = "unknown".to_string();
     let mut current_ts: Option<u64> = None;
-    let mut parsed_cmds: Vec<(Option<u64>, String, String, Option<String>)> = Vec::new();
 
     for line in content.lines() {
         if let Some(m) = extract_json_string_field(line, "\"model\"")
@@ -924,26 +1052,26 @@ fn scan_file(
         {
             current_model = m;
         }
+        let mut timed = false;
         if let Some(ts_str) = extract_json_string_field(line, "\"timestamp\"")
             .or_else(|| extract_json_string_field(line, "\"created_at\""))
         {
             if let Some(secs) = parse_iso8601_utc(&ts_str) {
                 current_ts = Some(secs);
+                timed = true;
             } else if exclude_undated {
                 current_ts = None;
             }
         }
 
-        if cutoff.is_some_and(|c| current_ts.map_or(exclude_undated, |ts| ts < c)) {
-            continue;
-        }
-
-        let cmds = match agent {
-            "agy" | "antigravity" => extract_antigravity_cmds(line),
-            "codex" => extract_codex_cmds(line),
+        // Only Claude's calls are read with their IDs
+        let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
+        let cmds: Vec<(Option<String>, String)> = match agent {
+            "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
+            "codex" => anonymous(extract_codex_cmds(line)),
             "claude" => extract_claude_cmds(line),
-            "copilot" => extract_copilot_cmds(line),
-            "pi" => extract_pi_cmds(line),
+            "copilot" => anonymous(extract_copilot_cmds(line)),
+            "pi" => anonymous(extract_pi_cmds(line)),
             _ => Vec::new(),
         };
 
@@ -951,48 +1079,44 @@ fn scan_file(
         let cwd = (agent == "claude")
             .then(|| extract_json_string_field(line, "\"cwd\""))
             .flatten();
-        for raw_cmd in cmds {
-            parsed_cmds.push((current_ts, current_model.clone(), raw_cmd, cwd.clone()));
-        }
-    }
-
-    // Pass 1: consume telemetry events belonging to explicit `trm *` calls first
-    // so an explicit `trm rg` can never mask a nearby raw `rg` bypass.
-    if let Some(sid) = session_id.as_deref()
-        && matches!(agent, "agy" | "antigravity" | "claude")
-    {
-        for (ts, _, raw_cmd, cwd) in &parsed_cmds {
-            let Some(call_ts) = *ts else {
-                continue;
+        for (id, cmd) in cmds {
+            let call = Call {
+                agent: agent.to_string(),
+                ts: current_ts,
+                timed,
+                recent,
+                counted: false,
+                model: current_model.clone(),
+                cmd,
+                cwd: cwd.clone(),
+                sessions: session_id.clone().into_iter().collect(),
             };
-            for (kind, sub_cmd) in classify_shell_command(raw_cmd) {
-                if let Some(trm_cmd) = explicit_trm_telemetry_cmd(kind, &sub_cmd) {
-                    consume_hook_event(
-                        hook_events,
-                        sid,
-                        trm_cmd,
-                        &sub_cmd,
-                        cwd.as_deref(),
-                        call_ts,
-                    );
-                }
-            }
+            calls.add(id, call);
         }
     }
+}
 
-    // Pass 2: classify commands and promote only hook-rewritten segments using remaining events.
-    for (current_ts, current_model, raw_cmd, cwd) in parsed_cmds {
-        for (raw_kind, sub_cmd) in classify_shell_command(&raw_cmd) {
-            let kind = promote_if_hook_rewritten(
-                agent,
-                raw_kind,
-                &raw_cmd,
-                &sub_cmd,
-                session_id.as_deref(),
-                cwd.as_deref(),
-                current_ts,
-                hook_events,
-            );
+fn count_calls(
+    calls: &[Call],
+    hook_events: &HookEvents,
+    by_agent: &mut BTreeMap<String, AuditBucket>,
+    by_model: &mut BTreeMap<String, AuditBucket>,
+    samples: &mut Vec<BypassSample>,
+    runner_candidates: &mut BTreeMap<&'static str, usize>,
+) {
+    let hooked = hooked_segments(calls, hook_events);
+    for (index, call) in calls.iter().enumerate() {
+        if !call.counted {
+            continue;
+        }
+        let (agent, current_ts) = (call.agent.as_str(), call.ts);
+        let current_model = call.model.as_str();
+        for (part, (raw_kind, sub_cmd)) in classify_shell_command(&call.cmd).into_iter().enumerate()
+        {
+            let kind = match hooked_form(raw_kind) {
+                Some((_, promoted)) if hooked.contains(&(index, part)) => promoted,
+                _ => raw_kind,
+            };
             if let ReadCmdKind::Runner(name) = kind {
                 *runner_candidates.entry(name).or_default() += 1;
                 continue;
@@ -1010,29 +1134,22 @@ fn scan_file(
                 ReadCmdKind::Cat => {
                     ab.cat += 1;
                     mb.cat += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "cat", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "cat", sub_cmd);
                 }
                 ReadCmdKind::Head => {
                     ab.head += 1;
                     mb.head += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "head", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "head", sub_cmd);
                 }
                 ReadCmdKind::Tail => {
                     ab.tail += 1;
                     mb.tail += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "tail", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "tail", sub_cmd);
                 }
                 ReadCmdKind::SedRead => {
                     ab.sed_read += 1;
                     mb.sed_read += 1;
-                    record_sample(
-                        samples,
-                        current_ts,
-                        agent,
-                        &current_model,
-                        "sed -n",
-                        sub_cmd,
-                    );
+                    record_sample(samples, current_ts, agent, current_model, "sed -n", sub_cmd);
                 }
                 ReadCmdKind::TrmRg => {
                     ab.trm_rg += 1;
@@ -1041,12 +1158,12 @@ fn scan_file(
                 ReadCmdKind::Rg => {
                     ab.rg += 1;
                     mb.rg += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "rg", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "rg", sub_cmd);
                 }
                 ReadCmdKind::Grep => {
                     ab.grep += 1;
                     mb.grep += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "grep", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "grep", sub_cmd);
                 }
                 ReadCmdKind::TrmBuild => {
                     ab.trm_build += 1;
@@ -1055,12 +1172,12 @@ fn scan_file(
                 ReadCmdKind::Swift => {
                     ab.swift += 1;
                     mb.swift += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "swift", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "swift", sub_cmd);
                 }
                 ReadCmdKind::Cargo => {
                     ab.cargo += 1;
                     mb.cargo += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "cargo", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "cargo", sub_cmd);
                 }
                 ReadCmdKind::TrmGit => {
                     ab.trm_git += 1;
@@ -1069,7 +1186,7 @@ fn scan_file(
                 ReadCmdKind::Git => {
                     ab.git += 1;
                     mb.git += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "git", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "git", sub_cmd);
                 }
                 ReadCmdKind::TrmFs => {
                     ab.trm_fs += 1;
@@ -1078,12 +1195,12 @@ fn scan_file(
                 ReadCmdKind::Ls => {
                     ab.ls += 1;
                     mb.ls += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "ls", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "ls", sub_cmd);
                 }
                 ReadCmdKind::Find => {
                     ab.find += 1;
                     mb.find += 1;
-                    record_sample(samples, current_ts, agent, &current_model, "find", sub_cmd);
+                    record_sample(samples, current_ts, agent, current_model, "find", sub_cmd);
                 }
             }
         }
@@ -1177,11 +1294,38 @@ fn extract_js_cmd_literals(js: &str, out: &mut Vec<String>) {
     }
 }
 
-fn extract_claude_cmds(line: &str) -> Vec<String> {
+/// The Bash commands on one transcript row with their call IDs. Claude stores a call
+/// again in `api-request-blob` rows, and a resumed session copies rows.
+fn extract_claude_cmds(line: &str) -> Vec<(Option<String>, String)> {
     if !line.contains("\"Bash\"") || !line.contains("\"tool_use\"") {
         return Vec::new();
     }
-    extract_all_command_fields(line)
+    let row = JsonParser::parse(line).ok();
+    let calls: Vec<_> = row
+        .as_ref()
+        .and_then(|row| row.get("message")?.get("content")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            let is = |key, value| item.get(key).and_then(|v| v.as_str()) == Some(value);
+            is("type", "tool_use") && is("name", "Bash")
+        })
+        .collect();
+    // A row of another shape has no ids to tell calls apart
+    if calls.is_empty() {
+        return extract_all_command_fields(line)
+            .into_iter()
+            .map(|cmd| (None, cmd))
+            .collect();
+    }
+    calls
+        .into_iter()
+        .filter_map(|call| {
+            let cmd = call.get("input")?.get("command")?.as_str()?;
+            let id = call.get("id").and_then(|v| v.as_str());
+            Some((id.map(str::to_string), cmd.to_string()))
+        })
+        .collect()
 }
 
 fn extract_copilot_cmds(line: &str) -> Vec<String> {
@@ -1707,87 +1851,41 @@ mod tests {
 
     #[test]
     fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
-        let mut events: HashMap<(String, String), Vec<(u64, String)>> = HashMap::new();
-        events.insert(
-            ("sess-1".into(), "cargo".into()),
-            vec![(1_005, "cargo:test".into())],
-        );
-        events.insert(("sess-1".into(), "rg".into()), vec![(1_005, "rg".into())]);
+        let events: HookEvents = HashMap::from([
+            (
+                ("sess-1".into(), "cargo".into()),
+                vec![(1_005, "cargo:test".into())],
+            ),
+            (("sess-1".into(), "rg".into()), vec![(1_005, "rg".into())]),
+        ]);
+        let call = |cmd: &str, session: &str, ts: u64| Call {
+            agent: "agy".into(),
+            ts: Some(ts),
+            timed: true,
+            recent: true,
+            counted: true,
+            model: "unknown".into(),
+            cmd: cmd.into(),
+            cwd: None,
+            sessions: vec![session.into()],
+        };
+        let calls = [
+            // Pre-hook command with a matching `trm cargo` event: credited
+            call("cargo test --offline", "sess-1", 1_000),
+            // The event is already taken
+            call("cargo test --offline", "sess-1", 1_002),
+            // `egrep` is never rewritten, and a search needs its working folder
+            call("egrep token src && rg token src", "sess-1", 1_000),
+            // The event belongs to another session
+            call("cargo test --offline", "other-sess", 1_000),
+        ];
+        assert_eq!(hooked_segments(&calls, &events), HashSet::from([(0, 0)]));
 
-        // Pre-hook `cargo test --offline` with matching `trm cargo` event -> adopted
-        assert_eq!(
-            promote_if_hook_rewritten(
-                "agy",
-                ReadCmdKind::Cargo,
-                "cargo test --offline",
-                "cargo test --offline",
-                Some("sess-1"),
-                None,
-                Some(1_000),
-                &mut events,
-            ),
-            ReadCmdKind::TrmBuild
-        );
-
-        // Second `cargo test --offline` cannot reuse the already-consumed event -> stays bypass
-        assert_eq!(
-            promote_if_hook_rewritten(
-                "agy",
-                ReadCmdKind::Cargo,
-                "cargo test --offline",
-                "cargo test --offline",
-                Some("sess-1"),
-                None,
-                Some(1_002),
-                &mut events,
-            ),
-            ReadCmdKind::Cargo
-        );
-
-        // Partial chain: `egrep ... && rg token src` only rewrites `rg`, NOT `egrep`
-        let chain = "egrep token src && rg token src";
-        assert_eq!(
-            promote_if_hook_rewritten(
-                "agy",
-                ReadCmdKind::Grep,
-                chain,
-                "egrep token src",
-                Some("sess-1"),
-                None,
-                Some(1_000),
-                &mut events,
-            ),
-            ReadCmdKind::Grep
-        );
-        assert_eq!(
-            promote_if_hook_rewritten(
-                "agy",
-                ReadCmdKind::Rg,
-                chain,
-                "rg token src",
-                Some("sess-1"),
-                None,
-                Some(1_000),
-                &mut events,
-            ),
-            // A search is credited only when its folder is known
-            ReadCmdKind::Rg
-        );
-
-        // No matching telemetry event in another session -> stays bypass
-        assert_eq!(
-            promote_if_hook_rewritten(
-                "agy",
-                ReadCmdKind::Cargo,
-                "cargo test --offline",
-                "cargo test --offline",
-                Some("other-sess"),
-                None,
-                Some(1_000),
-                &mut events,
-            ),
-            ReadCmdKind::Cargo
-        );
+        // Never matched backwards into a later command, nor after the window
+        for ts in [1_006, 944] {
+            let late = [call("cargo test", "sess-1", ts)];
+            assert!(hooked_segments(&late, &events).is_empty(), "{ts}");
+        }
 
         // Executable-token classification: `trm cargo test swift_fixture` is cargo, not swift
         assert_eq!(
@@ -1798,20 +1896,19 @@ mod tests {
             explicit_trm_telemetry_cmd(ReadCmdKind::TrmBuild, "trm swift test"),
             Some("swift")
         );
+    }
 
-        // A search needs the working folder, and an event is never matched backwards
-        // into a later command
-        let mut scoped: HashMap<(String, String), Vec<(u64, String)>> = HashMap::new();
-        scoped.insert(("sess-1".into(), "rg".into()), vec![(1_000, "f".into())]);
-        for call_ts in [1_000, 1_002] {
-            assert!(!consume_hook_event(
-                &mut scoped,
-                "sess-1",
-                "rg",
-                "rg alpha src/",
-                None,
-                call_ts
-            ));
-        }
+    #[test]
+    fn assignment_serves_as_many_as_it_can_and_earlier_ones_first() {
+        // The first would take what only the second can use, and moves over
+        assert_eq!(assign(&[vec![1, 2], vec![1]]), [true, true]);
+        // A chain of three such moves
+        assert_eq!(
+            assign(&[vec![1, 2], vec![2, 3], vec![3, 4], vec![1]]),
+            [true; 4]
+        );
+        // Too few events: the earlier ones keep theirs
+        assert_eq!(assign(&[vec![1], vec![1], vec![1, 2]]), [true, false, true]);
+        assert_eq!(assign::<u8>(&[vec![], vec![]]), [false, false]);
     }
 }
