@@ -27,7 +27,7 @@ const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
 Always prefix these shell commands with `trm`: `cat`, `head`, `tail`, `sed -n`, `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`.
 - Read a range with `trm read <file> -r A-B` or a symbol with `trm read <file> -s <symbol>`.
-- Use `--all` for more results or `--raw` for untrimmed output.";
+- Use `--all` for more results or `--raw` for exact output. When piping into a command that needs exact data, use the native command or put `--raw` immediately after the TRM subcommand (`trm git --raw log`).";
 
 const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 # Optional Claude Code PreToolUse hook installed by `trm install --hook`.
@@ -1377,6 +1377,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn every_rule_block_excepts_pipes_that_need_exact_output() {
+        for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
+            let block = rule_block_for(agent);
+            assert!(
+                block.contains(
+                    "When piping into a command that needs exact data, use the native command"
+                ),
+                "{agent}: {block}"
+            );
+            assert!(block.contains("`trm git --raw log`"), "{agent}: {block}");
+        }
     }
 
     #[cfg(unix)]

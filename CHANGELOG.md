@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Document exact output in pipelines**. Installed agent rules tell agents to use the native command or put `--raw` immediately after the TRM subcommand when the next command needs exact data.
+
 - **Make search limits explicit**. Put `--max` and `--max-chars` before native arguments in `trm grep`. Misplaced limits produce a usage error, and native option values and arguments after `--` stay literal. Capped grep output reports how many lines exceeded the total limit, and grouped `trm rg` output identifies per-file and total omissions.
 
 - **Anonymize exports by default**. Reports omit command flags and operands and hash paths, retaining only common file extensions. Use `--with-text` for command text and paths with limited redaction, or `--no-redact` for unmasked details. Both options write regular output files as private (`0600`) atomic replacements on Unix.
