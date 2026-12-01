@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Complete saved output**. Redirected copies, patches, and command output use the native output when saved to a regular file. Explicit selections still apply. Pipes, terminals, and recognized Claude Code captures retain trimming. Use `trm cat --raw` for byte-exact copies through a pipe.
+
 - **Safer agent rule updates**. `trm install` and `trm uninstall` reject malformed rule markers. Before replacing or removing a managed block, they save a private copy of the original file and print its path. If the backup fails, the rule file is left unchanged.
 
 - **Native line and byte selection**. `trm head`, `trm tail`, and `trm sed` use the platform tools to preserve output bytes, diagnostics, and exit status. This covers byte counts, start-relative line counts such as `tail -n +8`, and multi-command sed scripts. Simple slices retain telemetry and quoted home-path expansion.

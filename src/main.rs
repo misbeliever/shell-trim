@@ -31,7 +31,14 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match cli::parse(&args) {
+    let command = cli::parse(&args).map(|command| {
+        if output::stdout_is_saved() {
+            cli::exact_for_saved_output(command, &args)
+        } else {
+            command
+        }
+    });
+    match command {
         Ok(cli::Command::Help) => {
             finish(output::text(format_args!("{}", cli::HELP_TEXT)), "trm", 1)
         }

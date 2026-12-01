@@ -1071,6 +1071,216 @@ fn native_option_values_that_look_like_trm_flags_are_kept() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Run trm with stdout redirected to a file, as `trm … > file` does.
+#[cfg(unix)]
+fn saved(dir: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let path = dir.join("saved.out");
+    let out = trm_command()
+        .args(args)
+        .current_dir(dir)
+        .stdout(fs::File::create(&path).unwrap())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::read(path).unwrap()
+}
+
+#[cfg(unix)]
+fn native(dir: &std::path::Path, program: &str, args: &[&str]) -> Vec<u8> {
+    let out = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{program} {args:?}");
+    out.stdout
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_files_get_exact_bytes_and_pipes_stay_trimmed() {
+    let dir = temp_dir("saved_output");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let source: String = (0..120)
+        .map(|i| format!("// note {i}\nfn f{i}() {{\n    let a = {i};\n}}\n"))
+        .collect();
+    let mut bytes = b"bin\0\xff\r\n".repeat(50);
+    bytes.extend_from_slice(b"unterminated");
+    fs::write(repo.join("c.rs"), &source).unwrap();
+    fs::write(repo.join("bytes"), &bytes).unwrap();
+
+    assert_eq!(saved(&repo, &["cat", "c.rs"]), source.as_bytes());
+    assert_eq!(saved(&repo, &["cat", "bytes"]), bytes);
+    assert_eq!(saved(&repo, &["read", "bytes"]), bytes);
+    assert_eq!(saved(&repo, &["read", "--raw", "c.rs"]), source.as_bytes());
+    assert_eq!(
+        saved(&repo, &["cat", "bytes", "c.rs"]),
+        [bytes.clone(), source.clone().into_bytes()].concat()
+    );
+    for args in [
+        &["cat", "-n", "bytes"][..],
+        &["cat", "--no-stats", "-s", "bytes"],
+    ] {
+        let real: Vec<&str> = args[1..]
+            .iter()
+            .copied()
+            .filter(|a| *a != "--no-stats")
+            .collect();
+        assert_eq!(saved(&repo, args), native(&repo, "cat", &real), "{args:?}");
+    }
+    // Explicit selections are still honored
+    let slice = saved(&repo, &["read", "-r", "10-20", "c.rs"]);
+    assert_eq!(
+        String::from_utf8(slice).unwrap(),
+        source
+            .lines()
+            .skip(9)
+            .take(11)
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    );
+    assert!(saved(&repo, &["read", "--outline", "c.rs"]).len() < source.len());
+
+    // A redirected patch is the native one and applies cleanly, binary files included
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "a@b"],
+        &["config", "user.name", "a"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "c.rs", "bytes"],
+        &["commit", "-qm", "base"],
+    ] {
+        native(&repo, "git", args);
+    }
+    let changed = source.replace("let a", "let b");
+    fs::write(repo.join("c.rs"), &changed).unwrap();
+    let mut changed_bytes = bytes.clone();
+    changed_bytes.extend_from_slice(b"\0more\xfe");
+    fs::write(repo.join("bytes"), &changed_bytes).unwrap();
+    let patch = saved(&repo, &["git", "diff", "--binary"]);
+    assert_eq!(patch, native(&repo, "git", &["diff", "--binary"]));
+    fs::write(dir.join("p.patch"), &patch).unwrap();
+    native(&repo, "git", &["checkout", "-q", "c.rs", "bytes"]);
+    assert_eq!(fs::read(repo.join("bytes")).unwrap(), bytes);
+    native(&repo, "git", &["apply", "../p.patch"]);
+    assert_eq!(fs::read_to_string(repo.join("c.rs")).unwrap(), changed);
+    assert_eq!(fs::read(repo.join("bytes")).unwrap(), changed_bytes);
+
+    for (program, args) in [
+        ("git", &["status"][..]),
+        ("git", &["log"]),
+        ("ls", &["-l"]),
+        ("find", &[".", "-name", "c.rs"]),
+        ("rg", &["let", "c.rs"]),
+        ("grep", &["let", "c.rs"]),
+    ] {
+        let mut ours = vec![program];
+        ours.extend_from_slice(args);
+        // saved.out must exist before listing, for both sides to see it
+        fs::write(repo.join("saved.out"), "").unwrap();
+        let got = saved(&repo, &ours);
+        if program != "ls" {
+            assert_eq!(got, native(&repo, program, args), "{ours:?}");
+        } else {
+            assert!(
+                got.starts_with(b"total "),
+                "{}",
+                String::from_utf8_lossy(&got)
+            );
+        }
+    }
+
+    // Through a pipe, trimming still happens
+    let piped = trm_command()
+        .args(["cat", "c.rs"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let piped = String::from_utf8(piped.stdout).unwrap();
+    assert!(piped.len() < changed.len(), "{piped}");
+    assert!(piped.contains("[trm: outline"), "{piped}");
+
+    // Every redirect to a file is a save, `>> f 2>&1` included. The one exception
+    // is the capture file Claude Code names after its session.
+    let session = "11111111-2222-3333-4444-555555555555";
+    let uid = String::from_utf8(native(&dir, "id", &["-u"])).unwrap();
+    let uid = uid.trim();
+    // Claude's own layout, under the real temporary folder with a test-only project
+    let project =
+        std::path::PathBuf::from(format!("/tmp/claude-{uid}/trm-test-{}", std::process::id()));
+    let tasks = project.join(session).join("tasks");
+    let nested = project.join("extra").join(session).join("tasks");
+    // The same names anywhere else are the user's files
+    let lookalike = dir.join(format!("tmp/claude-{uid}/p/{session}/tasks"));
+    let bare = dir.join(session).join("tasks");
+    for folder in [&tasks, &nested, &lookalike, &bare] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    for (path, env, append, shared, exact) in [
+        (dir.join("redirect.out"), Some(session), false, false, true),
+        (dir.join("redirect.out"), Some(session), false, true, true),
+        (dir.join("redirect.out"), Some(session), true, false, true),
+        (dir.join("redirect.out"), Some(session), true, true, true),
+        (dir.join("redirect.out"), None, true, true, true),
+        (bare.join("b1.output"), Some(session), true, true, true),
+        (lookalike.join("b1.output"), Some(session), true, true, true),
+        (nested.join("b1.output"), Some(session), true, true, true),
+        (tasks.join("b1.log"), Some(session), true, true, true),
+        (tasks.join("b1.output"), None, true, true, true),
+        (tasks.join("b1.output"), Some("another"), true, true, true),
+        (tasks.join("b1.output"), Some(session), true, true, false),
+    ] {
+        let _ = fs::remove_file(&path);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(append)
+            .write(!append)
+            .open(&path)
+            .unwrap();
+        let mut command = trm_command();
+        command.args(["cat", "c.rs"]).current_dir(&repo);
+        match env {
+            Some(id) => command.env("CLAUDE_CODE_SESSION_ID", id),
+            None => command.env_remove("CLAUDE_CODE_SESSION_ID"),
+        };
+        if shared {
+            command.stderr(file.try_clone().unwrap());
+        } else {
+            command.stderr(std::process::Stdio::null());
+        }
+        assert!(command.stdout(file).status().unwrap().success());
+        let got = fs::read(&path).unwrap();
+        assert_eq!(
+            got == changed.as_bytes(),
+            exact,
+            "{path:?} env={env:?} append={append} shared={shared}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&project);
+
+    // `cat --raw` is exact through a pipe too
+    for args in [
+        &["cat", "--raw", "bytes"][..],
+        &["cat", "bytes", "--raw"],
+        &["cat", "--all", "--no-stats", "bytes"],
+    ] {
+        let out = trm_command()
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, changed_bytes, "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");

@@ -185,8 +185,8 @@ impl Default for PipeOptions {
 pub struct NativeOptions {
     pub program: &'static str,
     pub args: Vec<String>,
-    /// (file, range) of a simple slice, recorded in telemetry
-    pub slice: Option<(String, String)>,
+    /// (file, range) recorded in telemetry; no range means a full raw read
+    pub slice: Option<(String, Option<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1178,6 +1178,21 @@ fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
     }
 }
 
+/// The real `cat` with all its own flags; trm's are dropped.
+fn native_cat(args: &[String], slice: Option<(String, Option<String>)>) -> Command {
+    let (flags, _) = split_at_double_dash(args);
+    let own = flags
+        .iter()
+        .filter(|a| !HEAD_TAIL_TRM_FLAGS.contains(&a.as_str()))
+        .cloned();
+    let rest = args[flags.len()..].iter().cloned();
+    Command::Native(NativeOptions {
+        program: "cat",
+        args: own.chain(rest).map(|a| expand_home_path(&a)).collect(),
+        slice,
+    })
+}
+
 fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
     let mut paths = Vec::new();
     let mut line_numbers = false;
@@ -1192,6 +1207,14 @@ fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
         }
     }
     paths.extend_from_slice(files);
+    // Full output means the real bytes. cat has no option that takes a value.
+    if flags.iter().any(|a| a == "--raw" || a == "--all") {
+        let slice = match &paths[..] {
+            [path] if log_stats => Some((expand_home_path(path), None)),
+            _ => None,
+        };
+        return Ok(native_cat(args, slice));
+    }
     if paths.is_empty() {
         if !std::io::stdin().is_terminal() {
             paths.push("-".to_string());
@@ -1258,7 +1281,7 @@ fn native_command(
                 .files
                 .first()
                 .map_or("-".into(), |&i| expand_home_path(&args[i]));
-            (path, s.range.clone())
+            (path, Some(s.range.clone()))
         });
     Ok(Command::Native(NativeOptions {
         program,
@@ -1355,6 +1378,51 @@ fn sed_slice(args: &[String]) -> Option<SimpleSlice> {
 
 fn parse_sed_alias(args: &[String]) -> Result<Command, String> {
     native_command("sed", args, &["--no-stats"], sed_slice(args))
+}
+
+/// For output saved to a file: the real tool in place of any command that would trim
+/// it. Explicit selections (`read -r`, `--outline`, `rg --max`, …) are kept.
+pub fn exact_for_saved_output(command: Command, args: &[String]) -> Command {
+    let native = |program: &'static str, args: Vec<String>| {
+        Command::Native(NativeOptions {
+            program,
+            args,
+            slice: None,
+        })
+    };
+    if args.first().is_some_and(|a| a == "cat") {
+        return native_cat(&args[1..], None);
+    }
+    match command {
+        Command::Read(o)
+            if matches!(o.mode, ReadMode::Auto | ReadMode::Raw)
+                && o.range.is_none()
+                && o.symbol.is_none()
+                && o.head.is_none()
+                && o.tail.is_none()
+                && o.max_lines.is_none()
+                && o.max_chars.is_none()
+                && !o.line_numbers =>
+        {
+            native("cat", std::iter::once("--".into()).chain(o.paths).collect())
+        }
+        Command::Search(o)
+            if !o.grep
+                && o.block != Some(true)
+                && o.max_total.is_none()
+                && o.per_file.is_none()
+                && o.max_chars.is_none() =>
+        {
+            native("rg", o.rg_args)
+        }
+        Command::Git(o) => native("git", o.args),
+        Command::Ls(o) => native("ls", o.args),
+        Command::Find(o) => native("find", o.args),
+        Command::Cargo(o) => native("cargo", o.args),
+        Command::Swift(program, o) => native(program, o.args),
+        Command::Pipe(o) if o.max_lines.is_none() => native("cat", Vec::new()),
+        other => other,
+    }
 }
 
 fn parse_report_since(input: &str) -> Result<ReportSince, String> {
@@ -1523,10 +1591,10 @@ mod tests {
         for (args, slice) in [
             (
                 &["sed", "-n", "10,30p", "a.rs"][..],
-                Some(("a.rs", "10-30")),
+                Some(("a.rs", Some("10-30"))),
             ),
-            (&["head", "-n", "25", "a.rs"], Some(("a.rs", "1-25"))),
-            (&["tail", "-15", "a.rs"], Some(("a.rs", "tail:15"))),
+            (&["head", "-n", "25", "a.rs"], Some(("a.rs", Some("1-25")))),
+            (&["tail", "-15", "a.rs"], Some(("a.rs", Some("tail:15")))),
             (&["tail", "-n", "+8", "a.rs"], None),
             (&["head", "a.rs", "b.rs"], None),
             (&["sed", "-n", "1p;9p", "a.rs"], None),
@@ -1534,7 +1602,10 @@ mod tests {
             let Ok(Command::Native(native)) = parse(&s(args)) else {
                 panic!("expected Native for {args:?}");
             };
-            let got = native.slice.as_ref().map(|(p, r)| (p.as_str(), r.as_str()));
+            let got = native
+                .slice
+                .as_ref()
+                .map(|(p, r)| (p.as_str(), r.as_deref()));
             assert_eq!(got, slice, "{args:?}");
             assert_eq!(native.args, &args[1..], "{args:?}");
         }

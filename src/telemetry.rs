@@ -917,7 +917,7 @@ fn migrated_log_paths_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;
     }

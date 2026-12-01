@@ -80,6 +80,8 @@ install -m 755 target/release/trm ~/.local/bin/trm
 
 ## Commands
 
+**Saved output is exact.** When stdout is redirected to a file (`> out`, `>> out`), `read`, `cat`, `rg`, `git`, `ls`, `find`, `cargo`, `swift` and `pipe` run the real tool, so copies and patches are complete. Selections you ask for are kept (`-r`, `-s`, `--outline`, `rg --max`, …). This includes `>> out 2>&1`. Pipes and terminals are still trimmed, so `trm … | tee out` needs `--raw` (`trm cat --raw` copies the exact bytes). The one file whose output is trimmed is Claude Code's own command capture, recognized only by its full path: `/tmp/claude-<your user id>/<project>/<session id>/tasks/<name>.output` (`/private/tmp` on macOS), for the current session. A file you create in that exact place is trimmed too. Everything else gets exact output, including other tools that capture output in a file and Claude Code captures kept elsewhere.
+
 ### `trm read` — Smart File Reading
 Replaces `cat`, `head`, `tail`, and `sed -n`.
 

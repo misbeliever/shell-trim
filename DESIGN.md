@@ -10,6 +10,14 @@ Why `trm` is built the way it is—based on real benchmarks and live session aud
 - **Decision:** Keep `trm read` for power features (`-s <symbol>`, `-c 300`, `--outline`), **and** support drop-in 1-token prefixes with original arguments: `trm cat`, `trm head`, `trm tail`, `trm sed -n 'A,Bp'`, `trm rg`, `trm grep`, `trm ls`, `trm find`, `trm git`, `trm swift`, `trm swiftc`, `trm cargo`.
 - **Result:** Post-install Codex adoption jumped to **100%**.
 
+### Native behavior is the reference
+
+These rules apply to all new and changed behavior. Some older wrappers do not meet them yet.
+
+- For every new wrapper feature, handle a command form in TRM only when its flags, option values, operands, and output semantics are understood. Otherwise, invoke the native tool with its arguments intact. Consume wrapper-only flags only where their role is unambiguous. Apply the same rule to hook rewrites.
+- Add a parity test for every new or changed wrapper behavior. Run the native tool and the TRM command with the same arguments, input, and fixture on macOS and Ubuntu. Compare stdout and stderr byte for byte and check the exact exit status. The one allowed extra is a single TRM hint on stderr after the native tool's own error rejects a TRM flag that was passed through. For intentional trimming, check that the displayed content comes from native output and that omissions are clear. Include an unsupported form to verify passthrough.
+- Output saved to a file is always exact. Trim only output known to go to a reader: a terminal, a pipe, or an agent's capture file that TRM can positively identify.
+
 ## 2. Always-On Fenced Rules (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`) Over `SKILL.md`
 
 - **Finding:** Agent skills (`SKILL.md`) use progressive disclosure—only their 1-line description is in context until the model consciously opens them. Quick muscle-memory shell calls (`head -n 5`, `grep`) bypass skills completely.

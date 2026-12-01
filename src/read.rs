@@ -68,9 +68,9 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
         telemetry::log_read_event(
             &path,
             lang.name(),
-            "auto",
+            if range.is_some() { "auto" } else { "raw" },
             "raw",
-            Some(range.clone()),
+            range.clone(),
             0,
             bytes,
             bytes,

@@ -7,6 +7,8 @@
 //! Every other I/O error is still reported with its message.
 
 use std::io::{self, Write};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -117,4 +119,78 @@ pub(crate) fn exec_native(mut cmd: Command) -> Result<ExitCode, String> {
             .map_err(|e| format!("failed to run {:?}: {e}", cmd.get_program()))?;
         Ok(ExitCode::from(status.code().unwrap_or(2) as u8))
     }
+}
+
+/// Whether stdout is a file the caller keeps (`> out`, `>> out 2>&1`, …), where
+/// trimming would corrupt a copy or a patch. Only a file positively identified as an
+/// agent's own capture is trimmed: an unknown one gets exact output.
+#[cfg(unix)]
+pub(crate) fn stdout_is_saved() -> bool {
+    use std::os::fd::AsFd;
+
+    let stdout = io::stdout();
+    let Ok(file) = stdout.as_fd().try_clone_to_owned().map(std::fs::File::from) else {
+        return false;
+    };
+    file.metadata().is_ok_and(|meta| meta.is_file()) && !is_agent_capture(&file)
+}
+
+/// Claude Code captures each command in
+/// `/tmp/claude-<uid>/<project>/<session>/tasks/<name>.output`. The whole path must
+/// match: the same names elsewhere are the user's files.
+// shortcut: relies on that layout; elsewhere, output is merely no longer trimmed.
+#[cfg(unix)]
+fn is_agent_capture(file: &std::fs::File) -> bool {
+    let Ok(session) = std::env::var("CLAUDE_CODE_SESSION_ID") else {
+        return false;
+    };
+    let Some(path) = file_path(file) else {
+        return false;
+    };
+    // macOS reports /tmp as /private/tmp
+    let Ok(rest) = path
+        .strip_prefix("/private/tmp")
+        .or_else(|_| path.strip_prefix("/tmp"))
+    else {
+        return false;
+    };
+    let parts: Vec<_> = rest.iter().collect();
+    let user = format!("claude-{}", crate::telemetry::effective_uid());
+    matches!(parts[..], [root, _project, id, tasks, _]
+        if root == user.as_str() && id == session.as_str() && tasks == "tasks")
+        && path.extension().is_some_and(|ext| ext == "output")
+}
+
+#[cfg(target_os = "linux")]
+fn file_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn file_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    unsafe extern "C" {
+        fn fcntl(fd: i32, command: i32, ...) -> i32;
+    }
+    const F_GETPATH: i32 = 50;
+    let mut buffer = vec![0u8; 1024]; // MAXPATHLEN
+    // SAFETY: F_GETPATH writes a NUL-terminated path of at most MAXPATHLEN bytes.
+    if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buffer.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    buffer.truncate(buffer.iter().position(|&b| b == 0)?);
+    Some(std::ffi::OsString::from_vec(buffer).into())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn file_path(_: &std::fs::File) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stdout_is_saved() -> bool {
+    false
 }
