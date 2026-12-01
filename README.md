@@ -37,7 +37,7 @@ Measured on a 74-file production Swift macOS codebase and `shell-trim` itself (p
 | `trm rg` | grouped content search | 20,823 | 2,105 | **89.9%** |
 | `trm rg --files` | directory-grouped listing | 1,648 | 568 | **65.5%** |
 | `trm cargo test` | 89 Rust tests (all passing) | 1,730 | 10 | **99.4%** |
-| `trm pipe` | 120-item JSON API payload (`cmd \| trm`) | 2,782 | 73 | **97.4%** |
+| `trm pipe --summary` | 120-item JSON API payload (`cmd \| trm pipe --summary`) | 2,782 | 73 | **97.4%** |
 | `trm ls -la src/` | compact directory listing | 283 | 76 | **73.1%** |
 | `trm git log` | 20 commits (compact oneline) | 1,115 | 470 | **57.8%** |
 | `trm find Sources/` | directory-grouped tree | 938 | 498 | **46.9%** |
@@ -193,7 +193,7 @@ trm git show HEAD
 ---
 
 ### `trm pipe` (`cmd | trm`) — Structured Stdin Trimming
-Automatically activates when piping into bare `trm` (`cmd | trm`) or via `trm pipe`. It summarizes large JSON payloads and previews a single MySQL-style box table (13 intact rows plus a count of the rest). **All other text passes through unchanged**, because plain text, CSV and logs can look identical.
+Activates when piping into bare `trm` (`cmd | trm`) or via `trm pipe`. By default it previews a single MySQL-style box table (13 intact rows plus a count of the rest) and **returns everything else unchanged**: JSON, plain text, CSV and logs can look identical to a shortener, and a sample cannot tell whether a row it leaves out is the only failure. With `--summary`, a large JSON document becomes a sample (the first items and keys, labelled as a sample) with the command for the full JSON.
 
 With `--logs` (or `-n N`, which caps lines), text is treated as a log: identical neighbouring lines merge (differing digits or timestamps are kept) and long input is cut in the middle with a notice. `--raw` or `--all` always returns the full input.
 

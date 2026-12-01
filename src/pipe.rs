@@ -83,7 +83,8 @@ pub(crate) fn trim_piped(raw: &str, opts: &PipeOptions) -> (String, &'static str
         && let Ok(val) = JsonParser::parse(trimmed_start)
     {
         let line_cnt = raw.lines().count();
-        if raw.len() > 2048 || line_cnt > 40 {
+        // A sample cannot say whether a row it leaves out is the one that matters
+        if opts.summary && (raw.len() > 2048 || line_cnt > 40) {
             let summary = summarize_json_root(&val, raw.len());
             return (summary, "json", "summary");
         }
@@ -111,7 +112,11 @@ fn summarize_json_root(val: &JsonValue, raw_bytes: usize) -> String {
     let mut out = String::new();
     match val {
         JsonValue::Array(items) => {
-            out.push_str(&format!("array[{} items]:\n", items.len()));
+            out.push_str(&format!(
+                "array[{} items] (a sample, first {} shown):\n",
+                items.len(),
+                items.len().min(2)
+            ));
             for (idx, item) in items.iter().take(2).enumerate() {
                 out.push_str(&format!("  [{idx}] {}\n", format_json_brief(item, 0)));
             }
@@ -120,7 +125,10 @@ fn summarize_json_root(val: &JsonValue, raw_bytes: usize) -> String {
             }
         }
         JsonValue::Object(entries) => {
-            out.push_str(&format!("object ({} keys):\n", entries.len()));
+            out.push_str(&format!(
+                "object ({} keys; values are samples):\n",
+                entries.len()
+            ));
             for (k, v) in entries.iter().take(24) {
                 out.push_str(&format!("  \"{k}\": {}\n", format_json_brief(v, 1)));
             }
@@ -131,7 +139,7 @@ fn summarize_json_root(val: &JsonValue, raw_bytes: usize) -> String {
         _ => out.push_str(&format!("{}\n", format_json_brief(val, 0))),
     }
     out.push_str(&format!(
-        "[trm: json summary ({raw_bytes} B) — use --raw for full]\n"
+        "[trm: json summary of {raw_bytes} B: a sample, not every row — run without --summary or with --raw for the full JSON]\n"
     ));
     out
 }
@@ -314,7 +322,14 @@ mod tests {
             })
             .collect();
         let json = format!("[{}]", items.join(","));
+        let opts = PipeOptions {
+            summary: true,
+            ..PipeOptions::default()
+        };
+        // Only when asked for
         let (out, kind, mode) = trim_piped(&json, &PipeOptions::default());
+        assert_eq!((out.as_str(), kind, mode), (json.as_str(), "json", "raw"));
+        let (out, kind, mode) = trim_piped(&json, &opts);
         assert_eq!(kind, "json");
         assert_eq!(mode, "summary");
         assert!(out.contains("array[80 items]"));

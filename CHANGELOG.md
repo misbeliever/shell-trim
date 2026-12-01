@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Pass JSON through unless a summary is requested**. `trm pipe` and bare `trm` no longer replace large JSON with a sample by default, which could hide the one failing row. Use `trm pipe --summary` for a sample; it is labelled as one and says how to get the full JSON.
+
 - **Report a killed tool the way a shell does**. When a signal ends a wrapped tool, `trm` exits with 128 plus the signal (143 for SIGTERM, 137 for SIGKILL, 130 for SIGINT) instead of 1 or 2, in the buffered, streaming, search and read paths. A tool that exits with its own code keeps it.
 
 - **Share the Git trimming rules between the hook and the wrapper**. The hook adds `trm` to a Git command only when the wrapper would shorten it, and only when it can read the arguments exactly as the shell passes them (plain words and whole quoted words). Only a bare `git log` is rewritten; `git log my-pr` stays native. Arguments after `--` are paths, not options. Git's own `--raw`, and a trailing no-break space, no longer change what a rewritten command means: the hook leaves such commands alone.

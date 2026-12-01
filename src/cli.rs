@@ -168,6 +168,8 @@ pub struct AuditOptions {
 pub struct PipeOptions {
     /// Treat text as a log: merge identical neighbouring lines and cut long input
     pub logs: bool,
+    /// Replace a large JSON document with a sample of it
+    pub summary: bool,
     pub raw: bool,
     pub all: bool,
     pub max_lines: Option<usize>,
@@ -178,6 +180,7 @@ impl Default for PipeOptions {
     fn default() -> Self {
         Self {
             logs: false,
+            summary: false,
             raw: false,
             all: false,
             max_lines: None,
@@ -290,8 +293,9 @@ USAGE:
   trm git [options] <args...>              compact git status/diff/log/show output
   trm ls [options] [args...]               compact directory listing (strips ls -l noise)
   trm find [options] [args...]             directory-grouped find (hides .git/target/node_modules)
-  trm pipe [--logs] [-n N]                 summarize piped JSON (or run bare `cmd | trm`);
-                                           other text passes through unless --logs
+  trm pipe [--summary] [--logs] [-n N]     piped input is returned as it is, unless you ask:
+                                           --summary samples large JSON, --logs merges log lines;
+                                           box tables are previewed (or run bare `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
   trm ui [-s|--since 1h|24h|7d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health
@@ -874,6 +878,7 @@ fn parse_pipe(args: &[String]) -> Result<Command, String> {
             "--raw" => opts.raw = true,
             "--all" => opts.all = true,
             "--logs" => opts.logs = true,
+            "--summary" => opts.summary = true,
             "--no-stats" => opts.log_stats = false,
             "-n" | "--max-lines" => {
                 i += 1;
