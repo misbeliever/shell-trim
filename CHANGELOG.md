@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Keep search patterns out of telemetry**. `trm rg` and `trm grep` record the search engine and use a locally keyed fingerprint to match retries. TRM scrubs patterns from older logs and prunes the oldest records when log maintenance runs and the combined size exceeds 10 MiB.
+
 - **Preserve search results and diff content**. Grouped `trm rg` keeps paths containing colons and dashes with their match and context rows. Explicitly colored output keeps ripgrep’s native formatting. `trm find -print0` preserves the original bytes, and trimmed Git diffs retain changed lines that resemble file headers.
 
 - **Preserve directory labels in `trm ls`**. Multi-directory and recursive listings retain native output so each entry stays under its directory heading. Single-directory listings can still be trimmed.

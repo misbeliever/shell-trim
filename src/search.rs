@@ -112,7 +112,6 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     crate::output::write(bytes)?;
 
     if opts.log_stats {
-        let query_key = extract_query_key(&opts.rg_args);
         let req_mode = if opts.raw {
             "raw"
         } else if opts.all {
@@ -130,7 +129,6 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         };
         telemetry::log_search_event(
             "rg",
-            &query_key,
             &opts.rg_args,
             req_mode,
             eff_mode,
@@ -158,7 +156,6 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
         if opts.log_stats {
             telemetry::log_search_event(
                 "grep",
-                &extract_query_key(&opts.rg_args),
                 &opts.rg_args,
                 req_mode,
                 eff_mode,
@@ -399,45 +396,6 @@ fn try_expand_blocks(raw: &str, forced: bool) -> Option<String> {
         }
         Some(out)
     }
-}
-
-pub(crate) fn extract_query_key(args: &[String]) -> String {
-    // First non-flag argument is usually the search pattern
-    let mut skip_next = false;
-    for a in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(
-            a.as_str(),
-            "-g" | "--glob"
-                | "-t"
-                | "--type"
-                | "-T"
-                | "--type-not"
-                | "-C"
-                | "-A"
-                | "-B"
-                | "-m"
-                | "--max-count"
-                | "-e"
-                | "--regexp"
-                | "-f"
-                | "--file"
-        ) {
-            if a == "-e" || a == "--regexp" {
-                continue;
-            }
-            skip_next = true;
-            continue;
-        }
-        if a.starts_with('-') {
-            continue;
-        }
-        return format!("rg:{a}");
-    }
-    "rg:<files>".to_string()
 }
 
 struct MatchLine<'a> {

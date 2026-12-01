@@ -8,14 +8,29 @@ fn trm_bin() -> &'static str {
     env!("CARGO_BIN_EXE_trm")
 }
 
-fn trm_command() -> Command {
+/// An empty home for commands that name no other: tests never read the user's
+/// transcripts, configuration or telemetry.
+fn isolated_command() -> Command {
+    let home = std::env::temp_dir().join(format!("trm_test_{}_home", std::process::id()));
     let mut command = Command::new(trm_bin());
-    command.env("TRM_NO_TELEMETRY", "1");
+    command.env("TRM_HOME", home).env_remove("TRM_AUDIT_DIR");
+    command
+}
+
+fn trm_command() -> Command {
+    let mut command = isolated_command();
+    command.env("TRM_NO_TELEMETRY", "1").env(
+        "TRM_LOG_PATH",
+        std::env::temp_dir().join(format!(
+            "trm_test_{}_unused/events.jsonl",
+            std::process::id()
+        )),
+    );
     command
 }
 
 fn telemetry_command(log: &std::path::Path) -> Command {
-    let mut command = Command::new(trm_bin());
+    let mut command = isolated_command();
     command
         .env("TRM_LOG_PATH", log)
         .env_remove("TRM_NO_TELEMETRY");
@@ -1606,6 +1621,246 @@ fn ls_with_directory_sections_is_native_output() {
         .output()
         .unwrap();
     assert!(one.stdout.len() < native(&dir, "ls", &["-l", "d2"]).len());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_text_is_never_stored_and_fingerprints_need_the_local_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("search_privacy");
+    let log = dir.join("logs/events.jsonl");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    fs::write(dir.join("f"), "hunter2-secret\n").unwrap();
+    // Written by an older version, with the text and an unkeyed fingerprint
+    fs::write(
+        &log,
+        concat!(
+            r#"{"ts":5,"cmd":"rg","path":"rg:old-secret","fp":"0123456789abcdef","lang":"search","req_mode":"auto","eff_mode":"raw","total_lines":1,"raw_bytes":10,"out_bytes":10,"raw_tokens":3,"out_tokens":3}"#,
+            "\n",
+            r#"{"ts":6,"cmd":"git","path":"git:diff","fp":"aaaa","lang":"git","req_mode":"auto","eff_mode":"raw","total_lines":1,"raw_bytes":10,"out_bytes":10,"raw_tokens":3,"out_tokens":3}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for engine in ["rg", "rg", "grep"] {
+        run(&[engine, "hunter2-secret", "f"]);
+    }
+    let stored = fs::read_to_string(&log).unwrap();
+    for text in ["hunter2-secret", "old-secret", "0123456789abcdef"] {
+        assert!(!stored.contains(text), "{text}: {stored}");
+    }
+    // Old totals survive, other commands keep their fingerprint
+    assert_eq!(stored.lines().count(), 5, "{stored}");
+    assert!(stored.contains(r#""fp":"aaaa""#), "{stored}");
+    let prints: Vec<&str> = stored
+        .lines()
+        .skip(2)
+        .map(|l| {
+            l.split("\"fp\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(prints[0], prints[1], "a retry must match");
+    assert_ne!(prints[0], prints[2], "engines differ");
+    let key = dir.join("logs/fingerprint.key");
+    assert_eq!(fs::read(&key).unwrap().len(), 16);
+    assert_eq!(
+        fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // Another key gives another fingerprint for the same command
+    fs::write(&key, [7u8; 16]).unwrap();
+    run(&["rg", "hunter2-secret", "f"]);
+    assert!(
+        !fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .contains(prints[0])
+    );
+    let report = run(&["export", "--since", "all"]);
+    for text in ["hunter2-secret", "old-secret"] {
+        assert!(!report.contains(text), "{text}: {report}");
+    }
+
+    // `stats` cleans text written afterwards by an older version
+    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(file, r#"{{"ts":7,"cmd":"rg","path":"rg:late-secret","lang":"search","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}}"#).unwrap();
+    run(&["stats"]);
+    assert!(!fs::read_to_string(&log).unwrap().contains("late-secret"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_oversized_log_drops_its_oldest_records() {
+    let dir = temp_dir("log_limit");
+    let log = dir.join("events.jsonl");
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let padding = "p".repeat(1000);
+    let old: String = (0..11_000)
+        .map(|i| format!(r#"{{"ts":{i},"cmd":"read","path":"{padding}{i}","lang":"text","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}}"#) + "\n")
+        .collect();
+    fs::write(&log, &old).unwrap();
+    assert!(old.len() > 10 * 1024 * 1024);
+    let out = telemetry_command(&log)
+        .args(["read", "f"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let kept = fs::read_to_string(&log).unwrap();
+    assert!(kept.len() <= 8 * 1024 * 1024, "{}", kept.len());
+    assert!(kept.len() > 7 * 1024 * 1024, "{}", kept.len());
+    assert!(!kept.contains(&format!("{padding}0\"")), "oldest kept");
+    assert!(kept.contains(&format!("{padding}10999\"")), "newest lost");
+    // The record just written is there, and every record is complete
+    assert!(kept.lines().last().unwrap().contains("\"cmd\":\"read\""));
+    assert!(kept.lines().all(|l| l.starts_with('{') && l.ends_with('}')));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_credits_a_hook_rewritten_search_only_to_the_matching_call() {
+    let dir = temp_dir("audit_fingerprint");
+    let work = dir.join("work");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&transcripts).unwrap();
+    fs::write(work.join("f"), "alpha\n").unwrap();
+    let log = dir.join("events.jsonl");
+    let session = "11111111-aaaa-bbbb-cccc-000000000001";
+    let cwd = fs::canonicalize(&work).unwrap();
+    // `alphabet` finds nothing and logs nothing; `alpha`, seconds later, logs one event
+    let call = |second: u32, command: &str, folder: Option<&std::path::Path>| {
+        let cwd = folder.map_or_else(String::new, |f| format!("\"cwd\":\"{}\",", f.display()));
+        format!(
+            "{{{cwd}\"timestamp\":\"2020-01-01T00:00:0{second}Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":\"{command}\"}}}}]}}}}\n"
+        )
+    };
+    let run_hooked = |args: &[&str]| {
+        telemetry_command(&log)
+            .env("TRM_AGENT", "claude")
+            .env("TRM_SESSION", session)
+            .args(args)
+            .current_dir(&work)
+            .output()
+            .unwrap()
+    };
+    // What the hook runs for `grep alpha f`
+    assert!(
+        run_hooked(&["grep", "--max", "50", "--max-chars", "180", "alpha", "f"])
+            .status
+            .success()
+    );
+    // Put the event five seconds after the first call
+    let event = fs::read_to_string(&log).unwrap();
+    let (_, rest) = event.split_once(",\"cmd\"").unwrap();
+    fs::write(&log, format!("{{\"ts\":1577836805,\"cmd\"{rest}")).unwrap();
+
+    let audit = |lines: String| {
+        fs::write(transcripts.join(format!("{session}.jsonl")), lines).unwrap();
+        let out = telemetry_command(&log)
+            .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+            .args(["audit", "--since", "all", "--bypasses"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let report =
+        audit(call(0, "grep alphabet f", Some(&cwd)) + &call(3, "grep alpha f", Some(&cwd)));
+    assert!(report.contains("grep alphabet f"), "{report}");
+    assert!(!report.contains("grep alpha f"), "{report}");
+
+    // Without the folder, after `cd`, or with a shell variable, nothing is credited
+    for (command, folder) in [
+        ("grep alpha f", None),
+        ("grep alpha f", Some(dir.as_path())),
+        ("grep $PATTERN f", Some(cwd.as_path())),
+    ] {
+        let report = audit(call(3, command, folder));
+        assert!(report.contains(command), "{command} {folder:?}: {report}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_text_cleanup_retries_until_it_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("scrub_retry");
+    let logs = dir.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let log = logs.join("events.jsonl");
+    let marker = logs.join("events.jsonl.search-text-removed");
+    let old = "{\"ts\":5,\"cmd\":\"rg\",\"path\":\"rg:old-secret\",\"lang\":\"search\",\"req_mode\":\"auto\",\"eff_mode\":\"raw\",\"raw_bytes\":1,\"out_bytes\":1,\"raw_tokens\":1,\"out_tokens\":1}\n";
+    // Interrupted after the key was saved and before any log was rewritten
+    fs::write(logs.join("fingerprint.key"), [3u8; 16]).unwrap();
+    fs::write(&log, old).unwrap();
+    fs::write(logs.join(".events.lock"), "").unwrap();
+    let search = || {
+        let out = telemetry_command(&log)
+            .args(["grep", "text", "f"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    let mode = |bits| fs::set_permissions(&logs, fs::Permissions::from_mode(bits)).unwrap();
+
+    // The log can be appended to, but no replacement can be written beside it
+    mode(0o500);
+    search();
+    assert!(!marker.exists(), "a failed cleanup was marked done");
+    assert!(fs::read_to_string(&log).unwrap().contains("old-secret"));
+
+    mode(0o700);
+    search();
+    let stored = fs::read_to_string(&log).unwrap();
+    assert!(!stored.contains("old-secret"), "{stored}");
+    assert_eq!(stored.lines().count(), 3, "{stored}");
+    assert!(marker.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn each_log_file_has_its_own_cleanup_marker() {
+    let dir = temp_dir("scrub_two_logs");
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let old = "{\"ts\":5,\"cmd\":\"rg\",\"path\":\"rg:old-secret\",\"lang\":\"search\",\"req_mode\":\"auto\",\"eff_mode\":\"raw\",\"raw_bytes\":1,\"out_bytes\":1,\"raw_tokens\":1,\"out_tokens\":1}\n";
+    for name in ["a.jsonl", "b.jsonl"] {
+        fs::write(dir.join(name), old).unwrap();
+    }
+    for name in ["a.jsonl", "b.jsonl"] {
+        let log = dir.join(name);
+        let out = telemetry_command(&log)
+            .args(["grep", "text", "f"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stored = fs::read_to_string(&log).unwrap();
+        assert!(!stored.contains("old-secret"), "{name}: {stored}");
+        assert!(dir.join(format!("{name}.search-text-removed")).exists());
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -4353,15 +4608,8 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
         ("git", "git:diff", "b", "auto", "raw", 2_000),
         ("read", "AGENTS.md", "", "auto", "raw", 500),
         ("read", "AGENTS.md", "", "raw", "raw", 500),
-        (
-            "rg",
-            "rg:private-fixture-query",
-            "c",
-            "auto",
-            "grouped",
-            200,
-        ),
-        ("rg", "rg:private-fixture-query", "c", "all", "all", 200),
+        ("rg", "rg", "c", "auto", "grouped", 200),
+        ("rg", "rg", "c", "all", "all", 200),
     ] {
         let fingerprint = if fp.is_empty() {
             "null".to_string()

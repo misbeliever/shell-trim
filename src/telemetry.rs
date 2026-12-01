@@ -169,7 +169,8 @@ pub fn repeated_operations(events: &[Event]) -> Vec<RepeatedOperation<'_>> {
     let mut groups = BTreeMap::new();
     for e in events
         .iter()
-        .filter(|e| e.path != "<stdin>" && e.cmd != "pipe")
+        // A search without a fingerprint cannot be told apart from any other search
+        .filter(|e| e.path != "<stdin>" && e.cmd != "pipe" && !(e.cmd == "rg" && e.fp.is_none()))
     {
         let key = (
             e.cmd.as_str(),
@@ -326,12 +327,14 @@ enum StatsLoad {
     },
 }
 
-/// Index of logged `trm` executions keyed by `(session_id, cmd)` -> sorted `(ts, path)` entries.
+/// Index of logged `trm` executions keyed by `(session_id, cmd)` -> sorted `(ts, identity)`
+/// entries: the search fingerprint for `rg`, otherwise the logged path.
 /// Used by `audit` to recognize pre-hook raw commands that `trm hook` rewrote at runtime.
 pub(crate) fn load_session_cmd_timestamps(
     cutoff: Option<u64>,
 ) -> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
     flush_fallback_into_primary();
+    maintain_logs();
     let fallback_lock = telemetry_lock(true);
     let include_fallback = fallback_lock.is_some();
     // Archived logs can be read without the fallback lock. Exclude live
@@ -365,11 +368,13 @@ pub(crate) fn load_session_cmd_timestamps(
         .filter_map(parse_event)
         .filter(|e| cutoff.is_none_or(|c| e.ts >= c))
     {
-        if let Some(sid) = ev.session {
+        // A search is identified by its fingerprint; without one it matches no call
+        let identity = if ev.cmd == "rg" { ev.fp } else { Some(ev.path) };
+        if let (Some(sid), Some(identity)) = (ev.session, identity) {
             index
                 .entry((sid, ev.cmd))
                 .or_default()
-                .push((ev.ts, ev.path));
+                .push((ev.ts, identity));
         }
     }
     for v in index.values_mut() {
@@ -386,6 +391,7 @@ fn compute_stats(
     recommend: bool,
 ) -> StatsLoad {
     flush_fallback_into_primary();
+    maintain_logs();
     let fallback_lock = telemetry_lock(true);
     let include_fallback = fallback_lock.is_some();
     // Archived logs can be read without the fallback lock. Exclude live
@@ -1084,7 +1090,20 @@ fn append_line(path: &Path, line: &str) -> bool {
     let mut record = String::with_capacity(line.len() + 1);
     record.push_str(line);
     record.push('\n');
-    open_log(path).is_some_and(|mut file| file.write_all(record.as_bytes()).is_ok())
+    let Some(mut file) = open_log(path) else {
+        return false;
+    };
+    if file.write_all(record.as_bytes()).is_err() {
+        return false;
+    }
+    let oversized = file
+        .metadata()
+        .is_ok_and(|meta| meta.len() > MAX_LOG_BYTES as u64);
+    drop(_lock);
+    if oversized {
+        maintain_logs();
+    }
+    true
 }
 
 fn move_fallback(fallback: &Path, dir: &Path) -> bool {
@@ -1293,10 +1312,234 @@ pub fn command_fingerprint(program: &str, args: &[String]) -> Option<String> {
     Some(format!("{hash:016x}"))
 }
 
+fn search_fingerprint(key: &[u8; 16], cwd: &Path, engine: &str, args: &[String]) -> String {
+    use std::hash::Hasher;
+
+    // SipHash is a keyed hash; std offers no other way to choose the key
+    #[allow(deprecated)]
+    let mut hash = {
+        let half = |at: usize| u64::from_le_bytes(key[at..at + 8].try_into().unwrap_or_default());
+        std::hash::SipHasher::new_with_keys(half(0), half(8))
+    };
+    let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for part in [cwd.as_os_str().as_encoded_bytes(), engine.as_bytes()]
+        .into_iter()
+        .chain(args.iter().map(|arg| arg.as_bytes()))
+    {
+        hash.write(part);
+        hash.write_u8(0);
+    }
+    format!("{:016x}", hash.finish())
+}
+
+/// The fingerprint a search run in `cwd` would have been logged with. Never creates
+/// the key.
+pub(crate) fn logged_search_fingerprint(
+    cwd: &Path,
+    engine: &str,
+    args: &[String],
+) -> Option<String> {
+    Some(search_fingerprint(
+        &read_fingerprint_key()?,
+        cwd,
+        engine,
+        args,
+    ))
+}
+
+fn fingerprint_key_paths() -> Vec<PathBuf> {
+    [Some(primary_log_path()), fallback_log_path()]
+        .into_iter()
+        .flatten()
+        .map(|log| log.with_file_name("fingerprint.key"))
+        .collect()
+}
+
+fn read_key_file(path: &Path) -> Option<[u8; 16]> {
+    let mut bytes = Vec::new();
+    open_log_readonly(path)?.read_to_end(&mut bytes).ok()?;
+    bytes.try_into().ok()
+}
+
+fn read_fingerprint_key() -> Option<[u8; 16]> {
+    fingerprint_key_paths()
+        .iter()
+        .find_map(|path| read_key_file(path))
+}
+
+/// This user's random key beside the log, created on first use.
+/// A sandbox that cannot write there uses the fallback directory.
+fn fingerprint_key() -> Option<[u8; 16]> {
+    if let Some(key) = read_fingerprint_key() {
+        return Some(key);
+    }
+    let mut key = [0u8; 16];
+    File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
+    fingerprint_key_paths().iter().find_map(|path| {
+        let ready = if env::var("TRM_LOG_PATH").is_ok() {
+            fs::create_dir_all(path.parent()?).is_ok()
+        } else {
+            prepare_private_dir(path.parent()?)
+        };
+        if !ready {
+            return None;
+        }
+        // Linking a finished file is atomic and never replaces another process's key
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if write_private_new(&temp, &key).is_ok() {
+            let _ = fs::hard_link(&temp, path);
+        }
+        let _ = fs::remove_file(&temp);
+        read_key_file(path)
+    })
+}
+
+fn write_private_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+/// All local logs together stay under this size; the oldest records go first.
+const MAX_LOG_BYTES: usize = 10 * 1024 * 1024;
+
+/// Remove stored search text and enforce the size limit across every log copy.
+/// `true` only if every existing copy was reached and is now clean.
+fn maintain_logs() -> bool {
+    // The same locks writers use. Without a fallback both names are one file.
+    let shared_lock = telemetry_lock(false);
+    let primary_lock = fallback_log_path()
+        .is_some()
+        .then(|| primary_telemetry_lock(false))
+        .flatten();
+    if shared_lock.is_none() && primary_lock.is_none() {
+        return false;
+    }
+    let all_locked =
+        shared_lock.is_some() && (fallback_log_path().is_none() || primary_lock.is_some());
+    // A folder that cannot be listed may hide older copies
+    let listed = [Some(primary_log_path()), fallback_log_path()]
+        .into_iter()
+        .flatten()
+        .filter_map(|log| log.parent().map(Path::to_path_buf))
+        .all(|dir| match fs::read_dir(dir) {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        });
+    let mut paths = vec![primary_log_path()];
+    paths.extend(migrated_log_paths());
+    if shared_lock.is_some() {
+        paths.extend(
+            [fallback_log_path(), legacy_fallback_log_path()]
+                .into_iter()
+                .flatten(),
+        );
+        paths.extend(claimed_fallback_paths());
+    }
+    let pruned = prune_logs(&paths, MAX_LOG_BYTES);
+    all_locked && listed && pruned
+}
+
+/// A record without its search text; `None` drops a record that cannot be cleaned.
+fn without_search_text(line: &str) -> Option<String> {
+    if !line.contains("\"path\":\"rg:") {
+        return Some(line.to_string());
+    }
+    let event = parse_event(line)?;
+    Some(if event.cmd == "rg" {
+        serialize_event(&event) // parsing already removed the text
+    } else {
+        line.to_string()
+    })
+}
+
+/// Above `limit` bytes in total, keeps the newest records up to four fifths of it, so
+/// that not every later append rewrites the logs. `false` if any existing log could
+/// not be read or rewritten.
+fn prune_logs(paths: &[PathBuf], limit: usize) -> bool {
+    let mut complete = true;
+    let mut logs = Vec::new();
+    for path in paths {
+        let mut bytes = Vec::new();
+        match fs::symlink_metadata(path) {
+            Err(e) => {
+                complete &= e.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
+            // A link or another user's file is not a log trm writes
+            Ok(_) if !owned_regular_file(path) => continue,
+            Ok(_) => {}
+        }
+        if !open_log_readonly(path).is_some_and(|mut file| file.read_to_end(&mut bytes).is_ok()) {
+            complete = false;
+            continue;
+        }
+        let lines: Vec<String> = String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(without_search_text)
+            .collect();
+        logs.push((path, bytes, lines));
+    }
+
+    let total: usize = logs.iter().flat_map(|l| &l.2).map(|l| l.len() + 1).sum();
+    if total > limit {
+        let mut newest: Vec<(u64, usize, usize)> = Vec::new();
+        for (file, (_, _, lines)) in logs.iter().enumerate() {
+            for (at, line) in lines.iter().enumerate() {
+                let ts = parse_event(line).map_or(0, |e| e.ts);
+                newest.push((ts, file, at));
+            }
+        }
+        newest.sort_by(|a, b| b.cmp(a));
+        let mut budget = limit / 5 * 4;
+        let mut keep: Vec<Vec<bool>> = logs.iter().map(|l| vec![false; l.2.len()]).collect();
+        for (_, file, at) in newest {
+            let size = logs[file].2[at].len() + 1;
+            if size > budget {
+                break;
+            }
+            budget -= size;
+            keep[file][at] = true;
+        }
+        for (log, keep) in logs.iter_mut().zip(keep) {
+            let mut keep = keep.into_iter();
+            log.2.retain(|_| keep.next() == Some(true));
+        }
+    }
+
+    for (path, original, lines) in logs {
+        let mut contents = lines.join("\n");
+        if !contents.is_empty() {
+            contents.push('\n');
+        }
+        if contents.as_bytes() == original {
+            continue;
+        }
+        if contents.is_empty() {
+            complete &= fs::remove_file(path).is_ok();
+            continue;
+        }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if write_private_new(&temp, contents.as_bytes()).is_err()
+            || fs::rename(&temp, path).is_err()
+        {
+            let _ = fs::remove_file(&temp);
+            complete = false;
+        }
+    }
+    complete
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn log_search_event(
     engine: &str,
-    query_key: &str,
     args: &[String],
     req_mode: &str,
     eff_mode: &str,
@@ -1304,10 +1547,26 @@ pub fn log_search_event(
     raw_bytes: usize,
     out_bytes: usize,
 ) {
+    if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+        return;
+    }
+    let key = fingerprint_key();
+    // Until one cleanup of older search text has fully succeeded, every search retries.
+    // The marker is separate from the key: an interrupted cleanup leaves it missing.
+    // Named after the log: several custom logs may share one folder
+    let mut marker = primary_log_path().into_os_string();
+    marker.push(".search-text-removed");
+    let marker = PathBuf::from(marker);
+    if !marker.exists() && maintain_logs() {
+        let _ = write_private_new(&marker, b"");
+    }
+    // The search text is never written: the engine labels the event, and retries are
+    // matched by a keyed hash that cannot be guessed against without the local key
     log_cmd_event(
         "rg",
-        query_key,
-        command_fingerprint(engine, args),
+        engine,
+        key.zip(env::current_dir().ok())
+            .map(|(key, cwd)| search_fingerprint(&key, &cwd, engine, args)),
         "search",
         req_mode,
         eff_mode,
@@ -2424,7 +2683,7 @@ fn serialize_event(e: &Event) -> String {
 fn parse_event(line: &str) -> Option<Event> {
     use crate::json::{JsonParser, JsonValue};
     let obj = JsonParser::parse(line.trim()).ok()?;
-    Some(Event {
+    let mut event = Event {
         ts: obj.get("ts").and_then(JsonValue::as_u64)?,
         cmd: obj.get("cmd").and_then(JsonValue::as_str)?.to_string(),
         agent: match obj
@@ -2473,7 +2732,13 @@ fn parse_event(line: &str) -> Option<Event> {
             .get("map_output_tokens")
             .and_then(JsonValue::as_u64)
             .and_then(|tokens| usize::try_from(tokens).ok()),
-    })
+    };
+    // Older versions stored `rg:<pattern>` and an unkeyed fingerprint of it
+    if event.cmd == "rg" && event.path.starts_with("rg:") {
+        event.path = "rg".to_string();
+        event.fp = None;
+    }
+    Some(event)
 }
 
 #[cfg(test)]
@@ -2507,6 +2772,42 @@ mod tests {
         assert_eq!(parse_event(&json).unwrap().total_lines, 0);
         assert_eq!(range_coverage(Some("1-5"), 0), None);
         assert_eq!(range_coverage(Some("tail:5"), 10_000), None);
+    }
+
+    #[test]
+    fn the_size_limit_covers_every_log_copy_oldest_first() {
+        let dir = env::temp_dir().join(format!("trm_log_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let record = |ts: u64, path: &str| {
+            format!(
+                r#"{{"ts":{ts},"cmd":"rg","agent":"a","session":null,"provider":"p","model":"m","path":"{path}","fp":"ffff","lang":"search","req_mode":"auto","eff_mode":"raw","range":null,"total_lines":1,"raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}}"#
+            )
+        };
+        let primary = dir.join("events.jsonl");
+        let migrated = dir.join("events.migrated-1-1.jsonl");
+        let ancient = dir.join("events.migrated-0-0.jsonl");
+        fs::write(&primary, record(40, "rg") + "\n" + &record(20, "rg") + "\n").unwrap();
+        fs::write(&migrated, record(30, "rg:secret-text") + "\n{\"torn").unwrap();
+        fs::write(&ancient, record(10, "rg:secret-text") + "\n").unwrap();
+        // Room for two records once pruned to four fifths
+        let one = record(40, "rg").len() + 1;
+        let paths = [primary.clone(), migrated.clone(), ancient.clone()];
+        prune_logs(&paths, one * 3);
+
+        let kept = fs::read_to_string(&primary).unwrap();
+        assert!(
+            kept.contains("\"ts\":40") && !kept.contains("\"ts\":20"),
+            "{kept}"
+        );
+        let older = fs::read_to_string(&migrated).unwrap();
+        assert!(older.contains("\"ts\":30"), "{older}");
+        assert!(
+            !older.contains("secret-text") && !older.contains("ffff"),
+            "{older}"
+        );
+        assert!(!ancient.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

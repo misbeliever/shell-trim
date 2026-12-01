@@ -296,6 +296,10 @@ trm uninstall                    # cleanly remove only the trm block & hooks
 
 ---
 
+**What the local log stores:** search patterns are never written. A search is labelled `rg` or `grep`, and retries are matched with a hash keyed by a random local `fingerprint.key`. `trm audit` credits a hook-rewritten search only when that hash can be rebuilt from the transcript (Claude Code, which records the working folder); otherwise the call counts as not using `trm`. Text stored by older versions is removed on the first search or `trm stats` after upgrading; searches keep retrying until one cleanup of every log copy succeeds (marked by `<log file name>.search-text-removed` beside the log). The size limit is 10 MB across all log copies, oldest records dropped first. It is applied when `trm stats`, `trm ui`, `trm export` or `trm audit` reads the logs, and when a single log file passes 10 MB while being written; between those, the copies together can exceed it. `trm stats --reset` deletes all telemetry.
+
+---
+
 ## Configuration (`~/.config/trm/config.toml`)
 
 All thresholds have sensible defaults and can be overridden via `~/.config/trm/config.toml` (or `$TRM_CONFIG`):

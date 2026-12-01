@@ -760,7 +760,29 @@ fn shell_words(cmd: &str) -> Vec<String> {
     out
 }
 
-fn event_matches_sub_cmd(expected_cmd: &str, ev_path: &str, sub_cmd: &str) -> bool {
+/// The fingerprint `trm` logged if this call ran as a search in `cwd`. The command
+/// goes through the hook rewrite and trm's own parser; anything the shell expands
+/// differently gives another value, so the call stays uncredited.
+fn search_identity(sub_cmd: &str, cwd: &str) -> Option<String> {
+    let command =
+        crate::hook::rewrite_shell_command(sub_cmd).unwrap_or_else(|| sub_cmd.to_string());
+    let words = shell_words(&command);
+    let trm = words
+        .iter()
+        .position(|w| w.rsplit('/').next() == Some("trm"))?;
+    let Ok(crate::cli::Command::Search(search)) = crate::cli::parse(&words[trm + 1..]) else {
+        return None;
+    };
+    let engine = if search.grep { "grep" } else { "rg" };
+    crate::telemetry::logged_search_fingerprint(Path::new(cwd), engine, &search.rg_args)
+}
+
+fn event_matches_sub_cmd(
+    expected_cmd: &str,
+    identity: &str,
+    sub_cmd: &str,
+    cwd: Option<&str>,
+) -> bool {
     let words = shell_words(sub_cmd);
     let mut idx = 0;
     while idx < words.len() {
@@ -776,24 +798,10 @@ fn event_matches_sub_cmd(expected_cmd: &str, ev_path: &str, sub_cmd: &str) -> bo
     }
     let args = words.get(idx + 1..).unwrap_or(&[]);
     match expected_cmd {
-        "rg" => {
-            if !ev_path.starts_with("rg:") {
-                return true;
-            }
-            // Filter trm-only flags so `extract_query_key` matches what `search.rs` logged.
-            let rg_args: Vec<String> = args
-                .iter()
-                .filter(|a| {
-                    !matches!(
-                        a.as_str(),
-                        "--raw" | "--all" | "--block" | "--no-block" | "--no-stats"
-                    )
-                })
-                .cloned()
-                .collect();
-            crate::search::extract_query_key(&rg_args) == ev_path
-        }
-        "git" | "cargo" | "swift" => ev_path
+        "rg" => cwd
+            .and_then(|cwd| search_identity(sub_cmd, cwd))
+            .is_some_and(|expected| expected == identity),
+        "git" | "cargo" | "swift" => identity
             .split_once(':')
             .is_none_or(|(_, sub)| sub.is_empty() || args.iter().any(|a| a == sub)),
         _ => true,
@@ -805,6 +813,7 @@ fn consume_hook_event(
     sid: &str,
     expected_cmd: &str,
     sub_cmd: &str,
+    cwd: Option<&str>,
     call_ts: u64,
 ) -> bool {
     let key = (sid.to_string(), expected_cmd.to_string());
@@ -813,7 +822,7 @@ fn consume_hook_event(
         // match backwards into an earlier command's event; also verify query/subcmd identity.
         let hi = call_ts.saturating_add(60);
         if let Some(pos) = entries.iter().position(|(t, path)| {
-            *t >= call_ts && *t <= hi && event_matches_sub_cmd(expected_cmd, path, sub_cmd)
+            *t >= call_ts && *t <= hi && event_matches_sub_cmd(expected_cmd, path, sub_cmd, cwd)
         }) {
             entries.remove(pos);
             return true;
@@ -848,12 +857,14 @@ fn explicit_trm_telemetry_cmd(kind: ReadCmdKind, sub_cmd: &str) -> Option<&'stat
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn promote_if_hook_rewritten(
     agent: &str,
     kind: ReadCmdKind,
     raw_cmd: &str,
     sub_cmd: &str,
     session_id: Option<&str>,
+    cwd: Option<&str>,
     ts: Option<u64>,
     hook_events: &mut std::collections::HashMap<(String, String), Vec<(u64, String)>>,
 ) -> ReadCmdKind {
@@ -880,7 +891,7 @@ fn promote_if_hook_rewritten(
     {
         return kind;
     }
-    if consume_hook_event(hook_events, sid, expected_cmd, sub_cmd, call_ts) {
+    if consume_hook_event(hook_events, sid, expected_cmd, sub_cmd, cwd, call_ts) {
         return promoted;
     }
     kind
@@ -905,7 +916,7 @@ fn scan_file(
     let session_id = session_id_for_transcript(agent, path);
     let mut current_model = "unknown".to_string();
     let mut current_ts: Option<u64> = None;
-    let mut parsed_cmds: Vec<(Option<u64>, String, String)> = Vec::new();
+    let mut parsed_cmds: Vec<(Option<u64>, String, String, Option<String>)> = Vec::new();
 
     for line in content.lines() {
         if let Some(m) = extract_json_string_field(line, "\"model\"")
@@ -936,8 +947,12 @@ fn scan_file(
             _ => Vec::new(),
         };
 
+        // Claude records the working folder on each line; other agents do not
+        let cwd = (agent == "claude")
+            .then(|| extract_json_string_field(line, "\"cwd\""))
+            .flatten();
         for raw_cmd in cmds {
-            parsed_cmds.push((current_ts, current_model.clone(), raw_cmd));
+            parsed_cmds.push((current_ts, current_model.clone(), raw_cmd, cwd.clone()));
         }
     }
 
@@ -946,20 +961,27 @@ fn scan_file(
     if let Some(sid) = session_id.as_deref()
         && matches!(agent, "agy" | "antigravity" | "claude")
     {
-        for (ts, _, raw_cmd) in &parsed_cmds {
+        for (ts, _, raw_cmd, cwd) in &parsed_cmds {
             let Some(call_ts) = *ts else {
                 continue;
             };
             for (kind, sub_cmd) in classify_shell_command(raw_cmd) {
                 if let Some(trm_cmd) = explicit_trm_telemetry_cmd(kind, &sub_cmd) {
-                    consume_hook_event(hook_events, sid, trm_cmd, &sub_cmd, call_ts);
+                    consume_hook_event(
+                        hook_events,
+                        sid,
+                        trm_cmd,
+                        &sub_cmd,
+                        cwd.as_deref(),
+                        call_ts,
+                    );
                 }
             }
         }
     }
 
     // Pass 2: classify commands and promote only hook-rewritten segments using remaining events.
-    for (current_ts, current_model, raw_cmd) in parsed_cmds {
+    for (current_ts, current_model, raw_cmd, cwd) in parsed_cmds {
         for (raw_kind, sub_cmd) in classify_shell_command(&raw_cmd) {
             let kind = promote_if_hook_rewritten(
                 agent,
@@ -967,6 +989,7 @@ fn scan_file(
                 &raw_cmd,
                 &sub_cmd,
                 session_id.as_deref(),
+                cwd.as_deref(),
                 current_ts,
                 hook_events,
             );
@@ -1689,10 +1712,7 @@ mod tests {
             ("sess-1".into(), "cargo".into()),
             vec![(1_005, "cargo:test".into())],
         );
-        events.insert(
-            ("sess-1".into(), "rg".into()),
-            vec![(1_005, "rg:token".into())],
-        );
+        events.insert(("sess-1".into(), "rg".into()), vec![(1_005, "rg".into())]);
 
         // Pre-hook `cargo test --offline` with matching `trm cargo` event -> adopted
         assert_eq!(
@@ -1702,6 +1722,7 @@ mod tests {
                 "cargo test --offline",
                 "cargo test --offline",
                 Some("sess-1"),
+                None,
                 Some(1_000),
                 &mut events,
             ),
@@ -1716,6 +1737,7 @@ mod tests {
                 "cargo test --offline",
                 "cargo test --offline",
                 Some("sess-1"),
+                None,
                 Some(1_002),
                 &mut events,
             ),
@@ -1731,6 +1753,7 @@ mod tests {
                 chain,
                 "egrep token src",
                 Some("sess-1"),
+                None,
                 Some(1_000),
                 &mut events,
             ),
@@ -1743,10 +1766,12 @@ mod tests {
                 chain,
                 "rg token src",
                 Some("sess-1"),
+                None,
                 Some(1_000),
                 &mut events,
             ),
-            ReadCmdKind::TrmRg
+            // A search is credited only when its folder is known
+            ReadCmdKind::Rg
         );
 
         // No matching telemetry event in another session -> stays bypass
@@ -1757,6 +1782,7 @@ mod tests {
                 "cargo test --offline",
                 "cargo test --offline",
                 Some("other-sess"),
+                None,
                 Some(1_000),
                 &mut events,
             ),
@@ -1773,33 +1799,19 @@ mod tests {
             Some("swift")
         );
 
-        // Same-second query isolation & no backwards stealing:
-        // explicit `trm rg alphabet` (0 hits) at t=1000 cannot steal `rg:alpha` from t=1000
+        // A search needs the working folder, and an event is never matched backwards
+        // into a later command
         let mut scoped: HashMap<(String, String), Vec<(u64, String)>> = HashMap::new();
-        scoped.insert(
-            ("sess-1".into(), "rg".into()),
-            vec![(1_000, "rg:alpha".into())],
-        );
-        assert!(!consume_hook_event(
-            &mut scoped,
-            "sess-1",
-            "rg",
-            "trm rg alphabet src/",
-            1_000
-        ));
-        assert!(!consume_hook_event(
-            &mut scoped,
-            "sess-1",
-            "rg",
-            "rg alpha src/",
-            1_002
-        ));
-        assert!(consume_hook_event(
-            &mut scoped,
-            "sess-1",
-            "rg",
-            "rg alpha src/",
-            1_000
-        ));
+        scoped.insert(("sess-1".into(), "rg".into()), vec![(1_000, "f".into())]);
+        for call_ts in [1_000, 1_002] {
+            assert!(!consume_hook_event(
+                &mut scoped,
+                "sess-1",
+                "rg",
+                "rg alpha src/",
+                None,
+                call_ts
+            ));
+        }
     }
 }
