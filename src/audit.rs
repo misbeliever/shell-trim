@@ -280,10 +280,7 @@ fn scan_sessions(
 
     // Only now is it known when each call first ran. A call that only old files hold
     // stays out, as those files do
-    for call in &mut calls.all {
-        let early = cutoff.is_some_and(|c| call.ts.map_or(exclude_undated, |ts| ts < c));
-        call.counted = call.recent && !early;
-    }
+    mark_counted(&mut calls.all, cutoff, exclude_undated);
     count_calls(
         &calls.all,
         &hook_events,
@@ -1060,6 +1057,15 @@ fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(usize, usize
         .filter(|((needs_hook, ..), served)| *needs_hook && *served)
         .map(|((_, _, index, part), _)| (index, part))
         .collect()
+}
+
+/// Which calls the report counts: those a recent file holds, whose time (known at last) is
+/// not before the cutoff. An undated one follows `exclude_undated`.
+fn mark_counted(calls: &mut [Call], cutoff: Option<u64>, exclude_undated: bool) {
+    for call in calls {
+        let early = cutoff.is_some_and(|c| call.ts.map_or(exclude_undated, |ts| ts < c));
+        call.counted = call.recent && !early;
+    }
 }
 
 /// A shell command an agent ran.
@@ -2596,6 +2602,487 @@ tail() { note tail "$1"; return "$RC"; }
                 command.len()
             );
         }
+    }
+
+    // ---- A seeded check of how calls merge and how events are given out ----------------
+    //
+    // The model below is written from the contract, not from the code: it merges copies
+    // by the stated rule, then credits segments by trying every assignment of events.
+
+    #[derive(Clone, Debug)]
+    struct CopyFx {
+        id: Option<&'static str>,
+        agent: &'static str,
+        cmd: &'static str,
+        ts: Option<u64>,
+        /// The row had its own time (otherwise the time was a neighbour's)
+        timed: bool,
+        recent: bool,
+        session: &'static str,
+    }
+
+    #[derive(Clone, Debug)]
+    struct EventFx {
+        session: &'static str,
+        cmd: &'static str,
+        identity: &'static str,
+        ts: u64,
+    }
+
+    #[derive(Debug)]
+    struct Fixture {
+        /// In the order the files were read
+        copies: Vec<CopyFx>,
+        events: Vec<EventFx>,
+        cutoff: Option<u64>,
+        exclude_undated: bool,
+    }
+
+    /// `(needs the hook, event kind, what the event must name)` for each segment that can
+    /// take an event, by command. Piped commands and commands with no tracked part have none.
+    fn fixture_segments(cmd: &str) -> Vec<(usize, bool, &'static str, &'static str)> {
+        type Segments = &'static [(bool, &'static str, &'static str)];
+        let table: &[(&str, Segments)] = &[
+            ("cargo test", &[(true, "cargo", "test")]),
+            ("cargo build", &[(true, "cargo", "build")]),
+            ("trm cargo test", &[(false, "cargo", "test")]),
+            ("cat f", &[(true, "read", "")]),
+            (
+                "cargo test && cargo build",
+                &[(true, "cargo", "test"), (true, "cargo", "build")],
+            ),
+            (
+                "cargo test && trm cargo build",
+                &[(true, "cargo", "test"), (false, "cargo", "build")],
+            ),
+            ("cargo test | tail", &[]),
+            ("echo hi", &[]),
+        ];
+        table
+            .iter()
+            .find(|(known, _)| *known == cmd)
+            .unwrap_or_else(|| panic!("unknown fixture command {cmd}"))
+            .1
+            .iter()
+            .enumerate()
+            .map(|(part, &(hook, kind, arg))| (part, hook, kind, arg))
+            .collect()
+    }
+
+    /// What the audit's data holds after reading the fixture's copies in order.
+    fn fixture_calls(fx: &Fixture) -> Calls {
+        let mut calls = Calls::default();
+        for copy in &fx.copies {
+            calls.add(
+                copy.id.map(str::to_string),
+                Call {
+                    agent: copy.agent.to_string(),
+                    ts: copy.ts,
+                    timed: copy.timed,
+                    recent: copy.recent,
+                    counted: false,
+                    model: "model".into(),
+                    cmd: copy.cmd.to_string(),
+                    cwd: None,
+                    sessions: vec![copy.session.to_string()],
+                },
+            );
+        }
+        mark_counted(&mut calls.all, fx.cutoff, fx.exclude_undated);
+        calls
+    }
+
+    /// The merged calls as the contract says: `(ts, cmd, sessions, recent, counted)`.
+    #[allow(clippy::type_complexity)]
+    fn model_merge(
+        fx: &Fixture,
+    ) -> Vec<(Option<u64>, &'static str, Vec<&'static str>, bool, bool)> {
+        let mut groups: Vec<Vec<&CopyFx>> = Vec::new();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for copy in &fx.copies {
+            match copy.id.and_then(|id| seen.get(id).copied()) {
+                Some(at) => groups[at].push(copy),
+                None => {
+                    if let Some(id) = copy.id {
+                        seen.insert(id, groups.len());
+                    }
+                    groups.push(vec![copy]);
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .map(|group| {
+                // Its own time beats a borrowed one, then the earlier time; a tie keeps the
+                // first copy read, and a copy with no time never wins over one with
+                let winner = group
+                    .iter()
+                    .min_by_key(|c| (c.ts.is_none(), !c.timed, c.ts))
+                    .copied()
+                    .unwrap();
+                let mut sessions: Vec<&'static str> = group.iter().map(|c| c.session).collect();
+                sessions.sort_unstable();
+                sessions.dedup();
+                let recent = group.iter().any(|c| c.recent);
+                let early = fx
+                    .cutoff
+                    .is_some_and(|c| winner.ts.map_or(fx.exclude_undated, |ts| ts < c));
+                (winner.ts, winner.cmd, sessions, recent, recent && !early)
+            })
+            .collect()
+    }
+
+    /// How much the segments of a fixture competed, as the model sees it.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Contention {
+        /// Two segments could each take the same event
+        shared_event: bool,
+        /// A segment had an event it could take, and went without
+        denied: bool,
+    }
+
+    /// The `(call, segment)` pairs the hook is credited with, by trying assignments.
+    fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
+        let merged = model_merge(fx);
+        let agents: Vec<&str> = {
+            // The agent of a merged call is that of its first copy
+            let mut firsts = Vec::new();
+            let mut seen = HashSet::new();
+            for copy in &fx.copies {
+                if copy.id.is_none_or(|id| seen.insert(id)) {
+                    firsts.push(copy.agent);
+                }
+            }
+            firsts
+        };
+        // Every segment that may take an event, in the order they are served
+        struct Segment {
+            call: usize,
+            part: usize,
+            hook: bool,
+            ts: u64,
+            candidates: Vec<usize>,
+        }
+        let mut segments = Vec::new();
+        for (call, (ts, cmd, sessions, _, _)) in merged.iter().enumerate() {
+            let (Some(ts), true) = (ts, matches!(agents[call], "claude" | "agy" | "antigravity"))
+            else {
+                continue;
+            };
+            for (part, hook, kind, arg) in fixture_segments(cmd) {
+                let candidates = fx
+                    .events
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        let names = match e.identity.split_once(':') {
+                            Some((_, sub)) => sub.is_empty() || sub == arg,
+                            None => true,
+                        };
+                        e.cmd == kind
+                            && sessions.contains(&e.session)
+                            && (*ts..=*ts + 60).contains(&e.ts)
+                            && (kind != "cargo" || names)
+                    })
+                    .map(|(at, _)| at)
+                    .collect();
+                segments.push(Segment {
+                    call,
+                    part,
+                    hook,
+                    ts: *ts,
+                    candidates,
+                });
+            }
+        }
+        // Explicit `trm` commands first, then by time, then in the order read
+        segments.sort_by_key(|s| (s.hook, s.ts, s.call, s.part));
+
+        // Whether every segment in `chosen` can be given a different event
+        fn servable(chosen: &[&Segment], at: usize, used: &mut Vec<usize>) -> bool {
+            let Some(segment) = chosen.get(at) else {
+                return true;
+            };
+            for &event in &segment.candidates {
+                if !used.contains(&event) {
+                    used.push(event);
+                    if servable(chosen, at + 1, used) {
+                        used.pop();
+                        return true;
+                    }
+                    used.pop();
+                }
+            }
+            false
+        }
+        let mut served: Vec<&Segment> = Vec::new();
+        for segment in &segments {
+            served.push(segment);
+            if !servable(&served, 0, &mut Vec::new()) {
+                served.pop();
+            }
+        }
+        let contention = Contention {
+            shared_event: segments.iter().enumerate().any(|(at, a)| {
+                segments[at + 1..]
+                    .iter()
+                    .any(|b| a.candidates.iter().any(|e| b.candidates.contains(e)))
+            }),
+            denied: segments.iter().any(|s| {
+                !s.candidates.is_empty()
+                    && !served.iter().any(|v| (v.call, v.part) == (s.call, s.part))
+            }),
+        };
+        let credited = served
+            .iter()
+            .filter(|s| s.hook)
+            .map(|s| (s.call, s.part))
+            .collect();
+        (credited, contention)
+    }
+
+    fn fixture_events(fx: &Fixture) -> HookEvents {
+        let mut events = HookEvents::new();
+        for e in &fx.events {
+            events
+                .entry((e.session.to_string(), e.cmd.to_string()))
+                .or_default()
+                .push((e.ts, e.identity.to_string()));
+        }
+        for list in events.values_mut() {
+            list.sort_by_key(|(ts, _)| *ts);
+        }
+        events
+    }
+
+    /// Run the audit's code on the fixture and compare it with the model.
+    fn check_fixture(fx: &Fixture) -> Result<(HashSet<(usize, usize)>, Contention), String> {
+        let calls = fixture_calls(fx);
+        let merged = model_merge(fx);
+        let seen: Vec<_> = calls
+            .all
+            .iter()
+            .map(|c| {
+                let mut sessions: Vec<&str> = c.sessions.iter().map(String::as_str).collect();
+                sessions.sort_unstable();
+                (c.ts, c.cmd.as_str(), sessions, c.recent, c.counted)
+            })
+            .collect();
+        let expected: Vec<_> = merged
+            .iter()
+            .map(|(ts, cmd, sessions, recent, counted)| {
+                (*ts, *cmd, sessions.clone(), *recent, *counted)
+            })
+            .collect();
+        if seen != expected {
+            return Err(format!(
+                "merged calls differ\n  audit {seen:?}\n  model {expected:?}"
+            ));
+        }
+        let got = hooked_segments(&calls.all, &fixture_events(fx));
+        let (want, contention) = model_credited(fx);
+        if got != want {
+            return Err(format!("credit differs\n  audit {got:?}\n  model {want:?}"));
+        }
+        Ok((got, contention))
+    }
+
+    fn copy(
+        id: Option<&'static str>,
+        cmd: &'static str,
+        ts: Option<u64>,
+        session: &'static str,
+    ) -> CopyFx {
+        CopyFx {
+            id,
+            agent: "claude",
+            cmd,
+            ts,
+            timed: ts.is_some(),
+            recent: true,
+            session,
+        }
+    }
+
+    fn event(session: &'static str, cmd: &'static str, identity: &'static str, ts: u64) -> EventFx {
+        EventFx {
+            session,
+            cmd,
+            identity,
+            ts,
+        }
+    }
+
+    #[test]
+    fn a_call_before_the_cutoff_keeps_the_event_it_made() {
+        // 2026-12-01: the call before the window did not claim its event, so the next
+        // identical call in the window was credited with it, and its own was missed
+        let fx = Fixture {
+            copies: vec![
+                copy(Some("old"), "cargo test", Some(1000), "s1"),
+                copy(Some("new"), "cargo test", Some(1020), "s1"),
+            ],
+            events: vec![
+                event("s1", "cargo", "cargo:test", 1015),
+                event("s1", "cargo", "cargo:test", 1025),
+            ],
+            cutoff: Some(1010),
+            exclude_undated: true,
+        };
+        let (credited, _) = check_fixture(&fx).unwrap_or_else(|e| panic!("{e}\n{fx:?}"));
+        assert_eq!(credited, HashSet::from([(0, 0), (1, 0)]));
+    }
+
+    #[test]
+    fn a_call_two_sessions_hold_leaves_the_other_call_its_event() {
+        // 2026-12-01: the shared call took the earliest event of either session, which
+        // was the only one the call in `s2` could use
+        let fx = Fixture {
+            copies: vec![
+                copy(Some("shared"), "cargo test", Some(1000), "s1"),
+                copy(Some("shared"), "cargo test", Some(1000), "s2"),
+                copy(Some("only"), "cargo test", Some(1005), "s2"),
+            ],
+            events: vec![
+                event("s2", "cargo", "cargo:test", 1006),
+                event("s1", "cargo", "cargo:test", 1010),
+            ],
+            cutoff: None,
+            exclude_undated: false,
+        };
+        let (credited, _) = check_fixture(&fx).unwrap_or_else(|e| panic!("{e}\n{fx:?}"));
+        assert_eq!(credited, HashSet::from([(0, 0), (1, 0)]));
+    }
+
+    #[test]
+    fn identical_calls_at_one_time_are_served_in_the_order_they_were_read() {
+        // One event, two identical commands at the same time: the first read is credited
+        let fx = Fixture {
+            copies: vec![
+                copy(Some("a"), "cargo test", Some(1000), "s1"),
+                copy(Some("b"), "cargo test", Some(1000), "s1"),
+            ],
+            events: vec![event("s1", "cargo", "cargo:test", 1003)],
+            cutoff: None,
+            exclude_undated: false,
+        };
+        let (credited, _) = check_fixture(&fx).unwrap_or_else(|e| panic!("{e}\n{fx:?}"));
+        assert_eq!(credited, HashSet::from([(0, 0)]));
+    }
+
+    /// A small generator with a fixed seed: no dependency, and the same inputs everywhere.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len() as u64) as usize]
+        }
+    }
+
+    fn random_fixture(seed: u64) -> Fixture {
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let sessions = ["s1", "s2", "s3"];
+        let commands = [
+            "cargo test",
+            "cargo build",
+            "trm cargo test",
+            "cat f",
+            "cargo test && cargo build",
+            "cargo test && trm cargo build",
+            "cargo test | tail",
+            "echo hi",
+        ];
+        let ids = ["a", "b", "c", "d"];
+        let mut copies = Vec::new();
+        for call in 0..1 + dice.below(5) {
+            let id = if dice.below(5) == 0 {
+                None
+            } else {
+                Some(ids[call as usize % ids.len()])
+            };
+            let cmd = dice.pick(&commands);
+            let base = 1000 + dice.below(40);
+            let agent = if dice.below(8) == 0 {
+                "codex"
+            } else {
+                "claude"
+            };
+            // Copies of one call: resumed sessions and stored requests
+            for _ in 0..1 + dice.below(3) {
+                let timed = dice.below(3) != 0;
+                let ts = match dice.below(6) {
+                    0 => None,
+                    1 => Some(base + dice.below(90)),
+                    _ => Some(base),
+                };
+                copies.push(CopyFx {
+                    id,
+                    agent,
+                    cmd,
+                    ts,
+                    timed: timed && ts.is_some(),
+                    recent: dice.below(4) != 0,
+                    session: dice.pick(&sessions),
+                });
+                if id.is_none() {
+                    break;
+                }
+            }
+        }
+        let kinds = [
+            ("cargo", "cargo:test"),
+            ("cargo", "cargo:build"),
+            ("cargo", "cargo"),
+            ("read", "f"),
+        ];
+        let events = (0..dice.below(9))
+            .map(|_| {
+                let (cmd, identity) = dice.pick(&kinds);
+                EventFx {
+                    session: dice.pick(&sessions),
+                    cmd,
+                    identity,
+                    ts: 995 + dice.below(150),
+                }
+            })
+            .collect();
+        Fixture {
+            copies,
+            events,
+            cutoff: (dice.below(2) == 0).then(|| 1000 + dice.below(60)),
+            exclude_undated: dice.below(2) == 0,
+        }
+    }
+
+    #[test]
+    fn merging_and_event_credit_match_a_model_on_random_histories() {
+        let (mut credited_somewhere, mut shared, mut denied) = (0, 0, 0);
+        for seed in 1..=1500 {
+            let fx = random_fixture(seed);
+            match check_fixture(&fx) {
+                Ok((credited, contention)) => {
+                    credited_somewhere += usize::from(!credited.is_empty());
+                    shared += usize::from(contention.shared_event);
+                    denied += usize::from(contention.denied);
+                }
+                Err(difference) => panic!("seed {seed}: {difference}\n{fx:#?}"),
+            }
+        }
+        println!(
+            "1500 histories: {credited_somewhere} credit someone, {shared} share an event, {denied} deny someone"
+        );
+        // The generator must reach the interesting cases, or the check proves little:
+        // segments that could take the same event, and one that went without
+        assert!(credited_somewhere > 300, "credited: {credited_somewhere}");
+        assert!(shared > 100, "segments sharing an event: {shared}");
+        assert!(denied > 50, "segments denied an event: {denied}");
     }
 
     #[test]
