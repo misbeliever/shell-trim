@@ -173,7 +173,9 @@ trm git show HEAD
 
 *Note: `--raw` (and `--all` on `git diff`) are handled as `trm` flags rather than forwarded to `git`; invoke `git diff --raw` directly if you need git's raw diff format.*
 
-**Where wrapper flags go** (`git`, `cargo`, `swift`, `ls`, `find`): `--raw`, `--all` and `--no-stats` are always safe at the start (`trm cargo --raw test`). Later in the command they are taken only where they cannot be a native option's value or an argument to a program being run; otherwise they are passed through unchanged. If the tool's own error then says that flag is not one of its options, trm adds one line to stderr saying to put it first. Other failures, unfamiliar error wording and output saved to a file get no hint.
+**Where wrapper flags go** (`git`, `cargo`, `swift`, `ls`, `find`): `--raw`, `--all` and `--no-stats` are always safe at the start (`trm cargo --raw test`). Later in the command they are taken only where they cannot be a native option's value or an argument to a program being run; otherwise they are passed through unchanged. If the tool's own error then says that flag is not one of its options, trm adds one line to stderr saying to put it first. Other failures, unfamiliar error wording, output saved to a file and passed-through commands get no hint.
+
+**Passthrough builds:** `--raw`, and any `cargo` or `swift` command `trm` does not trim (such as `run`), is the real tool: live output, its own input, streams and exit status. Statistics record the run without sizes.
 
 ---
 

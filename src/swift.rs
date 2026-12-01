@@ -5,6 +5,35 @@ use crate::cli::ExecTrimOptions;
 use crate::telemetry;
 
 pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
+    let subcmd = if bin == "swiftc" {
+        "swiftc"
+    } else {
+        opts.args.first().map(|s| s.as_str()).unwrap_or("")
+    };
+    // Nothing to trim: the real tool, with its own streams, input and exit status
+    if opts.raw
+        || has_swift_payload_flag(&opts.args)
+        || !matches!(subcmd, "build" | "test" | "swiftc")
+    {
+        if opts.log_stats {
+            // Sizes are unknown: the tool writes straight to our streams
+            telemetry::log_cmd_event(
+                "swift",
+                &format!("{bin}:{subcmd}"),
+                telemetry::command_fingerprint(bin, &opts.args),
+                "swift",
+                if opts.raw { "raw" } else { "auto" },
+                "raw",
+                0,
+                0,
+                0,
+            );
+        }
+        let mut cmd = Command::new(bin);
+        cmd.args(&opts.args);
+        return crate::output::exec_native(cmd);
+    }
+
     let output = Command::new(bin).args(&opts.args).output().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             format!("'{bin}' not found in PATH")
@@ -21,15 +50,7 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     let raw_bytes = combined.len();
-    let subcmd = if bin == "swiftc" {
-        "swiftc"
-    } else {
-        opts.args.first().map(|s| s.as_str()).unwrap_or("")
-    };
-
-    let (rendered, eff_mode) = if opts.raw || has_swift_payload_flag(&opts.args) {
-        (combined.clone(), "raw")
-    } else {
+    let (rendered, eff_mode) = {
         let trimmed = match subcmd {
             "test" => trim_swift_test(&combined, code == 0),
             "build" | "swiftc" => trim_swift_build(&combined, code == 0),
@@ -48,14 +69,13 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
 
     if opts.log_stats {
         let key = format!("{bin}:{subcmd}");
-        let req_mode = if opts.raw { "raw" } else { "auto" };
         let total_lines = combined.lines().count().max(1);
         telemetry::log_cmd_event(
             "swift",
             &key,
             telemetry::command_fingerprint(bin, &opts.args),
             "swift",
-            req_mode,
+            "auto",
             eff_mode,
             total_lines,
             raw_bytes,

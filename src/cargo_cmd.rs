@@ -6,6 +6,33 @@ use crate::cli::ExecTrimOptions;
 use crate::telemetry;
 
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
+    let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
+    let trims = match subcmd {
+        "test" | "build" | "check" | "clippy" | "b" | "c" => true,
+        "fmt" => opts.args.iter().any(|arg| arg == "--check"),
+        _ => false,
+    };
+    // Nothing to trim: the real tool, with its own streams, input and exit status
+    if opts.raw || !trims {
+        if opts.log_stats {
+            // Sizes are unknown: cargo writes straight to our streams
+            telemetry::log_cmd_event(
+                "cargo",
+                &format!("cargo:{subcmd}"),
+                telemetry::command_fingerprint("cargo", &opts.args),
+                "rust",
+                if opts.raw { "raw" } else { "auto" },
+                "raw",
+                0,
+                0,
+                0,
+            );
+        }
+        let mut cmd = Command::new("cargo");
+        cmd.args(&opts.args);
+        return crate::output::exec_native(cmd);
+    }
+
     let output = Command::new("cargo")
         .args(&opts.args)
         .output()
@@ -25,15 +52,11 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     let raw_bytes = combined.len();
-    let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
-
-    let (rendered, eff_mode) = if opts.raw {
-        (combined.clone(), "raw")
-    } else {
+    let (rendered, eff_mode) = {
         let trimmed = match subcmd {
             "test" => trim_cargo_test(&combined, code == 0),
             "build" | "check" | "clippy" | "b" | "c" => trim_cargo_build(&combined, code == 0),
-            "fmt" if opts.args.iter().any(|arg| arg == "--check") => {
+            "fmt" => {
                 let stdout = trim_cargo_fmt(&String::from_utf8_lossy(&output.stdout));
                 combine_streams(stdout.as_bytes(), &output.stderr)
             }
@@ -52,14 +75,13 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
 
     if opts.log_stats {
         let key = format!("cargo:{subcmd}");
-        let req_mode = if opts.raw { "raw" } else { "auto" };
         let total_lines = combined.lines().count().max(1);
         telemetry::log_cmd_event(
             "cargo",
             &key,
             telemetry::command_fingerprint("cargo", &opts.args),
             "rust",
-            req_mode,
+            "auto",
             eff_mode,
             total_lines,
             raw_bytes,

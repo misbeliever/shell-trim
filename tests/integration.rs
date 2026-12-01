@@ -1291,7 +1291,7 @@ fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
     for (tool, script) in [
         (
             "cargo",
-            "case $1 in metadata) echo \"error: unexpected argument '--raw' found\" >&2;; *) echo oops >&2;; esac",
+            "case $1 in check) echo \"error: unexpected argument '--raw' found\" >&2;; *) echo oops >&2;; esac",
         ),
         (
             "swift",
@@ -1339,7 +1339,7 @@ fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
         (&["git", "diff", "-R", "--no-stats"], "--no-stats"),
         (&["ls", "-v", "--no-stats"], "--no-stats"),
         (&["find", ".", "-empty", "--all"], "--all"),
-        (&["cargo", "metadata", "--raw"], "--raw"),
+        (&["cargo", "check", "--frobnicate", "--raw"], "--raw"),
         (&["swift", "build", "-Xfoo", "--no-stats"], "--no-stats"),
     ] {
         let expected = real(args);
@@ -1391,6 +1391,88 @@ fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
         .output()
         .unwrap();
     assert_eq!(saved_out.stderr, real(&args).stderr);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn untrimmed_and_raw_build_commands_are_the_native_tool() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = temp_dir("build_passthrough");
+    // Writes to both streams, then waits for input before it can finish
+    for tool in ["cargo", "swift", "swiftc"] {
+        let path = dir.join(tool);
+        fs::write(
+            &path,
+            "#!/bin/sh\necho \"out $*\"\necho err >&2\nread line\necho \"got $line\"\nexit 7\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let first_line = |stream: Box<dyn std::io::Read + Send>| {
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+            let mut rest = String::new();
+            std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+            rest
+        });
+        (rx, reader)
+    };
+
+    for (args, forwarded) in [
+        (&["cargo", "run"][..], "run"),
+        (&["cargo", "run", "--", "--raw"], "run -- --raw"),
+        (&["cargo", "fmt"], "fmt"),
+        (&["cargo", "+nightly", "run"], "+nightly run"),
+        (&["cargo", "test", "--raw"], "test"),
+        (&["cargo", "--raw", "build"], "build"),
+        (&["swift", "run", "tool"], "run tool"),
+        (&["swift", "package", "describe"], "package describe"),
+        (
+            &["swift", "build", "--show-bin-path"],
+            "build --show-bin-path",
+        ),
+        (&["swift", "test", "--raw"], "test"),
+        (&["swiftc", "--raw", "a.swift"], "a.swift"),
+    ] {
+        let mut child = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let (out, out_reader) = first_line(Box::new(child.stdout.take().unwrap()));
+        let (err, err_reader) = first_line(Box::new(child.stderr.take().unwrap()));
+        let wait = Duration::from_secs(10);
+        let early = (out.recv_timeout(wait), err.recv_timeout(wait));
+        let running = child.try_wait().unwrap().is_none();
+        let _ = stdin.write_all(b"typed\n");
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert_eq!(
+            early,
+            (Ok(format!("out {forwarded}\n")), Ok("err\n".to_string())),
+            "{args:?}"
+        );
+        assert!(running, "{args:?} had already exited");
+        assert_eq!(status.code(), Some(7), "{args:?}");
+        assert_eq!(out_reader.join().unwrap(), "got typed\n", "{args:?}");
+        assert_eq!(err_reader.join().unwrap(), "", "{args:?}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
