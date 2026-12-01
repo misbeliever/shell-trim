@@ -4,7 +4,7 @@
 
 ### Features
 
-- **Show command locations in Live**. The last column shows the repository for Git, the project folder for Cargo, and explicit search paths TRM can identify for ripgrep. Narrow Git and Cargo rows wrap the location so same-named checkouts remain distinguishable. The new location field stays in local telemetry and is excluded from exports.
+- **Show command locations in Live**. The last column shows the repository for Git, the project folder for Cargo, and explicit search paths TRM can identify for grep and ripgrep. Native grep passthroughs appear as `grep:pass`, with `target unavailable` when no path was recorded. Narrow Git and Cargo rows wrap the location so same-named checkouts remain distinguishable. The new location field stays in local telemetry and is excluded from exports.
 
 ### Fixes
 

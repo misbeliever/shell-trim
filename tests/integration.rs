@@ -82,6 +82,16 @@ fn live_locations_stay_out_of_export_and_search_patterns_stay_out_of_telemetry()
             &source,
         ),
         (
+            vec![
+                "grep",
+                "-rne",
+                "PRIVATE_SEARCH_PATTERN",
+                "private-checkout/private-search-root",
+            ],
+            "grep",
+            &source,
+        ),
+        (
             vec!["git", "-C", "private-checkout", "status"],
             "git:status",
             &repo,

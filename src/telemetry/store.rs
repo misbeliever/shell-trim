@@ -1014,6 +1014,59 @@ fn rg_location(cwd: &Path, args: &[String]) -> Option<String> {
         }
     }
     let paths = positional.get(usize::from(!explicit_pattern)..)?;
+    search_path_label(cwd, paths)
+}
+
+fn grep_location(cwd: &Path, args: &[String]) -> Option<String> {
+    let mut args = args.iter().map(String::as_str);
+    let mut explicit_pattern = false;
+    let mut positional = Vec::new();
+    while let Some(arg) = args.next() {
+        // Native grep can stop interpreting flags at the first operand.
+        if !positional.is_empty() && arg.starts_with('-') && arg != "-" {
+            return None;
+        }
+        match arg {
+            "--" => {
+                positional.extend(args);
+                break;
+            }
+            "--regexp" | "--file" => {
+                args.next()?;
+                explicit_pattern = true;
+            }
+            arg if arg.starts_with("--regexp=") || arg.starts_with("--file=") => {
+                explicit_pattern = true;
+            }
+            "--include" | "--exclude" | "--exclude-dir" => {
+                args.next()?;
+            }
+            arg if ["--include=", "--exclude=", "--exclude-dir="]
+                .iter()
+                .any(|prefix| arg.starts_with(prefix)) => {}
+            "--recursive" | "--line-number" | "--ignore-case" | "--fixed-strings"
+            | "--extended-regexp" | "--invert-match" | "--color=never" => {}
+            arg if arg.starts_with('-') && arg != "-" => {
+                for (offset, flag) in arg[1..].char_indices() {
+                    if "efABCm".contains(flag) {
+                        if offset + 2 == arg.len() {
+                            args.next()?;
+                        }
+                        explicit_pattern |= matches!(flag, 'e' | 'f');
+                        break;
+                    }
+                    if !"rRniwxEFHhIsvclLoqsa".contains(flag) {
+                        return None;
+                    }
+                }
+            }
+            _ => positional.push(arg),
+        }
+    }
+    search_path_label(cwd, positional.get(usize::from(!explicit_pattern)..)?)
+}
+
+fn search_path_label(cwd: &Path, paths: &[&str]) -> Option<String> {
     let first = *paths.first()?;
     let path = if first == "-" {
         "stdin".to_string()
@@ -1094,11 +1147,11 @@ pub fn log_search_event(
     }
     let key = fingerprint_key();
     let cwd = env::current_dir().ok();
-    let location = if engine == "rg" {
-        cwd.as_deref().and_then(|cwd| rg_location(cwd, args))
-    } else {
-        None
-    };
+    let location = cwd.as_deref().and_then(|cwd| match engine {
+        "rg" => rg_location(cwd, args),
+        "grep" => grep_location(cwd, args),
+        _ => None,
+    });
     // Until one cleanup of older search text has fully succeeded, every search retries.
     // The marker is separate from the key: an interrupted cleanup leaves it missing.
     // Named after the log: several custom logs may share one folder

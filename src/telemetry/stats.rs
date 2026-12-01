@@ -500,7 +500,9 @@ fn compute_stats(
         .rev()
         .take(120)
         .map(|e| {
-            let mode_label = format!("{}:{}", e.cmd, e.display_mode());
+            let grep = e.cmd == "rg" && e.path == "grep";
+            let command = if grep { "grep" } else { &e.cmd };
+            let mode_label = format!("{command}:{}", e.display_mode());
             let actor = if e.model != "unknown" {
                 format!("{}/{}", e.agent, e.model)
             } else {
@@ -511,7 +513,13 @@ fn compute_stats(
                 actor,
                 mode_label,
                 e.location.as_deref().map_or_else(
-                    || short_path(&e.path),
+                    || {
+                        if grep {
+                            "target unavailable".to_string()
+                        } else {
+                            short_path(&e.path)
+                        }
+                    },
                     |location| {
                         let mut label = String::new();
                         for ch in short_path(location).chars() {
