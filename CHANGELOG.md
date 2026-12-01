@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.7 — Exact Saved Output and Safer Rule Updates
 
 ### Fixes
 
