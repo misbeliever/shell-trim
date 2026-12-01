@@ -20,21 +20,62 @@ const NOISY_DIRS: &[&str] = &[
 ];
 
 pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    fs_tool("ls", opts).run(Mode::Stdout, |output, _| {
-        // Regrouping several directories would lose which one holds each name
-        if opts.raw || has_directory_sections(&output.stdout) {
+    let tool = fs_tool("ls", opts);
+    let Some((long, dir)) = compact_ls_form(&opts.args).filter(|_| !opts.raw) else {
+        // `ls` itself, on the caller's terminal
+        return tool.passthrough();
+    };
+    tool.run(Mode::Stdout, |output, _| {
+        // Decoding would change a name that is not UTF-8
+        let raw = std::str::from_utf8(&output.stdout).ok()?;
+        // Color codes are not part of a name, and a newline in a name looks like two
+        if raw.contains('\u{1b}') || holds_newline_name(dir) {
             return None;
         }
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let is_long = opts
-            .args
-            .iter()
-            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('l'));
-        Some(if is_long {
-            compact_ls_long(&raw, opts.all)
+        if long {
+            compact_ls_long(raw, opts.all)
         } else {
-            compact_ls_plain(&raw, opts.all)
-        })
+            Some(compact_ls_plain(raw, opts.all))
+        }
+    })
+}
+
+/// `(long listing, directory)` for the forms that are shortened: one directory at
+/// most, with `-l`, `-a`, `-h` and their clusters, or without `-l`, `-a` and `-1`.
+fn compact_ls_form(args: &[String]) -> Option<(bool, &str)> {
+    let mut flags = String::new();
+    let mut dir = None;
+    for arg in args {
+        // `ls` may read anything after a path as another path
+        if dir.is_some() {
+            return None;
+        }
+        match arg.strip_prefix('-') {
+            Some(cluster) if !cluster.is_empty() && cluster.chars().all(|c| "lah1".contains(c)) => {
+                flags.push_str(cluster);
+            }
+            Some(_) => return None,
+            None => dir = Some(arg.as_str()),
+        }
+    }
+    let long = flags.contains('l');
+    if flags.contains(if long { '1' } else { 'h' }) {
+        return None;
+    }
+    // A file, or a link to a directory, lists differently
+    if let Some(dir) = dir
+        && !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+    {
+        return None;
+    }
+    Some((long, dir.unwrap_or(".")))
+}
+
+fn holds_newline_name(dir: &str) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains('\n'))
     })
 }
 
@@ -49,72 +90,95 @@ fn fs_tool<'a>(program: &'a str, opts: &'a ExecTrimOptions) -> Tool<'a> {
     }
 }
 
-/// Whether `ls` printed `directory:` headers, as it does for several directories or `-R`.
-fn has_directory_sections(listing: &[u8]) -> bool {
-    let mut after_blank = true; // a header may be the very first line
-    listing.split(|&b| b == b'\n').any(|line| {
-        let header = after_blank && line.ends_with(b":");
-        after_blank = line.is_empty();
-        header
-    })
+/// The size and the untouched name of one `ls -l` line:
+/// `perms links owner group size month day time-or-year name`.
+/// `None` unless every column is recognized, so the name's start is certain.
+fn parse_ls_line(line: &str) -> Option<(char, &str, &str)> {
+    let mut rest = line;
+    let mut columns = [""; 8];
+    for column in &mut columns {
+        rest = rest.trim_start_matches(' ');
+        let end = rest.find(' ')?;
+        (*column, rest) = rest.split_at(end);
+    }
+    // Exactly one space ends the time or year: any more belong to the name
+    let name = rest.strip_prefix(' ')?;
+    let [perms, links, _owner, _group, size, month, day, time] = columns;
+
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let kind = perms.chars().next()?;
+    let permissions = perms.get(1..10)?;
+    // Not `l`: without the type column a link reads like a file named `a -> b`
+    let perms_ok = "-dps".contains(kind)
+        && permissions.chars().all(|c| "rwxsStT-".contains(c))
+        && matches!(&perms[10..], "" | "@" | "+" | ".");
+    // `-h` adds a unit: `0B`, `1.4K`, `12Mi`
+    let number = size.trim_end_matches(|c: char| "BKMGTPEi".contains(c));
+    let size_ok = size.len() - number.len() <= 2 && number.split('.').all(digits);
+    let month_ok = month.len() == 3 && month.bytes().all(|b| b.is_ascii_alphabetic());
+    let time_ok = match time.split_once(':') {
+        Some((hour, minute)) => digits(hour) && digits(minute),
+        None => time.len() == 4 && digits(time),
+    };
+    (perms_ok && digits(links) && size_ok && month_ok && digits(day) && time_ok && !name.is_empty())
+        .then_some((kind, size, name))
 }
 
-pub fn compact_ls_long(raw: &str, show_all: bool) -> String {
+/// Folders and files with their sizes, or `None` if any line is not understood.
+pub fn compact_ls_long(raw: &str, show_all: bool) -> Option<String> {
     let mut dirs: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut total_seen = 0usize;
 
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("total ") {
+    // Only the newline is `ls`'s: a carriage return belongs to the name
+    for (index, line) in raw.split_terminator('\n').enumerate() {
+        if index == 0 && line.starts_with("total ") {
             continue;
         }
-        // Standard `ls -l` columns: perms links owner group size month day time/year name...
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 9 {
-            continue;
-        }
-        let perms = parts[0];
-        let size = parts[4];
-        let name = parts[8..].join(" ");
+        let (kind, size, name) = parse_ls_line(line)?;
         if name == "." || name == ".." {
             continue;
         }
         total_seen += 1;
-        if perms.starts_with('d') {
+        let name = quote_ls_name(name);
+        if kind == 'd' {
             dirs.push(format!("{name}/"));
         } else {
             match size.parse::<u64>() {
                 Ok(bytes) if bytes >= 1024 => files.push(format!("{name} ({})", fmt_size(bytes))),
-                Err(_)
-                    if size.starts_with(|ch: char| ch.is_ascii_digit())
-                        && size.ends_with(|ch: char| ch.is_ascii_alphabetic()) =>
-                {
-                    files.push(format!("{name} ({size})"));
-                }
-                _ => files.push(name),
+                // Small files show no size, with or without `-h`
+                Ok(_) => files.push(name),
+                Err(_) if size.ends_with('B') => files.push(name),
+                Err(_) => files.push(format!("{name} ({size})")),
             }
         }
     }
 
-    if total_seen == 0 {
-        return raw.to_string();
-    }
+    (total_seen > 0).then(|| format_ls_groups(&dirs, &files, show_all))
+}
 
-    format_ls_groups(&dirs, &files, show_all)
+/// Quoted and escaped if the name could be misread in a grouped line: edge or double
+/// spaces and `, ` look like separators, ` (` like a size or an omission count.
+fn quote_ls_name(name: &str) -> String {
+    let marks = ["  ", ", ", " (", "\"", "\\"];
+    if name.starts_with([' ', '('])
+        || name.ends_with(' ')
+        || marks.iter().any(|mark| name.contains(mark))
+        || name.chars().any(char::is_control)
+    {
+        format!("{name:?}")
+    } else {
+        name.to_string()
+    }
 }
 
 pub fn compact_ls_plain(raw: &str, show_all: bool) -> String {
-    let entries: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
+    let entries: Vec<&str> = raw.split_terminator('\n').collect();
     if entries.len() <= 12 {
         return raw.to_string();
     }
     let cap = if show_all { usize::MAX } else { MAX_LS_ITEMS };
-    let shown: Vec<&str> = entries.iter().copied().take(cap).collect();
+    let shown: Vec<String> = entries.iter().take(cap).map(|n| quote_ls_name(n)).collect();
     let mut out = shown.join(", ");
     if entries.len() > cap {
         out.push_str(&format!(
@@ -128,34 +192,25 @@ pub fn compact_ls_plain(raw: &str, show_all: bool) -> String {
 
 fn format_ls_groups(dirs: &[String], files: &[String], show_all: bool) -> String {
     let cap = if show_all { usize::MAX } else { MAX_LS_ITEMS };
-    let mut out = Vec::new();
     let mut budget = cap;
-
-    if !dirs.is_empty() {
-        let take = dirs.len().min(budget);
-        budget = budget.saturating_sub(take);
-        let mut line = format!("dirs ({}): {}", dirs.len(), dirs[..take].join("  "));
-        if dirs.len() > take {
-            line.push_str(&format!("  … (+{} more)", dirs.len() - take));
+    let mut out = String::new();
+    for (label, names, separator) in [("dirs", dirs, "  "), ("files", files, ", ")] {
+        if names.is_empty() {
+            continue;
         }
-        out.push(line);
-    }
-
-    if !files.is_empty() {
-        let take = files.len().min(budget);
-        let mut line = format!("files ({}): {}", files.len(), files[..take].join(", "));
-        if files.len() > take {
-            line.push_str(&format!(", … (+{} more)", files.len() - take));
+        let take = names.len().min(budget);
+        budget -= take;
+        let mut shown: Vec<String> = names[..take].to_vec();
+        if names.len() > take {
+            shown.push(format!("… (+{} more — pass --all)", names.len() - take));
         }
-        out.push(line);
+        out.push_str(&format!(
+            "{label} ({}): {}\n",
+            names.len(),
+            shown.join(separator)
+        ));
     }
-
-    if out.is_empty() {
-        return String::new();
-    }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
+    out
 }
 
 pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
@@ -420,7 +475,7 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
 -rw-r--r--   1 alice staff   412 Nov 26 12:00 Cargo.toml
 -rw-r--r--   1 alice staff  5120 Nov 26 12:00 README.md
 ";
-        let out = compact_ls_long(raw, false);
+        let out = compact_ls_long(raw, false).unwrap();
         assert!(out.contains("dirs (1): src/"), "got: {out}");
         assert!(
             out.contains("files (2): Cargo.toml, README.md (5K)"),
@@ -433,7 +488,7 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
     fn compacts_ls_long_without_dropping_human_readable_sizes() {
         let raw = "-rwxr-xr-x  1 alice staff  1.4M Nov 30 00:09 target/release/trm\n";
         assert_eq!(
-            compact_ls_long(raw, false).trim_end(),
+            compact_ls_long(raw, false).unwrap().trim_end(),
             "files (1): target/release/trm (1.4M)"
         );
     }

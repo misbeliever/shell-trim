@@ -963,3 +963,167 @@ fn git_log_after_a_global_option_looks_the_same_on_a_terminal() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------- ls
+
+/// A folder large enough to be grouped, with names that are easy to misread.
+fn ls_fixture(label: &str) -> (PathBuf, Vec<(&'static str, &'static str)>) {
+    let dir = workspace(label);
+    // Real name and how grouped output must spell it
+    let special = vec![
+        (" lead", "\" lead\""),
+        ("trail ", "\"trail \""),
+        ("a  b", "\"a  b\""),
+        ("one space", "one space"),
+        ("x, y", "\"x, y\""),
+        ("size (5K)", "\"size (5K)\""),
+        ("q\"uote", "\"q\\\"uote\""),
+        ("back\\slash", "\"back\\\\slash\""),
+        ("car\rriage", "\"car\\rriage\""),
+    ];
+    for (name, _) in &special {
+        write(&dir, &format!("d/{name}"), "");
+    }
+    for i in 0..30 {
+        write(&dir, &format!("d/file{i:02}"), "");
+    }
+    fs::create_dir_all(dir.join("d/sub  dir ")).unwrap();
+    (dir, special)
+}
+
+/// The names of a grouped line: quoted ones are read to their closing quote.
+fn grouped_names(mut rest: &str, separator: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    while !rest.is_empty() {
+        let mut end = match rest.strip_prefix('"') {
+            Some(quoted) => {
+                let mut escaped = false;
+                let closing = quoted.find(|c| {
+                    let closes = c == '"' && !escaped;
+                    escaped = c == '\\' && !escaped;
+                    closes
+                });
+                closing.unwrap() + 2
+            }
+            None => 0,
+        };
+        end += rest[end..].find(separator).unwrap_or(rest.len() - end);
+        names.push(rest[..end].to_string());
+        rest = rest[end..].strip_prefix(separator).unwrap_or("");
+    }
+    names
+}
+
+#[test]
+fn compact_ls_keeps_every_name_as_it_is() {
+    let (dir, special) = ls_fixture("ls_names");
+    let spelled = |name: &str| {
+        special
+            .iter()
+            .find(|(real, _)| *real == name)
+            .map_or(name, |(_, shown)| shown)
+            .to_string()
+    };
+    let mut files: BTreeSet<String> = (0..30).map(|i| format!("file{i:02}")).collect();
+    files.extend(special.iter().map(|(name, _)| spelled(name)));
+
+    for flags in [
+        &["-l"][..],
+        &["-la"],
+        &["-al"],
+        &["-lh"],
+        &["-lah"],
+        &["-alh"],
+        &["-l", "-a"],
+    ] {
+        let args = [&["ls"][..], flags, &["d"]].concat();
+        let out = text(&trm(&dir, &args).stdout);
+        let lines: Vec<&str> = out.split_terminator('\n').collect();
+        assert_eq!(lines.len(), 2, "{flags:?}:\n{out}");
+        assert_eq!(lines[0], "dirs (1): \"sub  dir \"/", "{flags:?}");
+        let listed = lines[1].strip_prefix("files (39): ").unwrap();
+        let shown: BTreeSet<String> = grouped_names(listed, ", ").into_iter().collect();
+        assert_eq!(shown, files, "{flags:?}:\n{out}");
+    }
+
+    // The one-line form is shorter than `ls` only once it cuts a long listing
+    for i in 0..100 {
+        write(&dir, &format!("d/z{i:03}"), "");
+    }
+    for flags in [&[][..], &["-1"], &["-a"]] {
+        let args = [flags, &["d"]].concat();
+        let native = text(&run(&dir, "ls", &args).stdout);
+        let expected: Vec<String> = native
+            .split_terminator('\n')
+            .take(80)
+            .map(|name| match name {
+                "sub  dir " => "\"sub  dir \"".to_string(),
+                name => spelled(name),
+            })
+            .collect();
+        let out = text(&trm(&dir, &[&["ls"][..], &args].concat()).stdout);
+        let (names, notice) = out.split_once('\n').unwrap();
+        assert_eq!(grouped_names(names, ", "), expected, "{flags:?}:\n{out}");
+        assert!(notice.contains("pass --all"), "{flags:?}: {notice}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn other_ls_forms_are_native() {
+    let (dir, _) = ls_fixture("ls_native");
+    fs::create_dir_all(dir.join("e")).unwrap();
+    let mut cases: Vec<&[&str]> = vec![
+        &["-li", "d"],
+        &["-lt", "d"],
+        &["-lF", "d"],
+        &["-ls", "d"],
+        &["-l", "-1", "d"],
+        &["-l", "d/file00"],
+        &["-l", "d", "e"],
+        &["-l", "d", "-a"],
+        &["-l", "--", "d"],
+        &["-i", "d"],
+        &["-h", "d"],
+        &["-l", "missing"],
+    ];
+    if cfg!(target_os = "macos") {
+        cases.push(&["-lT", "d"]);
+    }
+    let same = |args: &[&str]| {
+        let real = run(&dir, "ls", args);
+        let mut ours = vec!["ls"];
+        ours.extend_from_slice(args);
+        let ours = trm(&dir, &ours);
+        assert_eq!(text(&ours.stdout), text(&real.stdout), "{args:?}");
+        assert_eq!(text(&ours.stderr), text(&real.stderr), "{args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+    };
+    for args in cases {
+        same(args);
+    }
+    // Plain output cannot say where a name with a newline ends
+    write(&dir, "d/two\nlines", "");
+    for args in [&["d"][..], &["-l", "d"]] {
+        same(args);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_long_listing_with_a_symlink_is_native() {
+    let (dir, _) = ls_fixture("ls_symlink");
+    // Grouped output would spell the link and this file the same way
+    write(&dir, "d/link -> target", "");
+    let compact = text(&trm(&dir, &["ls", "-l", "d"]).stdout);
+    assert!(compact.starts_with("dirs (1): "), "{compact}");
+    std::os::unix::fs::symlink("target", dir.join("d/link")).unwrap();
+    for flags in ["-l", "-la", "-lh"] {
+        let real = run(&dir, "ls", &[flags, "d"]);
+        let ours = trm(&dir, &["ls", flags, "d"]);
+        assert_eq!(text(&ours.stdout), text(&real.stdout), "{flags}");
+        assert_eq!(ours.status.code(), real.status.code(), "{flags}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

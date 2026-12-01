@@ -1444,7 +1444,6 @@ fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
         (&["git", "show", "-i", "--no-stats"][..], "--no-stats"),
         (&["git", "status", "-M", "--raw"], "--raw"),
         (&["git", "diff", "-R", "--no-stats"], "--no-stats"),
-        (&["ls", "-v", "--no-stats"], "--no-stats"),
         (&["find", ".", "-empty", "--all"], "--all"),
         (&["cargo", "check", "--frobnicate", "--raw"], "--raw"),
         (&["swift", "build", "-Xfoo", "--no-stats"], "--no-stats"),
@@ -7212,6 +7211,35 @@ fn git_logs_that_are_not_shortened_become_git_itself() {
     for event in events.lines() {
         assert!(event.contains("\"path\":\"git:log\""), "{event}");
         assert!(event.contains("\"raw_bytes\":0,\"out_bytes\":0"), "{event}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_forms_that_are_not_shortened_become_ls_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let dir = temp_dir("ls_exec");
+    let ls = dir.join("ls");
+    fs::write(&ls, "#!/bin/sh\necho $$\n").unwrap();
+    fs::set_permissions(&ls, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    for args in [&["ls", "-li"][..], &["ls", "-G"], &["ls", "--raw", "-l"]] {
+        let child = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{pid}\n"),
+            "{args:?}"
+        );
     }
     let _ = fs::remove_dir_all(&dir);
 }
