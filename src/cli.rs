@@ -326,9 +326,11 @@ and its flags are among -rRniwxEFHIsv, -A/-B/-C, --include=, --exclude[-dir]=):
       --all              disable match caps (show all matches, grouped)
       --block            expand matches to enclosing function/context block (auto for 1-3 hits)
       --no-block         disable auto block expansion on 1-3 hits
-      --max <N>          cap total shown matches (default: 50)
-      --per-file <N>     cap matches per file (default: 6)
-      --max-chars <N>    truncate matched lines longer than N chars (default: 180)
+      --max <N>          cap total shown matches (rg default: 50); for grep, give it
+                         before grep's own arguments
+      --per-file <N>     rg only: cap matches per file (default: 6)
+      --max-chars <N>    truncate matched lines longer than N chars (default: 180);
+                         for grep, give it before grep's own arguments
       --raw              pass through raw rg output unmodified
       --no-stats         do not record telemetry
   (all other flags and paths are passed straight to rg or grep)
@@ -1003,9 +1005,29 @@ fn parse_search(args: &[String], grep: bool) -> Result<Command, String> {
     let mut i = 0;
     let mut passthrough_rest = false;
     let mut after_grep_flag = false;
+    // The next argument is the value of a grep flag such as `-e`
+    let mut grep_value_next = false;
     while i < args.len() {
         let a = args[i].as_str();
         if passthrough_rest {
+            rg_args.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        let is_value = std::mem::take(&mut grep_value_next);
+        grep_value_next = grep && !is_value && grep_takes_next(a);
+        // After its own arguments grep reads `--max` as `--max-count`, per file and
+        // with no notice, so a trm limit there is refused
+        if grep && !rg_args.is_empty() && !is_value && is_trm_limit(a) {
+            let flag = a.split('=').next().unwrap_or(a);
+            return Err(format!(
+                "{flag} is a trm limit and goes first: 'trm grep {flag} N <grep-args>'. \
+                 For grep's own per-file limit use --max-count=N"
+            ));
+        }
+        // A known flag's value is literal, even `--`: it does not end the options
+        if is_value {
+            after_grep_flag = false;
             rg_args.push(args[i].clone());
             i += 1;
             continue;
@@ -1098,6 +1120,48 @@ fn parse_search(args: &[String], grep: bool) -> Result<Command, String> {
         max_chars,
         log_stats,
     }))
+}
+
+/// `--max N`, `--max-chars N` and their `=` forms.
+pub(crate) fn is_trm_limit(arg: &str) -> bool {
+    matches!(arg.split('=').next(), Some("--max" | "--max-chars"))
+}
+
+/// Long grep options that take the next argument as their value.
+const GREP_VALUE_OPTIONS: &[&str] = &[
+    "--after-context",
+    "--before-context",
+    "--binary-files",
+    "--devices",
+    "--directories",
+    "--exclude",
+    "--exclude-dir",
+    "--exclude-from",
+    "--file",
+    "--group-separator",
+    "--include",
+    "--include-dir",
+    "--label",
+    "--max-count",
+    "--regexp",
+];
+
+/// Whether grep takes the following argument as this flag's value.
+fn grep_takes_next(flag: &str) -> bool {
+    if flag.starts_with("--") {
+        // grep accepts shortened long names. BSD grep (macOS) takes a value for
+        // `--context` only after `=`; GNU grep also takes the next argument.
+        return flag.len() > 2
+            && !is_trm_limit(flag)
+            && (GREP_VALUE_OPTIONS.iter().any(|name| name.starts_with(flag))
+                || (cfg!(not(target_os = "macos")) && flag == "--context"));
+    }
+    // In a cluster the rest of the word is the value, if anything follows the letter
+    flag.strip_prefix('-').is_some_and(|letters| {
+        letters
+            .find(|c| "efmABCdD".contains(c))
+            .is_some_and(|at| at + 1 == letters.len())
+    })
 }
 
 #[derive(Clone, Copy)]

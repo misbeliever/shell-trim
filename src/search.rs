@@ -245,7 +245,7 @@ fn stream_capped(
     }
     let omitted = lines.saturating_sub(max_total);
     if omitted > 0 {
-        let notice = format!("[trm: +{omitted} more lines — pass --all]\n");
+        let notice = format!("[trm: +{omitted} more lines over the --max total — pass --all]\n");
         crate::output::write_flush(notice.as_bytes())?;
         out_bytes += notice.len();
     }
@@ -527,6 +527,11 @@ fn format_matches(
 
         let remaining_budget = max_total.saturating_sub(shown_total);
         let limit = per_file.min(remaining_budget);
+        let cap = if per_file <= remaining_budget {
+            "per-file"
+        } else {
+            "total"
+        };
 
         if stdin_only {
             let take = items.len().min(limit);
@@ -540,7 +545,9 @@ fn format_matches(
             }
             if items.len() > take {
                 let omitted = items.len() - take;
-                out.push_str(&format!("… (+{omitted} more matches — pass --all)\n"));
+                out.push_str(&format!(
+                    "… (+{omitted} more matches over the {cap} limit — pass --all)\n"
+                ));
             }
             shown_total += take;
             continue;
@@ -574,7 +581,7 @@ fn format_matches(
             shown_total += take;
             if items.len() > take {
                 let rem = items.len() - take;
-                out.push_str(&format!("  … (+{rem} more)\n"));
+                out.push_str(&format!("  … (+{rem} more over the {cap} limit)\n"));
             }
         }
     }
@@ -597,7 +604,7 @@ fn format_matches(
             String::new()
         };
         out.push_str(&format!(
-            "[trm: +{overflow_matches} more matches in {} files ({}{more_suffix}) — narrow path/pattern or pass --all]\n",
+            "[trm: +{overflow_matches} more matches over the total limit in {} files ({}{more_suffix}) — narrow path/pattern or pass --all]\n",
             overflow_files.len(),
             preview.join(", ")
         ));

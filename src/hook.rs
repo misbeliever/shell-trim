@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 
-use crate::cli::is_follow_flag;
+use crate::cli::{is_follow_flag, is_trm_limit};
 use crate::config::Config;
 use crate::json::{JsonParser, JsonValue, json_string};
 use crate::search::is_shortenable_grep;
@@ -190,8 +190,13 @@ fn should_wrap(seg: &str) -> bool {
     if !PREFIXES.iter().any(|p| seg.starts_with(p)) {
         return false;
     }
+    // A native `--max` is grep's own `--max-count`; as `trm grep` it would change meaning
     if let Some(args) = seg.strip_prefix("grep ")
-        && !is_shortenable_grep(args.split_whitespace())
+        && (!is_shortenable_grep(args.split_whitespace())
+            || args
+                .split_whitespace()
+                .take_while(|a| *a != "--")
+                .any(|a| is_trm_limit(a.trim_matches(['"', '\'']))))
     {
         return false;
     }
@@ -308,6 +313,11 @@ mod tests {
             "trm grep foo . --raw",
             "trm grep --max 5 foo .",
             "grep -e -- -o f",
+            // grep reads these as its own --max-count: the command stays native
+            "grep -rn --max 5 foo .",
+            "grep foo f --max=5",
+            "grep \"--max\" 5 foo f",
+            "grep --max-chars 40 foo f",
             "trm grep -o foo f",
             "grep --line-buffered x log",
             "grep -c foo f",

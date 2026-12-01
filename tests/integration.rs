@@ -843,7 +843,10 @@ fn rg_groups_caps_truncates_and_tracks_misses() {
     assert!(out.status.success());
     let s = String::from_utf8(out.stdout).unwrap();
     assert!(s.contains("(13)"), "expected grouped file match count: {s}");
-    assert!(s.contains("… (+7 more)"), "expected per-file cap: {s}");
+    assert!(
+        s.contains("… (+7 more over the per-file limit)"),
+        "expected per-file cap: {s}"
+    );
 
     // Alias `trm grep` with --max-chars
     let g = trm_command()
@@ -2443,6 +2446,120 @@ fn grep_matches_native_stdio_and_status_without_ripgrep_on_path() {
 }
 
 #[test]
+fn grep_limits_are_taken_only_before_greps_own_arguments() {
+    let dir = temp_dir("grep_limit_place");
+    fs::write(dir.join("many.txt"), "needle\n".repeat(60)).unwrap();
+    fs::write(dir.join("words.txt"), "--max\n--max-chars\n--max=3\n").unwrap();
+    fs::write(dir.join("dashes.txt"), "--\n--\n").unwrap();
+    let run = |args: &[&str]| {
+        trm_command()
+            .args(["grep", "--no-stats"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["-n", "--max", "5", "needle", "many.txt"][..],
+        &["-rn", "--max=5", "needle", "."],
+        &["needle", "many.txt", "--max", "5"],
+        &["-i", "needle", "--max-chars", "40", "many.txt"],
+        &["-e", "needle", "--max-chars=40", "many.txt"],
+        &["--max", "5", "-n", "--max", "5", "needle", "many.txt"],
+        // Here `--` is the pattern, so it does not end the options
+        &["-e", "--", "--max", "1", "dashes.txt"],
+        &["-ne", "--", "--max=1", "dashes.txt"],
+        &["--regexp", "--", "--max-chars", "40", "dashes.txt"],
+        &["-r", "--exclude", "--", "--max", "1", "needle", "."],
+        &["-r", "--include", "--", "--max", "1", "needle", "."],
+        &["-r", "--exclude-dir", "--", "--max", "1", "needle", "."],
+        &["--label", "--", "--max", "1", "needle", "many.txt"],
+        // grep accepts an unambiguous shortening of a long option
+        &["--reg", "--", "--max", "1", "dashes.txt"],
+    ] {
+        let out = run(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(err.contains("trm grep --max"), "{args:?}: {err}");
+        assert!(err.contains("--max-count"), "{args:?}: {err}");
+    }
+    // Where the word is grep's pattern or another flag's value, it stays literal
+    for args in [
+        &["--", "--max", "words.txt"][..],
+        &["-n", "--", "--max-chars", "words.txt"],
+        &["-e", "--", "dashes.txt"],
+        &["-e", "--", "--", "dashes.txt"],
+        &["-r", "--exclude", "--max", "needle", "."],
+        &["-r", "--exclude", "--", "needle", "."],
+        &["-r", "--include", "--max-chars", "needle", "."],
+        &["-r", "--exclude-dir", "--max=3", "needle", "."],
+        &["--label", "--max", "needle", "many.txt"],
+        &["--lab", "--max", "needle", "many.txt"],
+        &["-e", "--max", "words.txt"],
+        &["-ne", "--max=3", "words.txt"],
+        &["--regexp", "--max-chars", "words.txt"],
+    ] {
+        let real = Command::new("grep")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        for limit in [&[][..], &["--max", "50"]] {
+            let ours = run(&[limit, args].concat());
+            assert_eq!(ours.stdout, real.stdout, "{limit:?} {args:?}");
+            assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+        }
+    }
+    // BSD grep takes a value for `--context` only after `=`, so this `--max` is not one
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        run(&["--context", "--max", "1", "needle", "many.txt"])
+            .status
+            .code(),
+        Some(2)
+    );
+    // A limit that drops lines says so; one that drops nothing stays silent
+    let cut = run(&["--max", "5", "-n", "needle", "many.txt"]);
+    assert!(
+        String::from_utf8_lossy(&cut.stdout).contains("+55 more lines over the --max total"),
+        "{cut:?}"
+    );
+    let whole = run(&["--max", "60", "needle", "many.txt"]);
+    assert_eq!(whole.stdout, "needle\n".repeat(60).into_bytes());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_limit_notices_name_the_limit_that_dropped_matches() {
+    let dir = temp_dir("rg_limit_notice");
+    fs::write(dir.join("a.txt"), "needle line\n".repeat(30)).unwrap();
+    fs::write(dir.join("b.txt"), "needle line\n".repeat(30)).unwrap();
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .args(["rg", "--no-stats", "--no-block"])
+            .args(args)
+            .args(["needle", "."])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let per_file = run(&["--per-file", "4"]);
+    assert!(
+        per_file.contains("+26 more over the per-file limit"),
+        "{per_file}"
+    );
+    let total = run(&["--max", "10", "--per-file", "100"]);
+    assert!(total.contains("+20 more over the total limit"), "{total}");
+    assert!(
+        total.contains("more matches over the total limit in 1 files"),
+        "{total}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn grep_matches_real_grep_and_caps_only_on_request() {
     let dir = temp_dir("grep_parity");
     fs::create_dir_all(dir.join("src")).unwrap();
@@ -2515,7 +2632,10 @@ fn grep_matches_real_grep_and_caps_only_on_request() {
         .output()
         .unwrap();
     let text = String::from_utf8(capped.stdout).unwrap();
-    assert!(text.contains("[trm: +10 more lines"), "got: {text}");
+    assert!(
+        text.contains("[trm: +10 more lines over the --max total"),
+        "got: {text}"
+    );
 
     let unlimited = trm_command()
         .args(["grep", "--no-stats", "needle", "many.txt"])
@@ -3831,7 +3951,7 @@ fn trm_rg_searches_piped_stdin_instead_of_directory() {
     );
     assert!(ms.contains("1: hit_1"), "got: {ms}");
     assert!(
-        ms.contains("+4 more matches"),
+        ms.contains("+4 more matches over the per-file limit"),
         "expected per-file cap on piped input: {ms}"
     );
 
