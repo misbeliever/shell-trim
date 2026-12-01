@@ -6899,3 +6899,44 @@ fn merged_output_keeps_an_unfinished_line_whole() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn hooks_leave_a_command_alone_when_input_nests_too_deeply() {
+    for (target, command, expected) in [
+        ("claude", r#""tool_input":{"command":"rg foo src/"}"#, ""),
+        (
+            "agy",
+            r#""toolCall":{"args":{"CommandLine":"rg foo src/"}}"#,
+            "{\"decision\":\"allow\"}\n",
+        ),
+    ] {
+        // One level over the limit, and far past what the stack could hold
+        for depth in [128, 200_000] {
+            let input = format!(
+                "{{{command},\"extra\":{}{}}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            let mut child = trm_command()
+                .args(["hook", target])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{target} {depth}: {:?}", out.status);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected,
+                "{target} {depth}"
+            );
+        }
+    }
+}

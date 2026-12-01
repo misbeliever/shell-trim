@@ -198,10 +198,16 @@ pub(crate) fn json_string(s: &str) -> String {
     out
 }
 
+/// Arrays and objects are parsed, written and dropped recursively: deeper input
+/// would overflow the stack.
+const MAX_DEPTH: usize = 128;
+
 pub(crate) struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    /// Arrays and objects open around `pos`
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -210,6 +216,7 @@ impl<'a> JsonParser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let val = p.parse_value()?;
         p.skip_ws();
@@ -224,6 +231,7 @@ impl<'a> JsonParser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: start,
+            depth: 0,
         };
         let val = p.parse_string().ok()?;
         Some((val, p.pos))
@@ -256,8 +264,7 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{' | b'[') => self.parse_container(),
             Some(b'"') => self.parse_string().map(JsonValue::Str),
             Some(b't') => self.parse_literal("true", JsonValue::Bool(true)),
             Some(b'f') => self.parse_literal("false", JsonValue::Bool(false)),
@@ -266,6 +273,23 @@ impl<'a> JsonParser<'a> {
             Some(b) => Err(format!("unexpected '{}' at byte {}", b as char, self.pos)),
             None => Err("unexpected EOF while parsing JSON".into()),
         }
+    }
+
+    fn parse_container(&mut self) -> Result<JsonValue, String> {
+        if self.depth == MAX_DEPTH {
+            return Err(format!(
+                "nested deeper than {MAX_DEPTH} levels at byte {}",
+                self.pos
+            ));
+        }
+        self.depth += 1;
+        let value = if self.peek() == Some(b'{') {
+            self.parse_object()
+        } else {
+            self.parse_array()
+        };
+        self.depth -= 1;
+        value
     }
 
     fn parse_literal(&mut self, lit: &str, val: JsonValue) -> Result<JsonValue, String> {
@@ -491,5 +515,18 @@ mod tests {
 
         let reparsed = JsonParser::parse(&val.to_pretty_string(2)).unwrap();
         assert_eq!(reparsed, val);
+    }
+
+    #[test]
+    fn limits_how_deeply_arrays_and_objects_nest() {
+        for (open, close) in [("[", "]"), (r#"{"k":"#, "}")] {
+            let nested = |depth: usize| format!("{}0{}", open.repeat(depth), close.repeat(depth));
+            assert!(JsonParser::parse(&nested(128)).is_ok(), "{open}");
+            let err = JsonParser::parse(&nested(129)).unwrap_err();
+            assert!(err.contains("nested deeper than 128"), "{err}");
+            // Neighbours do not add up
+            let wide = format!("[{0},{0}]", nested(127));
+            assert!(JsonParser::parse(&wide).is_ok(), "{open}");
+        }
     }
 }

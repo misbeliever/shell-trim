@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Limit JSON nesting to 128 levels**. Deeply nested input no longer overflows the stack and aborts TRM. The Claude Code and Antigravity hooks treat it like invalid JSON and leave the command unchanged.
+
 - **Show build output as it arrives**. Cargo build, check, Clippy and test, and Swift build and test, stream diagnostics on their original output streams. After 30 seconds of silence, TRM flushes unfinished lines and waits for them to end before showing recent hidden progress. Completed test runs still report totals, and `trm swiftc` runs the native compiler directly.
 
 - **Count paths hidden by `trm find`**. Both the grouped and plain list report how many build and Git paths they omit and point to `--all`. When grouping or filtering with a notice would save no space, TRM prints the complete native result.
