@@ -19,7 +19,8 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     let sniff = raw_bytes.min(8192);
     let is_binary = raw_bytes_vec[..sniff].contains(&0);
 
-    if opts.raw {
+    // Full output, whatever the input is
+    if opts.raw || opts.all {
         crate::output::write(&raw_bytes_vec)?;
         if opts.log_stats {
             let total_lines = raw_bytes_vec.iter().filter(|&&b| b == b'\n').count().max(1);
@@ -29,7 +30,7 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
                 &format!("pipe:{kind}"),
                 None,
                 kind,
-                "raw",
+                if opts.raw { "raw" } else { "all" },
                 "raw",
                 total_lines,
                 raw_bytes,
@@ -58,19 +59,12 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     };
 
     if opts.log_stats {
-        let req_mode = if opts.raw {
-            "raw"
-        } else if opts.all {
-            "all"
-        } else {
-            "auto"
-        };
         telemetry::log_cmd_event(
             "pipe",
             &format!("pipe:{kind}"),
             None,
             kind,
-            req_mode,
+            "auto",
             final_mode,
             total_lines,
             raw_bytes,
@@ -95,8 +89,12 @@ pub(crate) fn trim_piped(raw: &str, opts: &PipeOptions) -> (String, &'static str
     }
 
     let lines: Vec<&str> = raw.lines().collect();
-    if let Some(table) = try_trim_table(&lines, opts.all) {
+    if let Some(table) = try_trim_table(&lines) {
         return (table, "sql", "trimmed");
+    }
+    // Plain text, CSV and logs can look identical, so only a request changes them
+    if !opts.logs {
+        return (raw.to_string(), "text", "raw");
     }
 
     let log_trimmed = trim_logs(&lines, opts);
@@ -177,121 +175,70 @@ fn format_json_brief(val: &JsonValue, depth: usize) -> String {
     }
 }
 
-fn try_trim_table(lines: &[&str], show_all: bool) -> Option<String> {
-    if show_all || lines.len() < 25 {
+/// A preview of one MySQL-style box table: its header, 13 intact rows, a count of
+/// the others and any footer. Any other shape is left to be shown whole.
+fn try_trim_table(lines: &[&str]) -> Option<String> {
+    let border = |l: &str| l.starts_with('+') && l.contains("---") && l.ends_with('+');
+    let row = |l: &str| l.starts_with('|') && l.ends_with('|');
+    if lines.len() < 4 || !(border(lines[0]) && row(lines[1]) && border(lines[2])) {
         return None;
     }
-
-    // MySQL/psql box table: `+---+` borders and `| ... |` rows
-    let border_count = lines
-        .iter()
-        .filter(|l| l.starts_with('+') && l.contains("---"))
-        .count();
-    let pipe_rows: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.starts_with('|') && l.ends_with('|'))
-        .map(|(i, _)| i)
-        .collect();
-    if border_count >= 2 && pipe_rows.len() >= 18 {
-        let mut out: Vec<String> = Vec::new();
-        let header_end = pipe_rows[0] + 2; // top border + header + separator border
-        for l in lines.iter().take(header_end.min(lines.len())) {
-            out.push((*l).to_string());
-        }
-        let body_start = header_end;
-        let data_rows: Vec<&str> = lines[body_start..]
-            .iter()
-            .copied()
-            .filter(|l| l.starts_with('|'))
-            .collect();
-        if data_rows.len() > 15 {
-            for r in data_rows.iter().take(10) {
-                out.push((*r).to_string());
-            }
-            out.push(format!(
-                "| ... (+{} rows omitted) ... |",
-                data_rows.len() - 13
-            ));
-            for r in &data_rows[data_rows.len() - 3..] {
-                out.push((*r).to_string());
-            }
-            if let Some(last_border) = lines.iter().rev().find(|l| l.starts_with('+')) {
-                out.push((*last_border).to_string());
-            }
-            out.push(format!(
-                "[trm: table ({} rows -> 13 shown) — use --raw or --all for full]",
-                data_rows.len()
-            ));
-            let mut s = out.join("\n");
-            s.push('\n');
-            return Some(s);
-        }
+    let end = 3 + lines[3..].iter().position(|l| !row(l))?;
+    let (data, rest) = (&lines[3..end], &lines[end..]);
+    let footer_is_text = rest[1..].iter().all(|l| !row(l) && !border(l));
+    if data.len() <= 15 || !border(rest[0]) || !footer_is_text {
+        return None;
     }
-
-    // TSV table (>= 25 lines, >= 2 tabs in header and sample rows)
-    let header_tabs = lines[0].matches('\t').count();
-    if header_tabs >= 2
-        && lines[1..6]
-            .iter()
-            .all(|l| l.matches('\t').count() == header_tabs)
-    {
-        let total_rows = lines.len() - 1;
-        let mut out = Vec::with_capacity(16);
-        out.push(lines[0].to_string());
-        for l in &lines[1..11] {
-            out.push((*l).to_string());
-        }
-        out.push(format!("... (+{} rows omitted) ...", total_rows - 13));
-        for l in &lines[lines.len() - 3..] {
-            out.push((*l).to_string());
-        }
-        out.push(format!(
-            "[trm: tsv ({total_rows} rows -> 13 shown) — use --raw or --all for full]"
-        ));
-        let mut s = out.join("\n");
-        s.push('\n');
-        return Some(s);
-    }
-
-    None
+    let omitted = format!("| ... (+{} rows omitted) ... |", data.len() - 13);
+    let summary = format!(
+        "[trm: table ({} rows -> 13 shown) — use --raw or --all for full]",
+        data.len()
+    );
+    let mut out = lines[..3].to_vec();
+    out.extend(&data[..10]);
+    out.push(&omitted);
+    out.extend(&data[data.len() - 3..]);
+    out.extend(rest);
+    out.push(&summary);
+    Some(out.join("\n") + "\n")
 }
 
+/// How many distinct error and warning lines a cut keeps from the middle.
+const MAX_MIDDLE_DIAGNOSTICS: usize = 25;
+
 fn trim_logs(lines: &[&str], opts: &PipeOptions) -> String {
-    // Pass 1: collapse consecutive duplicate lines after volatile timestamp/hex normalization
+    // Pass 1: merge identical neighbours only. A differing digit or timestamp is data
     let mut collapsed: Vec<(String, usize, bool)> = Vec::new();
-    let mut prev_norm: Option<String> = None;
 
     for raw_line in lines {
-        let norm = normalize_log_line(raw_line);
         let important = is_important_log_line(raw_line);
         if !important
-            && prev_norm.as_deref() == Some(norm.as_str())
             && let Some(last) = collapsed.last_mut()
+            && last.0 == *raw_line
         {
             last.1 += 1;
             continue;
         }
-        prev_norm = Some(norm);
         collapsed.push(((*raw_line).to_string(), 1, important));
     }
 
-    let formatted: Vec<(String, bool)> = collapsed
+    // (printed text, important, original lines it stands for)
+    let formatted: Vec<(String, bool, usize)> = collapsed
         .into_iter()
         .map(|(line, cnt, imp)| {
             if cnt > 1 {
-                (format!("{line} (x{cnt})"), imp)
+                (format!("{line} (x{cnt})"), imp, cnt)
             } else {
-                (line, imp)
+                (line, imp, cnt)
             }
         })
         .collect();
 
     let cap = opts.max_lines.unwrap_or(120);
-    if opts.all || formatted.len() <= cap {
+    if formatted.len() <= cap {
         let mut s = formatted
             .into_iter()
-            .map(|(l, _)| l)
+            .map(|(l, _, _)| l)
             .collect::<Vec<_>>()
             .join("\n");
         if formatted_changed(lines.len(), &s) {
@@ -307,31 +254,31 @@ fn trim_logs(lines: &[&str], opts: &PipeOptions) -> String {
     let head = cap / 2;
     let tail = cap - head;
     let mid_end = formatted.len() - tail;
-    let mut out = Vec::with_capacity(cap + 8);
-    let mut seen_imp = HashSet::new();
+    let middle = &formatted[head..mid_end];
+    let mut seen = HashSet::new();
+    let diagnostics: Vec<&String> = middle
+        .iter()
+        .filter(|(l, imp, _)| *imp && seen.insert(l))
+        .map(|(l, _, _)| l)
+        .collect();
+    let shown = diagnostics.len().min(MAX_MIDDLE_DIAGNOSTICS);
+    // Original lines of the middle that are not printed, repeats included
+    let omitted = middle.iter().map(|(_, _, cnt)| cnt).sum::<usize>() - shown;
 
-    for (l, _) in &formatted[..head] {
-        out.push(l.clone());
-    }
-    let mut middle_important = Vec::new();
-    for (l, imp) in &formatted[head..mid_end] {
-        if *imp && seen_imp.insert(l.clone()) {
-            middle_important.push(l.clone());
-        }
-    }
-    let omitted = mid_end - head;
+    let mut out: Vec<String> = formatted[..head].iter().map(|f| f.0.clone()).collect();
+    out.push(if diagnostics.is_empty() {
+        format!("... ({omitted} lines omitted) ...")
+    } else {
+        format!(
+            "... ({omitted} lines omitted; showing {shown} of {} distinct error/warn lines — use --raw for all) ...",
+            diagnostics.len()
+        )
+    });
+    out.extend(diagnostics.into_iter().take(shown).cloned());
+    out.extend(formatted[mid_end..].iter().map(|f| f.0.clone()));
     out.push(format!(
-        "... ({omitted} lines omitted; preserving {} error/warn lines) ...",
-        middle_important.len()
-    ));
-    out.extend(middle_important.into_iter().take(25));
-    for (l, _) in &formatted[mid_end..] {
-        out.push(l.clone());
-    }
-    out.push(format!(
-        "[trm: piped log ({} lines -> {} lines) — use --raw or --all for full]",
-        lines.len(),
-        out.len()
+        "[trm: piped log ({} lines, {omitted} omitted) — use --raw or --all for full]",
+        lines.len()
     ));
     let mut s = out.join("\n");
     s.push('\n');
@@ -351,21 +298,6 @@ fn is_important_log_line(line: &str) -> bool {
         || lower.contains("exception")
         || lower.contains("traceback")
         || lower.contains("failed")
-}
-
-// ponytail: simple timestamp/hex/digit normalizer; refine if log formats need custom rules
-fn normalize_log_line(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    for ch in line.chars() {
-        if ch.is_ascii_digit() {
-            if !out.ends_with('#') {
-                out.push('#');
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -395,16 +327,166 @@ mod tests {
             if i == 80 {
                 lines.push("2026-11-27T10:00:00Z ERROR database connection refused".to_string());
             } else {
-                lines.push(format!("2026-11-27T10:00:{:02}Z INFO heartbeat ok", i % 60));
+                lines.push("2026-11-27T10:00:00Z INFO heartbeat ok".to_string());
             }
         }
         let raw = lines.join("\n");
-        let (out, kind, mode) = trim_piped(&raw, &PipeOptions::default());
+        let (out, kind, mode) = trim_piped(&raw, &logs());
         assert_eq!(kind, "text");
         assert_eq!(mode, "trimmed");
         assert!(out.contains("(x80)"));
         assert!(out.contains("ERROR database connection refused"));
         assert!(out.len() < raw.len());
+    }
+
+    /// Piped through with every byte intact.
+    fn assert_untouched(raw: &str) {
+        let (out, _, mode) = trim_piped(raw, &PipeOptions::default());
+        assert_eq!(mode, "raw", "{out}");
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn lines_that_differ_only_in_digits_are_separate_records() {
+        let payments: String = (0..40)
+            .map(|i| {
+                format!(
+                    "2026-12-01 10:00:00 payment ok account {} amount {}\n",
+                    1000 + i,
+                    i * 977
+                )
+            })
+            .collect();
+        assert_untouched(&payments);
+        let addresses: String = (1..=40)
+            .map(|i| format!("10.0.0.{i} - - GET /admin 200\n"))
+            .collect();
+        assert_untouched(&addresses);
+        // Only the timestamp differs: still not the same line
+        let ticks: String = (0..40)
+            .map(|i| format!("2026-12-01T10:00:{i:02}Z heartbeat\n"))
+            .collect();
+        assert_untouched(&ticks);
+    }
+
+    #[test]
+    fn identical_consecutive_log_lines_still_collapse() {
+        let raw = format!("start\n{}end\n", "retrying connection\n".repeat(30));
+        let (out, _, mode) = trim_piped(&raw, &logs());
+        assert_eq!(mode, "trimmed");
+        assert!(
+            out.starts_with("start\nretrying connection (x30)\nend\n"),
+            "{out}"
+        );
+    }
+
+    fn logs() -> PipeOptions {
+        PipeOptions {
+            logs: true,
+            ..PipeOptions::default()
+        }
+    }
+
+    #[test]
+    fn text_that_could_be_data_is_untouched_unless_logs_are_requested() {
+        assert_untouched(&format!("account\n{}", "alice\n".repeat(40)));
+        assert_untouched(&format!("name,amount\n{}bob\n", "alice,5\n".repeat(30)));
+        assert_untouched(&"retrying connection\n".repeat(200));
+        let numbers: String = (0..300).map(|i| format!("{i}\n")).collect();
+        assert_untouched(&numbers);
+    }
+
+    #[test]
+    fn cut_log_notices_account_for_every_original_line() {
+        let numbered = |prefix: &str, n: usize| -> String {
+            (0..n).map(|i| format!("{prefix} {i}\n")).collect()
+        };
+        let around =
+            |middle: &str| format!("{}{middle}{}", numbered("head", 80), numbered("tail", 80));
+        for (middle, errors_shown, notice) in [
+            (
+                numbered("ERROR", 40),
+                25,
+                "showing 25 of 40 distinct error/warn lines",
+            ),
+            (
+                numbered("ERROR", 3),
+                3,
+                "showing 3 of 3 distinct error/warn lines",
+            ),
+            // Identical errors are shown once; the repeats count as omitted
+            ("ERROR disk full\n".repeat(50), 1, "showing 1 of 1 distinct"),
+            // Merged neighbours stand for all their lines
+            ("same line\n".repeat(100), 0, "lines omitted) ..."),
+        ] {
+            let raw = around(&middle);
+            let (out, _, _) = trim_piped(&raw, &logs());
+            assert!(out.contains(notice), "{notice}:\n{out}");
+            let (mut represented, mut omitted, mut errors) = (0, 0, 0);
+            for line in out.lines() {
+                if let Some(rest) = line.strip_prefix("... (") {
+                    omitted = rest.split(' ').next().unwrap().parse::<usize>().unwrap();
+                } else if !line.starts_with("[trm:") {
+                    errors += usize::from(line.starts_with("ERROR"));
+                    represented += line
+                        .rsplit_once(" (x")
+                        .map_or(1, |(_, n)| n.trim_end_matches(')').parse().unwrap());
+                }
+            }
+            let total = raw.lines().count();
+            assert_eq!(errors, errors_shown, "{out}");
+            assert_eq!(represented + omitted, total, "{out}");
+            assert!(
+                out.contains(&format!(
+                    "[trm: piped log ({total} lines, {omitted} omitted)"
+                )),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn csv_and_tsv_keep_every_row() {
+        let unique: String = (1..=200).map(|i| format!("u{i},{i}\n")).collect();
+        assert_untouched(&format!("name,amount\n{unique}"));
+        // Repeated rows are separate records, past the log cap too
+        assert_untouched(&format!("name,amount\n{}", "ann,5\n".repeat(200)));
+        assert_untouched(&format!(
+            "name,note\n{}",
+            "ann,\"a, quoted\nmultiline note\"\n".repeat(40)
+        ));
+        assert_untouched(&format!("id\tamount\n{}", "7\t5\n".repeat(200)));
+        let wide: String = (1..=60).map(|i| format!("{i}\t{i}\tx\n")).collect();
+        assert_untouched(&format!("a\tb\tc\n{wide}"));
+        // Ragged tab-separated rows
+        assert_untouched(&"a\tb\nc\td\te\n".repeat(40));
+    }
+
+    #[test]
+    fn other_tables_are_not_treated_as_logs() {
+        let markdown = format!("| a | b |\n|---|---|\n{}", "| 1 | 2 |\n".repeat(40));
+        assert_untouched(&markdown);
+        let psql = format!(" id | name\n----+------\n{}", "  1 | ann\n".repeat(40));
+        assert_untouched(&psql);
+        // A box table the preview cannot represent faithfully: two tables
+        let table: String = (0..30).map(|i| format!("| {i:<2} |\n")).collect();
+        let one = format!("+----+\n| id |\n+----+\n{table}+----+\n");
+        assert_untouched(&format!("{one}{one}"));
+    }
+
+    #[test]
+    fn sql_preview_keeps_shown_rows_and_footer_and_counts_the_rest() {
+        let rows: Vec<String> = (0..30).map(|i| format!("| {i:<2} |")).collect();
+        let raw = format!(
+            "+----+\n| id |\n+----+\n{}\n+----+\n30 rows in set\n",
+            rows.join("\n")
+        );
+        let (out, kind, _) = trim_piped(&raw, &PipeOptions::default());
+        assert_eq!(kind, "sql");
+        let shown = out.lines().filter(|l| rows.iter().any(|r| r == l)).count();
+        assert_eq!(shown, 13, "{out}");
+        assert!(out.contains("(+17 rows omitted)"), "{out}");
+        assert!(out.contains("30 rows in set"), "{out}");
     }
 
     #[test]

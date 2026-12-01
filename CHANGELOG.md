@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Preserve records in piped input**. Ambiguous text, including CSV and TSV, passes through by default. Log trimming is opt-in and collapses only identical neighboring lines. Omission notices count the original lines left out and the diagnostics actually shown. Use `--all` or `--raw` for byte-for-byte output.
+
 - **Use native grep in installed agent rules**. The managed block defaults to `trm grep`, gives concise range and symbol examples, and explains when to use `--all` and `--raw`.
 
 - **Test tagged releases before publishing**. Publishing requires locked Cargo tests on macOS and Linux and successful builds for all release targets. Release builds use the lockfile, and all release workflow actions are pinned to full commit SHAs.

@@ -164,6 +164,8 @@ pub struct AuditOptions {
 
 #[derive(Debug, Clone)]
 pub struct PipeOptions {
+    /// Treat text as a log: merge identical neighbouring lines and cut long input
+    pub logs: bool,
     pub raw: bool,
     pub all: bool,
     pub max_lines: Option<usize>,
@@ -173,6 +175,7 @@ pub struct PipeOptions {
 impl Default for PipeOptions {
     fn default() -> Self {
         Self {
+            logs: false,
             raw: false,
             all: false,
             max_lines: None,
@@ -282,7 +285,8 @@ USAGE:
   trm git [options] <args...>              compact git status/diff/log/show output
   trm ls [options] [args...]               compact directory listing (strips ls -l noise)
   trm find [options] [args...]             directory-grouped find (hides .git/target/node_modules)
-  trm pipe [options]                       trim piped stdin (or run bare `cmd | trm`)
+  trm pipe [--logs] [-n N]                 summarize piped JSON (or run bare `cmd | trm`);
+                                           other text passes through unless --logs
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
   trm ui [-s|--since 1h|24h|7d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health
@@ -839,6 +843,7 @@ fn parse_pipe(args: &[String]) -> Result<Command, String> {
             "-h" | "--help" => return Ok(Command::Help),
             "--raw" => opts.raw = true,
             "--all" => opts.all = true,
+            "--logs" => opts.logs = true,
             "--no-stats" => opts.log_stats = false,
             "-n" | "--max-lines" => {
                 i += 1;
@@ -859,6 +864,8 @@ fn parse_pipe(args: &[String]) -> Result<Command, String> {
         }
         i += 1;
     }
+    // A line cap is itself a request to cut log text
+    opts.logs |= opts.max_lines.is_some();
     Ok(Command::Pipe(opts))
 }
 
@@ -1728,7 +1735,7 @@ pub fn exact_for_saved_output(command: Command, args: &[String]) -> Command {
         Command::Find(o) => native("find", o.args),
         Command::Cargo(o) => native("cargo", o.args),
         Command::Swift(program, o) => native(program, o.args),
-        Command::Pipe(o) if o.max_lines.is_none() => native("cat", Vec::new()),
+        Command::Pipe(o) if !o.logs => native("cat", Vec::new()),
         other => other,
     }
 }

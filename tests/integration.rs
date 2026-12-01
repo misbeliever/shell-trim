@@ -1975,6 +1975,55 @@ fn empty_porcelain_status_still_says_clean_and_empty_log_stays_silent() {
 }
 
 #[test]
+fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = trm_command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&input).unwrap());
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    };
+    let items: Vec<String> = (0..80)
+        .map(|i| format!(r#"{{"id":{i},"payload":"abcdefghijklmnopqrstuvwxyz"}}"#))
+        .collect();
+    let json = format!("[{}]\n", items.join(","));
+    let rows: String = (0..40).map(|i| format!("| {i:<2} |\n")).collect();
+    let table = format!("+----+\n| id |\n+----+\n{rows}+----+\n");
+    let log = "INFO tick\n".repeat(200);
+    let binary = b"a\0b\xff\n".to_vec();
+    for input in [json.as_bytes(), table.as_bytes(), log.as_bytes(), &binary] {
+        for args in [
+            &["pipe", "--all"][..],
+            &["pipe", "--raw"],
+            &["pipe", "--logs", "--all"],
+            &["pipe", "--max-lines", "5", "--all"],
+        ] {
+            assert_eq!(run(args, input), input, "{args:?}");
+        }
+    }
+    // Log handling only on request; JSON and box tables identify themselves
+    assert_eq!(run(&["pipe"], log.as_bytes()), log.as_bytes());
+    let merged = String::from_utf8(run(&["pipe", "--logs"], log.as_bytes())).unwrap();
+    assert!(merged.contains("INFO tick (x200)"), "{merged}");
+    let distinct: String = (0..50).map(|i| format!("event {i}\n")).collect();
+    let capped = String::from_utf8(run(&["pipe", "-n", "10"], distinct.as_bytes())).unwrap();
+    assert!(capped.contains("omitted"), "{capped}");
+    assert!(run(&["pipe"], json.as_bytes()).len() < json.len());
+    assert!(run(&["pipe"], table.as_bytes()).len() < table.len());
+}
+
+#[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");
     let log = dir.join("events.jsonl");
@@ -4381,12 +4430,12 @@ fn pipe_summarizes_json_and_collapses_logs() {
 
     // 2. `trm pipe` on repeated log lines
     let mut logs = String::new();
-    for i in 0..80 {
-        logs.push_str(&format!("2026-11-27T12:00:{:02} INFO tick\n", i % 60));
+    for _ in 0..80 {
+        logs.push_str("2026-11-27T12:00:00 INFO tick\n");
     }
     logs.push_str("2026-11-27T12:02:00 ERROR fatal failure\n");
     let mut child2 = telemetry_command(&log)
-        .args(["pipe"])
+        .args(["pipe", "--logs"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()

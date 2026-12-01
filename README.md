@@ -180,11 +180,13 @@ trm git show HEAD
 ---
 
 ### `trm pipe` (`cmd | trm`) — Structured Stdin Trimming
-Automatically activates when piping into bare `trm` (`cmd | trm`) or via `trm pipe`: summarizes large JSON payloads, truncates SQL/TSV tables to headers + sample rows, and collapses repeated timestamp-noisy log lines while preserving errors/warnings (`--raw` or `--all` for full).
+Automatically activates when piping into bare `trm` (`cmd | trm`) or via `trm pipe`. It summarizes large JSON payloads and previews a single MySQL-style box table (13 intact rows plus a count of the rest). **All other text passes through unchanged**, because plain text, CSV and logs can look identical.
+
+With `--logs` (or `-n N`, which caps lines), text is treated as a log: identical neighbouring lines merge (differing digits or timestamps are kept) and long input is cut in the middle with a notice. `--raw` or `--all` always returns the full input.
 
 ```bash
 curl -s https://api.example.com/events | trm
-docker logs api --tail 500 | trm
+docker logs api --tail 500 | trm pipe --logs
 ```
 
 ---
