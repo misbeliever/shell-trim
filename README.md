@@ -302,6 +302,8 @@ Adoption and bypasses come from local agent transcripts, which can predate your 
 ---
 
 ### `trm install` / `trm uninstall` / `trm doctor`
+**Claude Code auto mode.** The Claude hook changes nothing when Claude Code reports `"permission_mode": "auto"`, because auto mode can refuse a command that a hook rewrote. Commands run as submitted, so only those that already start with `trm` are shortened; in this mode the installed rules are what ask Claude to use it. Other permission modes and the Antigravity hook work as before.
+
 ```bash
 trm install --dry-run            # preview changes
 trm install                      # upsert fenced rule block across detected agents

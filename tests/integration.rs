@@ -7558,3 +7558,38 @@ fn audit_gives_each_hook_event_to_the_command_that_made_it() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_claude_hook_leaves_commands_alone_in_auto_mode() {
+    let hook = |mode: Option<&str>| {
+        let mode = mode.map_or_else(String::new, |m| format!("\"permission_mode\":\"{m}\","));
+        let input = format!("{{{mode}\"tool_input\":{{\"command\":\"cargo test\"}}}}");
+        let mut child = trm_command()
+            .args(["hook", "claude"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{input}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // No output: Claude Code reviews and runs the command as it was submitted
+    assert_eq!(hook(Some("auto")), "");
+    for mode in [
+        None,
+        Some("default"),
+        Some("plan"),
+        Some("acceptEdits"),
+        Some("dontAsk"),
+        Some("bypassPermissions"),
+    ] {
+        assert!(hook(mode).contains("trm cargo test"), "{mode:?}");
+    }
+}

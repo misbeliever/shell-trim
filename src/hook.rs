@@ -60,6 +60,11 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
 
     match target {
         HookTarget::Claude => {
+            // Auto mode reviews the command Claude submitted, and can refuse one that a
+            // hook then changed: leave it as it is
+            if val.get("permission_mode").and_then(JsonValue::as_str) == Some("auto") {
+                return String::new();
+            }
             let cmd = val
                 .get("tool_input")
                 .and_then(|v| v.get("command"))
