@@ -332,6 +332,8 @@ and its flags are among -rRniwxEFHIsv, -A/-B/-C, --include=, --exclude[-dir]=):
       --max-chars <N>    truncate matched lines longer than N chars (default: 180);
                          for grep, give it before grep's own arguments
       --raw              pass through raw rg output unmodified
+                         (rg also runs as typed for options trm does not shorten, such
+                         as -o, -r, -c, --json and --stats, or with RIPGREP_CONFIG_PATH)
       --no-stats         do not record telemetry
   (all other flags and paths are passed straight to rg or grep)
 

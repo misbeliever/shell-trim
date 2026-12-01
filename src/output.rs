@@ -110,6 +110,10 @@ pub(crate) fn exec_native(mut cmd: Command) -> Result<ExitCode, String> {
     {
         use std::os::unix::process::CommandExt;
         let error = cmd.exec();
+        if error.kind() == io::ErrorKind::NotFound {
+            let program = cmd.get_program().to_string_lossy();
+            return Err(format!("'{program}' not found in PATH"));
+        }
         Err(format!("failed to run {:?}: {error}", cmd.get_program()))
     }
     #[cfg(not(unix))]

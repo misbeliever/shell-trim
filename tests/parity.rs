@@ -273,7 +273,7 @@ fn rg_ungrouped_output_is_native_bytes() {
         // Captured rows are returned with their separators restored
         (&["--no-block"][..], &["-A1"][..], "c"),
         (&["--no-block"], &[], "m"),
-        (&["--no-block"], &["--column"], "m"),
+        (&[], &["--column"], "m"),
         // Row forms trm does not parse are left to rg
         (&[], &["-N", "-C1"], "many"),
         (&[], &["-NC1"], "many"),
@@ -1125,5 +1125,364 @@ fn a_long_listing_with_a_symlink_is_native() {
         assert_eq!(text(&ours.stdout), text(&real.stdout), "{flags}");
         assert_eq!(ours.status.code(), real.status.code(), "{flags}");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_forms_trm_does_not_understand_are_ripgrep_itself() {
+    let dir = rg_fixture("rg_unlisted");
+    write(&dir, "config", "--replace=FROMCONFIG\n");
+    let same = |args: &[&str], config: Option<&str>| {
+        let go = |program: &str, args: &[&str]| {
+            let mut command = Command::new(program);
+            command
+                .args(args)
+                .current_dir(&dir)
+                .env("LC_ALL", "C")
+                .env("TRM_HOME", dir.join(".trm-home"))
+                .env("TRM_NO_TELEMETRY", "1")
+                .env_remove("RIPGREP_CONFIG_PATH");
+            if let Some(config) = config {
+                command.env("RIPGREP_CONFIG_PATH", config);
+            }
+            command.output().unwrap()
+        };
+        let real = go("rg", args);
+        let ours = go(env!("CARGO_BIN_EXE_trm"), &[&["rg"][..], args].concat());
+        // `--stats` ends with timings, which differ between any two runs
+        let steady = |bytes: &[u8]| -> String {
+            text(bytes)
+                .split_inclusive('\n')
+                .filter(|line| !line.contains("seconds"))
+                .collect()
+        };
+        assert_eq!(steady(&ours.stdout), steady(&real.stdout), "{args:?}");
+        assert_eq!(text(&ours.stderr), text(&real.stderr), "{args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+    };
+    for flags in [
+        &["--stats"][..],
+        &["-o"],
+        &["-r", "BETA"],
+        &["--column"],
+        &["--vimgrep"],
+        &["-N"],
+        &["--heading"],
+        &["--trim"],
+        &["-c"],
+        &["--count-matches"],
+        &["-l", "--stats"],
+        &["--files-with-matches", "-0"],
+        &["--no-such-option"],
+        &["--color=always"],
+    ] {
+        let args = [&["--sort", "path"][..], flags, &["needle 17", "d"]].concat();
+        same(&args, None);
+    }
+    same(&["--type-list"], None);
+    // A config may change any output, so ripgrep runs exactly as set up
+    for flags in [&[][..], &["-l"], &["-C1"]] {
+        let args = [&["--sort", "path"][..], flags, &["needle", "d"]].concat();
+        same(&args, Some("config"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_prints_everything_it_captured_when_a_row_is_not_understood() {
+    let dir = rg_fixture("rg_unread");
+    fs::write(dir.join("d/zz.bin"), b"needle\n\0needle\n").unwrap();
+    // A binary-file message is not a match row
+    for trm_flags in [&[][..], &["--no-block"], &["--block"]] {
+        let search = ["--sort", "path", "needle", "d/many.txt", "d/zz.bin"];
+        let native_args = [
+            &["--color=never", "--no-heading", "--with-filename", "-n"][..],
+            &search,
+        ]
+        .concat();
+        let real = text(&run(&dir, "rg", &native_args).stdout);
+        assert!(real.contains("binary file matches"), "{real}");
+        let ours = trm(&dir, &[&["rg"][..], trm_flags, &search].concat());
+        assert_eq!(text(&ours.stdout), real, "{trm_flags:?}");
+    }
+    // Not UTF-8: the captured bytes, not a decoded copy
+    fs::write(dir.join("d/latin"), b"needle \xe9\n".repeat(30)).unwrap();
+    let real = run(
+        &dir,
+        "rg",
+        &[
+            "--color=never",
+            "--no-heading",
+            "--with-filename",
+            "-n",
+            "needle",
+            "d/latin",
+        ],
+    );
+    let ours = trm(&dir, &["rg", "needle", "d/latin"]);
+    assert_eq!(ours.stdout, real.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_expands_blocks_only_for_plain_searches() {
+    let dir = rg_fixture("rg_expand");
+    let expanded = |flags: &[&str]| {
+        let args = [&["rg"][..], flags, &["needle 17", "d/many.txt"]].concat();
+        text(&trm(&dir, &args).stdout).contains("(match L")
+    };
+    for flags in [
+        &[][..],
+        &["-i"],
+        &["-n", "-F"],
+        &["-g", "*.txt"],
+        &["-tall"],
+    ] {
+        assert!(expanded(flags), "{flags:?}");
+    }
+    for flags in [
+        &["-C1"][..],
+        &["-A", "1"],
+        &["--before-context=1"],
+        &["-m", "5"],
+        &["-im5"],
+        &["--max-count", "5"],
+    ] {
+        assert!(!expanded(flags), "{flags:?}");
+    }
+    // `-v` would otherwise show the lines that matched the pattern as if they did not
+    let out = trm(
+        &dir,
+        &["rg", "--block", "-v", "filler|needle [0-9]$", "d/many.txt"],
+    );
+    assert!(!text(&out.stdout).contains("(match L"));
+    assert!(
+        text(&out.stderr).contains("--block not applied"),
+        "{}",
+        text(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_says_when_a_trm_option_cannot_apply() {
+    let dir = rg_fixture("rg_ignored");
+    for (args, named) in [
+        (&["--max", "1", "-o", "needle"][..], "--max"),
+        (&["--block", "--stats", "needle"], "--block"),
+        (
+            &["--per-file=1", "--max-chars", "30", "-l", "needle"],
+            "--per-file, --max-chars",
+        ),
+    ] {
+        let out = trm(&dir, &[&["rg"][..], args, &["d"]].concat());
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+        assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
+        assert!(
+            err.contains(named) && err.contains("not applied"),
+            "{args:?}: {err}"
+        );
+    }
+    // Nothing to say when nothing was asked, or everything is shown anyway
+    for args in [
+        &["-o", "needle"][..],
+        &["--all", "-o", "needle"],
+        &["--no-block", "-c", "needle"],
+    ] {
+        let out = trm(&dir, &[&["rg"][..], args, &["d"]].concat());
+        assert_eq!(text(&out.stderr), "", "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_searches_standard_input_once() {
+    use std::io::Write;
+    let dir = workspace("rg_stdin");
+    let input: String = (1..=40).map(|i| format!("needle {i}\n")).collect();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trm"))
+        .args(["rg", "needle"])
+        .current_dir(&dir)
+        .env("TRM_NO_TELEMETRY", "1")
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = text(&child.wait_with_output().unwrap().stdout);
+    assert!(out.starts_with("1: needle 1\n"), "{out}");
+    assert!(
+        out.contains("+34 more matches over the per-file limit"),
+        "{out}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_never_reads_part_of_a_filename_as_a_separator() {
+    let dir = workspace("rg_dashes");
+    // `--`, a newline, then the name of another file
+    write(
+        &dir,
+        "--\nactual.txt",
+        "one\nneedle captured\nneedle again\n",
+    );
+    write(&dir, "actual.txt", "one\nunrelated\nthree\n");
+    for flags in [&[][..], &["-C1"], &["--no-block"], &["--block"]] {
+        let search = ["needle", "--", "--\nactual.txt"];
+        let native_args = [
+            &["--color=never", "--no-heading", "--with-filename", "-n"][..],
+            flags
+                .iter()
+                .filter(|f| f.starts_with("-C"))
+                .copied()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            &search,
+        ]
+        .concat();
+        let real = text(&run(&dir, "rg", &native_args).stdout);
+        assert!(real.contains("needle captured"), "{real}");
+        let ours = trm(&dir, &[&["rg"][..], flags, &search].concat());
+        assert_eq!(text(&ours.stdout), real, "{flags:?}");
+    }
+    // Everything is shown, so what could not be applied is said
+    let native_args = [
+        "--color=never",
+        "--no-heading",
+        "--with-filename",
+        "-n",
+        "needle",
+        "--",
+        "--\nactual.txt",
+    ];
+    let real = text(&run(&dir, "rg", &native_args).stdout);
+    for (flags, named) in [
+        (&["--max", "1"][..], "--max"),
+        (&["--per-file=1"], "--per-file"),
+        (&["--block"], "--block"),
+        (
+            &["--block", "--max", "1", "--max-chars", "20"],
+            "--block, --max, --max-chars",
+        ),
+    ] {
+        let search = ["needle", "--", "--\nactual.txt"];
+        let ours = trm(&dir, &[&["rg"][..], flags, &search].concat());
+        assert_eq!(text(&ours.stdout), real, "{flags:?}");
+        assert_eq!(
+            text(&ours.stderr),
+            format!(
+                "trm rg: {named} not applied: some lines are not match rows, so all are shown\n"
+            ),
+            "{flags:?}"
+        );
+        assert_eq!(ours.status.code(), Some(0), "{flags:?}");
+    }
+    let all = ["rg", "--all", "needle", "--", "--\nactual.txt"];
+    assert_eq!(text(&trm(&dir, &all).stderr), "");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_captured_context_keeps_its_group_separators() {
+    let dir = workspace("rg_context_fallback");
+    write(&dir, "d/a.txt", "x\nneedle\ny\nz\nw\nneedle\n");
+    fs::write(dir.join("d/z.bin"), b"needle\n\0needle\n").unwrap();
+    let search = ["-C1", "needle", "d/a.txt", "d/z.bin"];
+    let sorted = [&["--sort", "path"][..], &search].concat();
+    let native_args = [
+        &["--color=never", "--no-heading", "--with-filename", "-n"][..],
+        &sorted,
+    ]
+    .concat();
+    let real = text(&run(&dir, "rg", &native_args).stdout);
+    assert!(real.contains("\n--\n"), "{real}");
+    let ours = trm(&dir, &[&["rg"][..], &sorted].concat());
+    assert_eq!(text(&ours.stdout), real);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_limits_stop_automatic_expansion_and_an_explicit_block_says_it_wins() {
+    let dir = workspace("rg_limits");
+    write(&dir, "sample.txt", "needle one\nfiller\nneedle two\n");
+    let search = |flags: &[&str]| {
+        let out = trm(
+            &dir,
+            &[&["rg"][..], flags, &["needle", "sample.txt"]].concat(),
+        );
+        (text(&out.stdout), text(&out.stderr))
+    };
+    for flags in [&["--max", "1"][..], &["--per-file", "1"], &["--max=1"]] {
+        let (out, err) = search(flags);
+        assert!(!out.contains("(match L"), "{flags:?}: {out}");
+        assert!(!out.contains("needle two"), "{flags:?}: {out}");
+        assert!(out.contains("+1 more"), "{flags:?}: {out}");
+        assert_eq!(err, "", "{flags:?}");
+    }
+    // Cutting a line this short makes it longer, and is still what was asked
+    write(&dir, "wide.txt", "needle 12345678901234567890\n");
+    let args = ["rg", "--max-chars", "20", "needle", "wide.txt"];
+    let out = text(&trm(&dir, &args).stdout);
+    assert!(out.contains("… [+7 chars]"), "{out}");
+    // A limit that cuts nothing hides nothing
+    let (out, _) = search(&["--max", "5"]);
+    assert!(
+        out.contains("needle one") && out.contains("needle two"),
+        "{out}"
+    );
+    assert!(!out.contains("more"), "{out}");
+    // Nor does it change a result that is shorter as ripgrep prints it
+    let args = ["rg", "--max", "5", "needle", "wide.txt"];
+    assert_eq!(
+        text(&trm(&dir, &args).stdout),
+        "wide.txt:1:needle 12345678901234567890\n"
+    );
+    for (flags, named) in [
+        (&["--block", "--max", "1"][..], "--max"),
+        (&["--per-file", "1", "--block"], "--per-file"),
+        (&["--block", "--max-chars", "20"], "--max-chars"),
+    ] {
+        let (out, err) = search(flags);
+        assert!(out.contains("(match L"), "{flags:?}: {out}");
+        assert_eq!(
+            err,
+            format!(
+                "trm rg: {named} not applied: --block takes precedence and shows whole blocks\n"
+            ),
+            "{flags:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_says_when_an_explicit_block_cannot_be_shown() {
+    use std::io::Write;
+    let dir = workspace("rg_block_stdin");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trm"))
+        .args(["rg", "--block", "needle"])
+        .current_dir(&dir)
+        .env("TRM_NO_TELEMETRY", "1")
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"needle\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(text(&out.stdout).contains("needle"));
+    assert_eq!(
+        text(&out.stderr),
+        "trm rg: --block not applied: these matches have no block to show\n"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

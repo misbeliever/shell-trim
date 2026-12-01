@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Preserve `rg` output for unfamiliar searches**. Options such as `--stats`, `--json`, and `-c` use native ripgrep, as do searches with `RIPGREP_CONFIG_PATH` set. If TRM cannot parse a captured result, it prints every row from that search and warns about explicit limits or block expansion it could not apply. Explicit limits disable automatic block expansion. Filenames containing newlines no longer cause expansion from another file.
+
 - **Keep `ls` names accurate**. TRM compacts simple single-directory listings, preserves spaces in names, and quotes names that could be misread. Options that change the listing format, such as `-li` and `-lT`, use native output. Long listings with symlinks also keep native output so links and regular files remain distinguishable.
 
 - **Stop cutting `git log` without notice**. Only a plain `trm git log` is shortened, and it says when there are more than 20 commits. Ranges, paths, `--reverse`, `--grep` and every other argument now run as Git itself, keeping color, decorations and the pager; their use is recorded without sizes.

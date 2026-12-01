@@ -122,7 +122,16 @@ trm read src/big.ts --outline
 ---
 
 ### `trm rg` — Grouped Search + Auto-Block Expansion
-`trm rg` wraps ripgrep and accepts its flags (`-i`, `-F`, `-w`, `-g`, `-t`, `-C`, `--files`, `-l`, `-c`).
+`trm rg` wraps ripgrep and accepts its flags. It shortens only searches it understands:
+
+| Options | Result |
+|---|---|
+| `-n`, `-i`, `-S`, `-s`, `-w`, `-x`, `-F`, `-e`, `-g`, `-t`, `-T`, `-u`, `-H`, `--hidden`, `--no-ignore`, `--sort` and their long forms | Grouped, with block expansion for 1–3 hits |
+| The same with `-v`, `-m`, `-A`, `-B` or `-C` | Grouped, never expanded |
+| `-l`, `--files`, `--files-without-match` | Grouped file list |
+| Anything else, including `-c`, `-o`, `-r`, `--column`, `--json` and `--stats` | `rg` itself: its own bytes, exit status and terminal |
+
+**With `RIPGREP_CONFIG_PATH` set, every search is `rg` itself**, because a config can change what any option prints, so there are no `rg` savings. `--max`, `--per-file` and `--max-chars` turn automatic expansion off and apply even when the cut result is longer than native output; an explicit `--block` takes precedence over them. When a run cannot honor `--block` or one of those limits, including when captured output cannot be parsed, one line on stderr says so. If any captured line is not a match or context row (a binary-file message, a name containing a newline, text that is not UTF-8), every captured line is printed. The search runs once. That output, and grouped searches that would not be shorter, still carry the file names and line numbers TRM asked for.
 
 `trm grep` runs the real `grep`, so flags, patterns and searched files behave exactly as in `grep`. Its output is exact unless you ask for a limit with `--max N` or `--max-chars N`, and a limit applies only when every flag is on the safe list: `-r -R -n -i -w -x -E -F -H -I -s -v`, `-A/-B/-C N`, `--include=`, `--exclude=`, `--exclude-dir=`. Any other flag (`-c`, `-l`, `-o`, `-e`, `--line-buffered`, …) runs exactly like `grep`, streaming included. The `--hook` rewrite touches only safe-list `grep` commands with no pipe or redirect, where the output goes straight to the agent, and adds both limits (`--all` to opt out). Shortened matches are printed as they arrive, so a search that times out still shows them; the omitted-line count follows when `grep` finishes. `tail -f` is always handed to the real `tail`. `--max` and `--max-chars` go **before** `grep`'s own arguments (`trm grep --max 50 -rn foo .`): later, `grep` would read `--max` as its per-file `--max-count`, so `trm` stops with an error. They stay literal after `--` or as the value of a flag such as `-e`. `--max` limits the total lines across all files, and a notice counts the lines it dropped. Other `trm` options (`--all`, `--raw`, `--no-stats`) work before or after the pattern and paths, but directly after a `grep` flag they are passed to `grep` as that flag's value. The grouping and block expansion below apply to `trm rg` only.
 

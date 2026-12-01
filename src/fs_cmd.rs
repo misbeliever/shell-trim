@@ -423,7 +423,7 @@ fn find_notice(omitted: &str) -> String {
 /// Quoted and escaped if the name could be misread in grouped output: a newline splits
 /// it, `, ` and `(+` look like the separator and the omission marker, and a `"` or `\`
 /// could match another name's quoted form.
-fn quote_name(name: &str) -> String {
+pub(crate) fn quote_name(name: &str) -> String {
     let marks = name.contains(", ") || name.contains(" (+") || name.starts_with("(+");
     if marks || name.contains(['\n', '"', '\\']) {
         format!("{name:?}")
