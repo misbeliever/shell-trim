@@ -14,6 +14,7 @@ Why `trm` is built the way it is—based on real benchmarks and live session aud
 
 These rules apply to all new and changed behavior. Some older wrappers do not meet them yet.
 
+- Default workflows use native macOS and Linux tools, require no extra runtime dependencies, and keep startup and command execution fast. Recommend optional tools or modes only when comparable workloads show meaningful net token savings after accounting for retries and follow-up reads.
 - For every new wrapper feature, handle a command form in TRM only when its flags, option values, operands, and output semantics are understood. Otherwise, invoke the native tool with its arguments intact. Consume wrapper-only flags only where their role is unambiguous. Apply the same rule to hook rewrites.
 - Add a parity test for every new or changed wrapper behavior. Run the native tool and the TRM command with the same arguments, input, and fixture on macOS and Ubuntu. Compare stdout and stderr byte for byte and check the exact exit status. The one allowed extra is a single TRM hint on stderr after the native tool's own error rejects a TRM flag that was passed through. For intentional trimming, check that the displayed content comes from native output and that omissions are clear. Include an unsupported form to verify passthrough.
 - Output saved to a file is always exact. Trim only output known to go to a reader: a terminal, a pipe, or an agent's capture file that TRM can positively identify.
@@ -21,7 +22,8 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 ## 2. Always-On Fenced Rules (`AGENTS.md` / `GEMINI.md` / `CLAUDE.md`) Over `SKILL.md`
 
 - **Finding:** Agent skills (`SKILL.md`) use progressive disclosure—only their 1-line description is in context until the model consciously opens them. Quick muscle-memory shell calls (`head -n 5`, `grep`) bypass skills completely.
-- **Decision:** `trm install` manages a compact, **4-line `MANDATORY` rule block** fenced by `<!-- trm:start --> ... <!-- trm:end -->` in each agent's global always-on rules file (`~/.codex/AGENTS.md`, `~/.gemini/config/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`, `~/.pi/agent/AGENTS.md`, `~/.cursor/rules/trm.mdc`).
+- **Decision:** `trm install` manages a compact `MANDATORY` rule block with **four shared lines, including the heading, plus one agent-specific line where needed**. The count excludes the `<!-- trm:start -->` and `<!-- trm:end -->` markers. The block lives in each agent's global always-on rules file (`~/.codex/AGENTS.md`, `~/.gemini/config/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`, `~/.pi/agent/AGENTS.md`, `~/.cursor/rules/trm.mdc`).
+- Recheck this section whenever the installed rule block changes. Update the documented line count and behavior where needed.
 - **Rule of thumb:** Keep the rule block ultra-short (every extra line costs prompt tokens on every turn across every conversation), and never wrap tiny 1-line commands like `wc` whose rule line would cost more than it saves.
 
 ## 3. Opt-In Line Numbers (`-L`) & Mandatory Never-Expand Guard

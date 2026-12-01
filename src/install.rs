@@ -25,10 +25,9 @@ const CURSOR_FRONT_MATTER: &str = "---\ndescription: Always use trm for shell fi
 
 const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
-NEVER run raw `cat`, `head`, `tail`, `sed -n`, `rg`, `grep`, `ls`, `find`, `git status/diff/log`, `swift`, `swiftc`, or `cargo` — ALWAYS prefix with `trm`:
-- Read: `trm cat <f>`, `trm sed -n 'A,Bp' <f>`, `trm head/tail -n N <f>`, or `trm read <f> [-r A-B | -s <sym> | -c 300]`
-- Search, FS, Git & Build: `trm rg <pat>`, `trm ls`/`find`, `trm git status|diff|log`, `trm swift`/`swiftc`/`cargo` (`--all` or `--raw` for full)
-- `trm grep` is exact; prefer `trm rg` to search, or add `--max 50` to shorten";
+Always prefix these shell commands with `trm`: `cat`, `head`, `tail`, `sed -n`, `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`.
+- Read a range with `trm read <file> -r A-B` or a symbol with `trm read <file> -s <symbol>`.
+- Use `--all` for more results or `--raw` for untrimmed output.";
 
 const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 # Optional Claude Code PreToolUse hook installed by `trm install --hook`.
@@ -43,20 +42,20 @@ struct ClaudeSettingsUpdate {
 fn rule_block_for(agent: &str) -> String {
     let extra = match agent {
         "agy" => Some(
-            "- Native `read_file`: for code files >260L, prefer `trm read <f>` (outline) or `trm read <f> -s <sym>` over `read_file` (keep `read_file` for images/PDFs or small slices)",
+            "- For code files over 260 lines, prefer `trm read <file>`. Use native `read_file` for images, PDFs, and small slices.",
         ),
         "claude" => Some(
-            "- Native `Read`/`Grep`: for code files >260L or broad searches, prefer `trm read <f>` / `trm rg` over `Read`/`Grep` (keep `Read` for images/PDFs or small slices)",
+            "- For code files over 260 lines, prefer `trm read <file>`. For broad searches, prefer `trm grep <pattern> <path>`. Use native `Read` for images, PDFs, and small slices.",
         ),
-        "copilot" => Some(
-            "- Native `view`: for code files >260L, prefer `trm read <f>` (outline) or `trm read <f> -s <sym>` over full-file `view`",
-        ),
-        "pi" => Some(
-            "- Native `read`: for code files >260L, prefer `trm read <f>` (outline) or `trm read <f> -s <sym>` over full-file `read`",
-        ),
-        "cursor" => Some(
-            "- Prefer `trm read <f>` (outline) or `trm rg` in terminal commands for large files >260L",
-        ),
+        "copilot" => {
+            Some("- For code files over 260 lines, prefer `trm read <file>` over full-file `view`.")
+        }
+        "pi" => {
+            Some("- For code files over 260 lines, prefer `trm read <file>` over full-file `read`.")
+        }
+        "cursor" => {
+            Some("- For code files over 260 lines, prefer `trm read <file>` in the terminal.")
+        }
         _ => None, // codex uses shell + apply_patch directly
     };
     match extra {

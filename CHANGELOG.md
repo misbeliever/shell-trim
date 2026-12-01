@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Use native grep in installed agent rules**. The managed block defaults to `trm grep`, gives concise range and symbol examples, and explains when to use `--all` and `--raw`.
+
 - **Test tagged releases before publishing**. Publishing requires locked Cargo tests on macOS and Linux and successful builds for all release targets. Release builds use the lockfile, and all release workflow actions are pinned to full commit SHAs.
 
 - **Remove guessed Git savings from reports**. Compact `git status` and `git log` still count as usage. New and historical events for those summaries receive zero savings credit. `git diff` savings still use captured native output.
