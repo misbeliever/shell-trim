@@ -63,7 +63,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         let _ = io::stderr().write_all(&output.stderr);
     }
 
-    let code = output.status.code().unwrap_or(1);
+    let code = i32::from(crate::output::exit_status(output.status));
     if output.stdout.is_empty() {
         return Ok(ExitCode::from(code as u8));
     }
@@ -397,8 +397,8 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
         log(eff_mode, lines, raw_bytes, out_bytes);
     }
 
-    // grep uses 1 for "no match", so death by signal must report 2
-    Ok(ExitCode::from(status.code().unwrap_or(2) as u8))
+    // grep uses 1 for "no match" and 2 for an error: death by signal reports 128 and more
+    Ok(ExitCode::from(crate::output::exit_status(status)))
 }
 
 /// Print each line as it arrives, so a search that times out still shows its matches.

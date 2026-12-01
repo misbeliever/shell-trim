@@ -104,6 +104,19 @@ macro_rules! outln {
     };
 }
 
+/// What a shell reports for a finished child: its exit code, or 128 plus the signal that
+/// ended it (143 for SIGTERM, 137 for SIGKILL, 130 for SIGINT).
+pub(crate) fn exit_status(status: std::process::ExitStatus) -> u8 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return (128 + signal) as u8;
+        }
+    }
+    status.code().unwrap_or(1) as u8
+}
+
 /// Become the real tool, so streaming, signals and exit codes are exactly its own.
 pub(crate) fn exec_native(mut cmd: Command) -> Result<ExitCode, String> {
     #[cfg(unix)]

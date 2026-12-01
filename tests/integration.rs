@@ -7593,3 +7593,45 @@ fn the_claude_hook_leaves_commands_alone_in_auto_mode() {
         assert!(hook(mode).contains("trm cargo test"), "{mode:?}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_tool_killed_by_a_signal_gives_the_exit_status_a_shell_would() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("signal_status");
+    fs::write(dir.join("f"), "x\n").unwrap();
+    // `kill $$` ends the script itself: it exits by signal, not with a code
+    let stand_in = |name: &str, body: &str| {
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    // Each way a child's status is read: buffered, streamed, and the search and read runners
+    let forms: [(&str, &[&str]); 5] = [
+        ("git", &["git", "diff"]),
+        ("cargo", &["cargo", "test"]),
+        ("rg", &["rg", "x", "f"]),
+        ("grep", &["grep", "--max", "5", "-n", "x", "f"]),
+        ("head", &["head", "-n", "1", "f"]),
+    ];
+    for (tool, args) in forms {
+        for (body, expected) in [
+            ("kill -TERM $$", 143),
+            ("kill -KILL $$", 137),
+            ("kill -INT $$", 130),
+            ("exit 3", 3),
+            ("exit 0", 0),
+        ] {
+            stand_in(tool, &format!("echo out\n{body}"));
+            let out = trm_command()
+                .args(args)
+                .current_dir(&dir)
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(expected), "{args:?} {body}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

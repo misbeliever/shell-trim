@@ -81,7 +81,7 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
             bytes,
         );
     }
-    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+    Ok(ExitCode::from(crate::output::exit_status(status)))
 }
 
 /// The path a read is recorded under, with its detected language.

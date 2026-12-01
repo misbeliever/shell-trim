@@ -73,7 +73,7 @@ impl Tool<'_> {
         };
         let run = crate::stream::run(&mut self.command, filter, &mut watch)
             .map_err(|e| run_error(program, e))?;
-        let code = run.status.code().unwrap_or(1);
+        let code = i32::from(crate::output::exit_status(run.status));
         let flag = rejected.map(|at| args[at].as_str());
         crate::cli::hint_after_failure(program, flag, code);
         if let Some(e) = run.write_error {
@@ -107,7 +107,7 @@ impl Tool<'_> {
     ) -> Result<ExitCode, String> {
         let program = self.program;
         let output = self.command.output().map_err(|e| run_error(program, e))?;
-        let code = output.status.code().unwrap_or(1);
+        let code = i32::from(crate::output::exit_status(output.status));
         let exit = ExitCode::from(code as u8);
         let hint = || {
             let args = &self.opts.args;
