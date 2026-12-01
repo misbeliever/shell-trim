@@ -31,11 +31,16 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         .iter()
         .any(|a| matches!(a.as_str(), "-c" | "--count" | "--count-matches"));
 
+    // Rows trm cannot read back are rg's own output, untouched
+    let plain = opts.raw || has_other_row_form(&opts.rg_args);
+    let parsed = !plain && !is_files_mode && !is_count_mode;
+
     let mut cmd = Command::new("rg");
     cmd.stdin(Stdio::inherit());
     cmd.arg("--color=never");
-    if !is_files_mode && !is_count_mode && !opts.raw {
-        cmd.args(["--no-heading", "--with-filename", "--line-number"]);
+    if parsed {
+        // A NUL after each path: paths may contain `:12:` or `-2-` themselves
+        cmd.args(["--no-heading", "--with-filename", "--line-number", "--null"]);
     }
     cmd.args(&opts.rg_args);
 
@@ -56,8 +61,14 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(code as u8));
     }
 
-    let raw_bytes = output.stdout.len();
     let raw_str = String::from_utf8_lossy(&output.stdout);
+    // What rg would have printed without `--null`
+    let native = if parsed {
+        restore_separators(&output.stdout)
+    } else {
+        output.stdout.clone()
+    };
+    let raw_bytes = native.len();
 
     let has_explicit_context = opts.rg_args.iter().any(|a| {
         matches!(
@@ -68,14 +79,15 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             || a.starts_with("-B")
     });
 
-    let (rendered, eff_mode) = if opts.raw || is_count_mode {
-        (raw_str.into_owned(), "raw")
+    // `None` returns the native bytes
+    let (rendered, eff_mode) = if plain || is_count_mode {
+        (None, "raw")
     } else if is_files_mode {
         let formatted = format_files_list(&raw_str, opts.all);
         if formatted.len() >= raw_bytes {
-            (raw_str.into_owned(), "raw")
+            (None, "raw")
         } else {
-            (formatted, if opts.all { "all" } else { "files" })
+            (Some(formatted), if opts.all { "all" } else { "files" })
         }
     } else {
         // Auto-expand to enclosing function/context blocks when 1..=3 matches (or --block forced)
@@ -86,7 +98,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         };
         if try_block {
             if let Some(expanded) = try_expand_blocks(&raw_str, opts.block == Some(true)) {
-                (expanded, "block")
+                (Some(expanded), "block")
             } else {
                 format_grouped_or_raw(&raw_str, raw_bytes, opts)
             }
@@ -95,8 +107,9 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         }
     };
 
-    let out_bytes = rendered.len();
-    crate::output::write(rendered.as_bytes())?;
+    let bytes = rendered.as_ref().map_or(&native[..], |s| s.as_bytes());
+    let out_bytes = bytes.len();
+    crate::output::write(bytes)?;
 
     if opts.log_stats {
         let query_key = extract_query_key(&opts.rg_args);
@@ -285,7 +298,7 @@ fn format_grouped_or_raw(
     raw_str: &str,
     raw_bytes: usize,
     opts: &SearchOptions,
-) -> (String, &'static str) {
+) -> (Option<String>, &'static str) {
     let cfg = Config::load();
     let max_total = if opts.all {
         usize::MAX
@@ -299,10 +312,11 @@ fn format_grouped_or_raw(
     };
     let max_chars = opts.max_chars.unwrap_or(cfg.rg_max_chars);
     let formatted = format_matches(raw_str, max_total, per_file, max_chars);
-    if formatted.len() >= raw_bytes {
-        (raw_str.to_string(), "raw")
-    } else {
-        (formatted, if opts.all { "all" } else { "grouped" })
+    match formatted {
+        Some(formatted) if formatted.len() < raw_bytes => {
+            (Some(formatted), if opts.all { "all" } else { "grouped" })
+        }
+        _ => (None, "raw"),
     }
 }
 
@@ -432,34 +446,86 @@ struct MatchLine<'a> {
     text: &'a str,
 }
 
-fn parse_rg_line(line: &str) -> Option<(&str, &str, char, &str)> {
-    // Standard match: `path:123:text`
-    // Context line:   `path-123-text`
-    // Prefer ':' first since filenames rarely contain `:<digits>:`
-    if let Some((path, rest)) = line.split_once(':')
-        && let Some((num, text)) = rest.split_once(':')
-        && !num.is_empty()
-        && num.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Some((path, num, ':', text));
-    }
-    // Context line fallback (`-C`/`-A`/`-B`)
-    let bytes = line.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'-' && idx > 0 {
-            let rest = &line[idx + 1..];
-            if let Some((num, text)) = rest.split_once('-')
-                && !num.is_empty()
-                && num.bytes().all(|b| b.is_ascii_digit())
+/// Flags whose output is not `path NUL line:text`, or whose NULs belong to the user.
+fn has_other_row_form(args: &[String]) -> bool {
+    let mut args = args.iter().take_while(|a| *a != "--").peekable();
+    std::iter::from_fn(|| args.next().map(|a| (a, args.peek().copied()))).any(|(a, next)| {
+        // Color codes sit between the path and the line number
+        let color = match a.strip_prefix("--color") {
+            Some("") => next.map(String::as_str),
+            Some(value) => value.strip_prefix('='),
+            None => None,
+        };
+        if color.is_some_and(|value| value != "never") {
+            return true;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            // Plain `--files`, `-l` and `--count` modes have their own handling
+            return [
+                "no-line-number",
+                "heading",
+                "pretty",
+                "no-filename",
+                "json",
+                "null",
+                "null-data",
+                "field-match-separator",
+                "field-context-separator",
+                "type-list",
+                "help",
+                "version",
+            ]
+            .contains(&name);
+        }
+        // In a bundle such as `-iN`, letters stop where a flag takes the rest as its value
+        a != "-l"
+            && a != "-c"
+            && a.strip_prefix('-').is_some_and(|bundle| {
+                bundle
+                    .chars()
+                    .take_while(|c| !"ABCEMTdefgjmrt".contains(*c))
+                    .any(|c| "NI0plch".contains(c))
+            })
+    })
+}
+
+/// Turn `path NUL 12:text` back into `path:12:text`, and context rows into `path-12-text`.
+fn restore_separators(output: &[u8]) -> Vec<u8> {
+    let mut native = Vec::with_capacity(output.len());
+    for line in output.split_inclusive(|&b| b == b'\n') {
+        let start = native.len();
+        native.extend_from_slice(line);
+        if let Some(nul) = line.iter().position(|&b| b == 0) {
+            let after = &line[nul + 1..];
+            let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+            // Without a line number and its separator, keep the NUL rather than guess
+            if let Some(&separator @ (b':' | b'-')) = after.get(digits)
+                && digits > 0
             {
-                return Some((&line[..idx], num, '-', text));
+                native[start + nul] = separator;
             }
         }
     }
-    None
+    native
 }
 
-fn format_matches(raw: &str, max_total: usize, per_file: usize, max_chars: usize) -> String {
+/// A `--null` row: path, line number, `:` for a match or `-` for context, text.
+fn parse_rg_line(line: &str) -> Option<(&str, &str, char, &str)> {
+    let (path, rest) = line.split_once('\0')?;
+    let end = rest.find(|c: char| !c.is_ascii_digit())?;
+    let separator = rest[end..].chars().next()?;
+    (end > 0 && matches!(separator, ':' | '-'))
+        .then(|| (path, &rest[..end], separator, &rest[end + 1..]))
+}
+
+/// `None` when no row can be grouped.
+fn format_matches(
+    raw: &str,
+    max_total: usize,
+    per_file: usize,
+    max_chars: usize,
+) -> Option<String> {
     let mut order: Vec<&str> = Vec::new();
     let mut groups: BTreeMap<&str, Vec<MatchLine<'_>>> = BTreeMap::new();
     let mut unparsed: Vec<&str> = Vec::new();
@@ -483,7 +549,7 @@ fn format_matches(raw: &str, max_total: usize, per_file: usize, max_chars: usize
     }
 
     if order.is_empty() {
-        return raw.to_string();
+        return None;
     }
 
     let mut out = String::with_capacity(raw.len().min(16_384));
@@ -584,7 +650,7 @@ fn format_matches(raw: &str, max_total: usize, per_file: usize, max_chars: usize
         out.push('\n');
     }
 
-    out
+    Some(out)
 }
 
 fn format_files_list(raw: &str, show_all: bool) -> String {
@@ -664,6 +730,18 @@ fn truncate_clean(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separators_are_restored_only_when_a_line_number_follows() {
+        assert_eq!(
+            restore_separators(b"a\x001-x\na\x002:y\n--\n"),
+            b"a-1-x\na:2:y\n--\n"
+        );
+        // Nothing to read the separator from: the NUL stays rather than guessing
+        for row in [&b"a\0\x1b[32m1-x\n"[..], b"a\0text\n", b"a\x0012\n"] {
+            assert_eq!(restore_separators(row), row);
+        }
+    }
 
     #[test]
     fn shortens_grep_only_for_known_safe_flags() {

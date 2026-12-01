@@ -223,7 +223,8 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let raw_str = String::from_utf8_lossy(&output.stdout);
     let total_lines = raw_str.lines().count().max(1);
 
-    let (rendered, eff_mode) = if opts.raw {
+    // NUL-separated output (`-print0`) is data for another tool: never regroup it
+    let (rendered, eff_mode) = if opts.raw || output.stdout.contains(&0) {
         (raw_str.into_owned(), "raw")
     } else {
         let compact = compact_find_output(&raw_str, opts.all);
@@ -241,8 +242,14 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         }
     };
 
-    let out_bytes = rendered.len();
-    crate::output::write(rendered.as_bytes())?;
+    // Untrimmed output keeps its original bytes
+    let bytes = if eff_mode == "raw" {
+        &output.stdout[..]
+    } else {
+        rendered.as_bytes()
+    };
+    let out_bytes = bytes.len();
+    crate::output::write(bytes)?;
 
     if opts.log_stats {
         let req_mode = if opts.raw {

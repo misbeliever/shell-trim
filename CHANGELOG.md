@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Preserve search results and diff content**. Grouped `trm rg` keeps paths containing colons and dashes with their match and context rows. Explicitly colored output keeps ripgrep’s native formatting. `trm find -print0` preserves the original bytes, and trimmed Git diffs retain changed lines that resemble file headers.
+
 - **Preserve directory labels in `trm ls`**. Multi-directory and recursive listings retain native output so each entry stays under its directory heading. Single-directory listings can still be trimmed.
 
 - **Keep important Git state in summaries**. Compact status reports in-progress operations such as merges and rebases. Diffs retain file mode changes, including for skipped lockfiles. An explicit `git log` count preserves Git’s full commit messages.

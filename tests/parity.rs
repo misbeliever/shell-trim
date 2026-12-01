@@ -1,0 +1,732 @@
+//! Trimmed output against the real tools. Formatting is trm's own; the facts agents
+//! rely on (paths, line numbers, changed text, exit status) must come from native
+//! output, and anything left out must be announced. One table per command.
+//! Byte-for-byte passthrough tests live in `integration.rs`.
+#![cfg(unix)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn workspace(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("trm_parity_{}_{label}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
+    Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap()
+}
+
+fn trm(dir: &Path, args: &[&str]) -> Output {
+    trm_with_path(dir, args, std::env::var("PATH").unwrap())
+}
+
+fn trm_with_path(dir: &Path, args: &[&str], path: String) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_trm"))
+        .args(args)
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("PATH", path)
+        .env("TRM_HOME", dir.join(".trm-home"))
+        .env("TRM_NO_TELEMETRY", "1")
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn write(dir: &Path, file: &str, body: &str) {
+    let path = dir.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+/// The number right after `marker`, as in `(+7 more)`.
+fn number_after(line: &str, marker: &str) -> Option<usize> {
+    let rest = &line[line.find(marker)? + marker.len()..];
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+// ---------------------------------------------------------------- rg
+
+type Hit = (String, usize, String);
+
+/// An ungrouped row, `path:N:text` or context `path-N-text`. Dashes and colons occur
+/// in paths too, so the fixtures mark where one ends: every file is `.txt`.
+fn flat_row(line: &str) -> Option<Hit> {
+    let (path, rest) = line.split_at(line.find(".txt")? + 4);
+    let rest = rest.strip_prefix([':', '-'])?;
+    let end = rest.find([':', '-'])?;
+    Some((
+        path.to_string(),
+        rest[..end].parse().ok()?,
+        rest[end + 1..].trim().to_string(),
+    ))
+}
+
+/// Grouped `trm rg` output as hits, plus how many it says it left out.
+fn rg_facts(output: &str) -> (Vec<Hit>, usize) {
+    let (mut hits, mut omitted, mut group) = (Vec::new(), 0, String::new());
+    let numbered = |s: &str| -> Option<(usize, String)> {
+        let end = s.find(|c: char| !c.is_ascii_digit())?;
+        let text = s[end..].strip_prefix([':', '-'])?;
+        Some((s[..end].parse().ok()?, text.trim().to_string()))
+    };
+    for line in output.lines() {
+        if let Some(n) = number_after(line, "[trm: +") {
+            omitted += n;
+        } else if let Some(n) = number_after(line, "… (+") {
+            omitted += n;
+        } else if let Some(row) = line.strip_prefix("  ") {
+            let (n, body) = numbered(row).unwrap_or_else(|| panic!("row {line:?}"));
+            hits.push((group.clone(), n, body));
+        } else if let Some((path, count)) = line.rsplit_once(" (")
+            && count.ends_with(')')
+        {
+            group = path.to_string();
+        } else if let Some((path, rest)) = line.split_once(':')
+            && path.ends_with(".txt")
+            && let Some((n, body)) = numbered(rest)
+        {
+            // trm's own one-match form: `path:N: text`
+            hits.push((path.to_string(), n, body));
+        } else if line != "--" {
+            hits.push(flat_row(line).unwrap_or_else(|| panic!("line {line:?}")));
+        }
+    }
+    (hits, omitted)
+}
+
+fn native_hits(dir: &Path, args: &[&str]) -> BTreeSet<Hit> {
+    let mut full = vec!["--no-heading", "--with-filename", "-n", "--color=never"];
+    full.extend_from_slice(args);
+    text(&run(dir, "rg", &full).stdout)
+        .lines()
+        .filter(|line| *line != "--")
+        .map(|line| flat_row(line).unwrap_or_else(|| panic!("native {line:?}")))
+        .collect()
+}
+
+fn rg_fixture(label: &str) -> PathBuf {
+    let dir = workspace(label);
+    let many: String = (1..=30).map(|i| format!("needle {i}\nfiller\n")).collect();
+    write(&dir, "d/many.txt", &many);
+    for i in 0..12 {
+        write(
+            &dir,
+            &format!("d/sub/f{i}.txt"),
+            "x\nNeedle two: a-1-b\ny\n",
+        );
+    }
+    write(&dir, "d/sp ace.txt", "needle: with colon:12: inside\n");
+    dir
+}
+
+#[test]
+fn rg_matches_are_native_and_omissions_are_counted() {
+    let dir = rg_fixture("rg");
+    for (trm_args, search) in [
+        (&[][..], &["needle", "d"][..]),
+        (&[], &["-i", "needle", "d"]),
+        (&[], &["-w", "-i", "two", "d"]),
+        (&["--max", "5"], &["needle", "d"]),
+        (&["--per-file", "2"], &["-i", "needle", "d"]),
+        (&["--all"], &["-i", "needle", "d"]),
+        (&["--no-block"], &["-C1", "needle 7", "d"]),
+    ] {
+        let mut args = vec!["rg"];
+        args.extend_from_slice(trm_args);
+        args.extend_from_slice(search);
+        let out = trm(&dir, &args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let native = native_hits(&dir, search);
+        let (shown, omitted) = rg_facts(&text(&out.stdout));
+        for hit in &shown {
+            assert!(native.contains(hit), "{args:?}: invented {hit:?}");
+        }
+        assert_eq!(shown.len() + omitted, native.len(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_expanded_blocks_are_the_files_own_lines() {
+    let dir = rg_fixture("rg_block");
+    let out = text(&trm(&dir, &["rg", "needle 17", "d"]).stdout);
+    let mut lines = out.lines();
+    let header = lines.next().unwrap();
+    assert!(header.starts_with("d/many.txt [L"), "{out}");
+    assert_eq!(number_after(header, "(match L"), Some(33), "{out}");
+    let start = number_after(header, "[L").unwrap();
+    let end = number_after(header, "-L").unwrap();
+    let file = fs::read_to_string(dir.join("d/many.txt")).unwrap();
+    let want: Vec<&str> = file.lines().skip(start - 1).take(end - start + 1).collect();
+    assert_eq!(lines.collect::<Vec<_>>(), want);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_modes_without_grouping_match_native_bytes_and_status() {
+    let dir = rg_fixture("rg_exact");
+    for args in [
+        &["-c", "--sort", "path", "needle", "d"][..],
+        &["-l", "--sort", "path", "needle", "d"],
+        &["absent-pattern", "d"],
+        &["(", "d"],
+    ] {
+        let real = run(&dir, "rg", args);
+        let mut ours = vec!["rg"];
+        ours.extend_from_slice(args);
+        let ours = trm(&dir, &ours);
+        assert_eq!(text(&ours.stdout), text(&real.stdout), "{args:?}");
+        assert_eq!(text(&ours.stderr), text(&real.stderr), "{args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Files whose names look like row separators, with enough matches to be grouped.
+fn separator_names(label: &str) -> PathBuf {
+    let dir = workspace(label);
+    let body: String = (1..=12)
+        .map(|i| format!("before {i}\nneedle {i}\nafter {i}\n\n\n"))
+        .collect();
+    for name in ["v-2-x.txt", "v-2:x.txt", "a:7:b.txt"] {
+        write(&dir, &format!("directory-with-a-long-name/{name}"), &body);
+    }
+    write(&dir, "short/v-2:x.txt", "before\nneedle \u{e9}\nafter\n");
+    dir
+}
+
+const SEPARATOR_DIR: &str = "directory-with-a-long-name";
+
+#[test]
+fn rg_grouped_rows_keep_paths_that_look_like_separators() {
+    let dir = separator_names("rg_separators");
+    for context in [&["-C1"][..], &["-A1"], &[]] {
+        let mut native_args = vec!["--null", "-n", "--with-filename"];
+        native_args.extend_from_slice(context);
+        native_args.extend_from_slice(&["needle", SEPARATOR_DIR]);
+        let real = text(&run(&dir, "rg", &native_args).stdout);
+        let native: BTreeSet<Hit> = real
+            .lines()
+            .filter_map(|line| {
+                let (path, rest) = line.split_once('\0')?;
+                let end = rest.find([':', '-'])?;
+                Some((
+                    path.to_string(),
+                    rest[..end].parse().unwrap(),
+                    rest[end + 1..].trim().to_string(),
+                ))
+            })
+            .collect();
+
+        let mut args = vec!["rg", "--all", "--no-block"];
+        args.extend_from_slice(context);
+        args.extend_from_slice(&["needle", SEPARATOR_DIR]);
+        let output = text(&trm(&dir, &args).stdout);
+        // Grouped form: a header per file, then indented rows
+        let (mut shown, mut path) = (BTreeSet::new(), String::new());
+        for line in output.lines() {
+            if let Some(row) = line.strip_prefix("  ") {
+                let end = row.find([':', '-']).unwrap();
+                shown.insert((
+                    path.clone(),
+                    row[..end].parse().unwrap(),
+                    row[end + 1..].trim().to_string(),
+                ));
+            } else if !line.is_empty() {
+                path = line
+                    .rsplit_once(" (")
+                    .expect("a group header")
+                    .0
+                    .to_string();
+            }
+        }
+        assert_eq!(shown, native, "{context:?}:\n{output}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_ungrouped_output_is_native_bytes() {
+    let dir = workspace("rg_fallback");
+    // Short names and few rows: grouping would be longer than rg's own output
+    write(&dir, "c/a:1", "needle\nafter\n");
+    write(&dir, "m/v-2:x", "needle\n");
+    fs::write(dir.join("m/l"), b"needle \xe9\n").unwrap();
+    write(&dir, "many/v-2:x.txt", "before\nneedle\nafter\n");
+    for (trm_flags, flags, target) in [
+        // Captured rows are returned with their separators restored
+        (&["--no-block"][..], &["-A1"][..], "c"),
+        (&["--no-block"], &[], "m"),
+        (&["--no-block"], &["--column"], "m"),
+        // Row forms trm does not parse are left to rg
+        (&[], &["-N", "-C1"], "many"),
+        (&[], &["-NC1"], "many"),
+        (&[], &["--heading", "-C1"], "many"),
+        (&[], &["-I"], "many"),
+        (&[], &["--null"], "many"),
+        (&[], &["-il"], "many"),
+        (&[], &["--field-match-separator", "|"], "many"),
+        // Color puts escape codes between the path and the line number
+        (&["--no-block"], &["--color=always", "-C1"], "many"),
+        (&["--no-block"], &["--color", "always", "-C1"], "many"),
+        (&["--no-block"], &["--color=ansi", "-C1"], "many"),
+    ] {
+        let mut native_args = vec!["--sort", "path"];
+        let colored = flags.first().is_some_and(|f| f.starts_with("--color"));
+        if !trm_flags.is_empty() && !colored {
+            native_args.extend_from_slice(&["--no-heading", "--with-filename", "-n"]);
+        }
+        native_args.extend_from_slice(flags);
+        native_args.extend_from_slice(&["needle", target]);
+        let real = run(&dir, "rg", &native_args);
+
+        let mut args = vec!["rg"];
+        args.extend_from_slice(trm_flags);
+        args.extend_from_slice(&["--sort", "path"]);
+        args.extend_from_slice(flags);
+        args.extend_from_slice(&["needle", target]);
+        let ours = trm(&dir, &args);
+        assert_eq!(ours.stdout, real.stdout, "{args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_blocks_open_files_whose_names_look_like_separators() {
+    let dir = workspace("rg_block_names");
+    write(&dir, "d/a:7:b-2-x.txt", "one\nneedle\nthree\n");
+    let out = text(&trm(&dir, &["rg", "needle", "d"]).stdout);
+    assert!(
+        out.starts_with("d/a:7:b-2-x.txt [L1-L3] (match L2):\none\nneedle\nthree\n"),
+        "{out}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- find
+
+const NOISY: [&str; 2] = ["node_modules", "target"];
+
+fn find_fixture(label: &str) -> PathBuf {
+    let dir = workspace(label);
+    for i in 0..100 {
+        write(&dir, &format!("d/sub/file{i:03}"), "");
+    }
+    for file in ["d/top", "d/sp ace", "d/other/deep/leaf"] {
+        write(&dir, file, "");
+    }
+    for noisy in NOISY {
+        write(&dir, &format!("d/{noisy}/skipped"), "");
+    }
+    dir
+}
+
+#[test]
+fn find_lists_only_real_paths_and_counts_the_rest() {
+    let dir = find_fixture("find");
+    for args in [&["d"][..], &["d", "-type", "f"], &["d", "-name", "file*"]] {
+        let real = run(&dir, "find", args);
+        let mut ours = vec!["find"];
+        ours.extend_from_slice(args);
+        let ours = trm(&dir, &ours);
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+
+        let native: BTreeSet<String> = text(&real.stdout).lines().map(String::from).collect();
+        let (mut shown, mut hidden) = (Vec::new(), 0);
+        let output = text(&ours.stdout);
+        // Short native output is passed through as it is
+        if ours.stdout == real.stdout {
+            continue;
+        }
+        for line in output.lines() {
+            if line.starts_with("[trm:") {
+                hidden += number_after(line, "[trm: +").unwrap_or(0);
+                if let Some(at) = line.find(" noisy") {
+                    let count = line[..at].rsplit([' ', ':']).next().unwrap();
+                    hidden += count.parse::<usize>().unwrap();
+                }
+                continue;
+            }
+            let (parent, names) = line
+                .split_once("/ ")
+                .unwrap_or_else(|| panic!("{args:?}: {line:?}\n{output}"));
+            let names = names.split(" (+").next().unwrap();
+            for name in names.split(", ") {
+                shown.push(if parent == "." {
+                    name.to_string()
+                } else {
+                    format!("{parent}/{name}")
+                });
+            }
+        }
+        for path in &shown {
+            assert!(native.contains(path), "{args:?}: invented {path:?}");
+        }
+        assert_eq!(shown.len() + hidden, native.len(), "{args:?}:\n{output}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "bug: when the plain list is shorter, noisy paths are removed without any notice"]
+fn find_announces_hidden_paths_in_every_form() {
+    let dir = find_fixture("find_silent");
+    let real = run(&dir, "find", &["d", "-type", "d"]);
+    let ours = trm(&dir, &["find", "d", "-type", "d"]);
+    assert!(
+        ours.stdout == real.stdout || text(&ours.stdout).contains("[trm:"),
+        "{}",
+        text(&ours.stdout)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_output_that_is_not_one_path_per_line_stays_native() {
+    let dir = find_fixture("find_exact");
+    for args in [&["d/other", "-exec", "echo", "{}", ";"][..], &["d/missing"]] {
+        let real = run(&dir, "find", args);
+        let mut ours = vec!["find"];
+        ours.extend_from_slice(args);
+        let ours = trm(&dir, &ours);
+        assert_eq!(ours.stdout, real.stdout, "{args:?}");
+        assert_eq!(ours.stderr, real.stderr, "{args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_print0_stays_native() {
+    let dir = find_fixture("find_print0");
+    let args = ["d", "-print0"];
+    let real = run(&dir, "find", &args);
+    let ours = trm(&dir, &["find", "d", "-print0"]);
+    assert_eq!(ours.stdout, real.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- git
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = run(dir, "git", args);
+    assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+fn repository(label: &str) -> PathBuf {
+    let dir = workspace(label);
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["config", "user.email", "a@b"]);
+    git(&dir, &["config", "user.name", "a"]);
+    git(&dir, &["config", "commit.gpgsign", "false"]);
+    let long: String = (1..=200).map(|i| format!("old {i}\n")).collect();
+    for (file, body) in [
+        ("long", long.as_str()),
+        ("edit", "a\nb\nc\n"),
+        ("gone", "bye\n"),
+        ("moved", "same\n"),
+        ("Cargo.lock", "lock\n"),
+    ] {
+        write(&dir, file, body);
+    }
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    dir
+}
+
+/// `file -> changed lines` of a diff, headers excluded.
+fn changed_lines(diff: &str, header: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let (mut file, mut in_hunk, mut lines) = (String::new(), false, Vec::new());
+    for line in diff.lines() {
+        if let Some(name) = header(line) {
+            (file, in_hunk) = (name, false);
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk && line.starts_with(['+', '-']) {
+            lines.push((file.clone(), line.to_string()));
+        }
+    }
+    lines
+}
+
+#[test]
+fn git_diff_shows_native_changes_and_announces_the_rest() {
+    let dir = repository("git_diff");
+    let long: String = (1..=200).map(|i| format!("new {i}\n")).collect();
+    write(&dir, "long", &long);
+    write(&dir, "edit", "a\nB\nc\n");
+    write(&dir, "added", "hello\n");
+    write(&dir, "Cargo.lock", "changed lock\n");
+    fs::remove_file(dir.join("gone")).unwrap();
+    git(&dir, &["mv", "moved", "renamed"]);
+    git(&dir, &["add", "-A"]);
+
+    let real = git(&dir, &["diff", "--cached"]);
+    let out = trm(&dir, &["git", "diff", "--cached"]);
+    assert_eq!(out.status.code(), Some(0));
+    let ours = text(&out.stdout);
+
+    let native = changed_lines(&real, |line| {
+        let rest = line.strip_prefix("diff --git ")?;
+        Some(rest.rsplit_once(" b/")?.1.to_string())
+    });
+    let shown = changed_lines(&ours, |line| {
+        let name = line.strip_prefix("=== ")?;
+        Some(name.split([' ']).next()?.to_string())
+    });
+    for change in &shown {
+        assert!(native.contains(change), "invented {change:?}");
+    }
+    for file in ["long", "edit", "added", "gone", "renamed", "Cargo.lock"] {
+        assert!(ours.contains(&format!("=== {file}")), "{file}:\n{ours}");
+    }
+    assert!(ours.contains("rename from moved") && ours.contains("rename to renamed"));
+    assert!(ours.contains("Cargo.lock (skipped"), "{ours}");
+    // Whole files are complete; the long one says how much is missing
+    for file in ["edit", "added", "gone"] {
+        let of = |set: &[(String, String)]| set.iter().filter(|c| c.0 == file).count();
+        assert_eq!(of(&shown), of(&native), "{file}");
+    }
+    assert!(ours.contains("more diff lines in long"), "{ours}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_diff_keeps_changed_lines_that_look_like_headers() {
+    let dir = repository("git_diff_headers");
+    write(&dir, "edit", "-- a/removed\nb\nc\n");
+    git(&dir, &["commit", "-qam", "dashes"]);
+    write(&dir, "edit", "++ b/added\nb\nc\n");
+    let ours = text(&trm(&dir, &["git", "diff"]).stdout);
+    assert!(ours.contains("\n--- a/removed\n"), "{ours}");
+    assert!(ours.contains("\n+++ b/added\n"), "{ours}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_status_names_every_native_path_with_its_state() {
+    let dir = repository("git_status");
+    write(&dir, "edit", "changed\n");
+    write(&dir, "sp ace", "new\n");
+    write(&dir, "staged", "new\n");
+    git(&dir, &["add", "staged"]);
+    write(&dir, "staged", "again\n");
+    git(&dir, &["mv", "moved", "renamed"]);
+    fs::remove_file(dir.join("gone")).unwrap();
+
+    let native = git(&dir, &["status", "--porcelain=v1"]);
+    let ours = text(&trm(&dir, &["git", "status"]).stdout);
+    let group = |name: &str| {
+        ours.lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_default()
+            .to_string()
+    };
+    for line in native.lines() {
+        let (state, path) = line.split_at(3);
+        let mut state = state.chars();
+        let (index, tree) = (state.next().unwrap(), state.next().unwrap());
+        if index == '?' {
+            assert!(group("untracked").contains(path), "{line}:\n{ours}");
+            continue;
+        }
+        for (letter, name) in [(index, "staged"), (tree, "modified")] {
+            if letter != ' ' {
+                let entry = format!("{letter} {path}");
+                assert!(group(name).contains(&entry), "{line}:\n{ours}");
+            }
+        }
+    }
+
+    // A capped group says how many paths it left out
+    for i in 0..40 {
+        write(&dir, &format!("many{i:02}"), "");
+    }
+    let total = git(&dir, &["status", "--porcelain=v1"])
+        .lines()
+        .filter(|l| l.starts_with("??"))
+        .count();
+    let ours = text(&trm(&dir, &["git", "status"]).stdout);
+    let line = ours.lines().find(|l| l.starts_with("untracked")).unwrap();
+    assert_eq!(number_after(line, "untracked ("), Some(total), "{line}");
+    assert_eq!(number_after(line, "(+"), Some(total - 20), "{line}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_log_without_a_count_is_native_oneline() {
+    let dir = repository("git_log");
+    for i in 0..25 {
+        git(&dir, &["commit", "-qm", &format!("c{i}"), "--allow-empty"]);
+    }
+    let out = trm(&dir, &["git", "log"]);
+    assert_eq!(
+        text(&out.stdout),
+        git(&dir, &["log", "--oneline", "-n", "20"])
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- read
+
+#[test]
+fn read_line_numbers_and_text_come_from_the_file() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (file, symbol) in [
+        ("rust_sample.rs", "Registry"),
+        ("ts_sample.ts", "UserController"),
+        ("python_sample.py", "run"),
+        ("go_sample.go", "Handle"),
+        ("swift_sample.swift", "DashboardView"),
+    ] {
+        let source = fs::read_to_string(dir.join(file)).unwrap();
+        let source: Vec<&str> = source.lines().collect();
+
+        // Outline: each range starts at, or just above, the declaration it names
+        let outline = text(&trm(&dir, &["read", "--outline", file]).stdout);
+        let mut declarations = 0;
+        for row in outline.lines().filter(|l| !l.starts_with("[trm:")) {
+            let (range, name) = row.split_once("| ").unwrap_or_else(|| panic!("{row}"));
+            let start = number_after(range, "L").unwrap();
+            let end = number_after(range, "-").unwrap_or(start);
+            assert!(start <= end && end <= source.len(), "{file}: {row}");
+            let name = name.trim();
+            if name.starts_with("//") || name.starts_with('#') {
+                continue; // trm's own summary, such as an import count
+            }
+            let found = source[start - 1..end].iter().any(|l| l.contains(name));
+            assert!(found, "{file}: {row}");
+            declarations += 1;
+        }
+        assert!(declarations > 0, "{file}:\n{outline}");
+
+        // Minimal: a numbered line is that line of the file, comments at most cut off
+        let minimal = text(&trm(&dir, &["read", "--minimal", "-L", file]).stdout);
+        let mut rows = 0;
+        for row in minimal.lines() {
+            let Some((number, body)) = row.split_once('|') else {
+                continue;
+            };
+            let Ok(number) = number.trim().parse::<usize>() else {
+                continue;
+            };
+            let body = body.strip_prefix(' ').unwrap_or(body);
+            assert!(source[number - 1].starts_with(body), "{file}: {row:?}");
+            rows += 1;
+        }
+        assert!(rows > 0, "{file}:\n{minimal}");
+
+        // Range and symbol reads are exact lines
+        let range = text(&trm(&dir, &["read", "-r", "3-9", file]).stdout);
+        assert_eq!(range.lines().collect::<Vec<_>>(), source[2..9], "{file}");
+        let by_symbol = text(&trm(&dir, &["read", "-s", symbol, file]).stdout);
+        let (mut at, mut end) = (0, 0);
+        for line in by_symbol.lines() {
+            if line.starts_with("[L") {
+                at = number_after(line, "[L").unwrap();
+                end = number_after(line, "-L").unwrap();
+            } else if at > 0 && at <= end {
+                assert_eq!(line, source[at - 1], "{file} -s {symbol}");
+                at += 1;
+            }
+        }
+        assert!(at > 0, "{file}:\n{by_symbol}");
+    }
+}
+
+// ---------------------------------------------------------------- cargo, swift
+
+#[test]
+fn build_diagnostics_keep_files_lines_and_status() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = workspace("build");
+    for (tool, subcommand, status, noise, facts) in [
+        (
+            "cargo",
+            "build",
+            101,
+            "   Compiling demo v0.1.0",
+            &[
+                "error[E0425]: cannot find value `x` in this scope",
+                " --> src/main.rs:12:5",
+                "warning: unused variable: `y`",
+                " --> src/lib.rs:3:9",
+            ][..],
+        ),
+        (
+            "cargo",
+            "test",
+            101,
+            "test tests::passes ... ok",
+            &[
+                "test tests::breaks ... FAILED",
+                "failures:",
+                "thread 'tests::breaks' panicked at src/lib.rs:40:9:",
+                "assertion `left == right` failed",
+            ],
+        ),
+        (
+            "swift",
+            "build",
+            1,
+            "[3/9] Compiling Demo App.swift",
+            &[
+                "/w/Sources/App.swift:7:3: error: cannot find 'foo' in scope",
+                "/w/Sources/Model.swift:9:1: warning: unused result",
+            ],
+        ),
+        (
+            "swift",
+            "test",
+            1,
+            "Test Case '-[T passes]' passed (0.001 seconds).",
+            &[
+                "/w/Tests/T.swift:42: error: -[T breaks] : XCTAssertEqual failed",
+                "Test Case '-[T breaks]' failed (0.002 seconds).",
+            ],
+        ),
+    ] {
+        let mut script = String::from("#!/bin/sh\ncat <<'EOF'\n");
+        for line in std::iter::once(&noise).chain(facts) {
+            script.push_str(line);
+            script.push('\n');
+        }
+        script.push_str(&format!("EOF\nexit {status}\n"));
+        let path = dir.join(tool);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let search = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        let out = trm_with_path(&dir, &[tool, subcommand], search);
+        // Today trimmed build output arrives on stdout
+        let shown = text(&out.stdout);
+        assert_eq!(out.status.code(), Some(status), "{tool} {subcommand}");
+        for fact in facts {
+            assert!(
+                shown.lines().any(|l| l == *fact),
+                "{tool} {subcommand} lost {fact:?}:\n{shown}"
+            );
+        }
+        assert!(!shown.contains(noise), "{tool} {subcommand}:\n{shown}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

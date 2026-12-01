@@ -460,6 +460,7 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
     let mut out = Vec::new();
     let mut cur_file = String::new();
     let mut skipping_file = false;
+    let mut in_hunk = false;
     let mut file_lines_shown = 0usize;
     let mut file_lines_omitted = 0usize;
 
@@ -482,6 +483,7 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
                 .map(|(_, b)| b.to_string())
                 .unwrap_or_else(|| rest.to_string());
             file_lines_shown = 0;
+            in_hunk = false;
             if !show_all && is_lockfile(&cur_file) {
                 skipping_file = true;
                 out.push(format!(
@@ -510,8 +512,13 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
             continue;
         }
 
-        // Drop noisy diff metadata headers
-        if line.starts_with("index ") || line.starts_with("--- a/") || line.starts_with("+++ b/") {
+        in_hunk |= line.starts_with("@@");
+        // Drop noisy file headers. Inside a hunk the same text is a changed line
+        if !in_hunk
+            && (line.starts_with("index ")
+                || line.starts_with("--- a/")
+                || line.starts_with("+++ b/"))
+        {
             continue;
         }
 
