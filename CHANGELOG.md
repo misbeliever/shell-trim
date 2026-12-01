@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.10 — Safer Hook Rewrites and JSON Passthrough
+
 ### Fixes
 
 - **Pass JSON through unless a summary is requested**. `trm pipe` and bare `trm` no longer replace large JSON with a sample by default, which could hide the one failing row. Use `trm pipe --summary` for a sample; it is labelled as one and says how to get the full JSON.
