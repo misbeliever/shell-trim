@@ -1246,6 +1246,14 @@ where
     }))
 }
 
+/// Whether an option before `--` is one `trm` takes for itself: it would not reach the
+/// tool.
+pub(crate) fn has_trm_flag(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| *a != "--")
+        .any(|a| matches!(a.as_str(), "--raw" | "--all" | "--no-stats"))
+}
+
 /// `git log`, `diff`, `status` and `show` switches that never take the next argument.
 /// Each is checked against the installed git by a test.
 const GIT_SWITCHES: &[&str] = &[

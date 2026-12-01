@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Share the Git trimming rules between the hook and the wrapper**. The hook adds `trm` to a Git command only when the wrapper would shorten it, and only when it can read the arguments exactly as the shell passes them (plain words and whole quoted words). Only a bare `git log` is rewritten; `git log my-pr` stays native. Arguments after `--` are paths, not options. Git's own `--raw`, and a trailing no-break space, no longer change what a rewritten command means: the hook leaves such commands alone.
+
 - **Leave commands alone in Claude Code auto mode**. The Claude hook no longer rewrites Bash commands when `permission_mode` is `auto`, where a rewrite can cause a refusal. Commands that already start with `trm` are still shortened.
 
 - **Count each Claude tool call once in `trm audit`**. Repeated records with the same call ID count once, including copies in resumed transcripts. The audit applies the time window to the original call and can match hook telemetry from its original session. This corrects inflated command counts and some false bypasses in earlier reports.

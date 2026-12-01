@@ -20,10 +20,6 @@ const PREFIXES: &[&str] = &[
     "grep ",
     "ls ",
     "find ",
-    "git status",
-    "git diff",
-    "git log",
-    "git show",
     "swift build",
     "swift test",
     "swiftc ",
@@ -104,7 +100,8 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
     let mut new_parts = Vec::with_capacity(parts.len());
 
     for part in parts {
-        let s = part.trim();
+        // Only the blanks the shell splits on: another space is part of a word
+        let s = part.trim_matches([' ', '\t']);
         let wrapped = should_wrap(s).then(|| format!("trm {s}"));
         let command = wrapped.as_deref().unwrap_or(s);
         match limit_grep(command).or(wrapped) {
@@ -185,12 +182,62 @@ fn split_and_outside_quotes(cmd: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// The words the shell passes for this text, or `None` unless that is certain: each is
+/// plain (letters, digits and `_ . / : = , @ % + -`, not starting with `=`) or a whole,
+/// nonempty quoted word. Escapes, expansions, globs, braces, `~`, `#`, empty and mixed
+/// quoting are not read, as bash and zsh may disagree about them.
+fn plain_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut rest = text.trim_start_matches([' ', '\t']);
+    while !rest.is_empty() {
+        let end = match rest.chars().next()? {
+            quote @ ('\'' | '"') => {
+                let inner = &rest[1..];
+                let close = inner.find(quote)?;
+                let word = &inner[..close];
+                // Inside double quotes these still mean something
+                let reads_inside = quote == '"' && word.contains(['$', '`', '\\', '!']);
+                if word.is_empty() || reads_inside {
+                    return None;
+                }
+                words.push(word.to_string());
+                close + 2
+            }
+            _ => {
+                let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+                let word = &rest[..end];
+                let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=,@%+-".contains(c);
+                if word.starts_with('=') || !word.chars().all(plain) {
+                    return None;
+                }
+                words.push(word.to_string());
+                end
+            }
+        };
+        // A quote must end the word
+        rest = &rest[end..];
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        rest = rest.trim_start_matches([' ', '\t']);
+    }
+    Some(words)
+}
+
 fn should_wrap(seg: &str) -> bool {
     if seg.is_empty() || seg.starts_with("trm ") {
         return false;
     }
     if seg == "ls" || seg == "find" {
         return true;
+    }
+    // The wrapper says which git forms it shortens
+    if let Some(args) = seg.strip_prefix("git ") {
+        // Words the shell could read differently are left alone
+        return plain_words(args).is_some_and(|args| {
+            // `trm` would take its own flags (`--raw`) and not pass them to git
+            !crate::cli::has_trm_flag(&args) && crate::git_cmd::shortens(&args)
+        });
     }
     if !PREFIXES.iter().any(|p| seg.starts_with(p)) {
         return false;
@@ -214,59 +261,6 @@ fn should_wrap(seg: &str) -> bool {
             .any(|f| seg.contains(f))
     {
         return false;
-    }
-    if seg.starts_with("git diff")
-        && [
-            "--stat",
-            "--name-only",
-            "--numstat",
-            "--shortstat",
-            "--name-status",
-        ]
-        .iter()
-        .any(|f| seg.contains(f))
-    {
-        return false;
-    }
-    if seg.starts_with("git status")
-        && [" -s", "--short", "--porcelain"]
-            .iter()
-            .any(|f| seg.contains(f))
-    {
-        return false;
-    }
-    if seg.starts_with("git log")
-        && [
-            "--oneline",
-            "--stat",
-            "--format",
-            "--pretty",
-            "-p",
-            "--patch",
-        ]
-        .iter()
-        .any(|f| seg.contains(f))
-    {
-        return false;
-    }
-    if let Some(after_show) = seg.strip_prefix("git show") {
-        let rest: Vec<&str> = after_show.split_whitespace().collect();
-        if rest.iter().any(|a| {
-            matches!(
-                *a,
-                "-s" | "--no-patch"
-                    | "--oneline"
-                    | "--stat"
-                    | "--shortstat"
-                    | "--numstat"
-                    | "--name-only"
-                    | "--name-status"
-            ) || a.starts_with("--format")
-                || a.starts_with("--pretty")
-                || (!a.starts_with('-') && a.contains(':'))
-        }) {
-            return false;
-        }
     }
     true
 }
@@ -296,6 +290,133 @@ mod tests {
             Some("trm rg \"foo|bar\" src/".to_string())
         );
         assert_eq!(rewrite_shell_command("trm rg foo src/"), None);
+    }
+
+    #[test]
+    fn git_is_wrapped_exactly_when_the_wrapper_shortens_it() {
+        let cases: &[(&str, bool)] = &[
+            ("git log", true),
+            ("git log my-pr", false),
+            ("git log -p", false),
+            ("git log --oneline", false),
+            ("git log -5", false),
+            ("git log main..HEAD", false),
+            ("git log --grep=\"two words\"", false),
+            ("git log ''", false),
+            ("git log \"\"", false),
+            ("git status", true),
+            ("git status --branch", true),
+            ("git status -uno", true),
+            ("git status -s", false),
+            ("git status -sb", false),
+            ("git status -z", false),
+            ("git status --short", false),
+            ("git status --porcelain=v2", false),
+            ("git status --null", false),
+            ("git diff", true),
+            ("git diff --cached", true),
+            // Git's own `--raw`, which trm would read as its flag
+            ("git diff --raw", false),
+            ("git diff --cached --raw", false),
+            ("git show --raw", false),
+            ("git diff --all", false),
+            ("git diff --no-stats", false),
+            ("git status --raw", false),
+            ("git diff -- --raw", true),
+            ("git diff HEAD~1 -- src/a.rs", false),
+            ("git diff HEAD -- src/a.rs", true),
+            ("git diff -- 'src/a b.rs'", true),
+            ("git diff -- \"src/a b.rs\"", true),
+            ("git diff -- --stat", true),
+            ("git diff my--stat-branch", true),
+            ("git diff --stat -- a", false),
+            ("git diff --stat", false),
+            ("git diff --name-only", false),
+            ("git diff --numstat", false),
+            // What the shell passes is not what is written
+            ("git diff --st\\at", false),
+            ("git diff --'stat'", false),
+            ("git diff '--stat'", false),
+            ("git diff --st*", false),
+            ("git diff *", false),
+            ("git diff -- *.rs", false),
+            ("git diff ~/x", false),
+            ("git diff {a,b}", false),
+            ("git diff a#b", false),
+            ("git diff =cmd", false),
+            ("git diff 'unfinished", false),
+            ("git diff \"a $B\"", false),
+            ("git diff a'b'", false),
+            ("git show", true),
+            ("git show HEAD", true),
+            ("git show HEAD:src/main.rs", false),
+            ("git show -- a:b", true),
+            ("git show --stat", false),
+            ("git show -s", false),
+            ("git show --format=%H", false),
+            ("git show $REV", false),
+            ("git branch", false),
+            ("git -C dir status", false),
+            ("git statusx", false),
+        ];
+        for &(command, wrapped) in cases {
+            let rewritten = rewrite_shell_command(command);
+            assert_eq!(
+                rewritten.as_deref() == Some(&format!("trm {command}")),
+                wrapped,
+                "{command}: {rewritten:?}"
+            );
+            // The wrapper makes the same decision from the same arguments
+            if wrapped {
+                let args = plain_words(&command[4..]).unwrap();
+                assert!(crate::git_cmd::shortens(&args), "{command}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_blanks_and_tabs_are_left_out_of_a_command() {
+        // A no-break space is part of the word, so it is not the command written
+        for command in [
+            "git log\u{a0}",
+            "git log \u{a0}",
+            "git\u{a0}log",
+            "git log\u{2003}",
+        ] {
+            assert_eq!(rewrite_shell_command(command), None, "{command:?}");
+        }
+        // Other commands of the line keep what they have
+        assert_eq!(
+            rewrite_shell_command("  cat a\u{a0} &&\tgit status \t").as_deref(),
+            Some("trm cat a\u{a0} && trm git status")
+        );
+    }
+
+    #[test]
+    fn reads_only_the_words_it_is_sure_of() {
+        let words = |text| plain_words(text);
+        assert_eq!(words(""), Some(vec![]));
+        assert_eq!(
+            words("  a -b\t'c d'  \"e f\" g=h x:y "),
+            ["a", "-b", "c d", "e f", "g=h", "x:y"]
+                .map(String::from)
+                .to_vec()
+                .into()
+        );
+        // A quote of one kind holds the other kind
+        assert_eq!(
+            words("'a\"b' \"c'd\""),
+            Some(vec!["a\"b".into(), "c'd".into()])
+        );
+        for text in [
+            "a\\b", "''", "\"\"", "a'b'", "'a'b", "--'x'", "'a", "\"a", "$a", "\"$a\"", "\"`a`\"",
+            "\"!a\"", "\"a\\\"", "*", "a?", "[a]", "{a,b}", "~", "a~", "#a", "a;b", "a|b", "a>b",
+            "a&b", "(a)", "=a", "a b'",
+        ] {
+            assert_eq!(words(text), None, "{text:?}");
+        }
+        // Inside single quotes nothing is read
+        assert_eq!(words("'a$b\\c*'"), Some(vec!["a$b\\c*".into()]));
     }
 
     #[test]

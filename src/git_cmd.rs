@@ -28,15 +28,30 @@ pub(crate) fn chdir_prefix_len(args: &[String]) -> usize {
         * 2
 }
 
+/// Whether `trm git` shortens the output of git with these arguments (without the
+/// `--raw` and `--all` it was given), as opposed to running git as it is. The hook asks
+/// this before it adds `trm`.
+pub(crate) fn shortens(args: &[String]) -> bool {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        Some("status") => !has_short_status_flag(rest),
+        // Any argument says what the caller wants to see
+        Some("log") => rest.is_empty(),
+        Some("diff") => !is_already_compact_diff(rest),
+        Some("show") => !is_already_compact_show(rest),
+        _ => false,
+    }
+}
+
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
+    let shorten = !opts.raw && shortens(&opts.args);
 
-    if !opts.raw && subcmd == "status" && !has_short_status_flag(&opts.args[1..]) {
+    if shorten && subcmd == "status" {
         return run_compact_status(opts);
     }
 
-    // Only a bare `git log` is shortened: any argument says what the caller wants to see
-    if !opts.raw && !opts.all && subcmd == "log" && opts.args.len() == 1 {
+    if shorten && !opts.all && subcmd == "log" {
         return run_compact_log(opts);
     }
 
@@ -47,9 +62,7 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         let event = Some(("git", "git:log".to_string(), "git"));
         return git_tool(command, opts, event).passthrough();
     }
-    let may_trim_diff = !opts.raw
-        && ((subcmd == "diff" && !is_already_compact_diff(&opts.args[1..]))
-            || (subcmd == "show" && !is_already_compact_show(&opts.args[1..])));
+    let may_trim_diff = shorten && matches!(subcmd, "diff" | "show");
     let event = opts
         .args
         .get(chdir_prefix_len(&opts.args))
@@ -101,8 +114,13 @@ fn has_short_status_flag(args: &[String]) -> bool {
     false
 }
 
+/// The arguments before `--`: after it they are paths, whatever they look like.
+fn options(args: &[String]) -> impl Iterator<Item = &String> {
+    args.iter().take_while(|a| *a != "--")
+}
+
 fn is_already_compact_diff(args: &[String]) -> bool {
-    args.iter().any(|a| {
+    options(args).any(|a| {
         matches!(
             a.as_str(),
             "--stat" | "--shortstat" | "--numstat" | "--name-only" | "--name-status"
@@ -112,7 +130,7 @@ fn is_already_compact_diff(args: &[String]) -> bool {
 
 fn is_already_compact_show(args: &[String]) -> bool {
     is_already_compact_diff(args)
-        || args.iter().any(|a| {
+        || options(args).any(|a| {
             a == "-s"
                 || a == "--no-patch"
                 || a == "--oneline"
@@ -368,6 +386,31 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decides_what_it_shortens_from_the_options_only() {
+        let args =
+            |text: &str| -> Vec<String> { text.split_whitespace().map(String::from).collect() };
+        for (text, shortened) in [
+            ("log", true),
+            ("log x", false),
+            ("status", true),
+            ("status -sb", false),
+            ("status -- -s", true),
+            ("diff", true),
+            ("diff --stat", false),
+            ("diff --stat -- a", false),
+            // After `--` a name is a path, even one that looks like an option
+            ("diff -- --stat", true),
+            ("show -- a:b", true),
+            ("show --stat -- a", false),
+            ("show HEAD:a", false),
+            ("branch", false),
+            ("", false),
+        ] {
+            assert_eq!(shortens(&args(text)), shortened, "{text:?}");
+        }
+    }
 
     #[test]
     fn compacts_porcelain_status() {
