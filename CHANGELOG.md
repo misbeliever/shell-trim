@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.11 — Pipeline Audit and Native Git Passthrough
+
 ### Fixes
 
 - **Report piped commands apart from adoption in `trm audit`**. Audit counts each recognized pipeline once by its first command and reports whether TRM ran first, ran later, or was absent. The CLI and JSON export show the breakdown, and the dashboard shows the total and the most common kinds. Adoption and the JSON `total` now cover only non-piped commands, so percentages from earlier reports use a different denominator. Complex shell syntax can be skipped. `trm inspect` preserves the original adoption wording for older exports.
