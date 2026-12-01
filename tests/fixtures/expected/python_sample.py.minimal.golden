@@ -30,3 +30,4 @@ class JobConfig:
         result = inner_helper(self.concurrency)
         await asyncio.sleep(0)
         return f"{self.name}:{result}:{len(payload)}"
+[trm: short-gap omissions: 4]

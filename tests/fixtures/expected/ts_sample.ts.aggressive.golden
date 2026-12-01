@@ -27,3 +27,4 @@ export class UserController {
 export async function formatUser(user: UserRecord): Promise<string> {
   return `${user.id}:${user.email}`;
 }
+[trm: short-gap omissions: 7]

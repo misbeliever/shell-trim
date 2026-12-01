@@ -38,8 +38,9 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 
 - **Finding:** Stripping comments or whitespace from code right before an exact-match edit (`edit_file` / `apply_patch`) causes patch failures and forces a full raw re-read—costing _more_ tokens than reading raw once.
 - **Decision:**
-  - Explicit slices (`-r`, `--head`, `--tail`, `-s <symbol>`, `trm sed -n`, `trm head`, `trm tail`) always output **exact unmodified `raw` lines**.
-  - Small files (`≤ 80` lines) pass through `raw` untouched.
+  - `trm cat`, `trm head`, `trm tail` and `trm sed` are the native tools: their output is always exact. Shortening happens only when `trm read` is asked.
+  - Explicit slices (`-r`, `--head`, `--tail`, `-s <symbol>`) always output **exact unmodified `raw` lines**.
+  - In `trm read`, small files (`≤ 80` lines) pass through `raw` untouched.
   - Large files (`> 260` lines, configurable via `~/.config/trm/config.toml`) default to `outline` with `[Lstart-Lend]` ranges so agents drill into the exact slice they need.
 
 ## 5. Sandbox-Safe Telemetry Bridge (`/tmp` → `~/.local/share/trm`)

@@ -1213,7 +1213,7 @@ fn saved_files_get_exact_bytes_and_pipes_stay_trimmed() {
 
     // Through a pipe, trimming still happens
     let piped = trm_command()
-        .args(["cat", "c.rs"])
+        .args(["read", "c.rs"])
         .current_dir(&repo)
         .output()
         .unwrap();
@@ -1259,7 +1259,7 @@ fn saved_files_get_exact_bytes_and_pipes_stay_trimmed() {
             .open(&path)
             .unwrap();
         let mut command = trm_command();
-        command.args(["cat", "c.rs"]).current_dir(&repo);
+        command.args(["read", "c.rs"]).current_dir(&repo);
         match env {
             Some(id) => command.env("CLAUDE_CODE_SESSION_ID", id),
             None => command.env_remove("CLAUDE_CODE_SESSION_ID"),
@@ -2223,6 +2223,150 @@ fn partial_mcp_figures_say_why_each_server_was_not_measured() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn plain_cat_is_the_real_cat_for_every_file_and_flag() {
+    let dir = temp_dir("cat_exact");
+    let log = dir.join("events.jsonl");
+    let code: String = (0..150)
+        .map(|i| format!("// WHY {i}\nlet v{i} = {i};\n"))
+        .collect();
+    fs::write(dir.join("large.rs"), &code).unwrap();
+    fs::write(
+        dir.join("rows.csv"),
+        format!("name,n\n{}", "ann,5\n".repeat(150)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("big.json"),
+        format!("{{\"k\": \"{}\"}}\n", "x".repeat(20_000)),
+    )
+    .unwrap();
+    fs::write(dir.join("bytes"), b"a\0\tb\n\n\n\ncaf\xe9").unwrap();
+    for args in [
+        &["large.rs"][..],
+        &["rows.csv"],
+        &["big.json"],
+        &["bytes"],
+        &["large.rs", "rows.csv"],
+        &["-n", "rows.csv"],
+        &["-s", "bytes"],
+        &["-t", "-e", "bytes"],
+        &["missing"],
+        &["--definitely-bad", "bytes"],
+    ] {
+        let real = Command::new("cat")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        for record in [false, true] {
+            let mut command = if record {
+                telemetry_command(&log)
+            } else {
+                trm_command()
+            };
+            command.arg("cat");
+            if !record {
+                command.arg("--no-stats");
+            }
+            let ours = command.args(args).current_dir(&dir).output().unwrap();
+            assert_eq!(ours.stdout, real.stdout, "{args:?} record={record}");
+            assert_eq!(ours.stderr, real.stderr, "{args:?} record={record}");
+            assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+        }
+    }
+    // Single files are recorded, as an ordinary use rather than a raw retry
+    let events = fs::read_to_string(&log).unwrap();
+    let plain = events.lines().next().unwrap();
+    assert!(
+        plain.contains("large.rs") && plain.contains("\"req_mode\":\"auto\""),
+        "{plain}"
+    );
+    fs::remove_file(&log).unwrap();
+    let out = telemetry_command(&log)
+        .args(["cat", "--raw", "large.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, code.as_bytes());
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("\"req_mode\":\"raw\"")
+    );
+    // `read` still shortens
+    let read = trm_command()
+        .args(["read", "large.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(read.stdout.len() < code.len());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn hooked_cat_preserves_large_files() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = temp_dir("hooked_cat");
+    let source = "// Keep the comment and code exactly as written.\nfn f() {}\n".repeat(200);
+    fs::write(dir.join("large.rs"), &source).unwrap();
+    let hook = |command: &str| {
+        let mut child = trm_command()
+            .args(["hook", "claude"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            r#"{{"tool_input":{{"command":"{command}"}}}}"#
+        )
+        .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let rewritten = hook("cat large.rs");
+    assert!(
+        rewritten.contains(r#""command":"trm cat large.rs""#),
+        "{rewritten}"
+    );
+    assert!(hook("trm cat large.rs").trim().is_empty());
+    let out = trm_command()
+        .args(["cat", "large.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, source.as_bytes());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filtered_read_announces_a_single_removed_comment() {
+    let dir = temp_dir("short_filter_gap");
+    let comment = format!("// {}\n", "explanatory text ".repeat(20));
+    fs::write(
+        dir.join("f.rs"),
+        format!("fn first() {{}}\n{comment}fn second() {{}}\n"),
+    )
+    .unwrap();
+    let out = trm_command()
+        .args(["read", "--minimal", "f.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("short-gap omissions: 1"), "{text}");
+    assert!(!text.contains("explanatory text"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");
@@ -2976,7 +3120,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
     let swift_file = dir.join("Raw.swift");
     fs::write(
         &swift_file,
-        "// strip me\nlet a = #\"keep // and /* inside raw */\"#\nlet b = 2 // trailing\n",
+        "// strip me: this ordinary comment makes filtering worthwhile even with the omission notice\nlet a = #\"keep // and /* inside raw */\"#\nlet b = 2 // trailing\n",
     )
     .unwrap();
     let sw = trm_command()
@@ -2997,7 +3141,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
     let rs_file = dir.join("raw.rs");
     fs::write(
         &rs_file,
-        "// drop\nconst S: &str = r#\"http://x /* keep */\"#;\n",
+        "// drop this ordinary comment to leave space for the omission notice\nconst S: &str = r#\"http://x /* keep */\"#;\n",
     )
     .unwrap();
     let rs = trm_command()
@@ -3012,7 +3156,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
     let js_file = dir.join("re.js");
     fs::write(
         &js_file,
-        "// comment\nconst re = /https?:\\/\\/[a-z/*]+/gi; // inline\n",
+        "// comment long enough for filtering to save space even with the omission notice\nconst re = /https?:\\/\\/[a-z/*]+/gi; // inline\n",
     )
     .unwrap();
     let js = trm_command()

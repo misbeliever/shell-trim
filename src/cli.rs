@@ -192,6 +192,8 @@ pub struct NativeOptions {
     pub args: Vec<String>,
     /// (file, range) recorded in telemetry; no range means a full raw read
     pub slice: Option<(String, Option<String>)>,
+    /// Full output was asked for explicitly (`cat --raw`)
+    pub raw_requested: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -278,7 +280,8 @@ pub const HELP_TEXT: &str = "\
 trm — fast, language-aware shell output trimmer for AI coding agents
 
 USAGE:
-  trm read <file|-> [files...] [options]   (aliases: trm cat|head|tail|sed -n)
+  trm read <file|-> [files...] [options]   shortened, language-aware reading
+  trm cat|head|tail|sed <args...>          the real tool, exact output
   trm map [dir] [--budget N]              repo shape and declarations (default: 600 estimated tokens)
   trm rg [options] <rg-args...>            grouped ripgrep search
   trm grep [options] <grep-args...>        real grep, exact unless --max/--max-chars
@@ -1512,7 +1515,11 @@ fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
 }
 
 /// The real `cat` with all its own flags; trm's are dropped.
-fn native_cat(args: &[String], slice: Option<(String, Option<String>)>) -> Command {
+fn native_cat(
+    args: &[String],
+    slice: Option<(String, Option<String>)>,
+    raw_requested: bool,
+) -> Command {
     let (flags, _) = split_at_double_dash(args);
     let own = flags
         .iter()
@@ -1523,52 +1530,26 @@ fn native_cat(args: &[String], slice: Option<(String, Option<String>)>) -> Comma
         program: "cat",
         args: own.chain(rest).map(|a| expand_home_path(&a)).collect(),
         slice,
+        raw_requested,
     })
 }
 
+/// `cat` is exact: the real tool with all its own flags. Shortening belongs to
+/// `trm read`. A single file is also copied through trm to record its size.
 fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
-    let mut paths = Vec::new();
-    let mut line_numbers = false;
-    let mut log_stats = true;
     let (flags, files) = split_at_double_dash(args);
-    for a in flags {
-        match a.as_str() {
-            "-n" | "-b" => line_numbers = true,
-            "--no-stats" => log_stats = false,
-            s if s.starts_with('-') && s != "-" => {} // ignore cosmetic cat flags
-            s => paths.push(s.to_string()),
-        }
-    }
-    paths.extend_from_slice(files);
-    // Full output means the real bytes. cat has no option that takes a value.
-    if flags.iter().any(|a| a == "--raw" || a == "--all") {
-        let slice = match &paths[..] {
-            [path] if log_stats => Some((expand_home_path(path), None)),
-            _ => None,
-        };
-        return Ok(native_cat(args, slice));
-    }
-    if paths.is_empty() {
-        if !std::io::stdin().is_terminal() {
-            paths.push("-".to_string());
-        } else {
-            return Err("trm cat: missing <file>".into());
-        }
-    }
-    Ok(Command::Read(ReadOptions {
-        paths: expand_home_paths(paths),
-        mode: ReadMode::Auto,
-        range: None,
-        symbol: None,
-        head: None,
-        tail: None,
-        max_lines: None,
-        max_chars: None,
-        line_numbers,
-        lang_override: None,
-        log_stats,
-        delta: false,
-    }))
+    let operands: Vec<&String> = flags
+        .iter()
+        .filter(|a| *a == "-" || !a.starts_with('-'))
+        .chain(files)
+        .collect();
+    let slice = match operands[..] {
+        [path] if !flags.iter().any(|a| a == "--no-stats") => Some((expand_home_path(path), None)),
+        _ => None,
+    };
+    // cat has no option that takes a value, so these are always trm's
+    let raw = flags.iter().any(|a| a == "--raw" || a == "--all");
+    Ok(native_cat(args, slice, raw))
 }
 
 pub(crate) fn is_follow_flag(arg: &str) -> bool {
@@ -1620,6 +1601,7 @@ fn native_command(
         program,
         args: native,
         slice,
+        raw_requested: false,
     }))
 }
 
@@ -1721,10 +1703,11 @@ pub fn exact_for_saved_output(command: Command, args: &[String]) -> Command {
             program,
             args,
             slice: None,
+            raw_requested: false,
         })
     };
     if args.first().is_some_and(|a| a == "cat") {
-        return native_cat(&args[1..], None);
+        return native_cat(&args[1..], None, false);
     }
     match command {
         Command::Read(o)

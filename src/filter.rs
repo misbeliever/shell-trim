@@ -120,13 +120,10 @@ fn collapse_items(
     let flush_omit =
         |out: &mut Vec<FilteredItem>, omit_start: &mut Option<usize>, omit_end: usize| {
             if let Some(start) = omit_start.take() {
-                let count = omit_end.saturating_sub(start) + 1;
-                if count >= 3 {
-                    out.push(FilteredItem::Omitted {
-                        start,
-                        end: omit_end,
-                    });
-                }
+                out.push(FilteredItem::Omitted {
+                    start,
+                    end: omit_end,
+                });
             }
         };
 

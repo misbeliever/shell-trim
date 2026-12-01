@@ -16,3 +16,4 @@ func (s *Server) Handle(name string) string {
 	msg := "http://example.com/{id} /* literal */"
 	return fmt.Sprintf("%s -> %s (%s)", s.Addr, name, msg)
 }
+[trm: short-gap omissions: 10]

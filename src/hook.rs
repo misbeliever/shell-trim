@@ -101,7 +101,8 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
     for part in parts {
         let s = part.trim();
         let wrapped = should_wrap(s).then(|| format!("trm {s}"));
-        match limit_grep(wrapped.as_deref().unwrap_or(s)).or(wrapped) {
+        let command = wrapped.as_deref().unwrap_or(s);
+        match limit_grep(command).or(wrapped) {
             Some(new) => {
                 new_parts.push(new);
                 changed = true;

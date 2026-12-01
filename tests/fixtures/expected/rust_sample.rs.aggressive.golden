@@ -32,3 +32,4 @@ impl fmt::Display for Status {
         }
     }
 }
+[trm: short-gap omissions: 11]

@@ -32,7 +32,7 @@ pub(crate) fn is_agent_instruction(path: &str) -> bool {
 }
 
 /// Run the real `head`, `tail` or `sed`, so bytes, errors and exit codes are its own.
-/// A simple slice is copied through trm only to record its size.
+/// A simple slice or single file is copied through trm only to record its size.
 pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
     let mut cmd = Command::new(opts.program);
     cmd.args(&opts.args);
@@ -68,7 +68,7 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
         telemetry::log_read_event(
             &path,
             lang.name(),
-            if range.is_some() { "auto" } else { "raw" },
+            if opts.raw_requested { "raw" } else { "auto" },
             "raw",
             range.clone(),
             0,
@@ -940,30 +940,41 @@ fn format_filtered(items: &[FilteredItem], line_numbers: bool) -> Vec<String> {
     let width = digit_width(max_num).max(2);
     let pad = " ".repeat(width);
 
-    items
+    let mut short_gaps = 0;
+    let mut formatted: Vec<_> = items
         .iter()
-        .map(|it| match it {
-            FilteredItem::Line { num, text } => {
-                if line_numbers {
-                    if text.is_empty() {
-                        format!("{num:>width$}|")
+        .filter_map(|it| {
+            Some(match it {
+                FilteredItem::Line { num, text } => {
+                    if line_numbers {
+                        if text.is_empty() {
+                            format!("{num:>width$}|")
+                        } else {
+                            format!("{num:>width$}| {text}")
+                        }
                     } else {
-                        format!("{num:>width$}| {text}")
+                        text.clone()
                     }
-                } else {
-                    text.clone()
                 }
-            }
-            FilteredItem::Omitted { start, end } => {
-                let count = end.saturating_sub(*start) + 1;
-                if line_numbers {
-                    format!("{pad}| … ({count} lines omitted: L{start}-L{end})")
-                } else {
-                    format!("… ({count} lines omitted: L{start}-L{end})")
+                FilteredItem::Omitted { start, end } => {
+                    let count = end.saturating_sub(*start) + 1;
+                    if count < 3 {
+                        short_gaps += count;
+                        return None;
+                    }
+                    if line_numbers {
+                        format!("{pad}| … ({count} lines omitted: L{start}-L{end})")
+                    } else {
+                        format!("… ({count} lines omitted: L{start}-L{end})")
+                    }
                 }
-            }
+            })
         })
-        .collect()
+        .collect();
+    if short_gaps > 0 {
+        formatted.push(format!("[trm: short-gap omissions: {short_gaps}]"));
+    }
+    formatted
 }
 
 fn digit_width(n: usize) -> usize {
