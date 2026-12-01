@@ -20,12 +20,17 @@
    git push origin main vX.Y.Z
    ```
    `.github/workflows/release.yml` automatically:
+   - runs `cargo test --locked` on macOS (Apple Silicon) and Linux; nothing is published unless both pass and every build succeeds (the Intel macOS binary is cross-compiled and not run),
    - builds `macos-arm64`, `macos-x86_64`, and `linux-x86_64` tarballs + `.sha256` files,
    - publishes the GitHub Release from the matching `CHANGELOG.md` section, and
    - updates `Formula/trm.rb` in [`misbeliever/homebrew-tap`](https://github.com/misbeliever/homebrew-tap).
    After the workflow completes, verify all three platform tarballs and checksums are attached. Compare tarball sizes with the previous release and investigate unexpected changes.
 
 4. *(Optional)* Reinstall locally: `make install`
+
+## Updating actions
+
+Release actions are pinned to full commit IDs, with the version in a comment. To update one, look up the commit of the new tag in the action's own repository (`git ls-remote https://github.com/<owner>/<repo> 'refs/tags/<tag>*'`; use the `^{}` line if present), read the changes, then replace both the ID and the comment. `dtolnay/rust-toolchain` is pinned to a `master` commit and needs the `toolchain` input.
 
 ## CI setup (already configured)
 
