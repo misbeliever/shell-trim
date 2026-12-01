@@ -18,6 +18,10 @@
 
 - **Keep each `find` path whole**. Grouped output keeps the starting path and whitespace in filenames, and quotes names that could be mistaken for separators or omission counts. Searches with non-UTF-8 paths, explicit output and action expressions such as `-print0`, `-exec` and `-ls`, and forms TRM cannot safely group keep native output.
 
+### Maintenance
+
+- **Pin CI actions to commit SHAs**. CI shares the release workflow’s checkout and Rust setup pins. The minimum-version job still tests Rust 1.88.0, and the macOS and Linux matrix still tests stable with Clippy and rustfmt.
+
 ## v0.3.8 — Safer Exports and More Predictable Output
 
 ### Maintenance

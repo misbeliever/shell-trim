@@ -30,7 +30,7 @@
 
 ## Updating actions
 
-Release actions are pinned to full commit IDs, with the version in a comment. To update one, look up the commit of the new tag in the action's own repository (`git ls-remote https://github.com/<owner>/<repo> 'refs/tags/<tag>*'`; use the `^{}` line if present), read the changes, then replace both the ID and the comment. `dtolnay/rust-toolchain` is pinned to a `master` commit and needs the `toolchain` input.
+Actions in both workflows (`ci.yml` and `release.yml`) are pinned to full commit IDs, with the version or branch in a comment. To update one, look up the commit of the new tag in the action's own repository (`git ls-remote https://github.com/<owner>/<repo> 'refs/tags/<tag>*'`; use the `^{}` line if present), read the changes, then replace both the ID and the comment, in every place either workflow uses that action. `dtolnay/rust-toolchain` is pinned to a `master` commit and needs the `toolchain` input.
 
 ## CI setup (already configured)
 
