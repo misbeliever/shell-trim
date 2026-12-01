@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Keep important Git state in summaries**. Compact status reports in-progress operations such as merges and rebases. Diffs retain file mode changes, including for skipped lockfiles. An explicit `git log` count preserves Git’s full commit messages.
+
 - **Live output for Cargo and Swift passthrough**. Commands such as `cargo run` and `swift run`, as well as raw invocations, run directly with native stdin, stdout, stderr, and exit status. Output is visible as the tool writes it.
 
 - **Preserve literal content when trimming comments**. Minimal and aggressive reads keep comment-like text, blank lines, and whitespace inside multiline strings, shell heredocs, and YAML block scalars. Continued shell command lines are kept verbatim.

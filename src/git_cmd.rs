@@ -26,7 +26,12 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         return run_compact_status(opts);
     }
 
-    if !opts.raw && subcmd == "log" && !has_custom_log_format(&opts.args[1..]) {
+    // A requested count is a request for those commits in full
+    if !opts.raw
+        && subcmd == "log"
+        && !has_custom_log_format(&opts.args[1..])
+        && !has_log_limit(&opts.args[1..])
+    {
         return run_compact_log(opts);
     }
 
@@ -150,10 +155,12 @@ fn has_custom_log_format(args: &[String]) -> bool {
 }
 
 fn has_log_limit(args: &[String]) -> bool {
-    args.iter().any(|a| {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    args.iter().take_while(|a| *a != "--").any(|a| {
         a == "-n"
             || a.starts_with("--max-count")
-            || (a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|b| b.is_ascii_digit()))
+            || a.strip_prefix("-n").is_some_and(digits)
+            || a.strip_prefix('-').is_some_and(digits)
     })
 }
 
@@ -197,9 +204,12 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     let raw_porcelain = String::from_utf8_lossy(&porcelain.stdout);
-    let compact = format_porcelain_status(&raw_porcelain);
+    let mut compact = format_porcelain_status(&raw_porcelain);
+    for state in operations_in_progress() {
+        compact.push_str(&format!("state: {state} in progress\n"));
+    }
 
-    // Estimate standard `git status` byte length from porcelain output so we only invoke git once
+    // Estimate standard `git status` byte length from porcelain output to avoid running `git status` a second time
     let baseline_bytes = if opts.log_stats {
         estimate_verbose_status_bytes(&raw_porcelain).max(compact.len())
     } else {
@@ -228,6 +238,32 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// What porcelain output leaves out: an unfinished merge, rebase and the like.
+fn operations_in_progress() -> Vec<&'static str> {
+    // This worktree's own git directory
+    let Ok(out) = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let dir = String::from_utf8_lossy(&out.stdout);
+    let dir = std::path::Path::new(dir.trim_end_matches(['\r', '\n']));
+    [
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply/rebasing", "rebase"),
+        ("rebase-apply/applying", "am"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .filter(|(marker, _)| dir.join(marker).exists())
+    .map(|(_, name)| name)
+    .collect()
 }
 
 pub fn format_porcelain_status(porcelain: &str) -> String {
@@ -375,11 +411,7 @@ fn format_group(label: &str, items: &[String], cap: usize) -> String {
 fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let extra_args = &opts.args[1..];
     let mut cmd = Command::new("git");
-    cmd.arg("log").arg("--oneline");
-    if !has_log_limit(extra_args) {
-        cmd.args(["-n", "20"]);
-    }
-    cmd.args(extra_args);
+    cmd.args(["log", "--oneline", "-n", "20"]).args(extra_args);
 
     let output = cmd
         .output()
@@ -462,17 +494,24 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
             continue;
         }
 
+        // A skipped file still shows that it was created, removed or changed mode
+        let mode_line = [
+            "old mode ",
+            "new mode ",
+            "new file mode ",
+            "deleted file mode ",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p));
         if skipping_file {
+            if mode_line {
+                out.push(line.to_string());
+            }
             continue;
         }
 
         // Drop noisy diff metadata headers
-        if line.starts_with("index ")
-            || line.starts_with("--- a/")
-            || line.starts_with("+++ b/")
-            || line.starts_with("old mode ")
-            || line.starts_with("new mode ")
-        {
+        if line.starts_with("index ") || line.starts_with("--- a/") || line.starts_with("+++ b/") {
             continue;
         }
 

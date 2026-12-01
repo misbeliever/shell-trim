@@ -1476,6 +1476,100 @@ fn untrimmed_and_raw_build_commands_are_the_native_tool() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn git_summaries_keep_operation_state_modes_and_requested_commits() {
+    let dir = temp_dir("git_state");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_EDITOR", "true")
+            .output()
+            .unwrap()
+    };
+    let ours = |args: &[&str]| {
+        let out = trm_command().args(args).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let commit = |file: &str, text: &str, message: &str| {
+        fs::write(dir.join(file), text).unwrap();
+        git(&["add", file]);
+        assert!(
+            git(&["commit", "-qm", message, "-m", "the body"])
+                .status
+                .success()
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "a@b"]);
+    git(&["config", "user.name", "a"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    commit("f", "base\n", "base");
+    commit("Cargo.lock", "lock\n", "lock");
+    git(&["checkout", "-qb", "side"]);
+    commit("f", "side\n", "side change");
+    git(&["checkout", "-q", "main"]);
+    commit("f", "main\n", "main change");
+    assert!(!ours(&["git", "status"]).contains("in progress"));
+
+    for (start, abort, state) in [
+        (&["merge", "side"][..], "merge", "merge in progress"),
+        (&["rebase", "side"], "rebase", "rebase in progress"),
+        (
+            &["cherry-pick", "side"],
+            "cherry-pick",
+            "cherry-pick in progress",
+        ),
+        (&["revert", "side"], "revert", "revert in progress"),
+    ] {
+        if abort == "revert" {
+            // Reverting an older change to the same line conflicts
+            commit("f", "newer\n", "newer");
+            git(&["revert", "HEAD~1"]);
+        } else {
+            assert!(!git(start).status.success(), "{start:?} should conflict");
+        }
+        let status = ours(&["git", "status"]);
+        assert!(status.contains(state), "{abort}: {status}");
+        // Still reported once the conflict is resolved
+        fs::write(dir.join("f"), "resolved\n").unwrap();
+        git(&["add", "f"]);
+        assert!(ours(&["git", "status"]).contains(state), "{abort}");
+        assert!(git(&[abort, "--abort"]).status.success(), "{abort}");
+    }
+    git(&["bisect", "start"]);
+    assert!(ours(&["git", "status"]).contains("bisect in progress"));
+    git(&["bisect", "reset"]);
+
+    // A mode change stays visible, lockfiles included
+    use std::os::unix::fs::PermissionsExt;
+    for file in ["f", "Cargo.lock"] {
+        fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let diff = ours(&["git", "diff"]);
+    assert_eq!(diff.matches("old mode 100644").count(), 2, "{diff}");
+    assert_eq!(diff.matches("new mode 100755").count(), 2, "{diff}");
+
+    for args in [
+        &["log", "-1"][..],
+        &["log", "-n", "1"],
+        &["log", "-n1"],
+        &["log", "--max-count=1"],
+        &["log", "--max-count", "2"],
+    ] {
+        let mut trm = vec!["git"];
+        trm.extend_from_slice(args);
+        let real = String::from_utf8(git(args).stdout).unwrap();
+        assert!(real.contains("the body"), "{real}");
+        assert_eq!(ours(&trm), real, "{args:?}");
+    }
+    let short = ours(&["git", "log"]);
+    assert!(!short.contains("the body"), "{short}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");
