@@ -166,7 +166,7 @@ trm cargo --raw test
 ---
 
 ### `trm git` — Compact Git Output
-Compacts verbose `git status` (grouped staged/modified/untracked), `git diff` / `git show` (strips header boilerplate, auto-skips lockfiles, caps huge diffs with `--all`/`--raw`), and `git log` (shown as `--oneline -n 20` only when no count is given; `-1`, `-n 5` or `--max-count` show those commits in full). `status` names an unfinished merge, rebase, `am`, cherry-pick, revert or bisect, and diffs keep file mode lines. Other git subcommands and `git show <rev>:<path>` pass through untouched.
+Compacts verbose `git status` (grouped staged/modified/untracked), `git diff` / `git show` (strips header boilerplate, auto-skips lockfiles, caps huge diffs with `--all`/`--raw`), and a plain `git log` (the newest 20 commits in `--oneline` form, with a notice when there are more). A `git log` with any argument, such as a range, path, count or `--reverse`, runs as Git itself on your terminal, with its color and pager; statistics record it without sizes. `status` names an unfinished merge, rebase, `am`, cherry-pick, revert or bisect, and diffs keep file mode lines. Other git subcommands and `git show <rev>:<path>` pass through untouched.
 
 ```bash
 trm git status

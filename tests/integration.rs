@@ -1441,7 +1441,7 @@ fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
     };
 
     for (args, flag) in [
-        (&["git", "log", "-i", "--no-stats"][..], "--no-stats"),
+        (&["git", "show", "-i", "--no-stats"][..], "--no-stats"),
         (&["git", "status", "-M", "--raw"], "--raw"),
         (&["git", "diff", "-R", "--no-stats"], "--no-stats"),
         (&["ls", "-v", "--no-stats"], "--no-stats"),
@@ -2056,7 +2056,8 @@ fn empty_porcelain_status_still_says_clean_and_empty_log_stays_silent() {
     assert_eq!(events(), 1);
 
     assert_eq!(run(&["git", "log", "--grep=no-such-commit"]), "");
-    assert_eq!(events(), 1, "a log with no commits is not recorded");
+    // A log with arguments is git itself: its use is recorded, whatever it prints
+    assert_eq!(events(), 2);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -7163,5 +7164,54 @@ fn a_literal_replacement_character_is_never_reported_as_replaced() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("use --raw or 'trm cat'"), "{err}");
     assert_eq!(read_output(&file, &["--raw"]), bytes);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_logs_that_are_not_shortened_become_git_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let dir = temp_dir("git_log_exec");
+    // Becoming git keeps the caller's terminal, so color, decoration and pager are git's
+    let git = dir.join("git");
+    fs::write(&git, "#!/bin/sh\necho $$\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let log = dir.join("events.jsonl");
+    for args in [
+        &["git", "log", "--color=auto", "--oneline", "-1"][..],
+        &["git", "log", "main..HEAD"],
+        &["git", "--raw", "log"],
+        &["git", "--all", "log"],
+        &["git", "-C", ".", "log"],
+        &["git", "--no-pager", "log", "-1"],
+        &["git", "-c", "color.ui=auto", "log"],
+        &["git", "--namespace", "ns", "log"],
+        &["git", "--config-env", "core.abbrev=TRM_ABBREV", "log"],
+        &["git", "--attr-source", "HEAD", "log"],
+    ] {
+        let child = telemetry_command(&log)
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{pid}\n"),
+            "{args:?}"
+        );
+    }
+    // Usage is recorded, without sizes
+    let events = fs::read_to_string(&log).unwrap();
+    assert_eq!(events.lines().count(), 10, "{events}");
+    for event in events.lines() {
+        assert!(event.contains("\"path\":\"git:log\""), "{event}");
+        assert!(event.contains("\"raw_bytes\":0,\"out_bytes\":0"), "{event}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

@@ -4,6 +4,7 @@ use crate::cli::ExecTrimOptions;
 use crate::wrap::{Mode, Tool};
 
 const MAX_DIFF_LINES_PER_FILE: usize = 120;
+const PLAIN_LOG_COMMITS: usize = 20;
 
 const LOCKFILES: &[&str] = &[
     "Cargo.lock",
@@ -34,17 +35,18 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         return run_compact_status(opts);
     }
 
-    // A requested count is a request for those commits in full
-    if !opts.raw
-        && subcmd == "log"
-        && !has_custom_log_format(&opts.args[1..])
-        && !has_log_limit(&opts.args[1..])
-    {
+    // Only a bare `git log` is shortened: any argument says what the caller wants to see
+    if !opts.raw && !opts.all && subcmd == "log" && opts.args.len() == 1 {
         return run_compact_log(opts);
     }
 
     let mut command = Command::new("git");
     command.stdin(Stdio::inherit()).args(&opts.args);
+    // Any other log is git itself, on the caller's terminal: color, decoration and pager
+    if crate::cli::git_subcommand(&opts.args) == Some("log") {
+        let event = Some(("git", "git:log".to_string(), "git"));
+        return git_tool(command, opts, event).passthrough();
+    }
     let may_trim_diff = !opts.raw
         && ((subcmd == "diff" && !is_already_compact_diff(&opts.args[1..]))
             || (subcmd == "show" && !is_already_compact_show(&opts.args[1..])));
@@ -97,27 +99,6 @@ fn has_short_status_flag(args: &[String]) -> bool {
         }
     }
     false
-}
-
-fn has_custom_log_format(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        a == "--oneline"
-            || a == "-p"
-            || a == "--patch"
-            || a == "--stat"
-            || a.starts_with("--format")
-            || a.starts_with("--pretty")
-    })
-}
-
-fn has_log_limit(args: &[String]) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    args.iter().take_while(|a| *a != "--").any(|a| {
-        a == "-n"
-            || a.starts_with("--max-count")
-            || a.strip_prefix("-n").is_some_and(digits)
-            || a.strip_prefix('-').is_some_and(digits)
-    })
 }
 
 fn is_already_compact_diff(args: &[String]) -> bool {
@@ -265,12 +246,30 @@ fn format_group(label: &str, items: &[String], cap: usize) -> String {
 
 fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let mut command = Command::new("git");
+    // One commit more than is shown tells whether the list was cut. A signature check
+    // would add lines of its own
     command
-        .args(["log", "--oneline", "-n", "20"])
-        .args(&opts.args[1..]);
+        .args(["log", "--oneline", "--no-show-signature", "-n"])
+        .arg((PLAIN_LOG_COMMITS + 1).to_string());
     let event = Some(("git", "git:log".to_string(), "git"));
     // The full log is never produced, so no savings are claimed
-    git_tool(command, opts, event).run(Mode::Summary, |_, _| None)
+    git_tool(command, opts, event).run(Mode::Summary, |output, _| cut_log(&output.stdout))
+}
+
+/// The first commits and a notice, or `None` when every line is shown as it is.
+fn cut_log(oneline: &[u8]) -> Option<String> {
+    let mut lines = oneline.split_inclusive(|&b| b == b'\n');
+    let shown: Vec<u8> = lines
+        .by_ref()
+        .take(PLAIN_LOG_COMMITS)
+        .flatten()
+        .copied()
+        .collect();
+    lines.next()?;
+    Some(format!(
+        "{}[trm: showing the newest {PLAIN_LOG_COMMITS} commits — 'trm git --raw log' for the full list]\n",
+        String::from_utf8_lossy(&shown)
+    ))
 }
 
 fn is_lockfile(path: &str) -> bool {

@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Stop cutting `git log` without notice**. Only a plain `trm git log` is shortened, and it says when there are more than 20 commits. Ranges, paths, `--reverse`, `--grep` and every other argument now run as Git itself, keeping color, decorations and the pager; their use is recorded without sizes.
+
 - **Preserve bytes in unformatted reads**. `trm read --raw` and unformatted `-r`, `--head`, and `--tail` selections preserve CRLF, invalid UTF-8, and a missing final newline. Text previews report when they display replacement characters for invalid bytes. The binary guard still applies to `trm read`. Use `trm cat` for exact output from any file.
 
 - **Reduce memory use for large reads**. Full `trm read --raw` reads stream in chunks. Bounded `-r` selections scan the input while keeping only the requested lines. Filtered reads reuse owned lines and write output in chunks to avoid extra copies.

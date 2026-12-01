@@ -1540,11 +1540,24 @@ pub fn rejected_flag(forwarded: &[String], stderr: &str) -> Option<usize> {
         })
 }
 
-fn git_subcommand(forwarded: &[String]) -> Option<&str> {
+/// Git's own options that take the next argument as their value.
+const GIT_GLOBAL_VALUE_OPTIONS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--attr-source",
+    "--super-prefix",
+    "--shallow-file",
+];
+
+pub(crate) fn git_subcommand(forwarded: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < forwarded.len() {
         let a = forwarded[i].as_str();
-        if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+        if GIT_GLOBAL_VALUE_OPTIONS.contains(&a) {
             i += 2;
             continue;
         }

@@ -696,16 +696,69 @@ fn git_status_names_every_native_path_with_its_state() {
 }
 
 #[test]
-fn git_log_without_a_count_is_native_oneline() {
+fn a_plain_git_log_shows_twenty_commits_and_says_when_there_are_more() {
     let dir = repository("git_log");
-    for i in 0..25 {
+    let start: usize = git(&dir, &["rev-list", "--count", "HEAD"])
+        .trim()
+        .parse()
+        .unwrap();
+    let notice = "[trm: showing the newest 20 commits — 'trm git --raw log' for the full list]\n";
+    for total in [start, 20, 21, 25] {
+        let have: usize = git(&dir, &["rev-list", "--count", "HEAD"])
+            .trim()
+            .parse()
+            .unwrap();
+        for i in have..total {
+            git(&dir, &["commit", "-qm", &format!("c{i}"), "--allow-empty"]);
+        }
+        let mut expected = git(&dir, &["log", "--oneline", "-n", "20"]);
+        if total > 20 {
+            expected.push_str(notice);
+        }
+        assert_eq!(
+            text(&trm(&dir, &["git", "log"]).stdout),
+            expected,
+            "{total} commits"
+        );
+    }
+    // A signature check would put more than one line on a commit
+    git(&dir, &["config", "log.showSignature", "true"]);
+    assert!(text(&trm(&dir, &["git", "log"]).stdout).ends_with(notice));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_log_with_any_argument_is_git_as_typed() {
+    let dir = repository("git_log_args");
+    for i in 0..30 {
         git(&dir, &["commit", "-qm", &format!("c{i}"), "--allow-empty"]);
     }
-    let out = trm(&dir, &["git", "log"]);
-    assert_eq!(
-        text(&out.stdout),
-        git(&dir, &["log", "--oneline", "-n", "20"])
-    );
+    for args in [
+        &["log", "HEAD~25..HEAD"][..],
+        &["log", "HEAD"],
+        &["log", "--reverse"],
+        &["log", "--grep=c1"],
+        &["log", "--since=1.week"],
+        &["log", "--all"],
+        &["log", "--", "long"],
+        &["log", "-n", "25"],
+        &["log", "--oneline"],
+        &["log", "--no-such-option"],
+    ] {
+        let real = run(&dir, "git", args);
+        let mut ours = vec!["git"];
+        ours.extend_from_slice(args);
+        let ours = trm(&dir, &ours);
+        assert_eq!(text(&ours.stdout), text(&real.stdout), "{args:?}");
+        assert_eq!(text(&ours.stderr), text(&real.stderr), "{args:?}");
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+    }
+    // trm's own flags ask for the full list too
+    let full = git(&dir, &["log"]);
+    for flag in ["--raw", "--all"] {
+        let out = trm(&dir, &["git", flag, "log"]);
+        assert_eq!(text(&out.stdout), full, "{flag}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -858,6 +911,55 @@ fn build_diagnostics_keep_files_lines_and_status() {
             );
         }
         assert!(!shown.contains(noise), "{tool} {subcommand}:\n{shown}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The bytes a command prints when its output is a terminal, which `script` provides.
+#[cfg(unix)]
+fn on_a_terminal(dir: &Path, command: &[&str]) -> String {
+    let mut script = Command::new("script");
+    if cfg!(target_os = "macos") {
+        script.args(["-q", "/dev/null"]).args(command);
+    } else {
+        let quoted: Vec<String> = command.iter().map(|a| format!("'{a}'")).collect();
+        script.args(["-qec", &quoted.join(" "), "/dev/null"]);
+    }
+    let out = script
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .env("TERM", "xterm")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("TRM_ABBREV", "12")
+        .env("TRM_HOME", dir.join(".trm-home"))
+        .env("TRM_NO_TELEMETRY", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{command:?}: {}", text(&out.stderr));
+    // macOS `script` echoes the end of its own input
+    text(&out.stdout).replace("^D\u{8}\u{8}", "")
+}
+
+#[cfg(unix)]
+#[test]
+fn git_log_after_a_global_option_looks_the_same_on_a_terminal() {
+    let dir = repository("git_log_terminal");
+    git(&dir, &["commit", "-qm", "one", "--allow-empty"]);
+    for global in [
+        &["--no-pager"][..],
+        &["--namespace", "ns"],
+        &["--config-env", "core.abbrev=TRM_ABBREV"],
+        &["--git-dir", ".git"],
+        &["-c", "log.decorate=short"],
+    ] {
+        let mut args = global.to_vec();
+        args.extend(["log", "--color=auto", "--oneline", "-1"]);
+        let native = on_a_terminal(&dir, &[&["git"][..], &args].concat());
+        assert!(native.contains("\u{1b}["), "{args:?}: {native:?}");
+        let trm = [env!("CARGO_BIN_EXE_trm"), "git"];
+        let ours = on_a_terminal(&dir, &[&trm[..], &args].concat());
+        assert_eq!(ours, native, "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }
