@@ -1234,7 +1234,7 @@ fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
     atomic_write_with(path, contents, |file, bytes| file.write_all(bytes))
 }
 
-fn atomic_write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+pub(crate) fn atomic_write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     atomic_write_with_mode(path, contents, Some(mode), |file, bytes| {
         file.write_all(bytes)
     })
@@ -1255,7 +1255,11 @@ fn atomic_write_with_mode(
     write_contents: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let destination = resolve_write_path(path, 0)?;
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    // A bare file name has an empty parent, which cannot be opened
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let existing_permissions = match fs::metadata(&destination) {
         Ok(meta) => Some(meta.permissions()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,

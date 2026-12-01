@@ -361,8 +361,10 @@ AUDIT OPTIONS:
 EXPORT OPTIONS (trm export / trm report):
   -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: 7d)
   -o, --out <file>       write JSON report to file instead of stdout
-      --anon             deterministically hash repo/file paths while keeping extensions
-      --no-redact        keep raw $HOME paths and command values unredacted
+      --with-text        include real paths and command text (only known secret forms masked);
+                         the --out file is then readable by you only
+      --no-redact        like --with-text, with nothing masked
+      --anon             the default: hashed paths (common extensions kept), command and subcommand names only
 
 INSTALL / UNINSTALL OPTIONS:
       --only <target>    limit to: codex | agy | claude | copilot | pi | cursor
@@ -818,6 +820,7 @@ fn parse_export(args: &[String]) -> Result<Command, String> {
     let mut out_path: Option<String> = None;
     let mut redact = true;
     let mut anon = false;
+    let mut with_text = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -840,7 +843,8 @@ fn parse_export(args: &[String]) -> Result<Command, String> {
             s if s.starts_with("--out=") => {
                 out_path = Some(s["--out=".len()..].to_string());
             }
-            "--no-redact" => redact = false,
+            "--with-text" => with_text = true,
+            "--no-redact" => (redact, with_text) = (false, true),
             "--anon" | "--hash-paths" => anon = true,
             other => return Err(format!("unknown export option '{other}'")),
         }
@@ -851,7 +855,8 @@ fn parse_export(args: &[String]) -> Result<Command, String> {
         since,
         out_path: out_path.as_deref().map(expand_home_path),
         redact,
-        anon,
+        // Shared by default: command text and paths only when asked; `--anon` wins
+        anon: anon || !with_text,
     }))
 }
 

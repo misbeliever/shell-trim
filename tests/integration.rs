@@ -1694,7 +1694,7 @@ fn search_text_is_never_stored_and_fingerprints_need_the_local_key() {
             .unwrap()
             .contains(prints[0])
     );
-    let report = run(&["export", "--since", "all"]);
+    let report = run(&["export", "--since", "all", "--with-text"]);
     for text in ["hunter2-secret", "old-secret"] {
         assert!(!report.contains(text), "{text}: {report}");
     }
@@ -3985,6 +3985,7 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
         .env("TRM_AUDIT_DIR", format!("codex:{}", audit_dir.display()))
         .args([
             "export",
+            "--with-text",
             "--since",
             "all",
             "-o",
@@ -4023,6 +4024,197 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
         "home not redacted to ~: {json}"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_shares_no_command_text_or_paths_unless_asked() {
+    let dir = temp_dir("export_default");
+    let log = dir.join("events.jsonl");
+    let audit_dir = dir.join("audit");
+    fs::create_dir_all(&audit_dir).unwrap();
+    let file = dir.join("acme-client-roadmap.md");
+    fs::write(&file, "line of notes\n".repeat(400)).unwrap();
+    let suffixed = dir.join("roadmap.private-suffix");
+    fs::write(&suffixed, "line of notes\n".repeat(400)).unwrap();
+    // Read twice, so the file also appears under repeated operations
+    for path in [&file, &suffixed, &suffixed] {
+        telemetry_command(&log)
+            .args(["read", path.to_str().unwrap(), "--raw"])
+            .output()
+            .unwrap();
+    }
+    let commands = [
+        "AWS_KEY_ID=AKIAIOSFODNN7EXAMPLE cat acme-client-roadmap.md",
+        "cat postgres://admin:dbpass99@db.internal/prod",
+        r#"PASSWORD="open sesame99" cat acme-client-roadmap.md"#,
+        r#"grep "a && quotedsecret99" acme-client-roadmap.md"#,
+        "cat x; ./deploy-acme.sh -pzq9 --acme-flag",
+        "grep -- --private-project-id sample.txt",
+        "grep -Aprivatepattern99 sample.txt",
+    ];
+    let transcript: String = commands
+        .iter()
+        .map(|cmd| {
+            let input = format!("await tools.exec_command({{cmd:'{cmd}'}})");
+            let input = input.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":\"{input}\"}}}}\n")
+        })
+        .collect();
+    fs::write(audit_dir.join("rollout.jsonl"), transcript).unwrap();
+    let export = |extra: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_AUDIT_DIR", format!("codex:{}", audit_dir.display()))
+            .args(["export", "--since", "all"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let private = [
+        "AKIA",
+        "dbpass99",
+        "sesame99",
+        "quotedsecret99",
+        "acme",
+        "zq9",
+        "private-project-id",
+        "privatepattern99",
+        "private-suffix",
+    ];
+    for extra in [&[][..], &["--anon"], &["--with-text", "--anon"]] {
+        let (report, err) = export(extra);
+        assert!(report.contains("\"anonymized\": true"), "{report}");
+        assert!(report.contains("\"bypasses\": ["), "{report}");
+        assert!(report.contains("\"calls\": 2"), "{report}");
+        assert!(
+            report.contains("\"cmd\": \"cat"),
+            "no bypass kept: {report}"
+        );
+        for text in private {
+            assert!(!report.contains(text), "{extra:?} leaked {text}: {report}");
+        }
+        assert!(err.is_empty(), "{err}");
+    }
+    for flag in ["--with-text", "--no-redact"] {
+        let (report, err) = export(&[flag]);
+        assert!(report.contains("\"anonymized\": false"), "{report}");
+        assert!(report.contains("acme-client-roadmap.md"), "{report}");
+        assert!(report.contains("dbpass99"), "{report}");
+        assert!(err.contains("review it before sharing"), "{flag}: {err}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_report_with_text_is_readable_only_by_its_owner() {
+    use std::io::Read;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Stdio;
+
+    let dir = temp_dir("export_mode");
+    let log = dir.join("events.jsonl");
+    let mode = |name: &str| fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+    let existing = |name: &str| {
+        fs::write(dir.join(name), "old ".repeat(100_000)).unwrap();
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    let export = |flags: &[&str], name: &str| {
+        let out = telemetry_command(&log)
+            .args(["export", "--since", "all", "-o"])
+            .arg(dir.join(name))
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for (idx, flag) in ["--with-text", "--no-redact"].iter().enumerate() {
+        let new = format!("new{idx}.json");
+        export(&[flag], &new);
+        assert_eq!(mode(&new), 0o600, "{flag}");
+        let old = format!("old{idx}.json");
+        existing(&old);
+        // Someone who opened the shared file earlier must not see the new report
+        let mut held = fs::File::open(dir.join(&old)).unwrap();
+        export(&[flag], &old);
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert!(seen == "old ".repeat(100_000), "held file showed new text");
+        assert_eq!(mode(&old), 0o600, "{flag} overwrite");
+        let report = fs::read_to_string(dir.join(&old)).unwrap();
+        assert!(
+            report.starts_with('{') && report.ends_with("}\n"),
+            "old text left"
+        );
+    }
+    // Through a link, the file that receives the text is the one protected
+    existing("target.json");
+    symlink(dir.join("target.json"), dir.join("link.json")).unwrap();
+    export(&["--with-text"], "link.json");
+    assert_eq!(mode("target.json"), 0o600);
+    // A bare file name, and standard output redirected to a file, still work
+    let run_here = |name: &str, stdout: Stdio| {
+        let out = telemetry_command(&log)
+            .args(["export", "--with-text", "-o", name])
+            .current_dir(&dir)
+            .stdout(stdout)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (ok, err) = run_here("bare.json", Stdio::piped());
+    assert!(ok, "{err}");
+    assert_eq!(mode("bare.json"), 0o600);
+    let redirected = fs::File::create(dir.join("redirected.json")).unwrap();
+    let (ok, err) = run_here("/dev/stdout", redirected.into());
+    assert!(ok, "{err}");
+    assert!(
+        fs::read_to_string(dir.join("redirected.json"))
+            .unwrap()
+            .starts_with('{')
+    );
+    // A read-only file is refused and left as it was
+    existing("locked.json");
+    fs::set_permissions(dir.join("locked.json"), fs::Permissions::from_mode(0o444)).unwrap();
+    let (ok, _) = run_here("locked.json", Stdio::piped());
+    assert!(!ok);
+    assert_eq!(mode("locked.json"), 0o444);
+    assert!(
+        fs::read_to_string(dir.join("locked.json"))
+            .unwrap()
+            .starts_with("old ")
+    );
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    // A device keeps its permissions, and an anonymous report the file's own
+    let out = telemetry_command(&log)
+        .args(["export", "--with-text", "-o", "/dev/null"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    existing("anon.json");
+    export(&[], "anon.json");
+    assert_eq!(mode("anon.json"), 0o644);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -4567,7 +4759,7 @@ fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
     assert!(s.contains("raw"), "expected explicit raw in By mode: {s}");
 
     let exp_out = telemetry_command(&log)
-        .args(["export", "--since", "all"])
+        .args(["export", "--with-text", "--since", "all"])
         .output()
         .unwrap();
     assert!(exp_out.status.success());
@@ -5732,7 +5924,7 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
     );
     assert!(audit.contains(r#""bypasses":2"#), "{audit}");
 
-    let report = run(&["export", "-s", "2026-02-28T00:00:00Z"]);
+    let report = run(&["export", "--with-text", "-s", "2026-02-28T00:00:00Z"]);
     assert!(
         report.contains(&format!(r#""since_cutoff_unix_secs": {cutoff}"#)),
         "{report}"

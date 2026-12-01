@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io;
+use std::path::Path;
 
 use crate::audit;
 use crate::cli::{ExportOptions, ReportSince};
@@ -262,7 +264,12 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     out.push_str("}\n");
 
     if let Some(ref path) = opts.out_path {
-        fs::write(path, out.as_bytes()).map_err(|e| format!("cannot write '{path}': {e}"))?;
+        let written = if opts.anon {
+            fs::write(path, out.as_bytes())
+        } else {
+            write_owner_only(path, out.as_bytes())
+        };
+        written.map_err(|e| format!("cannot write '{path}': {e}"))?;
         eprintln!(
             "Exported {} misses, {} bypasses, and {} large passthroughs to {path}",
             stats.misses.len(),
@@ -272,8 +279,26 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     } else {
         crate::output::write(out.as_bytes())?;
     }
+    if !opts.anon {
+        eprintln!(
+            "trm export: this report contains command text and paths; review it before sharing"
+        );
+    }
 
     Ok(())
+}
+
+/// A report with command text may hold secrets, so it goes into a new owner-only
+/// file that replaces the old one: anyone who had that open keeps the old contents.
+fn write_owner_only(path: &str, contents: &[u8]) -> io::Result<()> {
+    // Devices, pipes and the caller's own descriptors cannot be replaced
+    let descriptor = matches!(path, "/dev/stdout" | "/dev/stderr")
+        || path.starts_with("/dev/fd/")
+        || path.starts_with("/proc/");
+    if descriptor || fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return fs::write(path, contents);
+    }
+    crate::install::atomic_write_mode(Path::new(path), contents, 0o600)
 }
 
 fn push_buckets_json(out: &mut String, map: &BTreeMap<String, Bucket>, indent: usize) {
@@ -480,13 +505,16 @@ pub(crate) fn anonymize_path(path: &str) -> String {
         return path.to_string();
     }
     if let Some((kind, _)) = path.split_once(':')
-        && matches!(kind, "rg" | "ls" | "find")
+        && matches!(kind, "rg" | "ls" | "find" | "cargo" | "swift" | "swiftc")
     {
         return format!("{kind}:{}", fnv1a_hex8(path));
     }
     let ext = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        // Any other suffix is part of the private file name
+        .filter(|e| is_known_extension(e))
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
     let dir_part = std::path::Path::new(path)
@@ -500,6 +528,22 @@ pub(crate) fn anonymize_path(path: &str) -> String {
         let dir_hash = fnv1a_hex8(dir_part);
         format!("repo_{dir_hash}/file_{file_hash}{ext}")
     }
+}
+
+fn is_known_extension(ext: &str) -> bool {
+    "bash c cc cjs conf cpp cs css csv cts cxx env fish go h hh hpp html java js json jsonc jsonl \
+     jsx kt kts lock log m markdown md mdx mjs mm mts pl py pyi pyw rb rs sh sql swift toml ts tsx \
+     txt xml yaml yml zsh"
+        .split_whitespace()
+        .any(|known| known == ext)
+}
+
+fn is_known_command(name: &str) -> bool {
+    "awk bash cargo cat cd cp curl cut diff docker echo egrep fd fgrep find git go grep head \
+     jq kubectl less ls make mkdir mv node npm npx pnpm pytest python python3 rg rm sed sh sort \
+     swift swiftc tail tee touch tr tree trm uniq wc xargs xcodebuild yarn zsh"
+        .split_whitespace()
+        .any(|known| known == name)
 }
 
 fn is_safe_subcommand(cmd: &str, tok: &str) -> bool {
@@ -575,38 +619,24 @@ fn is_safe_subcommand(cmd: &str, tok: &str) -> bool {
     }
 }
 
-fn is_safe_flag(tok: &str) -> Option<&str> {
-    if tok == "-" || tok == "--" || !tok.starts_with('-') {
-        return None;
-    }
-    if tok.starts_with("--") {
-        let name = tok.split('=').next().unwrap_or(tok);
-        if name.len() > 2
-            && name[2..]
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Some(name);
-        }
-        return None;
-    }
-    // Short flag(s): keep only compact ASCII-letter flags (avoid attached operands like -eSECRET or -C/path)
-    let rest = &tok[1..];
-    if !rest.is_empty() && rest.len() <= 4 && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
-        if rest.len() > 1 && matches!(rest.as_bytes()[0], b'e' | b'f' | b'g' | b'C' | b'm') {
-            return None;
-        }
-        return Some(tok);
-    }
-    None
-}
-
 pub(crate) fn anonymize_cmd(cmd: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut current_cmd: Option<String> = None;
     let mut has_subcmd = false;
 
     for raw_tok in cmd.split_whitespace() {
+        // Past a quote, escape, substitution or heredoc, words cannot be told apart
+        // from their contents, so nothing after it is kept
+        if raw_tok.contains(['"', '\'', '\\', '`'])
+            || raw_tok.contains("$(")
+            || raw_tok.contains("<<")
+        {
+            if current_cmd.is_none() {
+                out.push("cmd".to_string());
+            }
+            break;
+        }
+
         if matches!(raw_tok, "&&" | "||" | ";" | "|") {
             if !out.is_empty()
                 && !matches!(
@@ -621,10 +651,7 @@ pub(crate) fn anonymize_cmd(cmd: &str) -> String {
             continue;
         }
 
-        let tok = raw_tok.trim_matches(|c| c == '\'' || c == '"');
-        if tok.is_empty() {
-            continue;
-        }
+        let tok = raw_tok;
 
         // Skip leading env assignments (KEY=val) before the command token
         if current_cmd.is_none() {
@@ -644,10 +671,8 @@ pub(crate) fn anonymize_cmd(cmd: &str) -> String {
             } else {
                 tok
             };
-            let clean = if base
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-            {
+            // A script or unknown program name can itself be private
+            let clean = if is_known_command(base) {
                 base.to_string()
             } else {
                 "cmd".to_string()
@@ -658,11 +683,6 @@ pub(crate) fn anonymize_cmd(cmd: &str) -> String {
             continue;
         }
 
-        if let Some(flag) = is_safe_flag(tok) {
-            out.push(flag.to_string());
-            continue;
-        }
-
         if !has_subcmd
             && let Some(ref c) = current_cmd
             && is_safe_subcommand(c, tok)
@@ -670,7 +690,8 @@ pub(crate) fn anonymize_cmd(cmd: &str) -> String {
             out.push(tok.to_string());
             has_subcmd = true;
         }
-        // All other positional operands (filenames, search queries, patterns, args) are omitted.
+        // Everything else is omitted, flags included: `-Afoo`, or any word after `--`,
+        // can be a search pattern or file name
     }
 
     while matches!(
@@ -713,28 +734,34 @@ mod tests {
 
     #[test]
     fn anonymizes_commands_omitting_filenames_and_search_terms() {
-        assert_eq!(anonymize_cmd("cat roadmap-private.md"), "cat");
-        assert_eq!(anonymize_cmd("cat /Users/alice/secret/src/auth.rs"), "cat");
-        assert_eq!(
-            anonymize_cmd("rg -n -i internal-client-name src/secret.rs"),
-            "rg -n -i"
-        );
-        assert_eq!(
-            anonymize_cmd("rg --glob=secret* -l \"internal client\" ."),
-            "rg --glob -l"
-        );
-        assert_eq!(anonymize_cmd("git status -s"), "git status -s");
-        assert_eq!(
-            anonymize_cmd("git diff --stat src/private.rs"),
-            "git diff --stat"
-        );
-        assert_eq!(
-            anonymize_cmd("SECRET=tok123 cd /Users/alice/repo && cat roadmap-private.md"),
-            "cd && cat"
-        );
-        assert_eq!(
-            anonymize_cmd("trm read -r 1-50 roadmap-private.md"),
-            "trm read -r"
-        );
+        for (command, kept) in [
+            ("cat roadmap-private.md", "cat"),
+            ("cat /Users/alice/secret/src/auth.rs", "cat"),
+            ("rg -n -i internal-client-name src/secret.rs", "rg"),
+            ("rg --glob=secret* -l \"internal client\" .", "rg"),
+            // A flag-shaped word can be a search pattern or file name
+            ("grep -- --private-project-id sample.txt", "grep"),
+            ("grep -Afoo sample.txt", "grep"),
+            ("git status -s", "git status"),
+            ("git diff --stat src/private.rs", "git diff"),
+            (
+                "SECRET=tok123 cd /Users/alice/repo && cat roadmap-private.md",
+                "cd && cat",
+            ),
+            // Unknown command names and anything from a quote or heredoc on are dropped
+            ("./deploy-acme.sh -x --acme", "cmd"),
+            (r#"PASSWORD="a b" cat x"#, "cmd"),
+            (r#"rg -n "a && secret" x"#, "rg"),
+            ("cat <<EOF && secret\nbody", "cat"),
+            ("trm read -r 1-50 roadmap-private.md", "trm read"),
+        ] {
+            assert_eq!(anonymize_cmd(command), kept, "{command}");
+        }
+        assert!(!anonymize_path("cargo:--config=a.private").contains("private"));
+        for path in ["roadmap.private-suffix", "/a/b/notes.acme", "x.rs.acme"] {
+            let anon = anonymize_path(path);
+            assert!(!anon.contains('.'), "{path} -> {anon}");
+        }
+        assert!(anonymize_path("/a/Notes.MD").ends_with(".md"));
     }
 }
