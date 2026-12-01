@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Preserve the terminal for Git commands that run natively**. Commands such as `trm git branch`, `trm git commit`, `trm git -C <dir> status`, and `trm git --raw diff` keep Git’s color, pager, prompts, and exit status.
+
 ## v0.3.10 — Safer Hook Rewrites and JSON Passthrough
 
 ### Fixes

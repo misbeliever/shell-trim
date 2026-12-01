@@ -1486,3 +1486,39 @@ fn rg_says_when_an_explicit_block_cannot_be_shown() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn git_commands_trm_does_not_shorten_look_the_same_on_a_terminal() {
+    let dir = repository("git_terminal");
+    git(&dir, &["commit", "-qm", "one", "--allow-empty"]);
+    git(&dir, &["branch", "other"]);
+    git(&dir, &["tag", "v1"]);
+    git(
+        &dir,
+        &["remote", "add", "origin", "https://example.com/r.git"],
+    );
+    for args in [
+        &["branch", "--color=auto"][..],
+        &["branch"],
+        &["branch", "-vv"],
+        &["tag", "-l"],
+        &["remote", "-v"],
+        &["stash", "list"],
+        &["-C", ".", "branch"],
+        &["config", "user.name"],
+    ] {
+        let native = on_a_terminal(&dir, &[&["git"][..], args].concat());
+        let trm = [env!("CARGO_BIN_EXE_trm"), "git"];
+        let ours = on_a_terminal(&dir, &[&trm[..], args].concat());
+        assert_eq!(ours, native, "{args:?}");
+    }
+    // What it does shorten is still shortened
+    write(&dir, "Cargo.lock", "one\n");
+    git(&dir, &["add", "Cargo.lock"]);
+    git(&dir, &["commit", "-qm", "lock"]);
+    write(&dir, "Cargo.lock", "two\n");
+    let diff = text(&trm(&dir, &["git", "diff"]).stdout);
+    assert!(diff.contains("skipped"), "{diff}");
+    let _ = fs::remove_dir_all(&dir);
+}

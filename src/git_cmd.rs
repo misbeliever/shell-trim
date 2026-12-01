@@ -57,23 +57,22 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
 
     let mut command = Command::new("git");
     command.stdin(Stdio::inherit()).args(&opts.args);
-    // Any other log is git itself, on the caller's terminal: color, decoration and pager
-    if crate::cli::git_subcommand(&opts.args) == Some("log") {
-        let event = Some(("git", "git:log".to_string(), "git"));
+    let verb = if crate::cli::git_subcommand(&opts.args) == Some("log") {
+        Some("log")
+    } else {
+        opts.args
+            .get(chdir_prefix_len(&opts.args))
+            .map(String::as_str)
+    };
+    let event = verb
+        .filter(|verb| matches!(*verb, "diff" | "status" | "log" | "show"))
+        .map(|verb| ("git", format!("git:{verb}"), "git"));
+    // Only a diff or a show is left to shorten. Anything else is git itself, on the
+    // caller's terminal: color, decoration, pager and prompts
+    if !(shorten && matches!(subcmd, "diff" | "show")) {
         return git_tool(command, opts, event).passthrough();
     }
-    let may_trim_diff = shorten && matches!(subcmd, "diff" | "show");
-    let event = opts
-        .args
-        .get(chdir_prefix_len(&opts.args))
-        .and_then(|verb| {
-            matches!(verb.as_str(), "diff" | "status" | "log" | "show")
-                .then(|| ("git", format!("git:{verb}"), "git"))
-        });
     git_tool(command, opts, event).run(Mode::Stdout, |output, _| {
-        if !may_trim_diff {
-            return None;
-        }
         let raw = String::from_utf8_lossy(&output.stdout);
         let has_diff =
             subcmd == "diff" || raw.starts_with("diff --git ") || raw.contains("\ndiff --git ");

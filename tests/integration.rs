@@ -7690,3 +7690,57 @@ fn json_passes_through_unless_a_summary_is_asked_for() {
         assert_eq!(run(args, json.as_bytes()), json, "{args:?}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn git_forms_that_are_not_shortened_become_git_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let dir = temp_dir("git_exec");
+    let git = dir.join("git");
+    fs::write(&git, "#!/bin/sh\necho $$\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    for args in [
+        &["git", "branch"][..],
+        &["git", "branch", "--color=auto"],
+        &["git", "remote", "-v"],
+        &["git", "tag", "-l"],
+        &["git", "stash", "list"],
+        &["git", "commit", "--help"],
+        &["git", "-C", ".", "status"],
+        &["git", "-C", ".", "diff"],
+        &["git", "--raw", "diff"],
+        &["git", "--raw", "status"],
+        &["git", "--raw", "show"],
+        &["git", "diff", "--stat"],
+        &["git", "show", "-s"],
+        &["git", "status", "-sb"],
+    ] {
+        let child = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{pid}\n"),
+            "{args:?}"
+        );
+    }
+    // What is shortened is still captured, and printed through `trm`
+    for args in [&["git", "diff"][..], &["git", "show"], &["git", "status"]] {
+        let out = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
