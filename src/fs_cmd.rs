@@ -31,6 +31,7 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         let _ = io::stderr().write_all(&output.stderr);
     }
     let code = output.status.code().unwrap_or(1);
+    crate::cli::hint_after_failure("ls", &opts.args, code, &output.stderr);
     if output.stdout.is_empty() {
         return Ok(ExitCode::from(code as u8));
     }
@@ -195,6 +196,7 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         let _ = io::stderr().write_all(&output.stderr);
     }
     let code = output.status.code().unwrap_or(1);
+    crate::cli::hint_after_failure("find", &opts.args, code, &output.stderr);
     if output.stdout.is_empty() {
         return Ok(ExitCode::from(code as u8));
     }

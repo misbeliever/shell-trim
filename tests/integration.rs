@@ -1281,6 +1281,119 @@ fn saved_files_get_exact_bytes_and_pipes_stay_trimmed() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("flag_hint");
+    // Stand-ins printing the messages the real cargo and swift print
+    for (tool, script) in [
+        (
+            "cargo",
+            "case $1 in metadata) echo \"error: unexpected argument '--raw' found\" >&2;; *) echo oops >&2;; esac",
+        ),
+        (
+            "swift",
+            "case $1 in build) echo \"error: Unknown option '--no-stats'\" >&2;; *) echo \"error: no such file: --raw.swift\" >&2;; esac",
+        ),
+    ] {
+        let path = dir.join(tool);
+        fs::write(&path, format!("#!/bin/sh\n{script}\nexit 7\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "a@b"],
+        &["config", "user.name", "a"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        native(&dir, "git", args);
+    }
+    fs::write(dir.join("f"), "one\n").unwrap();
+    native(&dir, "git", &["add", "f"]);
+    native(&dir, "git", &["commit", "-qm", "base"]);
+    fs::write(dir.join("f"), "two\n").unwrap();
+
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let real = |args: &[&str]| {
+        Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    let ours = |args: &[&str]| {
+        trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+
+    for (args, flag) in [
+        (&["git", "log", "-i", "--no-stats"][..], "--no-stats"),
+        (&["git", "status", "-M", "--raw"], "--raw"),
+        (&["git", "diff", "-R", "--no-stats"], "--no-stats"),
+        (&["ls", "-v", "--no-stats"], "--no-stats"),
+        (&["find", ".", "-empty", "--all"], "--all"),
+        (&["cargo", "metadata", "--raw"], "--raw"),
+        (&["swift", "build", "-Xfoo", "--no-stats"], "--no-stats"),
+    ] {
+        let expected = real(args);
+        assert!(!expected.status.success(), "{args:?}");
+        let got = ours(args);
+        assert_eq!(got.status.code(), expected.status.code(), "{args:?}");
+        let hint = format!(
+            "trm: if {flag} was meant for trm, put it first: trm {} {flag} …\n",
+            args[0]
+        );
+        // trm already merges cargo and swift error output into stdout
+        let mut stderr = if matches!(args[0], "cargo" | "swift") {
+            assert_eq!(got.stdout, expected.stderr, "{args:?}");
+            Vec::new()
+        } else {
+            expected.stderr.clone()
+        };
+        stderr.extend_from_slice(hint.as_bytes());
+        assert_eq!(
+            String::from_utf8_lossy(&got.stderr),
+            String::from_utf8_lossy(&stderr),
+            "{args:?}"
+        );
+    }
+
+    // The flag is accepted, or the failure is about something else
+    for args in [
+        &["git", "diff", "--exit-code", "--raw"][..],
+        &["git", "log", "--bogus-switch", "--no-stats"],
+        &["cargo", "run", "tool", "--raw"],
+        &["swift", "run", "tool", "--raw"],
+        &["ls", "-v", "missing-file"],
+    ] {
+        let expected = real(args);
+        assert!(!expected.status.success(), "{args:?}");
+        let got = ours(args);
+        assert_eq!(got.status.code(), expected.status.code(), "{args:?}");
+        let err = String::from_utf8_lossy(&got.stderr);
+        assert!(!err.contains("meant for trm"), "{args:?}: {err}");
+    }
+
+    // Saved output runs the tool directly: its own error and nothing else
+    let args = ["git", "log", "-i", "--no-stats"];
+    let saved_out = trm_command()
+        .args(args)
+        .current_dir(&dir)
+        .stdout(fs::File::create(dir.join("saved.out")).unwrap())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(saved_out.stderr, real(&args).stderr);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");

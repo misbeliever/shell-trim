@@ -47,6 +47,7 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     let code = output.status.code().unwrap_or(1);
+    crate::cli::hint_after_failure("git", &opts.args, code, &output.stderr);
     if output.stdout.is_empty() {
         return Ok(ExitCode::from(code as u8));
     }
@@ -190,6 +191,7 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         let _ = io::stderr().write_all(&porcelain.stderr);
     }
     let code = porcelain.status.code().unwrap_or(1);
+    crate::cli::hint_after_failure("git", &opts.args, code, &porcelain.stderr);
     if code != 0 {
         return Ok(ExitCode::from(code as u8));
     }
@@ -386,6 +388,7 @@ fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         let _ = io::stderr().write_all(&output.stderr);
     }
     let code = output.status.code().unwrap_or(1);
+    crate::cli::hint_after_failure("git", &opts.args, code, &output.stderr);
     if code != 0 || output.stdout.is_empty() {
         return Ok(ExitCode::from(code as u8));
     }

@@ -386,16 +386,23 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "sed" => parse_sed_alias(&args[1..]),
         "rg" => parse_search(&args[1..], false),
         "grep" => parse_search(&args[1..], true),
-        "swift" => parse_exec_trim(&args[1..], AllFlagMode::LeadingOnly, |o| {
+        "swift" => parse_exec_trim("swift", &args[1..], AllFlagMode::LeadingOnly, |o| {
             Command::Swift("swift", o)
         }),
-        "swiftc" => parse_exec_trim(&args[1..], AllFlagMode::LeadingOnly, |o| {
+        "swiftc" => parse_exec_trim("swiftc", &args[1..], AllFlagMode::LeadingOnly, |o| {
             Command::Swift("swiftc", o)
         }),
-        "cargo" => parse_exec_trim(&args[1..], AllFlagMode::LeadingOnly, Command::Cargo),
-        "git" => parse_exec_trim(&args[1..], AllFlagMode::GitDiff, Command::Git),
-        "ls" => parse_exec_trim_allow_empty(&args[1..], AllFlagMode::Anywhere, Command::Ls),
-        "find" => parse_exec_trim_allow_empty(&args[1..], AllFlagMode::Anywhere, Command::Find),
+        "cargo" => parse_exec_trim(
+            "cargo",
+            &args[1..],
+            AllFlagMode::LeadingOnly,
+            Command::Cargo,
+        ),
+        "git" => parse_exec_trim("git", &args[1..], AllFlagMode::GitDiff, Command::Git),
+        "ls" => parse_exec_trim_allow_empty("ls", &args[1..], AllFlagMode::Anywhere, Command::Ls),
+        "find" => {
+            parse_exec_trim_allow_empty("find", &args[1..], AllFlagMode::Anywhere, Command::Find)
+        }
         "pipe" => parse_pipe(&args[1..]),
         "hook" => parse_hook(&args[1..]),
         "ui" | "top" => parse_ui(&args[1..]),
@@ -1067,17 +1074,23 @@ enum AllFlagMode {
     Anywhere,
 }
 
-fn parse_exec_trim<F>(args: &[String], all_mode: AllFlagMode, wrap: F) -> Result<Command, String>
+fn parse_exec_trim<F>(
+    program: &str,
+    args: &[String],
+    all_mode: AllFlagMode,
+    wrap: F,
+) -> Result<Command, String>
 where
     F: FnOnce(ExecTrimOptions) -> Command,
 {
     if args.is_empty() {
         return Ok(Command::Help);
     }
-    parse_exec_trim_allow_empty(args, all_mode, wrap)
+    parse_exec_trim_allow_empty(program, args, all_mode, wrap)
 }
 
 fn parse_exec_trim_allow_empty<F>(
+    program: &str,
     args: &[String],
     all_mode: AllFlagMode,
     wrap: F,
@@ -1098,6 +1111,10 @@ where
         }
         if a == "--" {
             after_double_dash = true;
+            forwarded.push(a.clone());
+            continue;
+        }
+        if !trm_flag_allowed(program, &forwarded) {
             forwarded.push(a.clone());
             continue;
         }
@@ -1128,6 +1145,297 @@ where
         all,
         log_stats,
     }))
+}
+
+/// `git log`, `diff`, `status` and `show` switches that never take the next argument.
+/// Each is checked against the installed git by a test.
+const GIT_SWITCHES: &[&str] = &[
+    "--abbrev",
+    "--abbrev-commit",
+    "--ahead-behind",
+    "--all",
+    "--all-match",
+    "--ancestry-path",
+    "--author-date-order",
+    "--basic-regexp",
+    "--binary",
+    "--bisect",
+    "--boundary",
+    "--branch",
+    "--branches",
+    "--break-rewrites",
+    "--cached",
+    "--cc",
+    "--check",
+    "--cherry",
+    "--cherry-mark",
+    "--cherry-pick",
+    "--children",
+    "--clear-decorations",
+    "--color",
+    "--color-moved",
+    "--color-words",
+    "--column",
+    "--compact-summary",
+    "--cumulative",
+    "--date-order",
+    "--decorate",
+    "--default-prefix",
+    "--dense",
+    "--dirstat",
+    "--dirstat-by-file",
+    "--exit-code",
+    "--ext-diff",
+    "--extended-regexp",
+    "--find-copies",
+    "--find-copies-harder",
+    "--find-renames",
+    "--first-parent",
+    "--fixed-strings",
+    "--follow",
+    "--full-diff",
+    "--full-history",
+    "--full-index",
+    "--function-context",
+    "--graph",
+    "--histogram",
+    "--ignore-all-space",
+    "--ignore-blank-lines",
+    "--ignore-cr-at-eol",
+    "--ignore-space-at-eol",
+    "--ignore-space-change",
+    "--ignore-submodules",
+    "--ignored",
+    "--indent-heuristic",
+    "--invert-grep",
+    "--irreversible-delete",
+    "--ita-invisible-in-index",
+    "--ita-visible-in-index",
+    "--left-only",
+    "--left-right",
+    "--log-size",
+    "--long",
+    "--mailmap",
+    "--merges",
+    "--minimal",
+    "--name-only",
+    "--name-status",
+    "--no-abbrev",
+    "--no-abbrev-commit",
+    "--no-ahead-behind",
+    "--no-branch",
+    "--no-color",
+    "--no-color-moved",
+    "--no-color-moved-ws",
+    "--no-column",
+    "--no-compact-summary",
+    "--no-decorate",
+    "--no-decorate-refs",
+    "--no-decorate-refs-exclude",
+    "--no-exit-code",
+    "--no-ext-diff",
+    "--no-find-copies-harder",
+    "--no-follow",
+    "--no-full-index",
+    "--no-function-context",
+    "--no-ignore-submodules",
+    "--no-ignored",
+    "--no-indent-heuristic",
+    "--no-long",
+    "--no-mailmap",
+    "--no-merges",
+    "--no-notes",
+    "--no-null",
+    "--no-patch",
+    "--no-porcelain",
+    "--no-prefix",
+    "--no-quiet",
+    "--no-relative",
+    "--no-rename-empty",
+    "--no-renames",
+    "--no-short",
+    "--no-show-stash",
+    "--no-source",
+    "--no-text",
+    "--no-textconv",
+    "--no-untracked-files",
+    "--no-use-mailmap",
+    "--no-verbose",
+    "--no-walk",
+    "--not",
+    "--notes",
+    "--null",
+    "--numstat",
+    "--oneline",
+    "--parents",
+    "--patch",
+    "--patch-with-raw",
+    "--patch-with-stat",
+    "--patience",
+    "--perl-regexp",
+    "--pickaxe-all",
+    "--pickaxe-regex",
+    "--porcelain",
+    "--pretty",
+    "--quiet",
+    "--raw",
+    "--reflog",
+    "--regexp-ignore-case",
+    "--relative",
+    "--relative-date",
+    "--remotes",
+    "--remove-empty",
+    "--rename-empty",
+    "--renames",
+    "--reverse",
+    "--right-only",
+    "--short",
+    "--shortstat",
+    "--show-signature",
+    "--show-stash",
+    "--simplify-by-decoration",
+    "--simplify-merges",
+    "--source",
+    "--sparse",
+    "--staged",
+    "--stat",
+    "--submodule",
+    "--summary",
+    "--tags",
+    "--text",
+    "--textconv",
+    "--topo-order",
+    "--unified",
+    "--untracked-files",
+    "--use-mailmap",
+    "--verbose",
+    "--walk-reflogs",
+    "--word-diff",
+];
+
+/// Common switches that cannot swallow the next argument. An unknown flag might.
+/// Short ones may be bundled (`-sb`) when every letter is known, and may end in an
+/// option with its value attached (`-n1`), which leaves nothing to swallow.
+fn takes_no_value(program: &str, flag: &str) -> bool {
+    // (switches, options whose value may be attached, long switches)
+    let (letters, valued, long): (&str, &str, &[&str]) = match program {
+        "git" => ("bpsuvwz", "GSUn", GIT_SWITCHES),
+        "cargo" => (
+            "qrv",
+            "FZjp",
+            &[
+                "--all",
+                "--all-features",
+                "--all-targets",
+                "--check",
+                "--lib",
+                "--locked",
+                "--no-default-features",
+                "--no-fail-fast",
+                "--offline",
+                "--quiet",
+                "--release",
+                "--tests",
+                "--verbose",
+                "--workspace",
+            ],
+        ),
+        "swift" => ("v", "j", &["--verbose"]),
+        // Not -D, -I, -T or -w, which take a value in BSD or GNU ls
+        "ls" => ("1@ACFGHLOPRSWabcdefghiklmnopqrstux", "DITw", &[]),
+        _ => return false,
+    };
+    if flag.starts_with("--") {
+        return long.contains(&flag);
+    }
+    flag.strip_prefix('-').is_some_and(|bundle| {
+        // `git log -5` is a complete limit
+        let count =
+            program == "git" && !bundle.is_empty() && bundle.bytes().all(|b| b.is_ascii_digit());
+        let attached = bundle.find(|c| valued.contains(c));
+        let (switches, complete) = match attached {
+            // The option letters are ASCII, so the value starts one byte later
+            Some(i) => (&bundle[..i], i + 1 < bundle.len()),
+            None => (bundle, !bundle.is_empty()),
+        };
+        count || (complete && switches.chars().all(|c| letters.contains(c)))
+    })
+}
+
+/// trm takes its flags from the start of a command. Later it takes them only for
+/// subcommands it trims, and never where the argument may be a native option's value
+/// or belong to a program being run.
+fn trm_flag_allowed(program: &str, forwarded: &[String]) -> bool {
+    let Some(previous) = forwarded.last() else {
+        return true;
+    };
+    if previous.starts_with('-') && !previous.contains('=') && !takes_no_value(program, previous) {
+        return false;
+    }
+    let first_word = || {
+        forwarded
+            .iter()
+            .map(String::as_str)
+            .find(|a| !a.starts_with(['-', '+']))
+    };
+    match program {
+        "git" => matches!(
+            git_subcommand(forwarded),
+            Some("diff" | "status" | "log" | "show")
+        ),
+        "cargo" => matches!(
+            first_word(),
+            Some("build" | "b" | "check" | "c" | "clippy" | "test" | "t" | "fmt")
+        ),
+        "swift" => matches!(first_word(), Some("build" | "test")),
+        // These take more than one value
+        "find" => !forwarded.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprintf"
+            )
+        }),
+        _ => true,
+    }
+}
+
+/// Whether this line is a tool's own complaint that `flag` is not one of its options.
+/// Only exact, known messages count: an unfamiliar one means no hint.
+fn rejects_flag(line: &str, flag: &str) -> bool {
+    let name = flag.trim_start_matches('-');
+    [
+        format!("fatal: unrecognized argument: {flag}"), // git log, show
+        format!("error: invalid option: {flag}"),        // git diff
+        format!("error: unknown option `{name}'"),       // git status
+        format!("ls: unrecognized option `{flag}'"),     // BSD ls
+        format!("ls: unrecognized option '{flag}'"),     // GNU ls
+        format!("find: {flag}: unknown primary or operator"), // BSD find
+        format!("find: unknown predicate `{flag}'"),     // GNU find
+        format!("error: unexpected argument '{flag}' found"), // cargo
+        format!("error: Unknown option '{flag}'"),       // swift
+        format!("error: unknown argument: '{flag}'"),    // swiftc
+    ]
+    .iter()
+    .any(|message| message == line.trim_end())
+}
+
+/// After a native tool's own error: if it rejected a trm flag that was passed through,
+/// say where that flag belongs.
+pub fn hint_after_failure(program: &str, forwarded: &[String], code: i32, stderr: &[u8]) {
+    if code == 0 {
+        return;
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let rejected = forwarded
+        .iter()
+        .take_while(|a| *a != "--")
+        .filter(|a| matches!(a.as_str(), "--no-stats" | "--raw" | "--all"))
+        .find(|flag| stderr.lines().any(|line| rejects_flag(line, flag)));
+    if let Some(flag) = rejected {
+        // cargo and swift errors are re-emitted on stdout: let them appear first
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        eprintln!("trm: if {flag} was meant for trm, put it first: trm {program} {flag} …");
+    }
 }
 
 fn git_subcommand(forwarded: &[String]) -> Option<&str> {
@@ -1657,6 +1965,148 @@ mod tests {
         };
         assert!(!g_dash.all);
         assert_eq!(g_dash.args, vec!["diff", "--", "--all"]);
+    }
+
+    #[test]
+    fn exec_trim_keeps_flags_that_may_be_native_values() {
+        let native_args = |args: &[&str]| match parse(&s(args)).unwrap() {
+            Command::Git(o) | Command::Cargo(o) | Command::Ls(o) | Command::Find(o) => o,
+            Command::Swift(_, o) => o,
+            _ => panic!("expected a wrapped command: {args:?}"),
+        };
+        for args in [
+            &["git", "commit", "-m", "--no-stats"][..],
+            &["git", "commit", "-m", "--raw"],
+            &["git", "log", "--grep", "--raw"],
+            &["git", "config", "alias.x", "--raw"],
+            &["cargo", "run", "tool", "--raw"],
+            &["cargo", "build", "--target-dir", "--no-stats"],
+            &["swift", "run", "tool", "--no-stats"],
+            &["ls", "-I", "--all"],
+            &["find", ".", "-name", "--raw"],
+            &["find", ".", "-exec", "echo", "--all", ";"],
+            &["find", ".", "-fprintf", "out", "--raw"],
+            &["git", "log", "-S", "--raw"],
+            &["git", "log", "-n", "--no-stats"],
+            &["git", "status", "-sm", "--no-stats"],
+            &["ls", "-lI", "--all"],
+            &["cargo", "test", "-qp", "--no-stats"],
+            &["git", "log", "-xn1", "--no-stats"],
+        ] {
+            let opts = native_args(args);
+            assert_eq!(opts.args, &args[1..], "{args:?}");
+            assert!(!opts.raw && !opts.all && opts.log_stats, "{args:?}");
+        }
+        for args in [
+            &["git", "--no-stats", "commit", "-m", "x"][..],
+            &["git", "-C", "repo", "status", "--no-stats"],
+            &["git", "log", "-n", "5", "--raw"],
+            &["cargo", "--raw", "run"],
+            &["cargo", "+nightly", "test", "--raw"],
+            &["swift", "build", "--no-stats"],
+            &["swiftc", "a.swift", "--raw"],
+            &["ls", "dir", "--all"],
+            &["find", ".", "-type", "f", "--all"],
+            &["cargo", "clippy", "--all-targets", "--raw"],
+            &["ls", "-la", "--all"],
+            &["git", "diff", "--cached", "--raw"],
+            &["git", "status", "-sb", "--no-stats"],
+            &["git", "status", "--short", "--no-stats"],
+            &["git", "status", "--branch", "--no-stats"],
+            &["git", "log", "--oneline", "-1", "--no-stats"],
+            &["git", "log", "--oneline", "--no-stats", "-1"],
+            &["git", "diff", "--name-only", "--no-stats"],
+            &["git", "diff", "-w", "--no-stats"],
+            &["ls", "-lat", "--no-stats"],
+            &["git", "status", "-s", "-b", "--no-stats"],
+            &["git", "log", "-n1", "--no-stats"],
+            &["git", "log", "-pn10", "--no-stats"],
+            &["git", "log", "-1", "--no-merges", "--no-stats"],
+            &["git", "log", "-1", "--merges", "--no-stats"],
+            &["git", "log", "-1", "--first-parent", "--no-stats"],
+            &["git", "log", "-1", "--abbrev-commit", "--no-stats"],
+            &["git", "status", "--ignored", "--no-stats"],
+            &["git", "diff", "--no-ext-diff", "--no-stats"],
+            &["git", "log", "-1", "--no-decorate", "--no-stats"],
+            &["git", "diff", "-U3", "--raw"],
+            &["git", "log", "-Sneedle", "--no-stats"],
+            &["cargo", "build", "-j4", "--no-stats"],
+            &["cargo", "test", "-pfoo", "--raw"],
+            &["swift", "build", "-j8", "--no-stats"],
+            &["ls", "-lw80", "--all"],
+        ] {
+            let opts = native_args(args);
+            assert!(opts.raw || opts.all || !opts.log_stats, "{args:?}");
+            assert_eq!(opts.args.len(), args.len() - 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn listed_git_switches_leave_the_next_argument_alone() {
+        use std::process::Stdio;
+
+        let repo = std::env::temp_dir().join(format!("trm_git_switches_{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.email=a@b",
+                "-c",
+                "user.name=a",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "x",
+                "--allow-empty",
+            ],
+        ] {
+            assert!(git(args).status.success(), "{args:?}");
+        }
+        // Whether git's complaint is that `flag` is not an option here
+        let unknown = |stderr: &str, flag: &str| {
+            let name = flag.trim_start_matches('-');
+            stderr.lines().any(|line| {
+                line == format!("fatal: unrecognized argument: {flag}")
+                    || line == format!("error: invalid option: {flag}")
+                    || line == format!("error: unknown option `{name}'")
+            })
+        };
+        let mut wrong = Vec::new();
+        for flag in GIT_SWITCHES {
+            let mut accepted = false;
+            for subcommand in ["log", "diff", "status", "show"] {
+                // The path satisfies switches such as --follow that need one
+                let out = git(&[subcommand, flag, "--trm-probe", "--", "path"]);
+                let err = String::from_utf8_lossy(&out.stderr);
+                // git diff answers some leftover arguments with its usage text only
+                let left_over = unknown(&err, "--trm-probe")
+                    || (subcommand == "diff" && err.starts_with("usage: git diff"));
+                let not_here = unknown(&err, flag)
+                    || err.contains(&format!("'{flag}' cannot be used together"));
+                if !out.status.success() && left_over {
+                    accepted = true;
+                } else if out.status.success() || !not_here {
+                    wrong.push(format!("git {subcommand} {flag}: {err}"));
+                }
+            }
+            // An older git may not know a newer switch anywhere; that is harmless
+            if !accepted {
+                eprintln!("note: this git does not accept {flag}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&repo);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

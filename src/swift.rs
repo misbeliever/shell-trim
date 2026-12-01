@@ -16,6 +16,7 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let code = output.status.code().unwrap_or(1);
     let combined = crate::cargo_cmd::combine_streams(&output.stdout, &output.stderr);
     if combined.is_empty() {
+        crate::cli::hint_after_failure(bin, &opts.args, code, &output.stderr);
         return Ok(ExitCode::from(code as u8));
     }
 
@@ -43,6 +44,7 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
 
     let out_bytes = rendered.len();
     crate::output::write(rendered.as_bytes())?;
+    crate::cli::hint_after_failure(bin, &opts.args, code, &output.stderr);
 
     if opts.log_stats {
         let key = format!("{bin}:{subcmd}");

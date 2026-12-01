@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Wrapper flag handling**. Place TRM-only flags first to make their meaning explicit. Common trailing forms still work, and ambiguous arguments are forwarded to the native tool. In trimmed output, TRM adds a placement hint when it recognizes a native error about a forwarded wrapper flag.
+
 - **Complete saved output**. Redirected copies, patches, and command output use the native output when saved to a regular file. Explicit selections still apply. Pipes, terminals, and recognized Claude Code captures retain trimming. Use `trm cat --raw` for byte-exact copies through a pipe.
 
 - **Safer agent rule updates**. `trm install` and `trm uninstall` reject malformed rule markers. Before replacing or removing a managed block, they save a private copy of the original file and print its path. If the backup fails, the rule file is left unchanged.
