@@ -25,7 +25,7 @@ const CURSOR_FRONT_MATTER: &str = "---\ndescription: Always use trm for shell fi
 
 const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
-Always prefix these shell commands with `trm`: `cat`, `head`, `tail`, `sed -n`, `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`.
+Always prefix these shell commands with `trm`: `cat`, `head`, `tail`, `sed -n`, `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`. Run `trm cargo test` and `trm swift test` directly.
 - Read a range with `trm read <file> -r A-B` or a symbol with `trm read <file> -s <symbol>`.
 - Use `--all` for more results or `--raw` for exact output. When piping into a command that needs exact data, use the native command or put `--raw` immediately after the TRM subcommand (`trm git --raw log`).";
 
@@ -61,6 +61,27 @@ fn rule_block_for(agent: &str) -> String {
     match extra {
         Some(line) => format!("{MARKER_START}\n{CORE_RULE_LINES}\n{line}\n{MARKER_END}"),
         None => format!("{MARKER_START}\n{CORE_RULE_LINES}\n{MARKER_END}"),
+    }
+}
+
+/// What a rule file holds, by the same test the installer applies before it edits one.
+pub(crate) enum RuleBlock {
+    Missing,
+    Current,
+    /// Written by another version of the rules
+    Stale,
+    /// Markers `trm install` refuses to touch
+    Damaged,
+}
+
+pub(crate) fn rule_block_state(agent: &str, content: &str) -> RuleBlock {
+    match find_rule_block(content, Path::new("")) {
+        Ok(None) => RuleBlock::Missing,
+        Ok(Some((start, end))) if content[start..end] == rule_block_for(agent) => {
+            RuleBlock::Current
+        }
+        Ok(Some(_)) => RuleBlock::Stale,
+        Err(_) => RuleBlock::Damaged,
     }
 }
 
@@ -1377,6 +1398,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn every_rule_block_recommends_running_tests_directly() {
+        for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
+            let block = rule_block_for(agent);
+            assert!(
+                block.contains("Run `trm cargo test` and `trm swift test` directly."),
+                "{agent}: {block}"
+            );
+            // The rules stay short: they are read in every session
+            assert!(block.len() < 1_100, "{agent}: {} bytes", block.len());
+        }
     }
 
     #[test]

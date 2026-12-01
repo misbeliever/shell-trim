@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Show agents how to run tests directly and explain auto mode in `trm doctor`**. The managed rules now say to run `trm cargo test` or `trm swift test` directly. `trm doctor` explains that the Claude hook does nothing when Claude Code defaults to auto mode, and tells current, out-of-date and damaged rule blocks apart, using the same check as `trm install` (a file with a missing or doubled marker is reported as damaged, not as installed). Run `trm install` to update the rules.
+
 - **Preserve the terminal for Git commands that run natively**. Commands such as `trm git branch`, `trm git commit`, `trm git -C <dir> status`, and `trm git --raw diff` keep Git’s color, pager, prompts, and exit status.
 
 - **Make box-table previews opt-in**. Bare `trm` and `trm pipe` preserve every row of a MySQL-style box table by default. Use `trm pipe --summary` for a labeled preview with an omitted-row count.

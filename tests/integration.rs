@@ -7793,3 +7793,129 @@ fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
         assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
     }
 }
+
+#[test]
+fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
+    let home = temp_dir("doctor_auto_mode");
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let note = "Claude Code defaults to auto mode. The TRM hook leaves commands unchanged in auto mode. Run commands with trm explicitly to get trimming.";
+    let settings = home.join(".claude/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    // No hook, even with auto as the default: nothing to explain
+    fs::write(&settings, r#"{"permissions":{"defaultMode":"auto"}}"#).unwrap();
+    assert!(!run(&["doctor"]).contains("defaults to auto mode"));
+    fs::remove_file(&settings).unwrap();
+
+    run(&["install", "--hook", "--only", "claude"]);
+    assert!(!run(&["doctor"]).contains("defaults to auto mode"));
+    for (mode, noted) in [("auto", true), ("default", false), ("acceptEdits", false)] {
+        let original = fs::read_to_string(&settings).unwrap();
+        let with_mode = original.replacen(
+            '{',
+            &format!("{{\"permissions\":{{\"defaultMode\":\"{mode}\"}},"),
+            1,
+        );
+        fs::write(&settings, with_mode).unwrap();
+        let doctor = run(&["doctor"]);
+        assert_eq!(doctor.contains(note), noted, "{mode}: {doctor}");
+        fs::write(&settings, original).unwrap();
+    }
+
+    // Rules written by an older version are said to be out of date, and a reinstall clears it
+    let rules = home.join(".claude/CLAUDE.md");
+    assert!(run(&["doctor"]).contains("installed cleanly"));
+    let current = fs::read_to_string(&rules).unwrap();
+    fs::write(&rules, current.replace("MANDATORY", "OLD WORDING")).unwrap();
+    let doctor = run(&["doctor"]);
+    assert!(
+        doctor.contains("out of date — run 'trm install'"),
+        "{doctor}"
+    );
+    run(&["install", "--only", "claude"]);
+    assert!(run(&["doctor"]).contains("installed cleanly"));
+    // Text the user wrote around the block is theirs
+    let installed = fs::read_to_string(&rules).unwrap();
+    fs::write(
+        &rules,
+        format!("my own rules\n\n{installed}\nmore of mine\n"),
+    )
+    .unwrap();
+    assert!(run(&["doctor"]).contains("installed cleanly"));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn doctor_tells_damaged_stale_and_current_rules_apart() {
+    let home = temp_dir("doctor_rule_states");
+    let rules = home.join(".claude/CLAUDE.md");
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let claude_line = |doctor: &str| {
+        doctor
+            .lines()
+            .find(|line| line.contains("claude ") && line.contains("] claude"))
+            .unwrap_or_else(|| panic!("no claude line: {doctor}"))
+            .to_string()
+    };
+    assert!(run(&["install", "--only", "claude"]).0);
+    let current = fs::read_to_string(&rules).unwrap();
+    assert!(claude_line(&run(&["doctor"]).1).contains("installed cleanly"));
+
+    let end = "<!-- trm:end -->";
+    for (label, broken) in [
+        ("missing end", current.replace(end, "")),
+        ("missing start", current.replace("<!-- trm:start -->", "")),
+        ("duplicated block", format!("{current}\n{current}")),
+        ("end before start", {
+            let (start, rest) = current.split_once('\n').unwrap();
+            format!("{end}\n{rest}\n{start}")
+        }),
+    ] {
+        fs::write(&rules, &broken).unwrap();
+        let line = claude_line(&run(&["doctor"]).1);
+        assert!(line.contains("damaged"), "{label}: {line}");
+        assert!(!line.contains("installed cleanly"), "{label}: {line}");
+        assert!(!line.contains("out of date"), "{label}: {line}");
+        // The installer refuses the same file, and says so
+        let (ok, _, err) = run(&["install", "--only", "claude"]);
+        assert!(!ok && err.contains("left unchanged"), "{label}: {err}");
+        assert_eq!(fs::read_to_string(&rules).unwrap(), broken, "{label}");
+    }
+
+    // A stale block is not a damaged one, and a reinstall fixes it
+    fs::write(&rules, current.replace("MANDATORY", "OLD WORDING")).unwrap();
+    let line = claude_line(&run(&["doctor"]).1);
+    assert!(
+        line.contains("out of date") && !line.contains("damaged"),
+        "{line}"
+    );
+    assert!(run(&["install", "--only", "claude"]).0);
+    assert!(claude_line(&run(&["doctor"]).1).contains("installed cleanly"));
+
+    // A file with no block at all
+    fs::write(&rules, "my own rules\n").unwrap();
+    assert!(claude_line(&run(&["doctor"]).1).contains("no trm block"));
+    let _ = fs::remove_dir_all(&home);
+}

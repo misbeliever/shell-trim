@@ -16,29 +16,39 @@ fn agent_rule_files(home: &std::path::Path) -> Vec<(&'static str, PathBuf)> {
     ]
 }
 
-fn rule_status(path: &std::path::Path) -> (&'static str, usize) {
+fn rule_status(agent: &str, path: &std::path::Path) -> &'static str {
+    use crate::install::{RuleBlock, rule_block_state};
     if !path.exists() {
-        return ("not_installed", 0);
+        return "not_installed";
     }
     let Ok(content) = fs::read_to_string(path) else {
-        return ("unreadable", 0);
+        return "unreadable";
     };
-    let trm_cnt = content.matches("<!-- trm:start -->").count();
-    let status = if trm_cnt == 1 {
-        "installed"
-    } else if trm_cnt > 1 {
-        "needs_fix"
-    } else {
-        "no_block"
-    };
-    (status, trm_cnt)
+    match rule_block_state(agent, &content) {
+        RuleBlock::Missing => "no_block",
+        RuleBlock::Current => "installed",
+        RuleBlock::Stale => "stale",
+        RuleBlock::Damaged => "needs_fix",
+    }
+}
+
+/// The permission mode Claude Code starts in, as set in its settings.
+fn claude_default_mode(settings: &std::path::Path) -> Option<String> {
+    let text = fs::read_to_string(settings).ok()?;
+    let json = crate::json::JsonParser::parse(&text).ok()?;
+    let mode = json.get("permissions")?.get("defaultMode")?.as_str()?;
+    Some(mode.to_string())
 }
 
 pub fn installed_agents() -> Vec<(&'static str, &'static str)> {
     let home = Config::home_dir();
     agent_rule_files(&home)
         .into_iter()
-        .map(|(agent, path)| (agent, rule_status(&path).0))
+        .map(|(agent, path)| match rule_status(agent, &path) {
+            // Present, though out of date: what the report records is whether a block exists
+            "stale" => (agent, "installed"),
+            status => (agent, status),
+        })
         .collect()
 }
 
@@ -65,14 +75,18 @@ pub fn run() -> Result<(), String> {
     // 2. Agent rule files
     outln!("\n{}", t.bold("Agent Rules:"));
     for (agent, path) in agent_rule_files(&home) {
-        let (status, trm_cnt) = rule_status(&path);
-        match status {
+        match rule_status(agent, &path) {
             "not_installed" => outln!("  [{}] {:<12} not installed", t.dim("---"), agent),
             "unreadable" => outln!("  [{}] {:<12} unreadable", t.red("err"), agent),
+            "stale" => outln!(
+                "  [{}] {:<12} out of date — run 'trm install'",
+                t.amber("fix"),
+                agent
+            ),
             "installed" => outln!("  [{}] {:<12} installed cleanly", t.green("ok "), agent),
             "needs_fix" => outln!(
-                "  [{}] {:<12} duplicate markers (trm={trm_cnt}) — run 'trm install'",
-                t.amber("fix"),
+                "  [{}] {:<12} damaged trm markers — 'trm install' will not edit this file; fix them by hand",
+                t.red("err"),
                 agent
             ),
             _ => outln!(
@@ -108,11 +122,20 @@ pub fn run() -> Result<(), String> {
 
     let claude_settings_path = home.join(".claude/settings.json");
     match crate::install::claude_hook_configured(&claude_settings_path, &hook_path) {
-        Ok(true) => outln!(
-            "  [{}] {:<22} configured for PreToolUse/Bash in settings.json",
-            t.green("ok "),
-            "claude hook settings"
-        ),
+        Ok(true) => {
+            outln!(
+                "  [{}] {:<22} configured for PreToolUse/Bash in settings.json",
+                t.green("ok "),
+                "claude hook settings"
+            );
+            if claude_default_mode(&claude_settings_path).as_deref() == Some("auto") {
+                outln!(
+                    "  [{}] {:<22} Claude Code defaults to auto mode. The TRM hook leaves commands unchanged in auto mode. Run commands with trm explicitly to get trimming.",
+                    t.dim("inf"),
+                    "claude auto mode"
+                );
+            }
+        }
         Ok(false) => outln!(
             "  [{}] {:<22} not configured for PreToolUse/Bash — run 'trm install --hook'",
             t.dim("---"),
