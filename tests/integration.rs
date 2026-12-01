@@ -8039,3 +8039,54 @@ fn audit_counts_a_literal_bar_as_a_direct_command() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn folders_trm_creates_for_a_named_log_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp_dir("log_dir_modes");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // An existing folder, which may hold other people's files: left as it is
+    let shared = base.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(base.join("f"), "needle\n").unwrap();
+    let work = base.join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("f"), "needle\n").unwrap();
+    for (label, log) in [
+        ("nested", base.join("a/b/c/events.jsonl")),
+        (
+            "inside an existing folder",
+            shared.join("new/deeper/events.jsonl"),
+        ),
+        (
+            "directly in an existing folder",
+            shared.join("events.jsonl"),
+        ),
+    ] {
+        // `umask 022`: what makes a plain `create_dir_all` give 0755
+        for args in [&["ls"][..], &["grep", "needle", "f"]] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 022; exec \"$0\" \"$@\"")
+                .arg(env!("CARGO_BIN_EXE_trm"))
+                .args(args)
+                .current_dir(&work)
+                .env("TRM_LOG_PATH", &log)
+                .env("TRM_HOME", base.join("home"))
+                .env_remove("TRM_NO_TELEMETRY")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label} {args:?}");
+        }
+        assert_eq!(mode(&log), 0o600, "{label}: the log");
+        let mut folder = log.parent().unwrap();
+        while folder != base && folder != shared {
+            assert_eq!(mode(folder), 0o700, "{label}: {}", folder.display());
+            folder = folder.parent().unwrap();
+        }
+    }
+    assert_eq!(mode(&shared), 0o755, "an existing folder keeps its mode");
+    let _ = fs::remove_dir_all(&base);
+}

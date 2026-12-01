@@ -376,11 +376,24 @@ fn prepare_log_path(path: &Path) -> bool {
     }
     if env::var("TRM_LOG_PATH").is_ok()
         && let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_err()
+        && create_missing_dirs(parent).is_err()
     {
         return false;
     }
     true
+}
+
+/// Make the folders on the way to a named log that do not exist yet, private (0700).
+/// Folders that exist keep their mode: they may hold other files and other users.
+fn create_missing_dirs(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
 }
 
 pub(super) fn prepare_private_dir(path: &Path) -> bool {
@@ -608,7 +621,7 @@ pub(super) fn primary_telemetry_lock_for(
     let ready = if private_default_dir {
         prepare_private_dir(parent)
     } else {
-        fs::create_dir_all(parent).is_ok()
+        create_missing_dirs(parent).is_ok()
     };
     if !ready {
         return None;
@@ -806,7 +819,7 @@ fn fingerprint_key() -> Option<[u8; 16]> {
     File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
     fingerprint_key_paths().iter().find_map(|path| {
         let ready = if env::var("TRM_LOG_PATH").is_ok() {
-            fs::create_dir_all(path.parent()?).is_ok()
+            create_missing_dirs(path.parent()?).is_ok()
         } else {
             prepare_private_dir(path.parent()?)
         };

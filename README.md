@@ -27,23 +27,39 @@ AI coding agents burn massive context on raw `cat`, `head`, `tail`, `sed -n`, `r
 <img src="assets/demo.gif" alt="trm demo — auto-block search, test trimming, and 6-tab live TUI dashboard" width="100%" />
 </p>
 
-### Real-World Benchmarks
-Measured on a 74-file production Swift macOS codebase and `shell-trim` itself (per-language bytes-per-token estimates, ~3.2–4.2 bytes/token):
+### Listing benchmark
+
+Measured stdout bytes with `trm 0.3.11` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
+
+| Command | Native stdout | TRM stdout | Byte reduction |
+|---|---:|---:|---:|
+| `trm ls -la src/` | 1,497 B | 347 B | 76.8% |
+| `trm find .` | 2,998 B | 616 B | 79.5% |
+| `trm rg --files` | 636 B | 514 B | 19.2% |
+
+The measured `find` output reports 82 hidden build paths under `target/`. Both `rg --files` runs honor the fixture's `.ignore` file.
+
+Regenerate with Python 3 and ripgrep installed. Native listing metadata can vary by machine.
+
+```sh
+trm cargo build --release --locked
+python3 scripts/benchmark-listings.py target/release/trm
+```
+
+### Historical token estimates
+
+Earlier measurements on a 74-file production Swift macOS codebase and `shell-trim` itself used per-language estimates of roughly 3.2–4.2 bytes per token. These rows have yet to be rerun on the current code.
 
 | Command | Workload | Est. Raw Tokens | Est. Output Tokens | Saved |
 |---|---|---:|---:|---:|
 | `trm read` | `outline` (large Swift files) | 62,621 | 5,858 | **90.6%** |
 | `trm read` | `auto` (all 74 Swift files) | 114,523 | 57,467 | **49.8%** |
 | `trm rg` | grouped content search | 20,823 | 2,105 | **89.9%** |
-| `trm rg --files` | directory-grouped listing | 1,648 | 568 | **65.5%** |
 | `trm cargo test` | 89 Rust tests (all passing) | 1,730 | 10 | **99.4%** |
 | `trm pipe --summary` | 120-item JSON API payload (`cmd \| trm pipe --summary`) | 2,782 | 73 | **97.4%** |
-| `trm ls -la src/` | compact directory listing | 283 | 76 | **73.1%** |
 | `trm git log` | 20 commits (compact oneline) | 1,115 | 470 | **57.8%** |
-| `trm find Sources/` | directory-grouped tree | 938 | 498 | **46.9%** |
-| `trm find .` | repo root (hides `.git`/`target`) | 271,891 | 134 | **99.9%** |
 
-*Typical day-to-day savings are around **50–75%**. The 90%+ rows are best-case workloads: `find .` mostly comes from skipping `.git/` and `target/`, `cargo test` is an all-passing run (failures are kept verbatim), and `outline` excludes any follow-up `-r` / `-s` drill-down.*
+The historical Cargo benchmark used an all-passing run, and the outline benchmark excludes follow-up `-r` or `-s` drill-downs.
 
 > See **[EXAMPLES.md](EXAMPLES.md)** for Before & After outputs and **[DESIGN.md](DESIGN.md)** for the empirical decisions behind `trm`.
 
