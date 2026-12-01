@@ -1570,6 +1570,45 @@ fn git_summaries_keep_operation_state_modes_and_requested_commits() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn ls_with_directory_sections_is_native_output() {
+    let dir = temp_dir("ls_sections");
+    for sub in ["d1", "d2", "d1/nested"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+        // Enough entries for the compact forms to be shorter than native output
+        for i in 0..90 {
+            fs::write(dir.join(sub).join(format!("file{i:02}")), "x").unwrap();
+        }
+    }
+    for args in [
+        &["-l", "d1", "d2"][..],
+        &["-lR", "d1"],
+        &["-l", "-R", "."],
+        &["d1", "d2"],
+        &["-R", "d1"],
+        &["-l", "d1/file00", "d2"],
+    ] {
+        let real = native(&dir, "ls", args);
+        let ours = trm_command()
+            .arg("ls")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(ours.status.success(), "{args:?}");
+        assert_eq!(ours.stdout, real, "{args:?}");
+    }
+    // One directory is still trimmed
+    let one = trm_command()
+        .args(["ls", "-l", "d2"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(one.stdout.len() < native(&dir, "ls", &["-l", "d2"]).len());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");

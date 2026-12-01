@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Preserve directory labels in `trm ls`**. Multi-directory and recursive listings retain native output so each entry stays under its directory heading. Single-directory listings can still be trimmed.
+
 - **Keep important Git state in summaries**. Compact status reports in-progress operations such as merges and rebases. Diffs retain file mode changes, including for skipped lockfiles. An explicit `git log` count preserves Git’s full commit messages.
 
 - **Live output for Cargo and Swift passthrough**. Commands such as `cargo run` and `swift run`, as well as raw invocations, run directly with native stdin, stdout, stderr, and exit status. Output is visible as the tool writes it.

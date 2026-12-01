@@ -40,7 +40,9 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let raw_str = String::from_utf8_lossy(&output.stdout);
     let total_lines = raw_str.lines().count().max(1);
 
-    let (rendered, eff_mode) = if opts.raw {
+    // Regrouping several directories would lose which one holds each name
+    let sectioned = has_directory_sections(&output.stdout);
+    let (rendered, eff_mode) = if opts.raw || sectioned {
         (raw_str.into_owned(), "raw")
     } else {
         let is_long = opts
@@ -59,8 +61,14 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         }
     };
 
-    let out_bytes = rendered.len();
-    crate::output::write(rendered.as_bytes())?;
+    // Untrimmed output keeps its original bytes
+    let bytes = if eff_mode == "raw" {
+        &output.stdout[..]
+    } else {
+        rendered.as_bytes()
+    };
+    let out_bytes = bytes.len();
+    crate::output::write(bytes)?;
 
     if opts.log_stats {
         let req_mode = if opts.raw {
@@ -85,6 +93,16 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::from(code as u8))
+}
+
+/// Whether `ls` printed `directory:` headers, as it does for several directories or `-R`.
+fn has_directory_sections(listing: &[u8]) -> bool {
+    let mut after_blank = true; // a header may be the very first line
+    listing.split(|&b| b == b'\n').any(|line| {
+        let header = after_blank && line.ends_with(b":");
+        after_blank = line.is_empty();
+        header
+    })
 }
 
 pub fn compact_ls_long(raw: &str, show_all: bool) -> String {
