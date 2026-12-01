@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.8 — Safer Exports and More Predictable Output
+
 ### Maintenance
 
 - **Share command execution and separate telemetry storage**. Git, file commands, Cargo, and Swift use a common runner for output handling and usage recording. Telemetry storage and retention now live apart from statistics and reporting.
