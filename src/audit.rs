@@ -10,8 +10,95 @@ use crate::cli::AuditOptions;
 use crate::json::JsonParser;
 use crate::style::{self, Cell, Theme};
 
+/// Pipelines, which the hook never rewrites, by form and by the kind of their first
+/// command. They are not part of adoption.
+#[derive(Debug, Default, Clone)]
+pub struct Piped {
+    counts: BTreeMap<(&'static str, &'static str), usize>,
+}
+
+/// How a pipeline relates to trm.
+const PIPED_FORMS: [(&str, &str); 3] = [
+    ("native", "native"),
+    ("trm_first", "trm first"),
+    ("into_trm", "into trm"),
+];
+
+impl Piped {
+    pub fn add(&mut self, form: &'static str, kind: &'static str) {
+        *self.counts.entry((form, kind)).or_default() += 1;
+    }
+
+    fn merge(&mut self, other: &Piped) {
+        for (&key, n) in &other.counts {
+            *self.counts.entry(key).or_default() += n;
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.counts.values().sum()
+    }
+
+    fn of_form(&self, form: &str) -> impl Iterator<Item = (&'static str, usize)> {
+        self.counts
+            .iter()
+            .filter(move |((f, _), _)| *f == form)
+            .map(|(&(_, kind), &n)| (kind, n))
+    }
+
+    /// `{"total":N,"native":{"cargo":3},"trm_first":{...},"into_trm":{...}}`
+    pub fn json(&self) -> String {
+        let forms: Vec<String> = PIPED_FORMS
+            .iter()
+            .map(|(form, _)| {
+                let kinds: Vec<String> = self
+                    .of_form(form)
+                    .map(|(kind, n)| format!("\"{kind}\":{n}"))
+                    .collect();
+                format!("\"{form}\":{{{}}}", kinds.join(","))
+            })
+            .collect();
+        format!("{{\"total\":{},{}}}", self.total(), forms.join(","))
+    }
+
+    /// One line per form that has any: `native: cargo 3, grep 1`. With `top`, only that
+    /// many kinds of each form, the most common first, and a count of the rest.
+    pub fn breakdown(&self, top: Option<usize>) -> Vec<String> {
+        PIPED_FORMS
+            .iter()
+            .filter_map(|(form, label)| {
+                let mut kinds: Vec<(&str, usize)> = self.of_form(form).collect();
+                if kinds.is_empty() {
+                    return None;
+                }
+                let more = top.map_or(0, |top| kinds.len().saturating_sub(top));
+                if top.is_some() {
+                    kinds.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+                    kinds.truncate(top.unwrap_or(usize::MAX));
+                }
+                let listed: Vec<String> = kinds
+                    .iter()
+                    .map(|(kind, n)| format!("{kind} {n}"))
+                    .collect();
+                let rest = if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                };
+                Some(format!("{label}: {}{rest}", listed.join(", ")))
+            })
+            .collect()
+    }
+
+    /// `native: cargo 3, grep 1; trm first: cargo 2`
+    fn text(&self) -> String {
+        self.breakdown(None).join("; ")
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct AuditBucket {
+    piped: Piped,
     trm_read: usize,
     cat: usize,
     head: usize,
@@ -114,6 +201,8 @@ pub struct AuditSummary {
     pub bypass_samples: Vec<BypassSample>,
     pub recent_bypasses: Vec<String>,
     pub runner_candidates: BTreeMap<&'static str, usize>,
+    /// Not counted in `adopted`, `bypasses` or `adoption_pct`
+    pub piped: Piped,
 }
 
 type ScanSessionsResult = (
@@ -236,9 +325,11 @@ fn load_summary_inner(
 
     let mut adopted = 0usize;
     let mut bypasses = 0usize;
+    let mut piped = Piped::default();
     for b in by_agent.values() {
         adopted += b.adopted();
         bypasses += b.bypasses();
+        piped.merge(&b.piped);
     }
     let total = adopted + bypasses;
     let adoption_pct = if total == 0 {
@@ -289,6 +380,7 @@ fn load_summary_inner(
         bypass_samples: samples,
         recent_bypasses,
         runner_candidates,
+        piped,
     }
 }
 
@@ -463,12 +555,13 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         total.trm_fs += b.trm_fs;
         total.ls += b.ls;
         total.find += b.find;
+        total.piped.merge(&b.piped);
     }
 
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
         outln!(
-            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1}}}",
+            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{}}}",
             files_scanned,
             total.trm_read,
             total.cat,
@@ -489,7 +582,8 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.adopted(),
             total.bypasses(),
             total.total(),
-            total.adoption_pct()
+            total.adoption_pct(),
+            total.piped.json()
         );
         return Ok(());
     }
@@ -501,7 +595,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         theme.header_rule(
             "trm audit",
             &format!(
-                "{} session logs scanned, {} tracked shell commands",
+                "{} session logs scanned, {} tracked non-piped shell commands",
                 files_scanned,
                 total.total()
             )
@@ -550,6 +644,15 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.git, total.swift, total.cargo
         ))
     );
+
+    if total.piped.total() > 0 {
+        outln!(
+            "  {:<21} {:>6}  {}",
+            theme.dim("Piped (not in adoption):"),
+            total.piped.total(),
+            theme.dim(&format!("({})", total.piped.text()))
+        );
+    }
 
     if !by_agent.is_empty() {
         print_audit_table(&theme, "By agent", "agent", &by_agent)?;
@@ -917,7 +1020,12 @@ fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(usize, usize
         ) else {
             continue;
         };
-        for (part, (kind, sub_cmd)) in classify_shell_command(&call.cmd).iter().enumerate() {
+        for (part, segment) in classify_shell_command(&call.cmd).iter().enumerate() {
+            let (kind, sub_cmd) = (&segment.kind, &segment.cmd);
+            // The hook leaves a pipeline alone
+            if segment.piped.is_some() {
+                continue;
+            }
             // Explicit `trm` calls claim first, so one can never mask a nearby bypass
             let (needs_hook, expected_cmd) =
                 if let Some(cmd) = explicit_trm_telemetry_cmd(*kind, sub_cmd) {
@@ -1111,8 +1219,8 @@ fn count_calls(
         }
         let (agent, current_ts) = (call.agent.as_str(), call.ts);
         let current_model = call.model.as_str();
-        for (part, (raw_kind, sub_cmd)) in classify_shell_command(&call.cmd).into_iter().enumerate()
-        {
+        for (part, segment) in classify_shell_command(&call.cmd).into_iter().enumerate() {
+            let (raw_kind, sub_cmd) = (segment.kind, segment.cmd);
             let kind = match hooked_form(raw_kind) {
                 Some((_, promoted)) if hooked.contains(&(index, part)) => promoted,
                 _ => raw_kind,
@@ -1125,6 +1233,14 @@ fn count_calls(
             let mb = by_model
                 .entry(format!("{agent}/{current_model}"))
                 .or_default();
+            // A pipeline is reported on its own, not as adoption or a bypass
+            if let Some(form) = segment.piped {
+                if let Some(kind) = piped_kind(kind, &sub_cmd) {
+                    ab.piped.add(form, kind);
+                    mb.piped.add(form, kind);
+                }
+                continue;
+            }
             match kind {
                 ReadCmdKind::Runner(_) => unreachable!(),
                 ReadCmdKind::TrmRead => {
@@ -1383,25 +1499,87 @@ fn extract_all_command_fields(line: &str) -> Vec<String> {
     out
 }
 
+/// One command of a line, as the audit reads it.
+struct Classified {
+    kind: ReadCmdKind,
+    cmd: String,
+    /// The form of the pipeline it starts, if it is piped into anything
+    piped: Option<&'static str>,
+}
+
 /// Split a shell command line into segments and classify file-reading commands.
 /// Distinguishes file reads (`cat foo.rs`, `head -n 50 foo.rs`, `sed -n '1,50p' foo.rs`)
 /// from piped filters (`rg foo | head -n 10`), heredoc writes (`cat <<EOF > f`), and edits (`sed -i`).
-fn classify_shell_command(cmd: &str) -> Vec<(ReadCmdKind, String)> {
+/// A pipeline counts once, for its first command.
+fn classify_shell_command(cmd: &str) -> Vec<Classified> {
+    if has_case_in_substitution(cmd) {
+        return Vec::new();
+    }
     let mut results = Vec::new();
     // Split on top-level `&&`, `||`, `;`, `\n` (keeping pipelines intact so we know what's piped!)
     for stmt in split_shell_statements(cmd) {
-        // Only inspect the FIRST command of each pipeline (piped `| head` / `| tail` / `| sed`
-        // is filtering stdout of a previous command, not reading a file!).
-        let first_in_pipe = split_first_pipe(&stmt);
-        let trimmed = first_in_pipe.trim();
+        let stages = pipe_stages(&stmt);
+        let trimmed = stages[0].trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some(kind) = classify_single_command(trimmed) {
-            results.push((kind, trimmed.to_string()));
+            let piped = (stages.len() > 1).then(|| {
+                if is_trm_kind(kind) {
+                    "trm_first"
+                } else if stages[1..].iter().any(|stage| starts_with_trm(stage)) {
+                    "into_trm"
+                } else {
+                    "native"
+                }
+            });
+            results.push(Classified {
+                kind,
+                cmd: trimmed.to_string(),
+                piped,
+            });
         }
     }
     results
+}
+
+fn is_trm_kind(kind: ReadCmdKind) -> bool {
+    matches!(
+        kind,
+        ReadCmdKind::TrmRead
+            | ReadCmdKind::TrmRg
+            | ReadCmdKind::TrmBuild
+            | ReadCmdKind::TrmGit
+            | ReadCmdKind::TrmFs
+    )
+}
+
+/// Whether a pipeline stage runs `trm`, after any `NAME=value` words.
+fn starts_with_trm(stage: &str) -> bool {
+    stage
+        .split_whitespace()
+        .find(|word| !word.contains('='))
+        .and_then(|word| Path::new(word).file_name())
+        .is_some_and(|name| name == "trm" || name == "strm")
+}
+
+/// What to call a piped command in the report.
+fn piped_kind(kind: ReadCmdKind, cmd: &str) -> Option<&'static str> {
+    Some(match kind {
+        ReadCmdKind::Cat => "cat",
+        ReadCmdKind::Head => "head",
+        ReadCmdKind::Tail => "tail",
+        ReadCmdKind::SedRead => "sed",
+        ReadCmdKind::Rg => "rg",
+        ReadCmdKind::Grep => "grep",
+        ReadCmdKind::Swift => "swift",
+        ReadCmdKind::Cargo => "cargo",
+        ReadCmdKind::Git => "git",
+        ReadCmdKind::Ls => "ls",
+        ReadCmdKind::Find => "find",
+        ReadCmdKind::Runner(_) => return None,
+        trm => explicit_trm_telemetry_cmd(trm, cmd)?,
+    })
 }
 
 fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
@@ -1525,7 +1703,7 @@ fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
             // Ignore heredoc / redirection writes like `cat <<EOF > file`
             if rest
                 .iter()
-                .any(|t| t.starts_with("<<") || *t == ">" || *t == ">>")
+                .any(|t| t.starts_with("<<") || matches!(*t, ">" | ">>" | ">|"))
             {
                 return None;
             }
@@ -1590,6 +1768,7 @@ fn split_shell_statements(cmd: &str) -> Vec<String> {
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut nest = Nesting::default();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -1630,6 +1809,51 @@ fn split_shell_statements(cmd: &str) -> Vec<String> {
             i += 1;
             continue;
         }
+        if b == b'\\' && i + 1 < bytes.len() {
+            // An escaped separator is an argument's; a backslash at a line end joins lines
+            let next = cmd[i + 1..].chars().next().unwrap();
+            if next == '\n' {
+                cur.push(' ');
+            } else {
+                cur.push('\\');
+                cur.push(next);
+            }
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        // A line that ends in a pipe goes on with the next one: the same scanner decides
+        if b == b'\n' && ends_in_open_pipe(&cur) {
+            cur.push(' ');
+            i += 1;
+            continue;
+        }
+        // Inside a substitution nothing separates commands
+        if matches!(b, b'(' | b')' | b'`') || !nest.top() {
+            nest.feed(b);
+            let ch = cmd[i..].chars().next().unwrap();
+            cur.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // A comment runs to the end of the line
+        if b == b'#' && (cur.is_empty() || cur.ends_with(char::is_whitespace)) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // A lone `&` runs the command in the background and starts the next one. Not
+        // `&&`, `|&`, `>&`, `<&` or `&>`, which are parts of other operators
+        if b == b'&' && bytes.get(i + 1) != Some(&b'&') && !part_of_operator(&cur, bytes.get(i + 1))
+        {
+            if !cur.trim().is_empty() {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            i += 1;
+            continue;
+        }
         if b == b';' || b == b'\n' {
             if !cur.trim().is_empty() {
                 out.push(std::mem::take(&mut cur));
@@ -1660,41 +1884,138 @@ fn split_shell_statements(cmd: &str) -> Vec<String> {
     out
 }
 
-fn split_first_pipe(stmt: &str) -> &str {
-    let bytes = stmt.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
+/// Where a scanner is inside `$(…)`, `(…)`, `<(…)`, `>(…)` or backticks. What stands there
+/// belongs to the substitution, not to the command line around it.
+#[derive(Default)]
+struct Nesting {
+    depth: usize,
+    backtick: bool,
+}
+
+impl Nesting {
+    fn top(&self) -> bool {
+        self.depth == 0 && !self.backtick
+    }
+
+    /// Take in an unquoted, unescaped byte.
+    fn feed(&mut self, b: u8) {
+        match b {
+            b'(' => self.depth += 1,
+            b')' => self.depth = self.depth.saturating_sub(1),
+            b'`' => self.backtick = !self.backtick,
+            _ => {}
+        }
+    }
+}
+
+/// Whether a substitution holds an unquoted `case` or `esac`, or a `;;`. The `)` after a
+/// case pattern closes the pattern, which the scanners do not tell from the
+/// substitution's own, so such a command is left unclassified. That also skips a harmless
+/// `$(rg case src)`: leaving an unclear call out beats counting it in the wrong place.
+fn has_case_in_substitution(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let (mut in_single, mut in_double) = (false, false);
+    let mut nest = Nesting::default();
+    let mut word = String::new();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
+        if in_single || in_double {
+            // Quoted text is never a keyword
+            match (in_single, b) {
+                (true, b'\'') => in_single = false,
+                (false, b'\\') => i += 1,
+                (false, b'"') => in_double = false,
+                _ => {}
             }
             i += 1;
             continue;
         }
-        if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
+        let keyword = !nest.top() && matches!(word.as_str(), "case" | "esac");
+        match b {
+            b'\'' | b'"' | b'\\' => {
+                word.push('x');
+                match b {
+                    b'\'' => in_single = true,
+                    b'"' => in_double = true,
+                    _ => i += 1,
+                }
             }
-            if b == b'"' {
-                in_double = false;
+            b'(' | b')' | b'`' | b';' | b'|' | b'&' | b'\n' | b' ' | b'\t' => {
+                if keyword {
+                    return true;
+                }
+                word.clear();
+                // `;;` ends a case branch
+                if b == b';' && bytes.get(i + 1) == Some(&b';') && !nest.top() {
+                    return true;
+                }
+                nest.feed(b);
             }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_single = true;
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'|' {
-            return &stmt[..i];
+            _ => word.push(b as char),
         }
         i += 1;
     }
-    stmt
+    !nest.top() && matches!(word.as_str(), "case" | "esac")
+}
+
+/// Whether the text so far ends right after a `|` or `|&` that pipes. Looked into only
+/// when it could be, so a long command is not scanned over and over.
+fn ends_in_open_pipe(text: &str) -> bool {
+    if !matches!(text.trim_end().as_bytes().last(), Some(b'|' | b'&')) {
+        return false;
+    }
+    let stages = pipe_stages(text);
+    stages.len() > 1 && stages[stages.len() - 1].trim().is_empty()
+}
+
+/// Whether a `&` after `before` and ahead of `next` belongs to `|&`, `>&`, `<&` or `&>`.
+fn part_of_operator(before: &str, next: Option<&u8>) -> bool {
+    next == Some(&b'>') || before.ends_with(['>', '<']) || ends_in_open_pipe(before)
+}
+
+/// The stages of a pipeline, split at each `|` or `|&` that is not quoted, escaped or part
+/// of `>|`.
+fn pipe_stages(stmt: &str) -> Vec<&str> {
+    let bytes = stmt.as_bytes();
+    let (mut in_single, mut in_double) = (false, false);
+    let (mut stages, mut start, mut i) = (Vec::new(), 0, 0);
+    // Where the last `>` that redirects stood: an escaped or quoted one is text
+    let mut redirect_at = usize::MAX;
+    let mut nest = Nesting::default();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            in_single = b != b'\'';
+        } else if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\\' {
+            // The next character is an argument's, whatever it is
+            i += 1;
+        } else if matches!(b, b'(' | b')' | b'`') {
+            nest.feed(b);
+        } else if b == b'>' {
+            redirect_at = i;
+        } else if b == b'|' && nest.top() && redirect_at.wrapping_add(1) != i {
+            // `>|` and `2>|` redirect output, they do not pipe it. `|&` is one operator
+            stages.push(&stmt[start..i]);
+            let end = i + 1 + usize::from(bytes.get(i + 1) == Some(&b'&'));
+            start = end;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    stages.push(&stmt[start..]);
+    stages
 }
 
 fn extract_json_string_field(line: &str, key_quoted: &str) -> Option<String> {
@@ -1896,6 +2217,385 @@ mod tests {
             explicit_trm_telemetry_cmd(ReadCmdKind::TrmBuild, "trm swift test"),
             Some("swift")
         );
+    }
+
+    #[test]
+    fn an_escaped_pipe_or_a_redirect_with_a_bar_is_not_a_pipeline() {
+        let piped = |cmd: &str| -> Vec<Option<&'static str>> {
+            classify_shell_command(cmd)
+                .iter()
+                .map(|c| c.piped)
+                .collect()
+        };
+        // Bash passes `a|b` as the pattern, and `>|` is a redirect
+        assert_eq!(piped(r"rg a\|b src"), [None]);
+        assert_eq!(piped("cargo test >| log.txt"), [None]);
+        assert_eq!(piped("cargo test 2>| log.txt"), [None]);
+        // A real pipe next to an escape is still one
+        assert_eq!(piped(r"rg a\\|b src | head"), [Some("native")]);
+        assert_eq!(piped(r"rg a\|b src | head"), [Some("native")]);
+        assert_eq!(piped("cargo test | tail"), [Some("native")]);
+        assert_eq!(piped("cargo test |& tail"), [Some("native")]);
+        assert_eq!(piped("rg a <<< x | tail"), [Some("native")]);
+        // The stage after `|&`, or after a bar at a line end, is still a stage
+        assert_eq!(piped("cargo test |& trm"), [Some("into_trm")]);
+        assert_eq!(piped("cargo test |\n  trm"), [Some("into_trm")]);
+        assert_eq!(piped("cargo test |&\n  trm"), [Some("into_trm")]);
+        assert_eq!(piped("cargo test | \n trm pipe"), [Some("into_trm")]);
+        assert_eq!(piped("trm cargo test |\n  tail"), [Some("trm_first")]);
+        assert_eq!(piped("cargo test |\n  tail"), [Some("native")]);
+        // After a line end without a bar, the next line is its own command
+        assert_eq!(piped("cargo test\ntrm cargo build"), [None, None]);
+        // A bar that is escaped, quoted or part of `>|` or `||` does not continue the line
+        for ended_by in [
+            r"rg foo\|",
+            "rg 'foo|'",
+            "rg \"foo|\"",
+            "rg foo >|",
+            "rg foo ||",
+        ] {
+            let kinds: Vec<_> = classify_shell_command(&format!("{ended_by}\ntrm git status"))
+                .iter()
+                .map(|c| (c.kind, c.piped))
+                .collect();
+            assert!(
+                kinds.contains(&(ReadCmdKind::TrmGit, None)),
+                "{ended_by:?}: {kinds:?}"
+            );
+        }
+        // The backslash makes `>` part of the pattern, so the bar after it is a pipe
+        assert_eq!(piped(r"rg foo\>| trm"), [Some("into_trm")]);
+        assert_eq!(piped(r"rg foo\> | tail"), [Some("native")]);
+        assert_eq!(piped("rg 'a>'| tail"), [Some("native")]);
+        assert_eq!(piped("rg foo >| out"), [None]);
+        assert_eq!(piped("rg foo 2>| out"), [None]);
+        assert_eq!(piped("rg foo > | tail"), [Some("native")]);
+        let continued = classify_shell_command("rg foo\\>|\n trm");
+        assert_eq!(continued.len(), 1);
+        assert_eq!(continued[0].piped, Some("into_trm"));
+        // A redirect's bar does not continue the line
+        let kinds: Vec<_> = classify_shell_command("rg foo >|\ntrm git status")
+            .iter()
+            .map(|c| (c.kind, c.piped))
+            .collect();
+        assert!(kinds.contains(&(ReadCmdKind::TrmGit, None)), "{kinds:?}");
+        // A real one still does, even after spaces
+        let joined = classify_shell_command("rg foo |   \n trm");
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].piped, Some("into_trm"));
+        let after_escape = classify_shell_command("rg foo\\\\|\n trm");
+        assert_eq!(after_escape.len(), 1);
+        assert_eq!(after_escape[0].piped, Some("into_trm"));
+        assert_eq!(piped("rg 'a|b' src"), [None]);
+        // An escaped separator, and a line continued after a backslash, keep one command
+        assert!(classify_shell_command(r"echo a\; cargo test").is_empty());
+        assert!(classify_shell_command(r"echo a\&\& cargo test").is_empty());
+        let continued = classify_shell_command("cargo test \\\n --lib");
+        assert_eq!(continued.len(), 1);
+        assert!(continued[0].cmd.contains("--lib"), "{}", continued[0].cmd);
+        assert_eq!(piped("cargo test \\\n --lib | tail"), [Some("native")]);
+    }
+
+    /// Which commands start a pipeline, and whether it goes on, as the audit reads
+    /// them and as bash runs them. `rg` and `trm` are functions that write down whether
+    /// their input and output are pipes.
+    #[test]
+    fn pipelines_are_read_as_bash_runs_them() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("trm_bash_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let functions = r#"
+note() {
+    i=-; o=-
+    [ -p /dev/fd/0 ] && i=in
+    [ -p /dev/fd/1 ] && o=out
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$i" "$o" >> "$NOTES"
+    # Keep the read end open until the upstream command has probed its output.
+    if [ "$i" = in ]; then
+        while IFS= read -r line; do :; done
+    fi
+}
+rg() { note rg "$1"; return "$RC"; }
+trm() { note trm "$1"; return "$RC"; }
+tail() { note tail "$1"; return "$RC"; }
+"#;
+        let separators = [
+            " | ",
+            "|",
+            " |& ",
+            " |&\n",
+            " |\n",
+            " | \n  ",
+            " ||\n",
+            " || ",
+            " && ",
+            " &&\n",
+            " ; ",
+            ";",
+            "\n",
+            "\n\n",
+            " & ",
+            " &\n",
+            // (`> out | tail` is left out: the output goes to the file, not to the pipe)
+            " 2>| out; ",
+            " 2>&1 | ",
+            " &> out; ",
+            " >&2; ",
+            " >out;",
+            " >out\n",
+            " \\| ",
+            " \\>| ",
+            " \\>|\n",
+            " \\|\n",
+            " '|' ",
+            " \"|\" ",
+            " '|'\n",
+            " \\\n",
+            " \\\n| ",
+            " ; | ",
+            " # | ",
+            " #\n",
+            " 2>&1; ",
+            // Here-strings can also give stdin a pipe on newer Bash versions,
+            // so the descriptor probe cannot distinguish them from upstream stages.
+            " a\\\n| ",
+            " ( ",
+            " ) | ",
+            " {",
+            " }",
+        ];
+        // `TRM_FULL_SCAN_TEST=1` runs every combination (about 20 seconds)
+        let full = std::env::var_os("TRM_FULL_SCAN_TEST").is_some();
+        let all_firsts = [
+            "rg a",
+            "trm git status",
+            "rg 'a;b'",
+            "rg \"a | b\"",
+            "rg a\\;b",
+            "rg a\\&b",
+            "rg a#b",
+            "RC=$RC rg a",
+            "rg a 2>&1",
+            // A pipe or `;` inside a substitution belongs to it
+            "rg $(echo a | cat)",
+            "rg `echo a | cat`",
+            "rg $(echo a; echo b)",
+            "rg <(echo a | cat)",
+            "trm git status $(echo a && echo b)",
+            // (not `rg a >/dev/null | tail`: the output goes to the file, not to the pipe)
+            "rg a --x",
+            "rg \"a && b\"",
+            "rg a\\ b",
+            "rg 'a#b'",
+            "trm git status 2>&1",
+            "rg a 2>/dev/null",
+        ];
+        let all_seconds = ["tail", "trm git status", "trm", "rg b", "tail | rg c"];
+        let firsts = if full {
+            &all_firsts[..]
+        } else {
+            &all_firsts[..10]
+        };
+        let seconds = if full {
+            &all_seconds[..]
+        } else {
+            &all_seconds[..2]
+        };
+        let mut compared = 0;
+        let mut runs = 0;
+        let mut wrong = Vec::new();
+        // How many of each tracked command start a pipeline, and whether it goes on
+        type Starts = std::collections::BTreeMap<(&'static str, bool), usize>;
+        for &first in firsts {
+            for &second in seconds {
+                for sep in separators {
+                    let cmd = format!("{first}{sep}{second}");
+                    let mut truth = Starts::new();
+                    let mut ran = false;
+                    // What the stand-in commands wrote down, for a failure message
+                    let mut written = String::new();
+                    // A command after `||` runs only when the one before fails
+                    for rc in ["0", "1"] {
+                        // A file of its own, so a background job cannot write into the next run
+                        runs += 1;
+                        let notes = dir.join(format!("notes{runs}"));
+                        let out = Command::new("bash")
+                            .arg("-c")
+                            // `wait`: a command run with `&` finishes before the notes are read
+                            .arg(format!("{functions}\n{cmd}\nwait"))
+                            .env("RC", rc)
+                            .env("NOTES", &notes)
+                            .current_dir(&dir)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        let Ok(status) = out else { return };
+                        if status.code() == Some(2) {
+                            ran = false;
+                            break;
+                        }
+                        ran = true;
+                        let mut run = Starts::new();
+                        let text = fs::read_to_string(&notes).unwrap_or_default();
+                        written.push_str(&format!("rc={rc}: {:?}\n", text));
+                        for line in text.lines() {
+                            let mut f = line.split('\t');
+                            let (name, arg) = (f.next().unwrap(), f.next().unwrap());
+                            let (input, output) = (f.next() == Some("in"), f.next() == Some("out"));
+                            let name = match (name, arg) {
+                                ("rg", _) => "rg",
+                                ("trm", "git") => "trm git",
+                                _ => continue,
+                            };
+                            // Only the first command of a pipeline
+                            if !input {
+                                *run.entry((name, output)).or_default() += 1;
+                            }
+                        }
+                        // Over both runs, the most of each that ran
+                        for (key, n) in run {
+                            let most = truth.entry(key).or_default();
+                            *most = (*most).max(n);
+                        }
+                    }
+                    if !ran {
+                        continue;
+                    }
+                    let mut ours = Starts::new();
+                    for c in classify_shell_command(&cmd) {
+                        // Leave out `NAME=value` words before the command
+                        let mut w = c.cmd.split_whitespace().skip_while(|w| w.contains('='));
+                        let name = match (w.next(), w.next()) {
+                            (Some("rg"), _) => "rg",
+                            (Some("trm"), Some("git")) => "trm git",
+                            _ => continue,
+                        };
+                        *ours.entry((name, c.piped.is_some())).or_default() += 1;
+                    }
+                    compared += 1;
+                    if ours != truth {
+                        wrong.push(format!(
+                            "{cmd:?}\n    audit {ours:?}\n    bash  {truth:?}\n    {}",
+                            written.trim_end().replace('\n', "\n    ")
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(compared > 500, "only {compared} commands were compared");
+        assert!(
+            wrong.is_empty(),
+            "{} of {compared} differ:\n{}",
+            wrong.len(),
+            wrong
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    #[test]
+    fn operators_inside_a_substitution_belong_to_it() {
+        let read = |cmd: &str| -> Vec<(ReadCmdKind, Option<&'static str>)> {
+            classify_shell_command(cmd)
+                .iter()
+                .map(|c| (c.kind, c.piped))
+                .collect()
+        };
+        let direct = [(ReadCmdKind::TrmBuild, None)];
+        // The pipe, `&&`, `;`, `&` and newline are inside, so the command is one direct one
+        for inside in [
+            "printf '%s\\n' smoke | head -n 1",
+            "a |& b",
+            "a && b",
+            "a || b",
+            "a; b",
+            "a & b",
+            "a\nb",
+            "a |\n b",
+            "echo ')' | head",
+            "echo \"$(b | c)\" | head",
+        ] {
+            for open_close in [("$(", ")"), ("`", "`"), ("<(", ")"), (">(", ")")] {
+                let cmd = format!("trm cargo test -- {}{inside}{}", open_close.0, open_close.1);
+                assert_eq!(read(&cmd), direct, "{cmd:?}");
+            }
+        }
+        // The command after a substitution still ends and pipes as usual
+        assert_eq!(
+            read("trm cargo test $(a | b) | tail"),
+            [(ReadCmdKind::TrmBuild, Some("trm_first"))]
+        );
+        assert_eq!(
+            read("trm cargo test $(a | b) && trm git status"),
+            [(ReadCmdKind::TrmBuild, None), (ReadCmdKind::TrmGit, None)]
+        );
+        assert_eq!(
+            read("cargo test `a | b` | trm"),
+            [(ReadCmdKind::Cargo, Some("into_trm"))]
+        );
+        // Nested, and a closing bracket in quotes does not end it
+        assert_eq!(read("trm cargo test $(a $(b | c) | d)"), direct);
+        assert_eq!(read("trm cargo test $(echo ')' | head)"), direct);
+        // An escaped bracket opens nothing
+        assert_eq!(
+            read(r"trm cargo test \$\(a | b\)"),
+            [(ReadCmdKind::TrmBuild, Some("trm_first"))]
+        );
+    }
+
+    #[test]
+    fn a_case_inside_a_substitution_is_left_unclassified() {
+        let found = |cmd: &str| classify_shell_command(cmd).len();
+        // The `)` after a pattern closes the pattern, not the substitution
+        for cmd in [
+            "trm cargo test -- $(case x in x) printf smoke | head -n 1;; esac)",
+            "trm cargo test -- $(echo a; case x in x) echo b;; esac)",
+            "trm cargo test -- `case x in x) echo b;; esac`",
+            "trm cargo test -- $(a | case x in x) echo b;; esac)",
+            // An unquoted `case` anywhere in a substitution: left out rather than guessed
+            "trm cargo test -- $(rg case src | head -n 1)",
+            "trm cargo test -- $(echo case)",
+            "trm cargo test -- $(echo a; echo esac)",
+        ] {
+            assert_eq!(found(cmd), 0, "{cmd}");
+        }
+        // Quoted, or outside a substitution, the word is ordinary
+        for cmd in [
+            "trm cargo test -- $(echo 'case x in x) y;; esac')",
+            "trm cargo test -- $(echo \"case\")",
+            "trm cargo test case",
+            "trm cargo test -- $(printf '%s' a | head)",
+        ] {
+            assert_eq!(found(cmd), 1, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_long_command_is_read_in_linear_time() {
+        use std::time::Instant;
+        // Ordinary words, a long run of bars and a long run of `&` and newlines
+        for command in [
+            "rg word ".repeat(15_000),
+            format!("rg a{}", " | tail".repeat(8_000)),
+            format!("rg a{}", " & rg b".repeat(8_000)),
+            format!("rg a{}", "\nrg b".repeat(8_000)),
+        ] {
+            let start = Instant::now();
+            let found = classify_shell_command(&command).len();
+            let took = start.elapsed();
+            assert!(found >= 1);
+            assert!(
+                took.as_secs_f64() < 2.0,
+                "{} bytes took {took:?}",
+                command.len()
+            );
+        }
     }
 
     #[test]

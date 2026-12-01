@@ -156,6 +156,7 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
         "    \"adoption_pct\": {:.1},\n",
         audit_sum.adoption_pct
     ));
+    out.push_str(&format!("    \"piped\": {},\n", audit_sum.piped.json()));
     out.push_str("    \"by_agent\": ");
     push_audit_rows_json(&mut out, &audit_sum.by_agent, 4);
     out.push_str(",\n");

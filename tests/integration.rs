@@ -506,11 +506,13 @@ fn audit_counts_adoption_and_ignores_pipes_heredocs_and_sed_edits() {
         json.contains("\"head\":0"),
         "piped head should not count: {json}"
     );
+    // `rg foo | head` is a pipeline: reported apart from adoption and bypasses
+    assert!(json.contains("\"rg\":0"), "got: {json}");
     assert!(
-        json.contains("\"rg\":1"),
-        "rg should now be tracked as search bypass: {json}"
+        json.contains("\"piped\":{\"total\":1,\"native\":{\"rg\":1}"),
+        "got: {json}"
     );
-    assert!(json.contains("\"bypasses\":3"), "got: {json}");
+    assert!(json.contains("\"bypasses\":2"), "got: {json}");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -7918,4 +7920,122 @@ fn doctor_tells_damaged_stale_and_current_rules_apart() {
     fs::write(&rules, "my own rules\n").unwrap();
     assert!(claude_line(&run(&["doctor"]).1).contains("no trm block"));
     let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
+    let dir = temp_dir("audit_piped");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let log = dir.join("events.jsonl");
+    let commands = [
+        // Piped: native first command, `trm` first command, `trm` as the last stage
+        "cargo test | tail",
+        "cargo test 2>&1 | tail",
+        "trm cargo test | tail",
+        "cargo test | trm",
+        "trm cargo test | trm",
+        "grep -rn x . | head",
+        "ls -la | grep rs",
+        "cargo test |& trm",
+        "cargo test |\n  trm",
+        // Not piped: a quoted `|`, `||`, and plain commands
+        "rg 'a|b' src",
+        "cargo test || true",
+        "trm rg needle src",
+        // One pipeline and one direct command in the same call
+        "cargo test 2>&1 | tail && trm git status",
+    ];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(transcripts.join("s.jsonl"), rows).unwrap();
+    let audit = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = audit(&["--json"]);
+    // Adoption counts only the 4 calls that were not piped: 2 trm, 2 native
+    for expected in [
+        "\"adopted\":2,\"bypasses\":2,\"total\":4,\"adoption_pct\":50.0",
+        "\"piped\":{\"total\":10,\"native\":{\"cargo\":3,\"grep\":1,\"ls\":1},\"trm_first\":{\"cargo\":2},\"into_trm\":{\"cargo\":3}",
+        "\"rg\":1,\"grep\":0",
+        "\"swift\":0,\"cargo\":1",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let text = audit(&[]);
+    assert!(
+        text.contains("4 tracked non-piped shell commands"),
+        "{text}"
+    );
+    assert!(text.contains("Piped (not in adoption)"), "{text}");
+    assert!(text.contains("native: cargo 3, grep 1, ls 1"), "{text}");
+    assert!(text.contains("trm first: cargo 2"), "{text}");
+    assert!(text.contains("into trm: cargo 3"), "{text}");
+    // Piped commands are no bypass to act on
+    let samples = audit(&["--bypasses"]);
+    assert!(!samples.contains("| tail"), "{samples}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn json_quote(text: &str) -> String {
+    format!(
+        "\"{}\"",
+        text.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    )
+}
+
+#[test]
+fn audit_counts_a_literal_bar_as_a_direct_command() {
+    let dir = temp_dir("audit_literal_bar");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let log = dir.join("events.jsonl");
+    let commands = [
+        r"rg a\|b src",
+        "cargo test >| log.txt",
+        "cargo test 2>| log.txt",
+        "cargo test | tail",
+    ];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(transcripts.join("s.jsonl"), rows).unwrap();
+    let out = telemetry_command(&log)
+        .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+        .args(["audit", "--since", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "\"rg\":1,",
+        "\"cargo\":2,",
+        "\"bypasses\":3,\"total\":3",
+        "\"piped\":{\"total\":1,\"native\":{\"cargo\":1}",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

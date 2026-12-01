@@ -165,8 +165,18 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
             .get("adoption_pct")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
+        // Reports from before pipelines were left out have no `piped` field and count
+        // every tracked command
+        let (basis, piped) = match audit
+            .get("piped")
+            .and_then(|p| p.get("total"))
+            .and_then(|v| v.as_u64())
+        {
+            Some(n) => (" among non-piped calls", format!(", {n} piped not counted")),
+            None => ("", String::new()),
+        };
         out.push_str(&format!(
-            "  Audit: {} adoption ({adopted} adopted / {bypasses} bypasses across {files} session logs)\n",
+            "  Audit: {} adoption{basis} ({adopted} adopted / {bypasses} bypasses across {files} session logs{piped})\n",
             theme.pct_color(adoption_pct, &format!("{adoption_pct:.1}%")),
         ));
     }
@@ -434,10 +444,29 @@ mod tests {
         assert!(out.contains("Agents: codex"));
         assert!(out.contains("Events: 12"));
         assert!(out.contains("Gross saved: 3.0K (75.0%)"));
+        // A report from before pipelines were left out says what it always said
         assert!(out.contains("90.0% adoption (18 adopted / 2 bypasses"));
+        assert!(!out.contains("non-piped"));
         assert!(out.contains("Possible trim misses (1 total)"));
         assert!(out.contains("~/app/foo.rs"));
         assert!(out.contains("Bypasses (1 total) (cat:1)"));
         assert!(out.contains("Top large passthroughs (1 total)"));
+    }
+
+    #[test]
+    fn a_report_with_piped_counts_names_the_new_denominator() {
+        let report = r#"{"trm_version": "0.3.10", "audit": {"files_scanned": 3, "adopted": 18, "bypasses": 2, "adoption_pct": 90.0, "piped": {"total": 4, "native": {"cargo": 4}, "trm_first": {}, "into_trm": {}}}}"#;
+        let out = render_report(report, &Theme { color: false }).unwrap();
+        assert!(
+            out.contains("90.0% adoption among non-piped calls (18 adopted / 2 bypasses across 3 session logs, 4 piped not counted)"),
+            "{out}"
+        );
+        // A report whose piped object is empty is still a new one
+        let empty = report.replace(
+            r#""total": 4, "native": {"cargo": 4}"#,
+            r#""total": 0, "native": {}"#,
+        );
+        let out = render_report(&empty, &Theme { color: false }).unwrap();
+        assert!(out.contains("adoption among non-piped calls"), "{out}");
     }
 }

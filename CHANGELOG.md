@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Report piped commands apart from adoption in `trm audit`**. Audit counts each recognized pipeline once by its first command and reports whether TRM ran first, ran later, or was absent. The CLI and JSON export show the breakdown, and the dashboard shows the total and the most common kinds. Adoption and the JSON `total` now cover only non-piped commands, so percentages from earlier reports use a different denominator. Complex shell syntax can be skipped. `trm inspect` preserves the original adoption wording for older exports.
+
 - **Show agents how to run tests directly and explain auto mode in `trm doctor`**. The managed rules now say to run `trm cargo test` or `trm swift test` directly. `trm doctor` explains that the Claude hook does nothing when Claude Code defaults to auto mode, and tells current, out-of-date and damaged rule blocks apart, using the same check as `trm install` (a file with a missing or doubled marker is reported as damaged, not as installed). Run `trm install` to update the rules.
 
 - **Preserve the terminal for Git commands that run natively**. Commands such as `trm git branch`, `trm git commit`, `trm git -C <dir> status`, and `trm git --raw diff` keep Git’s color, pager, prompts, and exit status.

@@ -671,10 +671,11 @@ fn render_kpi_header(
             stats.net_pct
         );
         let adopt_str = format!(
-            "{}/{} ({:.1}%)",
+            "{}/{} ({:.1}%) +{} piped",
             aud.adopted,
             aud.adopted + aud.bypasses,
-            aud.adoption_pct
+            aud.adoption_pct,
+            aud.piped.total()
         );
         let turn0_str = ctx
             .by_agent
@@ -747,7 +748,11 @@ fn render_kpi_header(
         &format!(
             "{} {}",
             t.bar(aud.adoption_pct, 8),
-            t.dim(&format!("{} logs", aud.files_scanned))
+            t.dim(&format!(
+                "{} logs, {} piped",
+                aud.files_scanned,
+                aud.piped.total()
+            ))
         ),
     );
 
@@ -923,6 +928,23 @@ fn render_overview_tab(
             })
             .collect();
         right_col.extend(style::render_table(t, headers, &table_rows));
+    }
+    // Pipelines are not in adoption: say how many there are, and of what form
+    if aud.piped.total() > 0 {
+        let width = right_col
+            .iter()
+            .map(|l| style::visible_width(l))
+            .max()
+            .unwrap_or(0)
+            .max(34);
+        right_col.push(String::new());
+        right_col.push(t.bold(&format!(
+            "Piped commands, not in adoption ({}):",
+            aud.piped.total()
+        )));
+        for line in aud.piped.breakdown(Some(3)) {
+            right_col.push(t.dim(&format!("  {}", truncate(&line, width - 2))));
+        }
     }
 
     let left_w = left_col
@@ -1514,6 +1536,75 @@ mod tests {
         render_live_tab(&theme, 130, false, &stats, &mut body);
         assert_eq!(body.len(), 3);
         assert!(body[1].ends_with("git:diff · ~/work/shell-trim"));
+    }
+
+    #[test]
+    fn the_overview_shows_piped_commands_by_form() {
+        let t = Theme { color: false };
+        let mut piped = audit::Piped::default();
+        for _ in 0..3 {
+            piped.add("native", "cargo");
+        }
+        for kind in ["grep", "grep", "rg", "ls", "cat"] {
+            piped.add("native", kind);
+        }
+        piped.add("trm_first", "cargo");
+        piped.add("into_trm", "git");
+        let aud = AuditSummary {
+            piped,
+            ..AuditSummary::default()
+        };
+        for cols in [60, 80, 120, 160] {
+            let overview = render_frame(
+                &t,
+                0,
+                "24h",
+                None,
+                0,
+                0,
+                false,
+                false,
+                cols,
+                40,
+                &StatsSnapshot::default(),
+                &aud,
+                &ContextSnapshot::default(),
+            );
+            for expected in [
+                "Piped commands",
+                "native: cargo 3, grep 2, cat 1 (+2 more)",
+                "trm first: cargo 1",
+                "into trm: git 1",
+            ] {
+                // A narrow screen may cut a line, but it keeps what names the form
+                let shown = if cols < 100 {
+                    &expected[..expected.len().min(18)]
+                } else {
+                    expected
+                };
+                assert!(overview.contains(shown), "{cols}: {expected}\n{overview}");
+            }
+            for line in overview.lines() {
+                assert!(style::visible_width(line) < cols, "{cols}: {line:?}");
+            }
+        }
+        // Nothing piped, nothing said
+        let quiet = render_frame(
+            &t,
+            0,
+            "24h",
+            None,
+            0,
+            0,
+            false,
+            false,
+            120,
+            40,
+            &StatsSnapshot::default(),
+            &AuditSummary::default(),
+            &ContextSnapshot::default(),
+        );
+        assert!(!quiet.contains("Piped commands"), "{quiet}");
     }
 
     #[test]
