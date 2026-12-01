@@ -209,30 +209,19 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         compact.push_str(&format!("state: {state} in progress\n"));
     }
 
-    // Estimate standard `git status` byte length from porcelain output to avoid running `git status` a second time
-    let baseline_bytes = if opts.log_stats {
-        estimate_verbose_status_bytes(&raw_porcelain).max(compact.len())
-    } else {
-        compact.len()
-    };
-
     crate::output::write(compact.as_bytes())?;
 
     if opts.log_stats {
-        let eff = if compact.len() < baseline_bytes {
-            "trimmed"
-        } else {
-            "raw"
-        };
+        // The full output is never produced, so no savings are claimed
         telemetry::log_cmd_event(
             "git",
             "git:status",
             telemetry::command_fingerprint("git", &opts.args),
             "git",
             "auto",
-            eff,
+            "trimmed",
             compact.lines().count().max(1),
-            baseline_bytes,
+            compact.len(),
             compact.len(),
         );
     }
@@ -332,68 +321,6 @@ pub fn format_porcelain_status(porcelain: &str) -> String {
     s
 }
 
-fn estimate_verbose_status_bytes(porcelain: &str) -> usize {
-    let mut branch_len = 0usize;
-    let mut staged_bytes = 0usize;
-    let mut modified_bytes = 0usize;
-    let mut untracked_bytes = 0usize;
-    let mut conflict_bytes = 0usize;
-    let mut has_staged = false;
-    let mut has_modified = false;
-    let mut has_untracked = false;
-    let mut has_conflicts = false;
-
-    for line in porcelain.lines() {
-        if let Some(b) = line.strip_prefix("## ") {
-            branch_len = b.len();
-            continue;
-        }
-        if line.len() < 4 {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let path_len = line[3..].trim().len();
-
-        if x == '?' && y == '?' {
-            has_untracked = true;
-            untracked_bytes += 2 + path_len;
-        } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
-            has_conflicts = true;
-            conflict_bytes += 18 + path_len;
-        } else {
-            if x != ' ' {
-                has_staged = true;
-                staged_bytes += 14 + path_len;
-            }
-            if y != ' ' {
-                has_modified = true;
-                modified_bytes += 14 + path_len;
-            }
-        }
-    }
-
-    let mut total = 12 + branch_len + 48; // "On branch <branch>\nYour branch is up to date...\n\n"
-    if !has_staged && !has_modified && !has_untracked && !has_conflicts {
-        total += 38; // "nothing to commit, working tree clean\n"
-    } else {
-        if has_conflicts {
-            total += 68 + conflict_bytes;
-        }
-        if has_staged {
-            total += 82 + staged_bytes;
-        }
-        if has_modified {
-            total += 165 + modified_bytes;
-        }
-        if has_untracked {
-            total += 88 + untracked_bytes;
-        }
-    }
-    total
-}
-
 fn format_group(label: &str, items: &[String], cap: usize) -> String {
     let shown: Vec<&str> = items.iter().take(cap).map(|s| s.as_str()).collect();
     if items.len() > cap {
@@ -429,9 +356,8 @@ fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     crate::output::write(&output.stdout)?;
 
     if opts.log_stats {
-        // Estimate verbose git log baseline (~3.5x oneline: commit hash + Author + Date + blank lines)
+        // The full log is never produced, so no savings are claimed
         let lines = raw_bytes_lines(&output.stdout);
-        let est_raw = out_bytes + lines * 110;
         telemetry::log_cmd_event(
             "git",
             "git:log",
@@ -440,7 +366,7 @@ fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
             "auto",
             "trimmed",
             lines,
-            est_raw,
+            out_bytes,
             out_bytes,
         );
     }

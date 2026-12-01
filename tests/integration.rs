@@ -1865,6 +1865,76 @@ fn each_log_file_has_its_own_cleanup_marker() {
 }
 
 #[test]
+fn compact_status_and_log_count_as_use_but_claim_no_savings() {
+    let dir = temp_dir("git_no_guesses");
+    let log = dir.join("events.jsonl");
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "a@b"]);
+    git(&["config", "user.name", "a"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    let lines = |word: &str| -> String { (0..300).map(|i| format!("{word} {i}\n")).collect() };
+    fs::write(repo.join("f"), lines("old")).unwrap();
+    git(&["add", "f"]);
+    git(&["commit", "-qm", "base"]);
+    fs::write(repo.join("f"), lines("new")).unwrap();
+    // Recorded by an older version with guessed original sizes
+    let guessed = |path: &str| {
+        format!(
+            "{{\"ts\":5,\"cmd\":\"git\",\"path\":\"{path}\",\"lang\":\"git\",\"req_mode\":\"auto\",\"eff_mode\":\"trimmed\",\"total_lines\":10,\"raw_bytes\":5000,\"out_bytes\":100,\"raw_tokens\":1352,\"out_tokens\":28}}\n"
+        )
+    };
+    fs::write(&log, guessed("git:status") + &guessed("git:log")).unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let stats = || run(&["stats", "--json"]);
+    let old = stats();
+    assert!(old.contains(r#""events":2"#), "{old}");
+    assert!(old.contains(r#""gross_saved_tokens":0"#), "{old}");
+
+    run(&["git", "status"]);
+    run(&["git", "log"]);
+    let summaries = stats();
+    assert!(summaries.contains(r#""events":4"#), "{summaries}");
+    assert!(
+        summaries.contains(r#""gross_saved_tokens":0"#),
+        "{summaries}"
+    );
+    let stored = fs::read_to_string(&log).unwrap();
+    for line in stored.lines().skip(2) {
+        let field = |name: &str| {
+            let rest = line.split(&format!("\"{name}\":")).nth(1).unwrap();
+            rest.split([',', '}']).next().unwrap().to_string()
+        };
+        assert_eq!(field("raw_bytes"), field("out_bytes"), "{line}");
+        assert_ne!(field("out_bytes"), "0", "{line}");
+    }
+
+    // The diff is compared with the output git really produced
+    run(&["git", "diff"]);
+    let diffed = stats();
+    assert!(diffed.contains(r#""events":5"#), "{diffed}");
+    assert!(!diffed.contains(r#""gross_saved_tokens":0"#), "{diffed}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn grep_and_rg_never_share_a_retry_fingerprint() {
     let dir = temp_dir("engine_fingerprint");
     let log = dir.join("events.jsonl");

@@ -2733,6 +2733,12 @@ fn parse_event(line: &str) -> Option<Event> {
             .and_then(JsonValue::as_u64)
             .and_then(|tokens| usize::try_from(tokens).ok()),
     };
+    // `status` and `log` never captured the full output: older versions guessed its
+    // size, so such savings are dropped while the use still counts
+    if event.cmd == "git" && matches!(event.path.as_str(), "git:status" | "git:log") {
+        event.raw_bytes = event.out_bytes;
+        event.raw_tokens = event.out_tokens;
+    }
     // Older versions stored `rg:<pattern>` and an unkeyed fingerprint of it
     if event.cmd == "rg" && event.path.starts_with("rg:") {
         event.path = "rg".to_string();
