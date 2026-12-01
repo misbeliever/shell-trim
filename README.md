@@ -192,7 +192,7 @@ docker logs api --tail 500 | trm pipe --logs
 ---
 
 ### `trm ls` & `trm find` — Compact Directory & File Listing
-Strips `ls -l` permission/owner/timestamp noise into grouped `dirs` and `files`, and directory-groups `find` output while auto-hiding `.git`, `.build`, `target`, `node_modules`, and `DerivedData` (`--all` / `--raw` for full output).
+Strips `ls -l` permission/owner/timestamp noise into grouped `dirs` and `files`, and directory-groups `find` output while auto-hiding `.git`, `.build`, `target`, `node_modules`, and `DerivedData` and other build folders. A notice counts the hidden paths; if the shortened list plus notice would not be smaller than native output, native output is shown. `--all` shows every path; `--raw` gives exact `find` output. Only searches that name a starting path and use common tests (`-name`, `-type`, `-maxdepth`, `-o`, `-prune`, …) are shortened; TRM runs them with `-print0` so a newline in a name stays part of that name. Names containing a newline, `"`, `\`, `, ` or ` (+`, or starting with `(+`, are shown quoted and escaped. If any name is not valid UTF-8, the whole result prints as native output. Anything else, including `-print`, `-exec` and `-ls`, prints as native `find` output.
 
 ```bash
 trm ls -la

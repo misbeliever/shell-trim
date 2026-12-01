@@ -3612,13 +3612,13 @@ fn raw_slices_preserve_crlf_line_endings() {
 }
 
 #[test]
-fn small_find_still_hides_git_and_noisy_paths() {
+fn small_find_shows_every_path() {
     let dir = temp_dir("small_find_git");
     fs::create_dir_all(dir.join(".git")).unwrap();
     fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
 
-    // Default `trm find` must hide .git even when output is tiny
+    // A notice would be longer than the paths it replaced
     let out = trm_command()
         .current_dir(&dir)
         .args(["find", ".", "--no-stats"])
@@ -3627,7 +3627,7 @@ fn small_find_still_hides_git_and_noisy_paths() {
     assert!(out.status.success());
     let s = String::from_utf8(out.stdout).unwrap();
     assert!(s.contains("a.rs"), "expected a.rs in output: {s}");
-    assert!(!s.contains(".git"), "small find leaked .git: {s}");
+    assert!(s.contains(".git/HEAD"), "expected the full list: {s}");
 
     // `--all` should include .git
     let all = trm_command()
@@ -6496,4 +6496,37 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     assert!(stats.starts_with("{\"events\":21,"), "{stats}");
 
     let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn find_prints_native_bytes_when_a_name_is_not_utf8() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("find_not_utf8");
+    // macOS refuses such names, so a stand-in `find` prints them
+    let find = dir.join("find");
+    fs::write(
+        &find,
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 40 ]; do printf 'long-directory-name/file\\377%s\\0' $i; i=$((i+1)); done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&find, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let expected: Vec<u8> = (0..40)
+        .flat_map(|i| {
+            let mut line = b"long-directory-name/file\xff".to_vec();
+            line.extend_from_slice(format!("{i}\n").as_bytes());
+            line
+        })
+        .collect();
+    for args in [&["find", "."][..], &["find", "--all", "."]] {
+        let out = trm_command()
+            .args(args)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        assert_eq!(out.stdout, expected, "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
@@ -160,19 +159,116 @@ fn format_ls_groups(dirs: &[String], files: &[String], show_all: bool) -> String
 }
 
 pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    fs_tool("find", opts).run(Mode::Stdout, |output, _| {
-        // NUL-separated output (`-print0`) is data for another tool: never regroup it
-        if opts.raw || output.stdout.contains(&0) {
-            return None;
-        }
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let compact = compact_find_output(&raw, opts.all);
+    let mut tool = fs_tool("find", opts);
+    let Some(args) = print0_args(&opts.args).filter(|_| !opts.raw) else {
+        // Output of any other form may not be a list of paths
+        return tool.run(Mode::Stdout, |_, _| None);
+    };
+    tool.command = Command::new("find");
+    tool.command.args(args);
+    tool.run(Mode::Records, |output, _| {
+        // Decoding would change a name that is not UTF-8: keep the native bytes
+        let records = std::str::from_utf8(&output.stdout).ok()?;
+        let compact = compact_find_output(records, opts.all);
         if compact.len() < output.stdout.len() || opts.all {
             Some(compact)
         } else {
-            Some(filter_noisy_find_lines(&raw))
+            Some(filter_noisy_find_records(records))
         }
     })
+}
+
+/// The same search with NUL-ended paths, so a newline in a name is not a separator.
+/// `None` unless every argument is understood and the only output is the paths.
+fn print0_args(args: &[String]) -> Option<Vec<String>> {
+    let is_option = |a: &String| {
+        matches!(
+            a.as_str(),
+            "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x"
+        )
+    };
+    let paths_start = args.iter().take_while(|a| is_option(a)).count();
+    let paths = args[paths_start..]
+        .iter()
+        .take_while(|a| !a.starts_with(['-', '!', '(', ')']))
+        .count();
+    if paths == 0 {
+        return None;
+    }
+    let start = paths_start + paths;
+    // Global options at the front stay outside any parentheses
+    let mut globals_end = start;
+    let mut globals_leading = true;
+    let mut late_global = false;
+    let mut has_or = false;
+    let mut depth = 0usize;
+    let mut need_operand = false;
+    let mut i = start;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (is_global, values) = match arg {
+            "-maxdepth" | "-mindepth" => (true, 1),
+            "-xdev" | "-mount" => (true, 0),
+            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex"
+            | "-iregex" | "-lname" | "-ilname" | "-type" | "-size" | "-mtime" | "-mmin"
+            | "-atime" | "-amin" | "-ctime" | "-cmin" | "-newer" | "-anewer" | "-cnewer"
+            | "-user" | "-group" | "-uid" | "-gid" | "-perm" | "-links" | "-inum" | "-samefile" => {
+                (false, 1)
+            }
+            "-empty" | "-readable" | "-writable" | "-executable" | "-nouser" | "-nogroup"
+            | "-prune" | "-true" | "-false" => (false, 0),
+            "!" | "-not" => {
+                need_operand = true;
+                globals_leading = false;
+                i += 1;
+                continue;
+            }
+            "-a" | "-and" | "-o" | "-or" if !need_operand && i > start => {
+                has_or |= matches!(arg, "-o" | "-or");
+                need_operand = true;
+                globals_leading = false;
+                i += 1;
+                continue;
+            }
+            "(" => {
+                depth += 1;
+                need_operand = true;
+                globals_leading = false;
+                i += 1;
+                continue;
+            }
+            ")" if !need_operand => {
+                depth = depth.checked_sub(1)?;
+                i += 1;
+                continue;
+            }
+            _ => return None,
+        };
+        let next = i + 1 + values;
+        if next > args.len() {
+            return None;
+        }
+        if is_global && globals_leading {
+            globals_end = next;
+        } else {
+            globals_leading = false;
+            late_global |= is_global;
+        }
+        need_operand = false;
+        i = next;
+    }
+    if need_operand || depth != 0 || (has_or && late_global) {
+        return None;
+    }
+
+    let mut out = args.to_vec();
+    // `-print0` binds tighter than `-o`: without parentheses it would join one branch
+    if has_or {
+        out.insert(globals_end, "(".to_string());
+        out.push(")".to_string());
+    }
+    out.push("-print0".to_string());
+    Some(out)
 }
 
 pub fn compact_find_output(raw: &str, show_all: bool) -> String {
@@ -180,26 +276,23 @@ pub fn compact_find_output(raw: &str, show_all: bool) -> String {
     let mut skipped_noisy = 0usize;
     let mut total_kept = 0usize;
 
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "." {
+    for line in raw.split_terminator('\0') {
+        if line.is_empty() {
             continue;
         }
-        if !show_all && is_noisy_path(trimmed) {
+        if !show_all && is_noisy_path(line) {
             skipped_noisy += 1;
             continue;
         }
-        let p = Path::new(trimmed);
-        let dir = p
-            .parent()
-            .map(|d| d.to_string_lossy().into_owned())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| ".".to_string());
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| trimmed.to_string());
-        by_dir.entry(dir).or_default().push(name);
+        // Split the text itself: a path library would drop `/.` and trailing slashes
+        let (dir, name) = match line.rsplit_once('/') {
+            Some((dir, name)) if !name.is_empty() => (dir, name),
+            _ => (".", line),
+        };
+        by_dir
+            .entry(quote_name(dir))
+            .or_default()
+            .push(quote_name(name));
         total_kept += 1;
     }
 
@@ -239,12 +332,9 @@ pub fn compact_find_output(raw: &str, show_all: bool) -> String {
             notes.push(format!("+{hidden_files} more in {hidden_dirs} dirs"));
         }
         if skipped_noisy > 0 {
-            notes.push(format!("{skipped_noisy} noisy build/git paths hidden"));
+            notes.push(noisy_note(skipped_noisy));
         }
-        out.push_str(&format!(
-            "[trm: {} — pass --all for full]\n",
-            notes.join(", ")
-        ));
+        out.push_str(&find_notice(&notes.join(", ")));
     }
 
     out
@@ -267,13 +357,39 @@ fn format_fs_key(cmd: &str, args: &[String]) -> String {
     s
 }
 
-fn filter_noisy_find_lines(raw: &str) -> String {
+fn noisy_note(count: usize) -> String {
+    format!("{count} noisy build/git paths hidden")
+}
+
+fn find_notice(omitted: &str) -> String {
+    format!("[trm: {omitted} — pass --all to show all paths]\n")
+}
+
+/// Quoted and escaped if the name could be misread in grouped output: a newline splits
+/// it, `, ` and `(+` look like the separator and the omission marker, and a `"` or `\`
+/// could match another name's quoted form.
+fn quote_name(name: &str) -> String {
+    let marks = name.contains(", ") || name.contains(" (+") || name.starts_with("(+");
+    if marks || name.contains(['\n', '"', '\\']) {
+        format!("{name:?}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn filter_noisy_find_records(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        if !is_noisy_path(line.trim()) {
-            out.push_str(line);
+    let mut hidden = 0usize;
+    for line in raw.split_terminator('\0') {
+        if is_noisy_path(line) {
+            hidden += 1;
+        } else {
+            out.push_str(&quote_name(line));
             out.push('\n');
         }
+    }
+    if hidden > 0 {
+        out.push_str(&find_notice(&noisy_note(hidden)));
     }
     out
 }
@@ -331,7 +447,7 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
 ./.git/HEAD
 ./tests/integration.rs
 ";
-        let out = compact_find_output(raw, false);
+        let out = compact_find_output(&raw.replace('\n', "\0"), false);
         assert!(out.contains("./src/ main.rs, cli.rs"), "got: {out}");
         assert!(out.contains("./tests/ integration.rs"), "got: {out}");
         assert!(!out.contains(".git/HEAD"), "should hide .git: {out}");

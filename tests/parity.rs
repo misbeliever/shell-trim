@@ -329,7 +329,14 @@ fn find_fixture(label: &str) -> PathBuf {
     for i in 0..100 {
         write(&dir, &format!("d/sub/file{i:03}"), "");
     }
-    for file in ["d/top", "d/sp ace", "d/other/deep/leaf"] {
+    for file in [
+        "d/top",
+        "d/sp ace",
+        "d/name /trailing ",
+        "d/name / leading",
+        "d/cr\r/ends in cr\r",
+        "d/other/deep/leaf",
+    ] {
         write(&dir, file, "");
     }
     for noisy in NOISY {
@@ -341,21 +348,45 @@ fn find_fixture(label: &str) -> PathBuf {
 #[test]
 fn find_lists_only_real_paths_and_counts_the_rest() {
     let dir = find_fixture("find");
-    for args in [&["d"][..], &["d", "-type", "f"], &["d", "-name", "file*"]] {
+    for (all, args) in [
+        (false, &["d"][..]),
+        (false, &["d", "-type", "f"]),
+        (false, &["d", "-name", "file*"]),
+        (false, &["."]),
+        (true, &["."]),
+        // Starting paths that a path library would rewrite
+        (false, &["d/."]),
+        (false, &["d/"]),
+        (false, &["d/sub/.."]),
+        // Appending an action must not change what these select
+        (false, &["d", "-name", "file*", "-o", "-name", "top"]),
+        (false, &["d", "-maxdepth", "2", "!", "-name", "top"]),
+        (
+            false,
+            &["d", "-name", "other", "-prune", "-o", "-type", "f"],
+        ),
+    ] {
         let real = run(&dir, "find", args);
         let mut ours = vec!["find"];
+        if all {
+            ours.push("--all");
+        }
         ours.extend_from_slice(args);
         let ours = trm(&dir, &ours);
         assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
 
-        let native: BTreeSet<String> = text(&real.stdout).lines().map(String::from).collect();
+        // Only the newline is find's: a carriage return belongs to the name
+        let native: BTreeSet<String> = text(&real.stdout)
+            .split_terminator('\n')
+            .map(String::from)
+            .collect();
         let (mut shown, mut hidden) = (Vec::new(), 0);
         let output = text(&ours.stdout);
         // Short native output is passed through as it is
         if ours.stdout == real.stdout {
             continue;
         }
-        for line in output.lines() {
+        for line in output.split_terminator('\n') {
             if line.starts_with("[trm:") {
                 hidden += number_after(line, "[trm: +").unwrap_or(0);
                 if let Some(at) = line.find(" noisy") {
@@ -369,7 +400,8 @@ fn find_lists_only_real_paths_and_counts_the_rest() {
                 .unwrap_or_else(|| panic!("{args:?}: {line:?}\n{output}"));
             let names = names.split(" (+").next().unwrap();
             for name in names.split(", ") {
-                shown.push(if parent == "." {
+                // The "./" group holds bare starting paths and children of "."
+                shown.push(if parent == "." && native.contains(name) {
                     name.to_string()
                 } else {
                     format!("{parent}/{name}")
@@ -385,7 +417,6 @@ fn find_lists_only_real_paths_and_counts_the_rest() {
 }
 
 #[test]
-#[ignore = "bug: when the plain list is shorter, noisy paths are removed without any notice"]
 fn find_announces_hidden_paths_in_every_form() {
     let dir = find_fixture("find_silent");
     let real = run(&dir, "find", &["d", "-type", "d"]);
@@ -399,9 +430,64 @@ fn find_announces_hidden_paths_in_every_form() {
 }
 
 #[test]
+fn small_find_of_only_a_noisy_path_is_native() {
+    let dir = find_fixture("find_only_noisy");
+    let args = ["d", "-name", "node_modules"];
+    let real = run(&dir, "find", &args);
+    assert!(!real.stdout.is_empty());
+    let ours = trm(&dir, &["find", "d", "-name", "node_modules"]);
+    assert_eq!(ours.stdout, real.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_counts_hidden_paths_when_grouping() {
+    let dir = workspace("find_grouped_notice");
+    write(&dir, "d/top", "");
+    for i in 0..40 {
+        fs::create_dir_all(dir.join(format!("d/node_modules/package{i:02}"))).unwrap();
+    }
+    let ours = text(&trm(&dir, &["find", "d", "-type", "d"]).stdout);
+    // 40 packages and node_modules itself
+    assert_eq!(
+        ours,
+        "./ d\n[trm: 41 noisy build/git paths hidden — pass --all to show all paths]\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_counts_hidden_paths_when_keeping_the_plain_list() {
+    let dir = workspace("find_plain_notice");
+    // A chain of directories makes grouping longer than the plain list
+    let chain = format!("d{}", "/x".repeat(60));
+    fs::create_dir_all(dir.join(&chain)).unwrap();
+    fs::create_dir_all(dir.join("d/node_modules").join("p".repeat(80))).unwrap();
+    let real = text(&run(&dir, "find", &["d", "-type", "d"]).stdout);
+    let kept: String = real
+        .lines()
+        .filter(|line| !line.contains("node_modules"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let ours = text(&trm(&dir, &["find", "d", "-type", "d"]).stdout);
+    assert_eq!(
+        ours,
+        format!("{kept}[trm: 2 noisy build/git paths hidden — pass --all to show all paths]\n")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn find_output_that_is_not_one_path_per_line_stays_native() {
     let dir = find_fixture("find_exact");
-    for args in [&["d/other", "-exec", "echo", "{}", ";"][..], &["d/missing"]] {
+    for args in [
+        &["d/other", "-exec", "echo", "{}", ";"][..],
+        &["d/missing"],
+        &["d", "-print"],
+        &["d", "-name"],
+        &["d", "(", "-type", "f"],
+        &["d", "-type", "f", "-o"],
+    ] {
         let real = run(&dir, "find", args);
         let mut ours = vec!["find"];
         ours.extend_from_slice(args);
@@ -409,6 +495,44 @@ fn find_output_that_is_not_one_path_per_line_stays_native() {
         assert_eq!(ours.stdout, real.stdout, "{args:?}");
         assert_eq!(ours.stderr, real.stderr, "{args:?}");
         assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grouped_find_keeps_a_name_with_a_newline_whole() {
+    let dir = workspace("find_newline");
+    for i in 0..40 {
+        write(&dir, &format!("d/sub/file{i:02}"), "");
+    }
+    write(&dir, "d/one\ntwo/three\nfour", "");
+    // Spelled like the quoted form of the name above
+    write(&dir, r#"d/"one\ntwo"/literal"#, "");
+    // Spelled like the group separator and the omission marker
+    let marks = ["a, b", "report (+7 more)", "(+3 more)"];
+    for name in marks {
+        write(&dir, &format!("d/{name}"), "");
+    }
+    for args in [&["find", "d"][..], &["find", "--all", "d"]] {
+        let ours = text(&trm(&dir, args).stdout);
+        let lines: Vec<&str> = ours.lines().collect();
+        for name in marks {
+            let quoted = format!("\"{name}\"");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("d/ ") && l.contains(&quoted)),
+                "missing {quoted}:\n{ours}"
+            );
+        }
+        assert!(lines.contains(&r#""d/one\ntwo"/ "three\nfour""#), "{ours}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("d/ ") && l.contains(r#""one\ntwo""#)),
+            "{ours}"
+        );
+        assert!(lines.contains(&r#""d/\"one\\ntwo\""/ literal"#), "{ours}");
     }
     let _ = fs::remove_dir_all(&dir);
 }

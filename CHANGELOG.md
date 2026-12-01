@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Count paths hidden by `trm find`**. Both the grouped and plain list report how many build and Git paths they omit and point to `--all`. When grouping or filtering with a notice would save no space, TRM prints the complete native result.
+
+- **Keep each `find` path whole**. Grouped output keeps the starting path and whitespace in filenames, and quotes names that could be mistaken for separators or omission counts. Searches with non-UTF-8 paths, explicit output and action expressions such as `-print0`, `-exec` and `-ls`, and forms TRM cannot safely group keep native output.
+
 ## v0.3.8 — Safer Exports and More Predictable Output
 
 ### Maintenance

@@ -13,6 +13,9 @@ pub(crate) enum Mode {
     Stdout,
     /// Build tools: both streams are trimmed together and printed on stdout
     Merged,
+    /// Like `Stdout`, for a tool asked to end each record with NUL instead of a
+    /// newline: `trim` gets the records, and the tool's own output has newlines
+    Records,
     /// A summary of output never produced in full: nothing is printed on failure,
     /// and no savings are claimed
     Summary,
@@ -80,6 +83,12 @@ impl Tool<'_> {
         } else {
             String::new()
         };
+        let lines_again: Vec<u8> = if mode == Mode::Records {
+            let newline = |&b: &u8| if b == 0 { b'\n' } else { b };
+            output.stdout.iter().map(newline).collect()
+        } else {
+            Vec::new()
+        };
         let raw: &[u8] = if mode == Mode::Merged {
             merged.as_bytes()
         } else {
@@ -87,12 +96,16 @@ impl Tool<'_> {
                 let _ = io::stderr().write_all(&output.stderr);
             }
             hint();
-            &output.stdout
+            if mode == Mode::Records {
+                &lines_again
+            } else {
+                &output.stdout
+            }
         };
         // An empty summary input is still a result: a clean tree has a line to show
         let nothing = match mode {
             Mode::Summary => code != 0,
-            Mode::Stdout | Mode::Merged => raw.is_empty(),
+            Mode::Stdout | Mode::Records | Mode::Merged => raw.is_empty(),
         };
         if nothing {
             if mode == Mode::Merged {
@@ -115,7 +128,7 @@ impl Tool<'_> {
         let (req_mode, eff_mode) = match mode {
             Mode::Summary => ("auto", "trimmed"),
             Mode::Merged => ("auto", if trimmed.is_some() { "trimmed" } else { "raw" }),
-            Mode::Stdout => {
+            Mode::Stdout | Mode::Records => {
                 let req = if self.opts.raw {
                     "raw"
                 } else if self.opts.all {
