@@ -195,9 +195,9 @@ trm git show HEAD
 ---
 
 ### `trm pipe` (`cmd | trm`) — Structured Stdin Trimming
-Activates when piping into bare `trm` (`cmd | trm`) or via `trm pipe`. By default it previews a single MySQL-style box table (13 intact rows plus a count of the rest) and **returns everything else unchanged**: JSON, plain text, CSV and logs can look identical to a shortener, and a sample cannot tell whether a row it leaves out is the only failure. With `--summary`, a large JSON document becomes a sample (the first items and keys, labelled as a sample) with the command for the full JSON.
+Activates when piping into bare `trm` (`cmd | trm`) or via `trm pipe`. By default, text input passes through unchanged, including JSON, tables, CSV, and logs. A table preview can omit the only failing row, so previews require `--summary`. That flag samples large JSON documents (the first items and keys) and previews a single MySQL-style box table (13 intact rows plus a count of the rest). Both are labeled as incomplete and explain how to get the full output.
 
-With `--logs` (or `-n N`, which caps lines), text is treated as a log: identical neighbouring lines merge (differing digits or timestamps are kept) and long input is cut in the middle with a notice. `--raw` or `--all` always returns the full input.
+With `--logs` (or `-n N`, which caps lines), identical neighbouring log lines merge, and long input is cut in the middle with a notice. Lines with differing digits or timestamps are kept. TRM skips detected binary input by default. Use `--raw` or `--all` to return the full input, including binary data.
 
 ```bash
 curl -s https://api.example.com/events | trm

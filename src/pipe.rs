@@ -92,7 +92,10 @@ pub(crate) fn trim_piped(raw: &str, opts: &PipeOptions) -> (String, &'static str
     }
 
     let lines: Vec<&str> = raw.lines().collect();
-    if let Some(table) = try_trim_table(&lines) {
+    // A preview cannot say whether a row it leaves out is the one that matters
+    if opts.summary
+        && let Some(table) = try_trim_table(&lines)
+    {
         return (table, "sql", "trimmed");
     }
     // Plain text, CSV and logs can look identical, so only a request changes them
@@ -201,7 +204,7 @@ fn try_trim_table(lines: &[&str]) -> Option<String> {
     }
     let omitted = format!("| ... (+{} rows omitted) ... |", data.len() - 13);
     let summary = format!(
-        "[trm: table ({} rows -> 13 shown) — use --raw or --all for full]",
+        "[trm: table of {} rows, a preview, not every row (13 shown) — run without --summary or with --raw for the full table]",
         data.len()
     );
     let mut out = lines[..3].to_vec();
@@ -313,6 +316,15 @@ fn is_important_log_line(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SUMMARY: PipeOptions = PipeOptions {
+        logs: false,
+        summary: true,
+        raw: false,
+        all: false,
+        max_lines: None,
+        log_stats: true,
+    };
 
     #[test]
     fn summarizes_large_json_array() {
@@ -498,7 +510,10 @@ mod tests {
             "+----+\n| id |\n+----+\n{}\n+----+\n30 rows in set\n",
             rows.join("\n")
         );
-        let (out, kind, _) = trim_piped(&raw, &PipeOptions::default());
+        // Only on request: a preview cannot say whether an omitted row is the failing one
+        let (same, kind, _) = trim_piped(&raw, &PipeOptions::default());
+        assert_eq!((same.as_str(), kind), (raw.as_str(), "text"));
+        let (out, kind, _) = trim_piped(&raw, &SUMMARY);
         assert_eq!(kind, "sql");
         let shown = out.lines().filter(|l| rows.iter().any(|r| r == l)).count();
         assert_eq!(shown, 13, "{out}");
@@ -518,7 +533,7 @@ mod tests {
         }
         lines.push("+----+-------+".to_string());
         let raw = lines.join("\n");
-        let (out, kind, _) = trim_piped(&raw, &PipeOptions::default());
+        let (out, kind, _) = trim_piped(&raw, &SUMMARY);
         assert_eq!(kind, "sql");
         assert!(out.contains("(+17 rows omitted)"));
         assert!(out.contains("| 29 | row29 |"));

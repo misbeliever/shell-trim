@@ -6,6 +6,8 @@
 
 - **Preserve the terminal for Git commands that run natively**. Commands such as `trm git branch`, `trm git commit`, `trm git -C <dir> status`, and `trm git --raw diff` keep Git’s color, pager, prompts, and exit status.
 
+- **Make box-table previews opt-in**. Bare `trm` and `trm pipe` preserve every row of a MySQL-style box table by default. Use `trm pipe --summary` for a labeled preview with an omitted-row count.
+
 ## v0.3.10 — Safer Hook Rewrites and JSON Passthrough
 
 ### Fixes

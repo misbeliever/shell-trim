@@ -295,7 +295,7 @@ USAGE:
   trm find [options] [args...]             directory-grouped find (hides .git/target/node_modules)
   trm pipe [--summary] [--logs] [-n N]     piped input is returned as it is, unless you ask:
                                            --summary samples large JSON, --logs merges log lines;
-                                           box tables are previewed (or run bare `cmd | trm`)
+                                           --summary also previews box tables (or run bare `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
   trm ui [-s|--since 1h|24h|7d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health

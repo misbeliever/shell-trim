@@ -2230,7 +2230,8 @@ fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
     assert!(capped.contains("omitted"), "{capped}");
     assert_eq!(run(&["pipe"], json.as_bytes()), json.as_bytes());
     assert!(run(&["pipe", "--summary"], json.as_bytes()).len() < json.len());
-    assert!(run(&["pipe"], table.as_bytes()).len() < table.len());
+    assert_eq!(run(&["pipe"], table.as_bytes()), table.as_bytes());
+    assert!(run(&["pipe", "--summary"], table.as_bytes()).len() < table.len());
 }
 
 #[cfg(unix)]
@@ -7743,4 +7744,52 @@ fn git_forms_that_are_not_shortened_become_git_itself() {
         assert!(out.status.success(), "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = trm_command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&input).unwrap());
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // One failing row after the rows a preview shows (the first ten and the last three)
+    let rows: String = (0..40)
+        .map(|i| {
+            format!(
+                "| {i:<2} | {:<6} |\n",
+                if i == 20 { "FAILED" } else { "ok" }
+            )
+        })
+        .collect();
+    let table = format!(
+        "+----+--------+\n| id | status |\n+----+--------+\n{rows}+----+--------+\n40 rows in set\n"
+    );
+    // Bare `trm` reads standard input too
+    for args in [&[][..], &["pipe"], &["pipe", "--logs"]] {
+        assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
+    }
+    let preview = run(&["pipe", "--summary"], table.as_bytes());
+    assert!(!preview.contains("FAILED"), "{preview}");
+    assert!(preview.contains("rows omitted"), "{preview}");
+    assert!(preview.contains("a preview, not every row"), "{preview}");
+    assert!(preview.contains("without --summary"), "{preview}");
+    for args in [
+        &["pipe", "--summary", "--raw"][..],
+        &["pipe", "--summary", "--all"],
+    ] {
+        assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
+    }
 }
