@@ -5011,10 +5011,7 @@ fn minified_json_triggers_byte_guard_in_auto_and_passes_raw() {
         .output()
         .unwrap();
     assert!(raw_out.status.success());
-    assert_eq!(
-        String::from_utf8(raw_out.stdout).unwrap(),
-        format!("{payload}\n")
-    );
+    assert_eq!(String::from_utf8(raw_out.stdout).unwrap(), payload);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -6981,7 +6978,7 @@ fn a_raw_read_prints_as_it_reads() {
 }
 
 #[test]
-fn streamed_reads_decode_text_split_between_chunks() {
+fn unformatted_reads_keep_bytes_across_chunks() {
     let dir = temp_dir("read_chunks");
     let file = dir.join("wide.txt");
     // Multi-byte characters and invalid bytes across every chunk boundary
@@ -6992,8 +6989,7 @@ fn streamed_reads_decode_text_split_between_chunks() {
     }
     bytes.extend_from_slice(b"no newline \xe2\x82");
     fs::write(&file, &bytes).unwrap();
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.split('\n').collect();
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
     let read = |args: &[&str]| {
         let out = trm_command()
             .arg("read")
@@ -7003,16 +6999,15 @@ fn streamed_reads_decode_text_split_between_chunks() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{args:?}");
-        String::from_utf8(out.stdout).unwrap()
+        out.stdout
     };
-    assert!(read(&["--raw"]) == format!("{text}\n"));
+    assert!(read(&["--raw"]) == bytes);
     for (range, from, to) in [
         ("1-1", 0, 1),
         ("200-9000", 199, 9000),
         ("29999-", 29998, 30001),
     ] {
-        let expected: String = lines[from..to].iter().map(|l| format!("{l}\n")).collect();
-        assert!(read(&["-r", range]) == expected, "{range}");
+        assert!(read(&["-r", range]) == lines[from..to].concat(), "{range}");
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -7042,5 +7037,131 @@ fn a_streamed_raw_read_records_the_same_content_as_an_automatic_one() {
     run("--raw");
     let again = run("--delta");
     assert!(again.contains("unchanged since full read"), "{again}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const NOT_UTF8: &str = "[trm: invalid UTF-8 shown as \u{fffd} — use 'trm cat' for exact bytes]";
+
+fn read_output(file: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let out = trm_command()
+        .arg("read")
+        .arg(file)
+        .args(args)
+        .arg("--no-stats")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn unformatted_reads_keep_the_selected_bytes_and_text_reads_say_when_they_cannot() {
+    let dir = temp_dir("read_bytes");
+    let file = dir.join("mixed.txt");
+    let lines: [&[u8]; 5] = [
+        b"clean one\r\n",
+        b"bad, past ten \xff\n",
+        "literal \u{fffd}\n".as_bytes(),
+        b"clean four\r\n",
+        b"no newline \xfe",
+    ];
+    fs::write(&file, lines.concat()).unwrap();
+    for (args, selected) in [
+        (&["--raw"][..], 0..5),
+        (&["-r", "1-2"], 0..2),
+        (&["--raw", "-r", "2-4"], 1..4),
+        (&["-r", "5-"], 4..5),
+        (&["--head", "2"], 0..2),
+        (&["--raw", "--head", "9"], 0..5),
+        (&["--tail", "2"], 3..5),
+        (&["--raw", "--tail", "1"], 4..5),
+    ] {
+        assert_eq!(
+            read_output(&file, args),
+            lines[selected].concat(),
+            "{args:?}"
+        );
+    }
+    for (args, notices) in [
+        // Nothing replaced: a clean line, and a `\u{fffd}` that is really there
+        (&["-r", "1-1", "--minimal"][..], 0),
+        (&["-r", "3-4", "-L"], 0),
+        (&["--head", "1", "-L"], 0),
+        // The bad byte is cut off before it is shown
+        (&["-r", "2-2", "-c", "10"], 0),
+        (&["--max-lines", "1", "-L"], 0),
+        (&[], 1),
+        (&["--minimal"], 1),
+        (&["-r", "2-2", "-L"], 1),
+        (&["--tail", "1", "-c", "80"], 1),
+        (&["--raw", "-L"], 1),
+    ] {
+        let out = String::from_utf8(read_output(&file, args)).unwrap();
+        assert_eq!(out.matches(NOT_UTF8).count(), notices, "{args:?}:\n{out}");
+        assert!(
+            !out.contains(|c| ('\u{fdd0}'..='\u{fdef}').contains(&c)),
+            "{args:?}"
+        );
+        if notices == 1 {
+            assert!(out.ends_with(&format!("{NOT_UTF8}\n")), "{args:?}:\n{out}");
+        }
+    }
+
+    let code = dir.join("two.rs");
+    fs::write(
+        &code,
+        b"fn clean() {\n}\n\nfn dirty() {\n    \"\xff\";\n}\n",
+    )
+    .unwrap();
+    for (symbol, notices) in [("clean", 0), ("dirty", 1)] {
+        let out = String::from_utf8(read_output(&code, &["-s", symbol])).unwrap();
+        assert_eq!(out.matches(NOT_UTF8).count(), notices, "{symbol}:\n{out}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_literal_replacement_character_is_never_reported_as_replaced() {
+    let dir = temp_dir("marker_exhaustion");
+    let noncharacters: String = ('\u{fdd0}'..='\u{fdef}').collect();
+    let file = dir.join("markers.txt");
+    let mut bytes = format!("literal \u{fffd}\n{noncharacters}\n").into_bytes();
+    bytes.extend_from_slice(b"bad \xff\n");
+    fs::write(&file, &bytes).unwrap();
+    for (args, notices) in [
+        (&["--max-lines", "1"][..], 0),
+        (&["-r", "1-2", "-L"], 0),
+        (&["--head", "1", "-L"], 0),
+        (&["--minimal"], 1),
+    ] {
+        let out = String::from_utf8(read_output(&file, args)).unwrap();
+        assert_eq!(out.matches(NOT_UTF8).count(), notices, "{args:?}:\n{out}");
+    }
+    // The file's own characters come through as they are
+    let out = String::from_utf8(read_output(&file, &["--minimal"])).unwrap();
+    assert!(out.contains(&noncharacters), "{out}");
+
+    // No marker left: say so instead of guessing which characters were replaced
+    let all: String = noncharacters
+        .chars()
+        .chain('\u{e000}'..='\u{f8ff}')
+        .collect();
+    let mut bytes = format!("literal \u{fffd}\n{all}\n").into_bytes();
+    bytes.extend_from_slice(b"bad \xff\n");
+    fs::write(&file, &bytes).unwrap();
+    let out = trm_command()
+        .arg("read")
+        .arg(&file)
+        .args(["--max-lines", "1", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("use --raw or 'trm cat'"), "{err}");
+    assert_eq!(read_output(&file, &["--raw"]), bytes);
     let _ = fs::remove_dir_all(&dir);
 }

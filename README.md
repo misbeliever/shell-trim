@@ -106,6 +106,8 @@ trm read src/big.ts --outline
 # Or use --minimal, --aggressive, or --raw
 ```
 
+**Exact bytes.** `--raw`, `-r`, `--head` and `--tail` print the selected bytes unchanged, including CRLF line endings, invalid UTF-8 and a missing final newline. Adding `-L`, `-c` or `--max-lines`, choosing a text mode, or using `auto` or `-s` produces text: if invalid bytes show up in it as `�`, a notice says so. `trm read` skips binary files (a NUL byte near the start); `trm cat` copies any file exactly.
+
 **How `auto` mode stays edit-safe:**
 | Condition | Effective Mode | Behavior |
 |---|---|---|

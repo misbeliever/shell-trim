@@ -8,6 +8,8 @@
 
 ### Fixes
 
+- **Preserve bytes in unformatted reads**. `trm read --raw` and unformatted `-r`, `--head`, and `--tail` selections preserve CRLF, invalid UTF-8, and a missing final newline. Text previews report when they display replacement characters for invalid bytes. The binary guard still applies to `trm read`. Use `trm cat` for exact output from any file.
+
 - **Reduce memory use for large reads**. Full `trm read --raw` reads stream in chunks. Bounded `-r` selections scan the input while keeping only the requested lines. Filtered reads reuse owned lines and write output in chunks to avoid extra copies.
 
 - **Limit JSON nesting to 128 levels**. Deeply nested input no longer overflows the stack and aborts TRM. The Claude Code and Antigravity hooks treat it like invalid JSON and leave the command unchanged.

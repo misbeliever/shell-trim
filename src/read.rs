@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hasher};
@@ -15,6 +16,8 @@ use crate::telemetry;
 
 const BINARY_SNIFF_BYTES: usize = 8192;
 const CHUNK_BYTES: usize = 64 * 1024;
+const NOT_UTF8_NOTICE: &str =
+    "[trm: invalid UTF-8 shown as \u{fffd} — use 'trm cat' for exact bytes]";
 
 pub(crate) fn is_agent_instruction(path: &str) -> bool {
     Path::new(path)
@@ -123,9 +126,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
     if opts.mode == ReadMode::Raw
         && opts.range.is_none()
         && opts.symbol.is_none()
-        && opts.max_lines.is_none()
-        && opts.max_chars.is_none()
-        && !opts.line_numbers
+        && unformatted(opts)
     {
         return run_raw_stream(path, opts);
     }
@@ -142,7 +143,21 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         return skip_binary(input.file_bytes);
     }
 
-    let content = String::from_utf8_lossy(&input.bytes);
+    // An unformatted range is the file's own bytes
+    if let Some(r) = range
+        && let Some(total_lines) = input.total_lines
+        && matches!(opts.mode, ReadMode::Auto | ReadMode::Raw)
+        && unformatted(opts)
+    {
+        if total_lines == 0 {
+            return Ok(());
+        }
+        check_start(r, total_lines)?;
+        let lang = Language::detect(path, opts.lang_override.as_deref());
+        return emit_exact(path, lang, opts, &input.bytes, r.format(), total_lines);
+    }
+
+    let (content, marker) = decode_marked(path, &input.bytes)?;
     // With a range, these are the selected lines only
     let all_lines: Vec<&str> = split_lines_preserving_cr(&content);
     let total_lines = input.total_lines.unwrap_or(all_lines.len());
@@ -155,17 +170,13 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
 
     // Handle -s / --symbol jump (always outputs exact raw lines of matched symbol(s))
     if let Some(ref sym) = opts.symbol {
-        return run_symbol_read(path, &all_lines, input.file_bytes, lang, sym, opts);
+        return run_symbol_read(path, &all_lines, input.file_bytes, lang, sym, marker, opts)
+            .map_err(|message| unmark(&message, marker));
     }
 
     // The requested range (1-based inclusive) is what was read
-    if let Some(r) = range
-        && r.start > total_lines
-    {
-        return Err(format!(
-            "range start {} exceeds file length ({} lines)",
-            r.start, total_lines
-        ));
+    if let Some(r) = range {
+        check_start(r, total_lines)?;
     }
     let slice_start_1based = range.map_or(1, |r| r.start);
     let slice_lines: &[&str] = &all_lines;
@@ -361,6 +372,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                 total_lines,
                 baseline_bytes,
                 &[message],
+                None,
                 opts.log_stats,
             );
         }
@@ -376,6 +388,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         total_lines,
         baseline_bytes,
         &output_lines,
+        marker,
         opts.log_stats,
     )?;
     if let Some(entry) = delta_read {
@@ -469,78 +482,128 @@ fn scan_range(mut reader: impl BufRead, range: LineRange) -> io::Result<Input> {
     })
 }
 
-/// Where `bytes` can be cut without splitting a UTF-8 character.
-fn whole_chars_len(bytes: &[u8]) -> usize {
-    for back in 1..=bytes.len().min(3) {
-        let at = bytes.len() - back;
-        let needs = match bytes[at] {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xFF => 4,
-            0x80..=0xBF => continue,
-            _ => break,
-        };
-        return if needs > back { at } else { bytes.len() };
-    }
-    bytes.len()
+/// Whether nothing was asked for that edits the selected lines.
+fn unformatted(opts: &ReadOptions) -> bool {
+    !opts.line_numbers && opts.max_lines.is_none() && opts.max_chars.is_none()
 }
 
-/// `--raw` of a whole file: copied through in chunks, so memory does not grow with it.
+fn check_start(range: LineRange, total_lines: usize) -> Result<(), String> {
+    if range.start > total_lines {
+        return Err(format!(
+            "range start {} exceeds file length ({} lines)",
+            range.start, total_lines
+        ));
+    }
+    Ok(())
+}
+
+/// Decode for display. Invalid bytes become a marker the input does not hold, so
+/// output can tell them from a `\u{fffd}` that was really there. Fails if the input
+/// holds every candidate: replaced bytes could not be reported truthfully.
+fn decode_marked<'a>(path: &str, bytes: &'a [u8]) -> Result<(Cow<'a, str>, Option<char>), String> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok((Cow::Borrowed(text), None));
+    }
+    // Noncharacters, then private-use ones: three bytes each, as `\u{fffd}` is, so
+    // truncation is unaffected
+    let candidates = || ('\u{fdd0}'..='\u{fdef}').chain('\u{e000}'..='\u{f8ff}');
+    let used: HashSet<char> = bytes
+        .utf8_chunks()
+        .flat_map(|chunk| chunk.valid().chars())
+        .filter(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{fdd0}'..='\u{fdef}'))
+        .collect();
+    let marker = candidates().find(|c| !used.contains(c)).ok_or_else(|| {
+        format!(
+            "cannot show '{path}' as text: it is not valid UTF-8 and holds every character \
+             trm could mark replaced bytes with — use --raw or 'trm cat'"
+        )
+    })?;
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(marker);
+        }
+    }
+    Ok((Cow::Owned(text), Some(marker)))
+}
+
+fn unmark(text: &str, marker: Option<char>) -> String {
+    match marker {
+        Some(marker) => text.replace(marker, "\u{fffd}"),
+        None => text.to_string(),
+    }
+}
+
+/// Print selected bytes as they are in the file.
+fn emit_exact(
+    path: &str,
+    lang: Language,
+    opts: &ReadOptions,
+    bytes: &[u8],
+    range: String,
+    total_lines: usize,
+) -> Result<(), String> {
+    crate::output::write_flush(bytes)?;
+    if opts.log_stats {
+        telemetry::log_read_event(
+            &log_identity(path).0,
+            lang.name(),
+            opts.mode.as_str(),
+            "raw",
+            Some(range),
+            total_lines,
+            bytes.len(),
+            bytes.len(),
+        );
+    }
+    Ok(())
+}
+
+/// The next chunk's length, or 0 at the end.
+fn read_some(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match input.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// `--raw` of a whole file: its bytes, copied through in chunks, so memory does not
+/// grow with it.
 fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
     let failed = |e| read_failed(path, e);
     let mut input = open_input(path).map_err(failed)?;
     let mut buf = vec![0u8; CHUNK_BYTES];
-    let mut filled = 0;
-    let (mut raw_bytes, mut out_bytes, mut newlines) = (0usize, 0usize, 0usize);
-    let mut last = b'\n';
-    let mut sniffed = false;
-    let mut hasher = DefaultHasher::new();
-    loop {
-        let count = match input.read(&mut buf[filled..]) {
-            Ok(count) => count,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(failed(e)),
-        };
-        filled += count;
-        if !sniffed {
-            if filled < BINARY_SNIFF_BYTES && count > 0 {
-                continue;
-            }
-            if prefix_contains_nul(&buf[..filled], 0) {
-                let rest = io::copy(&mut input, &mut io::sink()).map_err(failed)?;
-                return skip_binary(filled + rest as usize);
-            }
-            sniffed = true;
-        }
-        let cut = if count == 0 {
-            filled
-        } else {
-            whole_chars_len(&buf[..filled])
-        };
-        let bytes = &buf[..cut];
-        if let Some(&byte) = bytes.last() {
-            last = byte;
-            hasher.write(bytes);
-            raw_bytes += bytes.len();
-            newlines += bytes.iter().filter(|&&b| b == b'\n').count();
-            let text = String::from_utf8_lossy(bytes);
-            out_bytes += text.len();
-            crate::output::write(text.as_bytes())?;
-        }
-        buf.copy_within(cut..filled, 0);
-        filled -= cut;
-        if count == 0 {
-            break;
+    // Enough to recognize a binary file before printing anything
+    let mut count = 0;
+    while count < BINARY_SNIFF_BYTES {
+        match read_some(&mut input, &mut buf[count..]).map_err(failed)? {
+            0 => break,
+            more => count += more,
         }
     }
-    if raw_bytes == 0 {
+    if prefix_contains_nul(&buf[..count], 0) {
+        let rest = io::copy(&mut input, &mut io::sink()).map_err(failed)?;
+        return skip_binary(count + rest as usize);
+    }
+    let (mut bytes, mut newlines) = (0usize, 0usize);
+    let mut last = b'\n';
+    let mut hasher = DefaultHasher::new();
+    while count > 0 {
+        let chunk = &buf[..count];
+        hasher.write(chunk);
+        bytes += chunk.len();
+        newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+        last = chunk[count - 1];
+        crate::output::write(chunk)?;
+        count = read_some(&mut input, &mut buf).map_err(failed)?;
+    }
+    if bytes == 0 {
         return Ok(());
     }
-    // Every line ends with a newline, as in the other modes
-    let unfinished = last != b'\n';
-    let ending: &[u8] = if unfinished { b"\n" } else { b"" };
-    out_bytes += ending.len();
-    crate::output::write_flush(ending)?;
+    crate::output::write_flush(b"")?;
 
     if opts.log_stats {
         let lang = Language::detect(path, opts.lang_override.as_deref());
@@ -550,9 +613,9 @@ fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
             opts.mode.as_str(),
             "raw",
             None,
-            newlines + usize::from(unfinished),
-            raw_bytes,
-            out_bytes,
+            newlines + usize::from(last != b'\n'),
+            bytes,
+            bytes,
         );
     }
     if path != "-" && !is_agent_instruction(path) {
@@ -565,7 +628,8 @@ fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
 }
 
 struct StreamSlice {
-    lines: Vec<String>,
+    /// Each with its newline, if it has one
+    lines: Vec<Vec<u8>>,
     start_line: usize,
     total_lines: Option<usize>,
     bytes_read: usize,
@@ -647,7 +711,6 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
     }
 
     let lang = Language::detect(path, opts.lang_override.as_deref());
-    let line_refs: Vec<&str> = slice.lines.iter().map(String::as_str).collect();
     let range = if head {
         Some(
             LineRange {
@@ -667,6 +730,14 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
     } else {
         Some(format!("tail:{n}"))
     };
+    let selected = slice.lines.concat();
+    let total_lines = slice.total_lines.unwrap_or(0);
+    if unformatted(opts) {
+        let range = range.unwrap_or_default();
+        return emit_exact(path, lang, opts, &selected, range, total_lines);
+    }
+    let (content, marker) = decode_marked(path, &selected)?;
+    let line_refs = split_lines_preserving_cr(&content);
     let baseline_bytes = line_refs.iter().map(|line| line.len() + 1).sum();
     let mut output_lines = format_raw(&line_refs, slice.start_line, opts.line_numbers);
     apply_limits(&mut output_lines, opts, true);
@@ -676,9 +747,10 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
         opts.mode.as_str(),
         "raw",
         range,
-        slice.total_lines.unwrap_or(0),
+        total_lines,
         baseline_bytes,
         &output_lines,
+        marker,
         opts.log_stats,
     )
 }
@@ -694,7 +766,7 @@ fn read_head<R: BufRead>(reader: &mut R, n: usize) -> io::Result<StreamSlice> {
         }
         binary |= prefix_contains_nul(&bytes, bytes_read);
         bytes_read += bytes.len();
-        lines.push(decode_line(&bytes));
+        lines.push(bytes);
     }
     Ok(StreamSlice {
         lines,
@@ -720,13 +792,13 @@ fn read_tail_stream<R: BufRead>(reader: &mut R, n: usize) -> io::Result<StreamSl
         bytes_read += count;
         total_lines += 1;
         if n > 0 {
-            kept.push_back(decode_line(&bytes));
+            kept.push_back(bytes);
             if kept.len() > n {
                 kept.pop_front();
             }
         }
     }
-    let lines: Vec<String> = kept.into_iter().collect();
+    let lines: Vec<Vec<u8>> = kept.into_iter().collect();
     let start_line = total_lines.saturating_sub(lines.len()) + 1;
     Ok(StreamSlice {
         lines,
@@ -779,7 +851,7 @@ fn read_tail_file<R: Read + Seek>(
         if input.read_until(b'\n', &mut bytes)? == 0 {
             break;
         }
-        lines.push(decode_line(&bytes));
+        lines.push(bytes);
     }
     let total_lines = if line_numbers {
         Some(preceding_lines + lines.len())
@@ -863,17 +935,13 @@ fn prefix_contains_nul(bytes: &[u8], previous_bytes: usize) -> bool {
     bytes[..bytes.len().min(sampled)].contains(&0)
 }
 
-fn decode_line(bytes: &[u8]) -> String {
-    let decoded = String::from_utf8_lossy(bytes);
-    decoded.strip_suffix('\n').unwrap_or(&decoded).to_string()
-}
-
 fn run_symbol_read(
     path: &str,
     all_lines: &[&str],
     full_file_bytes: usize,
     lang: Language,
     sym: &str,
+    marker: Option<char>,
     opts: &ReadOptions,
 ) -> Result<(), String> {
     let total_lines = all_lines.len();
@@ -964,6 +1032,7 @@ fn run_symbol_read(
         total_lines,
         full_file_bytes,
         &output_lines,
+        marker,
         opts.log_stats,
     )
 }
@@ -1038,19 +1107,32 @@ fn emit_and_log(
     total_lines: usize,
     baseline_bytes: usize,
     output_lines: &[String],
+    marker: Option<char>,
     log_stats: bool,
 ) -> Result<(), String> {
     // Written in chunks: a second copy of a large output is not built
     let mut out_bytes = 0;
     let mut chunk = String::new();
+    let mut replaced = false;
     for line in output_lines {
-        chunk.push_str(line);
+        match marker {
+            Some(marker) if line.contains(marker) => {
+                replaced = true;
+                chunk.push_str(&unmark(line, Some(marker)));
+            }
+            _ => chunk.push_str(line),
+        }
         chunk.push('\n');
         if chunk.len() >= CHUNK_BYTES {
             out_bytes += chunk.len();
             crate::output::write(chunk.as_bytes())?;
             chunk.clear();
         }
+    }
+    // After every limit, so the notice cannot be cut off
+    if replaced {
+        chunk.push_str(NOT_UTF8_NOTICE);
+        chunk.push('\n');
     }
     out_bytes += chunk.len();
     crate::output::write_flush(chunk.as_bytes())?;
@@ -1178,13 +1260,13 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn head_reader_stops_after_requested_lines_and_preserves_text_decoding() {
+    fn head_reader_stops_after_requested_lines_and_keeps_their_bytes() {
         let input = Cursor::new(b"one\r\nbad\xff\nlast".to_vec());
         let mut reader = io::BufReader::with_capacity(1, input);
 
         let slice = read_head(&mut reader, 2).unwrap();
 
-        assert_eq!(slice.lines, ["one\r", "bad\u{fffd}"]);
+        assert_eq!(slice.lines, [&b"one\r\n"[..], b"bad\xff\n"]);
         assert_eq!(slice.total_lines, None);
         assert_eq!(reader.into_inner().position(), 10);
     }
@@ -1196,7 +1278,7 @@ mod tests {
 
         let slice = read_tail_stream(&mut reader, 2).unwrap();
 
-        assert_eq!(slice.lines, ["bad\u{fffd}", "last"]);
+        assert_eq!(slice.lines, [&b"bad\xff\n"[..], b"last\n"]);
         assert_eq!(slice.total_lines, Some(3));
         assert_eq!(slice.start_line, 2);
     }
@@ -1207,7 +1289,7 @@ mod tests {
 
         let slice = read_tail_file(&mut input, 1, true).unwrap();
 
-        assert_eq!(slice.lines, ["last"]);
+        assert_eq!(slice.lines, [b"last"]);
         assert_eq!(slice.total_lines, Some(3));
         assert_eq!(slice.start_line, 3);
 
@@ -1234,7 +1316,7 @@ mod tests {
 
         let slice = read_tail_file(&mut input, 2, false).unwrap();
 
-        assert_eq!(slice.lines, ["last one\r", "last two"]);
+        assert_eq!(slice.lines, [&b"last one\r\n"[..], b"last two"]);
         assert_eq!(slice.total_lines, None);
     }
 
