@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Preserve literal content when trimming comments**. Minimal and aggressive reads keep comment-like text, blank lines, and whitespace inside multiline strings, shell heredocs, and YAML block scalars. Continued shell command lines are kept verbatim.
+
 ## v0.3.7 — Exact Saved Output and Safer Rule Updates
 
 ### Fixes
