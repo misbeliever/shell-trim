@@ -597,6 +597,12 @@ fn antigravity_hook_updates_refuse_invalid_or_lossy_json() {
 
     for (original, reason, uninstall_rewrites) in [
         (r#"{"trm-rewrite":"#, "cannot parse", false),
+        (r#"{"trm-rewrite":{"n":01}}"#, "leading zero", false),
+        (
+            "{\"trm-rewrite\":{\"s\":\"a\tb\"}}",
+            "unescaped control",
+            false,
+        ),
         ("[]", "root must be a JSON object", false),
         (
             r#"{"other-hook":{"setting":"\uD800"}}"#,

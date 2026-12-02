@@ -306,6 +306,10 @@ impl<'a> JsonParser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
+        if self.peek() == Some(b'0') && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
+        {
+            return Err(format!("leading zero in number at byte {start}"));
+        }
         let mut has_digits = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() {
@@ -406,6 +410,9 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
                 continue;
             }
+            if b < 0x20 {
+                return Err(format!("unescaped control character at byte {}", self.pos));
+            }
             let ch = self.src[self.pos..]
                 .chars()
                 .next()
@@ -503,6 +510,24 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_leading_zeroes_and_unescaped_controls() {
+        for src in [
+            "01",
+            "-01",
+            r#"{"n":01.2}"#,
+            "[01e2]",
+            "\"a\nb\"",
+            "\"a\tb\"",
+            "\"a\0b\"",
+        ] {
+            assert!(JsonParser::parse(src).is_err(), "{src:?}");
+        }
+        for src in ["0", "-0", "0.1", "-0e1", r#""a\n\t\u0000b""#] {
+            assert!(JsonParser::parse(src).is_ok(), "{src:?}");
+        }
+    }
 
     #[test]
     fn parses_json_escapes_arrays_and_roundtrips_pretty() {
