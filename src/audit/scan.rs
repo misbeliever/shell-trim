@@ -1,0 +1,537 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::json::JsonParser;
+
+use super::matching::count_calls;
+use super::{AuditBucket, BypassSample, Call, Calls, mark_counted};
+
+pub(super) type ScanSessionsResult = (
+    BTreeMap<String, AuditBucket>,
+    BTreeMap<String, AuditBucket>,
+    Vec<BypassSample>,
+    BTreeMap<&'static str, usize>,
+    usize,
+    u64,
+);
+
+pub(super) fn scan_sessions(
+    cutoff: Option<u64>,
+    exclude_undated: bool,
+    agent_filter: Option<&str>,
+) -> ScanSessionsResult {
+    let home_path = crate::config::Config::home_dir();
+    let now = crate::telemetry::now_secs();
+    // An explicit cutoff uses transcript timestamps even for files restored with older mtimes.
+    let file_cutoff = if exclude_undated { None } else { cutoff };
+
+    let mut by_agent: BTreeMap<String, AuditBucket> = BTreeMap::new();
+    let mut by_model: BTreeMap<String, AuditBucket> = BTreeMap::new();
+    let mut samples: Vec<BypassSample> = Vec::new();
+    let mut files_scanned = 0usize;
+    let mut runner_candidates = BTreeMap::new();
+    let mut calls = Calls::default();
+    // Every event: a call before the cutoff still claims its own
+    let hook_events = crate::telemetry::load_session_cmd_timestamps();
+
+    let want_agent = |name: &str| -> bool { agent_filter.is_none_or(|f| f == name) };
+
+    if let Ok(custom) = env::var("TRM_AUDIT_DIR") {
+        if let Some((agent, dir)) = custom.split_once(':') {
+            files_scanned += scan_dir(
+                agent,
+                Path::new(dir),
+                file_cutoff,
+                exclude_undated,
+                &mut calls,
+            );
+        }
+    } else {
+        let dirs: &[(&str, PathBuf)] = &[
+            ("codex", home_path.join(".codex").join("sessions")),
+            ("claude", home_path.join(".claude").join("projects")),
+            ("copilot", home_path.join(".copilot").join("session-state")),
+            ("pi", home_path.join(".pi").join("agent").join("sessions")),
+        ];
+        for (agent, dir) in dirs {
+            if want_agent(agent) && dir.exists() {
+                files_scanned += scan_dir(agent, dir, file_cutoff, exclude_undated, &mut calls);
+            }
+        }
+        if want_agent("agy") {
+            let brain_dir = home_path
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("brain");
+            if let Ok(entries) = fs::read_dir(&brain_dir) {
+                for entry in entries.flatten() {
+                    let transcript = entry
+                        .path()
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl");
+                    if transcript.exists() && file_passes_cutoff(&transcript, file_cutoff) {
+                        files_scanned += 1;
+                        scan_file("agy", &transcript, true, exclude_undated, &mut calls);
+                    }
+                }
+            }
+        }
+    }
+
+    // Only now is it known when each call first ran. A call that only old files hold
+    // stays out, as those files do
+    mark_counted(&mut calls.all, cutoff, exclude_undated);
+    count_calls(
+        &calls.all,
+        &hook_events,
+        &mut by_agent,
+        &mut by_model,
+        &mut samples,
+        &mut runner_candidates,
+    );
+
+    (
+        by_agent,
+        by_model,
+        samples,
+        runner_candidates,
+        files_scanned,
+        now,
+    )
+}
+
+fn file_passes_cutoff(path: &Path, cutoff: Option<u64>) -> bool {
+    let Some(c) = cutoff else {
+        return true;
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return true;
+    };
+    let secs = mtime
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    secs >= c
+}
+
+pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_jsonl_files(&p, cutoff, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && file_passes_cutoff(&p, cutoff)
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn session_id_for_transcript(agent: &str, path: &Path) -> Option<String> {
+    match agent {
+        "agy" | "antigravity" => path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned()),
+        "claude" => path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// Scan a folder of transcripts, returning how many are new enough for the report.
+fn scan_dir(
+    agent: &str,
+    dir: &Path,
+    file_cutoff: Option<u64>,
+    exclude_undated: bool,
+    calls: &mut Calls,
+) -> usize {
+    // Claude copies calls between files: an older one may hold a call's first record
+    let read_cutoff = file_cutoff.filter(|_| agent != "claude");
+    let mut files = Vec::new();
+    collect_jsonl_files(dir, read_cutoff, &mut files);
+    let mut recent_files = 0;
+    for file in &files {
+        let recent = file_passes_cutoff(file, file_cutoff);
+        recent_files += usize::from(recent);
+        scan_file(agent, file, recent, exclude_undated, calls);
+    }
+    recent_files
+}
+
+fn scan_file(agent: &str, path: &Path, recent: bool, exclude_undated: bool, calls: &mut Calls) {
+    let Ok(content) = fs::read_to_string(path) else {
+        return;
+    };
+
+    let session_id = session_id_for_transcript(agent, path);
+    let mut current_model = "unknown".to_string();
+    let mut current_ts: Option<u64> = None;
+
+    for line in content.lines() {
+        if let Some(m) = extract_json_string_field(line, "\"model\"")
+            && !m.is_empty()
+        {
+            current_model = m;
+        }
+        let mut timed = false;
+        if let Some(ts_str) = extract_json_string_field(line, "\"timestamp\"")
+            .or_else(|| extract_json_string_field(line, "\"created_at\""))
+        {
+            if let Some(secs) = parse_iso8601_utc(&ts_str) {
+                current_ts = Some(secs);
+                timed = true;
+            } else if exclude_undated {
+                current_ts = None;
+            }
+        }
+
+        // Only Claude's calls are read with their IDs
+        let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
+        let cmds: Vec<(Option<String>, String)> = match agent {
+            "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
+            "codex" => anonymous(extract_codex_cmds(line)),
+            "claude" => extract_claude_cmds(line),
+            "copilot" => anonymous(extract_copilot_cmds(line)),
+            "pi" => anonymous(extract_pi_cmds(line)),
+            _ => Vec::new(),
+        };
+
+        // Claude records the working folder on each line; other agents do not
+        let cwd = (agent == "claude")
+            .then(|| extract_json_string_field(line, "\"cwd\""))
+            .flatten();
+        for (id, cmd) in cmds {
+            let call = Call {
+                agent: agent.to_string(),
+                ts: current_ts,
+                timed,
+                recent,
+                counted: false,
+                model: current_model.clone(),
+                cmd,
+                cwd: cwd.clone(),
+                sessions: session_id.clone().into_iter().collect(),
+            };
+            calls.add(id, call);
+        }
+    }
+}
+
+fn extract_antigravity_cmds(line: &str) -> Vec<String> {
+    if !line.contains("\"run_command\"") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(idx) = line[pos..].find("\"CommandLine\"") {
+        let abs = pos + idx + "\"CommandLine\"".len();
+        if let Some((val, next_pos)) = parse_json_value_after_colon(line, abs) {
+            // Antigravity sometimes double-quotes the string inside CommandLine
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&val)
+                .to_string();
+            out.push(unquoted);
+            pos = next_pos;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_codex_cmds(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // 1. custom_tool_call with JS exec wrapper: tools.exec_command({cmd:"..."})
+    if line.contains("\"custom_tool_call\"") && line.contains("exec_command") {
+        if let Some(input) = extract_json_string_field(line, "\"input\"") {
+            extract_js_cmd_literals(&input, &mut out);
+        }
+        return out;
+    }
+    // 2. function_call with exec_command / shell_command / shell
+    if line.contains("\"function_call\"")
+        && (line.contains("\"exec_command\"")
+            || line.contains("\"shell_command\"")
+            || line.contains("\"shell\""))
+        && let Some(args_str) = extract_json_string_field(line, "\"arguments\"")
+        && let Some(cmd) = extract_json_string_field(&args_str, "\"cmd\"")
+            .or_else(|| extract_json_string_field(&args_str, "\"command\""))
+    {
+        out.push(cmd);
+    }
+    out
+}
+
+fn extract_js_cmd_literals(js: &str, out: &mut Vec<String>) {
+    let mut pos = 0;
+    while let Some(idx) = js[pos..].find("cmd:") {
+        let mut i = pos + idx + 4;
+        let bytes = js.as_bytes();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if (quote == b'"' || quote == b'\'' || quote == b'`')
+            && let Some((s, next_i)) = parse_quoted_str(js, i, quote)
+        {
+            out.push(s);
+            pos = next_i;
+            continue;
+        }
+        pos = i + 1;
+    }
+}
+
+/// The Bash commands on one transcript row with their call IDs. Claude stores a call
+/// again in `api-request-blob` rows, and a resumed session copies rows.
+fn extract_claude_cmds(line: &str) -> Vec<(Option<String>, String)> {
+    if !line.contains("\"Bash\"") || !line.contains("\"tool_use\"") {
+        return Vec::new();
+    }
+    let row = JsonParser::parse(line).ok();
+    let calls: Vec<_> = row
+        .as_ref()
+        .and_then(|row| row.get("message")?.get("content")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            let is = |key, value| item.get(key).and_then(|v| v.as_str()) == Some(value);
+            is("type", "tool_use") && is("name", "Bash")
+        })
+        .collect();
+    // A row of another shape has no ids to tell calls apart
+    if calls.is_empty() {
+        return extract_all_command_fields(line)
+            .into_iter()
+            .map(|cmd| (None, cmd))
+            .collect();
+    }
+    calls
+        .into_iter()
+        .filter_map(|call| {
+            let cmd = call.get("input")?.get("command")?.as_str()?;
+            let id = call.get("id").and_then(|v| v.as_str());
+            Some((id.map(str::to_string), cmd.to_string()))
+        })
+        .collect()
+}
+
+fn extract_copilot_cmds(line: &str) -> Vec<String> {
+    if !line.contains("\"tool.execution_start\"") {
+        return Vec::new();
+    }
+    if !(line.contains("\"toolName\":\"bash\"")
+        || line.contains("\"toolName\":\"shell\"")
+        || line.contains("\"toolName\":\"powershell\""))
+    {
+        return Vec::new();
+    }
+    extract_all_command_fields(line)
+}
+
+fn extract_pi_cmds(line: &str) -> Vec<String> {
+    if !line.contains("\"toolCall\"") || !line.contains("\"bash\"") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(idx) = line[pos..].find("\"type\":\"toolCall\"") {
+        let start = pos + idx;
+        // Find next `"name"` and verify it's `"bash"` before extracting `"command"`
+        let window_end = (start + 4096).min(line.len());
+        let mut slice_end = window_end;
+        while slice_end > start && !line.is_char_boundary(slice_end) {
+            slice_end -= 1;
+        }
+        let slice = &line[start..slice_end];
+        if slice.contains("\"name\":\"bash\"")
+            && let Some(cmd_idx) = slice.find("\"command\"")
+            && let Some((val, _)) =
+                parse_json_value_after_colon(slice, cmd_idx + "\"command\"".len())
+        {
+            out.push(val);
+        }
+        pos = start + "\"type\":\"toolCall\"".len();
+    }
+    out
+}
+
+fn extract_all_command_fields(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(idx) = line[pos..].find("\"command\"") {
+        let abs = pos + idx + "\"command\"".len();
+        if let Some((val, next_pos)) = parse_json_value_after_colon(line, abs) {
+            out.push(val);
+            pos = next_pos;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_json_string_field(line: &str, key_quoted: &str) -> Option<String> {
+    let idx = line.find(key_quoted)?;
+    let (val, _) = parse_json_value_after_colon(line, idx + key_quoted.len())?;
+    Some(val)
+}
+
+fn parse_json_value_after_colon(s: &str, mut i: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    parse_quoted_str(s, i, b'"')
+}
+
+fn parse_quoted_str(s: &str, start: usize, quote: u8) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&quote) {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            return Some((out, i + 1));
+        }
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'"' => out.push('"'),
+                b'\'' => out.push('\''),
+                b'`' => out.push('`'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' if i + 4 < bytes.len() => {
+                    let hex = &s[i + 1..i + 5];
+                    if let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    }
+                    i += 4;
+                }
+                other => out.push(other as char),
+            }
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Parse a transcript timestamp to whole Unix seconds, assuming UTC if no offset is present.
+pub(crate) fn parse_iso8601_utc(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 19
+        || !s.is_ascii()
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let fields = [
+        &s[0..4],
+        &s[5..7],
+        &s[8..10],
+        &s[11..13],
+        &s[14..16],
+        &s[17..19],
+    ];
+    if fields
+        .iter()
+        .any(|field| !field.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u64 = s[11..13].parse().ok()?;
+    let min: u64 = s[14..16].parse().ok()?;
+    let sec: u64 = s[17..19].parse().ok()?;
+    let days_in_month = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let mut zone = &s[19..];
+    if let Some(fraction) = zone.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        zone = &fraction[digits..];
+    }
+    let offset = match zone.as_bytes() {
+        b"" | b"Z" => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
+            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) =>
+        {
+            let hours: i64 = zone[1..3].parse().ok()?;
+            let minutes: i64 = zone[4..6].parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let seconds = hours * 3_600 + minutes * 60;
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+    // Howard Hinnant's days-from-civil algorithm (days since 1970-01-01)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    u64::try_from(days * 86_400 + (hour * 3_600 + min * 60 + sec) as i64 - offset).ok()
+}
