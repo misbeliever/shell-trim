@@ -1048,6 +1048,82 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
 
 #[cfg(unix)]
 #[test]
+fn stats_compacts_eligible_fallback_fragments_without_blocking_search_cleanup() {
+    use std::os::unix::fs::symlink;
+
+    let home = temp_dir("telemetry_compaction_cli");
+    let store = home.join("telemetry");
+    let logs = store.join("primary");
+    fs::create_dir_all(&logs).unwrap();
+    for ts in 1..=32 {
+        fs::write(
+            logs.join(format!("events.migrated-{ts}.jsonl")),
+            format!(
+                "{{\"ts\":{ts},\"cmd\":\"read\",\"path\":\"sample\",\"lang\":\"text\",\"req_mode\":\"raw\",\"eff_mode\":\"raw\",\"raw_bytes\":{ts},\"out_bytes\":{ts},\"raw_tokens\":1,\"out_tokens\":1}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let sentinel = home.join("unrelated");
+    fs::write(&sentinel, "keep me").unwrap();
+    let skipped = logs.join("events.migrated-compact.jsonl");
+    symlink(&sentinel, &skipped).unwrap();
+
+    let run = |args: &[&str]| {
+        let output = isolated_command()
+            .env("TRM_HOME", &home)
+            .env("TRM_TELEMETRY_DIR", &store)
+            .env_remove("TRM_LOG_PATH")
+            .env_remove("TRM_NO_TELEMETRY")
+            .current_dir(&home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    // Block publication without interfering with the privacy cleanup.
+    let stage = logs.join(".events-compaction.tmp");
+    fs::create_dir(&stage).unwrap();
+    fs::write(home.join("sample"), "needle\n").unwrap();
+    run(&["grep", "needle", "sample"]);
+    assert!(logs.join("events.jsonl.search-text-removed").is_file());
+    assert!(logs.join(".events.lock").is_file());
+    assert!(store.join("fallback/.telemetry.lock").is_file());
+    assert!(!home.join(".local/share/trm").exists());
+    assert!(logs.join("events.migrated-1.jsonl").is_file());
+    fs::remove_dir(&stage).unwrap();
+
+    for _ in 0..2 {
+        let stats = run(&["stats", "--since", "all", "--json"]);
+        assert!(stats.starts_with("{\"events\":33,"), "{stats}");
+        assert!(stats.contains("\"raw_bytes\":528,"), "{stats}");
+        assert_eq!(
+            fs::read_dir(&logs)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("events.migrated-compact-"))
+                .count(),
+            1
+        );
+        assert!(!(1..=32).any(|ts| logs.join(format!("events.migrated-{ts}.jsonl")).exists()));
+        assert_eq!(fs::read_link(&skipped).unwrap(), sentinel);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep me");
+    }
+
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn folders_trm_creates_for_a_named_log_are_private() {
     use std::os::unix::fs::PermissionsExt;
     let base = temp_dir("log_dir_modes");
