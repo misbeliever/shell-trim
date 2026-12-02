@@ -105,6 +105,16 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
     } else {
         None
     };
+    let gemini_dir = home.join(".gemini");
+    let agy_hooks_path = gemini_dir.join("config/hooks.json");
+    let agy_hook_update = if opts.hook
+        && want(&opts.only, "agy")
+        && (gemini_dir.exists() || opts.only.as_deref() == Some("agy"))
+    {
+        Some(prepare_agy_hook_install(&agy_hooks_path)?)
+    } else {
+        None
+    };
     let mut progress = Progress::new();
     let mut actions = 0usize;
 
@@ -257,18 +267,14 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
     }
 
     // Optional Agy PreToolUse hook in ~/.gemini/config/hooks.json
-    if opts.hook && want(&opts.only, "agy") {
-        let gemini_dir = home.join(".gemini");
-        if gemini_dir.exists() || opts.only.as_deref() == Some("agy") {
-            let hooks_path = gemini_dir.join("config").join("hooks.json");
-            let status = upsert_agy_hook(&hooks_path, opts.dry_run)?;
-            progressln!(
-                progress,
-                "  [agy-hook]    {status:<9} {}",
-                display_path(&hooks_path, &home)
-            );
-            actions += 1;
-        }
+    if let Some(update) = agy_hook_update {
+        let status = update.apply(&agy_hooks_path, opts.dry_run)?;
+        progressln!(
+            progress,
+            "  [agy-hook]    {status:<9} {}",
+            display_path(&agy_hooks_path, &home)
+        );
+        actions += 1;
     }
 
     if actions == 0 {
@@ -357,6 +363,12 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
             &claude_dir.join("hooks/trm-rewrite.sh"),
             true,
         )?)
+    } else {
+        None
+    };
+    let agy_hooks_path = home.join(".gemini/config/hooks.json");
+    let agy_hook_update = if want(&opts.only, "agy") && agy_hooks_path.exists() {
+        Some(prepare_agy_hook_removal(&agy_hooks_path)?)
     } else {
         None
     };
@@ -472,17 +484,14 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
         }
     }
 
-    if want(&opts.only, "agy") {
-        let hooks_path = home.join(".gemini").join("config").join("hooks.json");
-        if hooks_path.exists() {
-            let status = remove_agy_hook(&hooks_path, opts.dry_run)?;
-            if status != "unchanged" {
-                progressln!(
-                    progress,
-                    "  [agy-hook]    {status:<9} {}",
-                    display_path(&hooks_path, &home)
-                );
-            }
+    if let Some(update) = agy_hook_update {
+        let status = update.apply(&agy_hooks_path, opts.dry_run)?;
+        if status != "unchanged" {
+            progressln!(
+                progress,
+                "  [agy-hook]    {status:<9} {}",
+                display_path(&agy_hooks_path, &home)
+            );
         }
     }
 
@@ -744,9 +753,83 @@ fn agy_hook_entry() -> JsonValue {
     )])
 }
 
-fn upsert_agy_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+enum AgyHookUpdate {
+    Unchanged,
+    Write {
+        root: JsonValue,
+        original: Option<String>,
+    },
+    Remove(String),
+}
+
+impl AgyHookUpdate {
+    fn apply(self, path: &Path, dry_run: bool) -> Result<&'static str, String> {
+        match self {
+            Self::Unchanged => Ok("unchanged"),
+            Self::Write { root, original } => {
+                if !dry_run {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                    }
+                    atomic_write_with_mode(
+                        path,
+                        root.to_pretty_string(2).as_bytes(),
+                        None,
+                        |file, bytes| file.write_all(bytes),
+                        |destination| {
+                            check_agy_hook_snapshot(path, original.as_deref())?;
+                            if resolve_write_path(path, 0)? != destination {
+                                return Err(agy_hook_changed());
+                            }
+                            Ok(())
+                        },
+                    )
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                }
+                Ok(if original.is_some() {
+                    "updated"
+                } else {
+                    "created"
+                })
+            }
+            Self::Remove(original) => {
+                if !dry_run {
+                    // A concurrent edit can still land between this check and deletion.
+                    check_agy_hook_snapshot(path, Some(&original))
+                        .and_then(|()| fs::remove_file(path))
+                        .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+                }
+                Ok("removed")
+            }
+        }
+    }
+}
+
+fn agy_hook_changed() -> io::Error {
+    io::Error::other("hook settings changed since preflight; retry the command")
+}
+
+fn check_agy_hook_snapshot(path: &Path, original: Option<&str>) -> io::Result<()> {
+    if let Some(original) = original {
+        match fs::read(path) {
+            Ok(current) if current == original.as_bytes() => Ok(()),
+            Ok(_) => Err(agy_hook_changed()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(agy_hook_changed()),
+            Err(error) => Err(error),
+        }
+    } else {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Err(agy_hook_changed()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn prepare_agy_hook_install(path: &Path) -> Result<AgyHookUpdate, String> {
     let entry = agy_hook_entry();
-    let (mut root, status) = if path.exists() {
+    if path.exists() {
         let existing =
             fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut parsed = if existing.trim().is_empty() {
@@ -760,58 +843,47 @@ fn upsert_agy_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
         };
         if let Some((_, val)) = entries.iter_mut().find(|(k, _)| k == "trm-rewrite") {
             if *val == entry {
-                return Ok("unchanged");
+                return Ok(AgyHookUpdate::Unchanged);
             }
             *val = entry;
-            (parsed, "updated")
         } else {
             entries.push(("trm-rewrite".to_string(), entry));
-            (parsed, "updated")
         }
+        validate_lossless_json(&existing, path)?;
+        Ok(AgyHookUpdate::Write {
+            root: parsed,
+            original: Some(existing),
+        })
     } else {
-        (
-            JsonValue::Object(vec![("trm-rewrite".to_string(), entry)]),
-            "created",
-        )
-    };
-
-    if !dry_run {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
-        let _ = &mut root;
-        atomic_write(path, root.to_pretty_string(2).as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(AgyHookUpdate::Write {
+            root: JsonValue::Object(vec![("trm-rewrite".to_string(), entry)]),
+            original: None,
+        })
     }
-    Ok(status)
 }
 
-fn remove_agy_hook(path: &Path, dry_run: bool) -> Result<&'static str, String> {
+fn prepare_agy_hook_removal(path: &Path) -> Result<AgyHookUpdate, String> {
     let existing =
         fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let Ok(mut parsed) = JsonParser::parse(&existing) else {
-        return Ok("unchanged");
+        return Ok(AgyHookUpdate::Unchanged);
     };
     let Some(entries) = parsed.as_object_mut() else {
-        return Ok("unchanged");
+        return Ok(AgyHookUpdate::Unchanged);
     };
     let before = entries.len();
     entries.retain(|(k, _)| k != "trm-rewrite");
     if entries.len() == before {
-        return Ok("unchanged");
+        return Ok(AgyHookUpdate::Unchanged);
     }
     if entries.is_empty() {
-        if !dry_run {
-            fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-        }
-        Ok("removed")
+        Ok(AgyHookUpdate::Remove(existing))
     } else {
-        if !dry_run {
-            atomic_write(path, parsed.to_pretty_string(2).as_bytes())
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        }
-        Ok("updated")
+        validate_lossless_json(&existing, path)?;
+        Ok(AgyHookUpdate::Write {
+            root: parsed,
+            original: Some(existing),
+        })
     }
 }
 
@@ -1011,7 +1083,7 @@ fn prepare_claude_hook_settings(
     } else {
         JsonValue::Object(Vec::new())
     };
-    validate_lossless_json_numbers(&original, path)?;
+    validate_lossless_json(&original, path)?;
     validate_claude_hook_structure(&root, path)?;
     let command = claude_hook_command(script_path)?;
     let mut changed;
@@ -1108,7 +1180,7 @@ pub(crate) fn claude_hook_configured(
         .map_err(|e| format!("cannot read {}: {e}", settings_path.display()))?;
     let root = JsonParser::parse(&contents)
         .map_err(|e| format!("cannot parse {}: {e}", settings_path.display()))?;
-    validate_lossless_json_numbers(&contents, settings_path)?;
+    validate_lossless_json(&contents, settings_path)?;
     validate_claude_hook_structure(&root, settings_path)?;
     let command = claude_hook_command(script_path)?;
     let hooks = root.get("hooks").and_then(JsonValue::as_object);
@@ -1132,7 +1204,7 @@ pub(crate) fn claude_hook_configured(
     }))
 }
 
-fn validate_lossless_json_numbers(input: &str, path: &Path) -> Result<(), String> {
+fn validate_lossless_json(input: &str, path: &Path) -> Result<(), String> {
     let bytes = input.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -1140,7 +1212,7 @@ fn validate_lossless_json_numbers(input: &str, path: &Path) -> Result<(), String
             b'"' => {
                 let (_, end) = JsonParser::parse_string_at(input, index)
                     .ok_or_else(|| format!("cannot parse {} string", path.display()))?;
-                validate_claude_json_string(input, index, end, path)?;
+                validate_json_string(input, index, end, path)?;
                 index = end;
             }
             b' ' | b'\t' | b'\r' | b'\n' => index += 1,
@@ -1176,12 +1248,7 @@ fn validate_lossless_json_numbers(input: &str, path: &Path) -> Result<(), String
     Ok(())
 }
 
-fn validate_claude_json_string(
-    input: &str,
-    start: usize,
-    end: usize,
-    path: &Path,
-) -> Result<(), String> {
+fn validate_json_string(input: &str, start: usize, end: usize, path: &Path) -> Result<(), String> {
     let bytes = input.as_bytes();
     let mut index = start + 1;
     while index + 1 < end {
@@ -1256,9 +1323,13 @@ fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 pub(crate) fn atomic_write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
-    atomic_write_with_mode(path, contents, Some(mode), |file, bytes| {
-        file.write_all(bytes)
-    })
+    atomic_write_with_mode(
+        path,
+        contents,
+        Some(mode),
+        |file, bytes| file.write_all(bytes),
+        |_| Ok(()),
+    )
 }
 
 fn atomic_write_with(
@@ -1266,7 +1337,7 @@ fn atomic_write_with(
     contents: &[u8],
     write_contents: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    atomic_write_with_mode(path, contents, None, write_contents)
+    atomic_write_with_mode(path, contents, None, write_contents, |_| Ok(()))
 }
 
 fn atomic_write_with_mode(
@@ -1274,6 +1345,7 @@ fn atomic_write_with_mode(
     contents: &[u8],
     requested_mode: Option<u32>,
     write_contents: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    before_rename: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let destination = resolve_write_path(path, 0)?;
     // A bare file name has an empty parent, which cannot be opened
@@ -1307,7 +1379,9 @@ fn atomic_write_with_mode(
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
-    if let Err(error) = fs::rename(&temp_path, &destination) {
+    if let Err(error) =
+        before_rename(&destination).and_then(|()| fs::rename(&temp_path, &destination))
+    {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
     }
@@ -1398,6 +1472,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn prepared_antigravity_updates_preserve_a_newer_hook_file() {
+        let dir = test_dir("agy_hook_snapshot");
+        let path = dir.join("hooks.json");
+        let newer = br#"{"trm-rewrite":{},"new-user-hook":{}}"#;
+
+        let create = prepare_agy_hook_install(&path).unwrap();
+        fs::write(&path, newer).unwrap();
+        let err = create.apply(&path, false).unwrap_err();
+        assert!(err.contains("changed since preflight"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), newer);
+
+        for (original, prepare) in [
+            ("{}", prepare_agy_hook_install as fn(&Path) -> _),
+            (
+                r#"{"trm-rewrite":{},"old-user-hook":{}}"#,
+                prepare_agy_hook_removal,
+            ),
+            (r#"{"trm-rewrite":{}}"#, prepare_agy_hook_removal),
+        ] {
+            fs::write(&path, original).unwrap();
+            let update = prepare(&path).unwrap();
+            fs::write(&path, newer).unwrap();
+            let err = update.apply(&path, false).unwrap_err();
+            assert!(err.contains("changed since preflight"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), newer);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+
+        fs::write(&path, "{}").unwrap();
+        let update = prepare_agy_hook_install(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let err = update.apply(&path, false).unwrap_err();
+        assert!(err.contains("changed since preflight"), "{err}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

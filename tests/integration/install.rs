@@ -65,7 +65,6 @@ fn symlinked_rules(label: &str, name: &str) -> (std::path::PathBuf, std::path::P
     (home, target)
 }
 
-#[cfg(unix)]
 fn managed_rules(body: &str) -> String {
     format!("MY NOTES\r\n<!-- trm:start -->\n{body}\n<!-- trm:end -->\nno final newline")
 }
@@ -80,7 +79,6 @@ fn run_on_claude_rules(home: &std::path::Path, args: &[&str]) -> std::process::O
         .unwrap()
 }
 
-#[cfg(unix)]
 fn backups_beside(target: &std::path::Path) -> Vec<std::path::PathBuf> {
     fs::read_dir(target.parent().unwrap())
         .unwrap()
@@ -494,7 +492,11 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
     let gemini_cfg = fake_home.join(".gemini").join("config");
     fs::create_dir_all(&gemini_cfg).unwrap();
     let hooks_file = gemini_cfg.join("hooks.json");
-    fs::write(&hooks_file, "{\n  \"other-hook\": {\"Stop\": []}\n}\n").unwrap();
+    fs::write(
+        &hooks_file,
+        r#"{"other-hook":{"Stop":[],"label":"\uD83D\uDE00"}}"#,
+    )
+    .unwrap();
 
     let inst = trm_command()
         .env("TRM_HOME", &fake_home)
@@ -503,6 +505,7 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
         .unwrap();
     assert!(inst.status.success());
     let merged = fs::read_to_string(&hooks_file).unwrap();
+    assert!(merged.contains(r#""label": "😀""#), "{merged}");
     assert!(
         merged.contains("\"other-hook\""),
         "preserved other hook: {merged}"
@@ -516,6 +519,18 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
         "wired trm hook agy: {merged}"
     );
 
+    // Reinstall leaves an already configured hook alone, even with lossy sibling settings.
+    let lossy = merged.replacen('😀', r"\uD800", 1);
+    fs::write(&hooks_file, &lossy).unwrap();
+    let reinstall = trm_command()
+        .env("TRM_HOME", &fake_home)
+        .args(["install", "--hook", "--only", "antigravity"])
+        .output()
+        .unwrap();
+    assert!(reinstall.status.success(), "{:?}", reinstall.stderr);
+    assert_eq!(fs::read(&hooks_file).unwrap(), lossy.as_bytes());
+    fs::write(&hooks_file, &merged).unwrap();
+
     // Uninstall removes only trm-rewrite
     let uninst = trm_command()
         .env("TRM_HOME", &fake_home)
@@ -524,6 +539,7 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
         .unwrap();
     assert!(uninst.status.success());
     let after = fs::read_to_string(&hooks_file).unwrap();
+    assert!(after.contains(r#""label": "😀""#), "{after}");
     assert!(
         after.contains("\"other-hook\""),
         "still preserves other-hook: {after}"
@@ -565,6 +581,79 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
     assert!(claude_out.contains("trm rg foo src/"), "got: {claude_out}");
 
     let _ = fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn antigravity_hook_updates_refuse_invalid_or_lossy_json() {
+    let home = temp_dir("agy_hook_lossy_json");
+    let config = home.join(".gemini/config");
+    fs::create_dir_all(&config).unwrap();
+    let hooks = config.join("hooks.json");
+    let rules = config.join("GEMINI.md");
+    let original_rules = managed_rules("old Antigravity rules");
+
+    let codex = home.join(".codex/AGENTS.md");
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+
+    for (original, reason, uninstall_rewrites) in [
+        (r#"{"trm-rewrite":"#, "cannot parse", false),
+        ("[]", "root must be a JSON object", false),
+        (
+            r#"{"other-hook":{"setting":"\uD800"}}"#,
+            "unpaired surrogate",
+            false,
+        ),
+        (
+            r#"{"other-hook":{"setting":"\uD800"},"trm-rewrite":{}}"#,
+            "unpaired surrogate",
+            true,
+        ),
+        (
+            r#"{"other-hook":{"setting":9007199254740993},"trm-rewrite":{}}"#,
+            "number that cannot be preserved exactly",
+            true,
+        ),
+    ] {
+        for (args, rejects) in [
+            (&["install", "--hook", "--only", "antigravity"][..], true),
+            (&["uninstall"][..], uninstall_rewrites),
+        ] {
+            fs::write(&hooks, original).unwrap();
+            fs::write(&rules, &original_rules).unwrap();
+            fs::write(&codex, &original_rules).unwrap();
+            let backups = backups_beside(&rules).len();
+            let output = trm_command()
+                .env("TRM_HOME", &home)
+                .args(args)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(fs::read(&hooks).unwrap(), original.as_bytes());
+            assert_eq!(output.status.success(), !rejects, "{args:?}: {stderr}");
+            if rejects {
+                assert!(
+                    stderr.contains("hooks.json") && stderr.contains(reason),
+                    "{stderr}"
+                );
+                assert_eq!(fs::read(&rules).unwrap(), original_rules.as_bytes());
+                assert_eq!(fs::read(&codex).unwrap(), original_rules.as_bytes());
+                assert_eq!(backups_beside(&rules).len(), backups);
+            } else {
+                assert!(
+                    !fs::read_to_string(&rules)
+                        .unwrap()
+                        .contains("<!-- trm:start -->")
+                );
+                assert!(
+                    !fs::read_to_string(&codex)
+                        .unwrap()
+                        .contains("<!-- trm:start -->")
+                );
+            }
+        }
+    }
+
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
