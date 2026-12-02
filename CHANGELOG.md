@@ -8,6 +8,10 @@
 
 - **Protect Antigravity hook settings during install and uninstall**. TRM checks for lossy JSON rewrites before editing managed rules and checks for concurrent edits before replacing or deleting the hook file. Uninstall still cleans up managed rules when it skips malformed or unrelated hook settings. If TRM detects a concurrent edit at the final check, it preserves the hook file and reports the conflict. Rule edits may already have completed.
 
+### Maintenance
+
+- Split file and search argument parsing, context discovery and reporting, dashboard rendering, stats recommendations and reporting, and installer hook settings into focused modules.
+
 ## v0.3.12 — Safer Search, JSON Parsing, and Telemetry
 
 ### Fixes

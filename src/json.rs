@@ -391,13 +391,15 @@ impl<'a> JsonParser<'a> {
                         let unit = self.parse_hex4()?;
                         // An unpaired surrogate is one U+FFFD; the next escape stays its own
                         let ch = if (0xD800..=0xDBFF).contains(&unit) {
-                            self.low_surrogate_next().and_then(|low| {
+                            if let Some(low) = self.low_surrogate_next() {
                                 self.pos += 6;
                                 char::from_u32(
                                     0x10000
                                         + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00)),
                                 )
-                            })
+                            } else {
+                                None
+                            }
                         } else {
                             char::from_u32(unit as u32)
                         };
