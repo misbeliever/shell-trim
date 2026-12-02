@@ -1,0 +1,1098 @@
+use super::*;
+
+#[test]
+fn live_locations_stay_out_of_export_and_search_patterns_stay_out_of_telemetry() {
+    let dir = temp_dir("live_locations").canonicalize().unwrap();
+    let log = dir.join("events.jsonl");
+    let repo = dir.join("private-checkout");
+    let project = dir.join("private-cargo");
+    let source = repo.join("private-search-root");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(source.join("input.txt"), "PRIVATE_SEARCH_PATTERN\n").unwrap();
+    fs::write(project.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"live-location-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for (args, label, location) in [
+        (
+            vec![
+                "rg",
+                "--raw",
+                "-e",
+                "PRIVATE_SEARCH_PATTERN",
+                "private-checkout/private-search-root",
+            ],
+            "rg",
+            &source,
+        ),
+        (
+            vec![
+                "grep",
+                "-rne",
+                "PRIVATE_SEARCH_PATTERN",
+                "private-checkout/private-search-root",
+            ],
+            "grep",
+            &source,
+        ),
+        (
+            vec!["git", "-C", "private-checkout", "status"],
+            "git:status",
+            &repo,
+        ),
+        (
+            vec!["cargo", "check", "--manifest-path=private-cargo/Cargo.toml"],
+            "cargo:check",
+            &project,
+        ),
+    ] {
+        let out = telemetry_command(&log)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let events = fs::read_to_string(&log).unwrap();
+        let event = events.lines().last().unwrap();
+        assert!(event.contains(&format!("\"path\":\"{label}\"")), "{event}");
+        assert!(
+            event.contains(&format!("\"location\":\"{}\"", location.display())),
+            "{event}"
+        );
+        assert!(!events.contains("PRIVATE_SEARCH_PATTERN"), "{events}");
+    }
+    let export = telemetry_command(&log)
+        .args(["export", "--since", "all"])
+        .output()
+        .unwrap();
+    assert!(export.status.success());
+    let report = String::from_utf8(export.stdout).unwrap();
+    for name in ["private-checkout", "private-search-root", "private-cargo"] {
+        assert!(!report.contains(name), "{report}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_reads_existing_telemetry_when_lock_is_unavailable() {
+    let dir = temp_dir("stats_without_lock");
+    let source = dir.join("input.txt");
+    let log = dir.join("events.jsonl");
+    fs::write(&source, "example input\n").unwrap();
+    let run = |args: &[&str]| telemetry_command(&log).args(args).output().unwrap();
+    assert!(
+        run(&["read", source.to_str().unwrap(), "--raw"])
+            .status
+            .success()
+    );
+    let lock = dir.join(".events.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+
+    let stats = run(&["stats", "--json"]);
+    assert!(stats.status.success());
+    assert!(
+        String::from_utf8(stats.stdout)
+            .unwrap()
+            .contains("\"events\":1,")
+    );
+    assert!(!run(&["stats", "--reset"]).status.success());
+    assert!(log.is_file());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn telemetry_tracks_gross_net_drilldowns_and_misses() {
+    let dir = temp_dir("telemetry");
+    let log = dir.join("events.jsonl");
+    let file = dir.join("large.swift");
+    let mut src = String::from("import Foundation\n\n");
+    for i in 0..40 {
+        src.push_str(&format!("// helper {i}\nfunc f{i}() {{\n"));
+        for j in 0..8 {
+            src.push_str(&format!("    let x{j} = {j}\n"));
+        }
+        src.push_str("}\n");
+    }
+    fs::write(&file, &src).unwrap();
+
+    // 1. Outline read (auto on >300 lines)
+    let r1 = telemetry_command(&log)
+        .args(["read", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(r1.status.success());
+
+    // 2. Targeted raw slice (<50% of file) -> outline drill-down, NOT a miss!
+    let r2 = telemetry_command(&log)
+        .args(["read", file.to_str().unwrap(), "-r", "3-15"])
+        .output()
+        .unwrap();
+    assert!(r2.status.success());
+
+    // 3. Minimal read followed immediately by full raw read -> trim miss!
+    let r3 = telemetry_command(&log)
+        .args(["read", file.to_str().unwrap(), "--minimal"])
+        .output()
+        .unwrap();
+    assert!(r3.status.success());
+
+    for _ in 0..2 {
+        let reread = telemetry_command(&log)
+            .args(["read", file.to_str().unwrap(), "--raw"])
+            .output()
+            .unwrap();
+        assert!(reread.status.success());
+    }
+
+    let stats = telemetry_command(&log)
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let json = String::from_utf8(stats.stdout).unwrap();
+    assert!(json.contains("\"events\":5"), "got: {json}");
+    assert!(json.contains("\"outline_drilldowns\":1"), "got: {json}");
+    assert!(json.contains("\"trim_misses\":1"), "got: {json}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn telemetry_scopes_misses_per_agent_and_model() {
+    let dir = temp_dir("telemetry_agents");
+    let log = dir.join("events.jsonl");
+    let file = dir.join("large.swift");
+    let mut src = String::from("import Foundation\n\n");
+    for i in 0..30 {
+        src.push_str(&format!("// helper {i}\nfunc f{i}() {{\n"));
+        for j in 0..8 {
+            src.push_str(&format!("    let x{j} = {j}\n"));
+        }
+        src.push_str("}\n");
+    }
+    fs::write(&file, &src).unwrap();
+
+    // Codex reads minimal
+    let _ = telemetry_command(&log)
+        .env("TRM_AGENT", "codex")
+        .env("TRM_MODEL", "openai/gpt-5.4")
+        .args(["read", file.to_str().unwrap(), "--minimal"])
+        .output()
+        .unwrap();
+
+    // Antigravity reads raw right after -> must NOT count as a miss for Codex!
+    let _ = telemetry_command(&log)
+        .env("TRM_AGENT", "antigravity")
+        .env("TRM_MODEL", "google/gemini-pro")
+        .args(["read", file.to_str().unwrap(), "--raw"])
+        .output()
+        .unwrap();
+
+    let stats_no_miss = telemetry_command(&log)
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let j1 = String::from_utf8(stats_no_miss.stdout).unwrap();
+    assert!(
+        j1.contains("\"trim_misses\":0"),
+        "cross-agent false miss: {j1}"
+    );
+
+    // Now Codex itself re-reads raw -> SHOULD count as 1 miss for Codex only
+    let _ = telemetry_command(&log)
+        .env("TRM_AGENT", "codex")
+        .env("TRM_MODEL", "openai/gpt-5.4")
+        .args(["read", file.to_str().unwrap(), "--raw"])
+        .output()
+        .unwrap();
+
+    let codex_stats = telemetry_command(&log)
+        .args(["stats", "--agent", "codex", "--json"])
+        .output()
+        .unwrap();
+    let j2 = String::from_utf8(codex_stats.stdout).unwrap();
+    assert!(j2.contains("\"events\":2"), "got: {j2}");
+    assert!(j2.contains("\"trim_misses\":1"), "got: {j2}");
+
+    let agy_stats = telemetry_command(&log)
+        .args(["stats", "--agent", "antigravity", "--json"])
+        .output()
+        .unwrap();
+    let j3 = String::from_utf8(agy_stats.stdout).unwrap();
+    assert!(j3.contains("\"trim_misses\":0"), "got: {j3}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_text_is_never_stored_and_fingerprints_need_the_local_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("search_privacy");
+    let log = dir.join("logs/events.jsonl");
+    fs::create_dir_all(dir.join("logs")).unwrap();
+    fs::write(dir.join("f"), "hunter2-secret\n").unwrap();
+    // Written by an older version, with the text and an unkeyed fingerprint
+    fs::write(
+        &log,
+        concat!(
+            r#"{"ts":5,"cmd":"rg","path":"rg:old-secret","fp":"0123456789abcdef","lang":"search","req_mode":"auto","eff_mode":"raw","total_lines":1,"raw_bytes":10,"out_bytes":10,"raw_tokens":3,"out_tokens":3}"#,
+            "\n",
+            r#"{"ts":6,"cmd":"git","path":"git:diff","fp":"aaaa","lang":"git","req_mode":"auto","eff_mode":"raw","total_lines":1,"raw_bytes":10,"out_bytes":10,"raw_tokens":3,"out_tokens":3}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for engine in ["rg", "rg", "grep"] {
+        run(&[engine, "hunter2-secret", "f"]);
+    }
+    let stored = fs::read_to_string(&log).unwrap();
+    for text in ["hunter2-secret", "old-secret", "0123456789abcdef"] {
+        assert!(!stored.contains(text), "{text}: {stored}");
+    }
+    // Old totals survive, other commands keep their fingerprint
+    assert_eq!(stored.lines().count(), 5, "{stored}");
+    assert!(stored.contains(r#""fp":"aaaa""#), "{stored}");
+    let prints: Vec<&str> = stored
+        .lines()
+        .skip(2)
+        .map(|l| {
+            l.split("\"fp\":\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(prints[0], prints[1], "a retry must match");
+    assert_ne!(prints[0], prints[2], "engines differ");
+    let key = dir.join("logs/fingerprint.key");
+    assert_eq!(fs::read(&key).unwrap().len(), 16);
+    assert_eq!(
+        fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // Another key gives another fingerprint for the same command
+    fs::write(&key, [7u8; 16]).unwrap();
+    run(&["rg", "hunter2-secret", "f"]);
+    assert!(
+        !fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .contains(prints[0])
+    );
+    let report = run(&["export", "--since", "all", "--with-text"]);
+    for text in ["hunter2-secret", "old-secret"] {
+        assert!(!report.contains(text), "{text}: {report}");
+    }
+
+    // `stats` cleans text written afterwards by an older version
+    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(file, r#"{{"ts":7,"cmd":"rg","path":"rg:late-secret","lang":"search","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}}"#).unwrap();
+    run(&["stats"]);
+    assert!(!fs::read_to_string(&log).unwrap().contains("late-secret"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_oversized_log_drops_its_oldest_records() {
+    let dir = temp_dir("log_limit");
+    let log = dir.join("events.jsonl");
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let padding = "p".repeat(1000);
+    let old: String = (0..11_000)
+        .map(|i| format!(r#"{{"ts":{i},"cmd":"read","path":"{padding}{i}","lang":"text","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}}"#) + "\n")
+        .collect();
+    fs::write(&log, &old).unwrap();
+    assert!(old.len() > 10 * 1024 * 1024);
+    let out = telemetry_command(&log)
+        .args(["read", "f"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let kept = fs::read_to_string(&log).unwrap();
+    assert!(kept.len() <= 8 * 1024 * 1024, "{}", kept.len());
+    assert!(kept.len() > 7 * 1024 * 1024, "{}", kept.len());
+    assert!(!kept.contains(&format!("{padding}0\"")), "oldest kept");
+    assert!(kept.contains(&format!("{padding}10999\"")), "newest lost");
+    // The record just written is there, and every record is complete
+    assert!(kept.lines().last().unwrap().contains("\"cmd\":\"read\""));
+    assert!(kept.lines().all(|l| l.starts_with('{') && l.ends_with('}')));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn search_text_cleanup_retries_until_it_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("scrub_retry");
+    let logs = dir.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let log = logs.join("events.jsonl");
+    let marker = logs.join("events.jsonl.search-text-removed");
+    let old = "{\"ts\":5,\"cmd\":\"rg\",\"path\":\"rg:old-secret\",\"lang\":\"search\",\"req_mode\":\"auto\",\"eff_mode\":\"raw\",\"raw_bytes\":1,\"out_bytes\":1,\"raw_tokens\":1,\"out_tokens\":1}\n";
+    // Interrupted after the key was saved and before any log was rewritten
+    fs::write(logs.join("fingerprint.key"), [3u8; 16]).unwrap();
+    fs::write(&log, old).unwrap();
+    fs::write(logs.join(".events.lock"), "").unwrap();
+    let search = || {
+        let out = telemetry_command(&log)
+            .args(["grep", "text", "f"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    };
+    let mode = |bits| fs::set_permissions(&logs, fs::Permissions::from_mode(bits)).unwrap();
+
+    // The log can be appended to, but no replacement can be written beside it
+    mode(0o500);
+    search();
+    assert!(!marker.exists(), "a failed cleanup was marked done");
+    assert!(fs::read_to_string(&log).unwrap().contains("old-secret"));
+
+    mode(0o700);
+    search();
+    let stored = fs::read_to_string(&log).unwrap();
+    assert!(!stored.contains("old-secret"), "{stored}");
+    assert_eq!(stored.lines().count(), 3, "{stored}");
+    assert!(marker.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn each_log_file_has_its_own_cleanup_marker() {
+    let dir = temp_dir("scrub_two_logs");
+    fs::write(dir.join("f"), "text\n").unwrap();
+    let old = "{\"ts\":5,\"cmd\":\"rg\",\"path\":\"rg:old-secret\",\"lang\":\"search\",\"req_mode\":\"auto\",\"eff_mode\":\"raw\",\"raw_bytes\":1,\"out_bytes\":1,\"raw_tokens\":1,\"out_tokens\":1}\n";
+    for name in ["a.jsonl", "b.jsonl"] {
+        fs::write(dir.join(name), old).unwrap();
+    }
+    for name in ["a.jsonl", "b.jsonl"] {
+        let log = dir.join(name);
+        let out = telemetry_command(&log)
+            .args(["grep", "text", "f"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stored = fs::read_to_string(&log).unwrap();
+        assert!(!stored.contains("old-secret"), "{name}: {stored}");
+        assert!(dir.join(format!("{name}.search-text-removed")).exists());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_recommendations_pair_evidence_actions_and_working_well() {
+    let dir = temp_dir("recommend");
+    let log = dir.join("events.jsonl");
+    let config = dir.join("config.toml");
+    fs::write(&config, "[read]\noutline_lines = 150\n").unwrap();
+    for file_idx in 0..9 {
+        let file = dir.join(format!("Mid{file_idx}.swift"));
+        let mut src = String::from("import Foundation\n\n");
+        for i in 0..22 {
+            src.push_str(&format!("func f{i}() {{\n"));
+            for j in 0..8 {
+                src.push_str(&format!("    let v{j} = {j}\n"));
+            }
+            src.push_str("}\n");
+        }
+        fs::write(&file, &src).unwrap();
+
+        let _ = telemetry_command(&log)
+            .env("TRM_CONFIG", &config)
+            .env("TRM_AGENT", "codex")
+            .args(["read", file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        if file_idx < 4 {
+            let _ = telemetry_command(&log)
+                .env("TRM_CONFIG", &config)
+                .env("TRM_AGENT", "codex")
+                .args(["read", file.to_str().unwrap(), "--raw"])
+                .output()
+                .unwrap();
+        }
+        if file_idx == 0 {
+            let _ = telemetry_command(&log)
+                .env("TRM_CONFIG", &config)
+                .env("TRM_AGENT", "codex")
+                .args(["read", file.to_str().unwrap()])
+                .output()
+                .unwrap();
+        }
+    }
+    let small_file = dir.join("Below201.swift");
+    let mut small_src = String::from("import Foundation\n\n");
+    for i in 0..18 {
+        small_src.push_str(&format!("func f{i}() {{\n"));
+        for j in 0..8 {
+            small_src.push_str(&format!("    let v{j} = {j}\n"));
+        }
+        small_src.push_str("}\n");
+    }
+    fs::write(&small_file, small_src).unwrap();
+    for args in [
+        vec!["read", small_file.to_str().unwrap()],
+        vec!["read", small_file.to_str().unwrap(), "--raw"],
+    ] {
+        let _ = telemetry_command(&log)
+            .env("TRM_CONFIG", &config)
+            .env("TRM_AGENT", "codex")
+            .args(args)
+            .output()
+            .unwrap();
+    }
+
+    let block_file = dir.join("Blocks.swift");
+    let mut block_src = String::from("import Foundation\n\n");
+    for i in 0..5 {
+        block_src.push_str(&format!("func f{i}() {{ let token{i} = {i} }}\n"));
+    }
+    fs::write(&block_file, block_src).unwrap();
+    for i in 0..5 {
+        let query = format!("token{i}");
+        let _ = telemetry_command(&log)
+            .args(["rg", &query, block_file.to_str().unwrap(), "--block"])
+            .output()
+            .unwrap();
+    }
+
+    let out = telemetry_command(&log)
+        .env("TRM_CONFIG", &config)
+        .args(["stats", "--recommend"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("Recommendations:"), "got: {s}");
+    assert!(
+        s.contains("Review the outline threshold for 201–260 line files"),
+        "got: {s}"
+    );
+    assert!(
+        s.contains("4 of 10 outlined reads in this range were followed by a raw retry."),
+        "got: {s}"
+    );
+    assert!(s.contains("Consider: outline_lines = 260"), "got: {s}");
+    assert!(s.contains("Working well:"), "got: {s}");
+    assert!(s.contains("5 expansions, 0 follow-ups (0%)"), "got: {s}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_resolves_unknown_model_from_session_transcript() {
+    let fake_home = temp_dir("model_resolve");
+    let log = fake_home.join("events.jsonl");
+    let session_id = "test-conv-1234";
+    let transcript_dir = fake_home
+        .join(".gemini/antigravity-cli/brain")
+        .join(session_id)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&transcript_dir).unwrap();
+    fs::write(
+        transcript_dir.join("transcript.jsonl"),
+        "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-medium\"}\n",
+    )
+    .unwrap();
+
+    // Write an event with model="unknown" and session=session_id
+    let sample = fake_home.join("Sample.swift");
+    fs::write(&sample, "let a = 1\n").unwrap();
+    let _ = telemetry_command(&log)
+        .env("TRM_AGENT", "antigravity")
+        .env("TRM_SESSION", session_id)
+        .env_remove("TRM_MODEL")
+        .env_remove("GEMINI_MODEL")
+        .args(["read", sample.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    let stats = telemetry_command(&log)
+        .env("TRM_HOME", &fake_home)
+        .args(["stats", "--by-model"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let out = String::from_utf8(stats.stdout).unwrap();
+    assert!(
+        out.contains("google/gemini-4-neon-medium"),
+        "expected resolved model in stats: {out}"
+    );
+
+    let _ = fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn stats_tracks_mid_session_model_switch_by_timestamp() {
+    let fake_home = temp_dir("model_switch");
+    let log = fake_home.join("events.jsonl");
+    let sid = "codex-switch-999";
+    let sess_dir = fake_home.join(".codex/sessions/2026/11/26");
+    fs::create_dir_all(&sess_dir).unwrap();
+
+    // Session starts on gpt-6.1-sol at 12:00:00Z, switches to gpt-6-luna at 12:30:00Z
+    // 2026-11-26T12:00:00Z = 1795694400; 12:30:00Z = 1795696200
+    fs::write(
+        sess_dir.join(format!("rollout-{sid}.jsonl")),
+        concat!(
+            "{\"timestamp\":\"2026-11-26T12:00:00Z\",\"payload\":{\"model\":\"gpt-6.1-sol\",\"model_provider_id\":\"openai\"}}\n",
+            "{\"timestamp\":\"2026-11-26T12:30:00Z\",\"payload\":{\"model\":\"gpt-6-luna\",\"model_provider_id\":\"openai\"}}\n",
+        ),
+    )
+    .unwrap();
+
+    // Two events: one at 12:10:00Z (1795695000), one at 12:40:00Z (1795696800)
+    let ev1 = format!(
+        "{{\"ts\":1795695000,\"cmd\":\"read\",\"agent\":\"codex\",\"session\":\"{sid}\",\"provider\":\"unknown\",\"model\":\"unknown\",\"path\":\"/a.swift\",\"lang\":\"swift\",\"req_mode\":\"auto\",\"eff_mode\":\"outline\",\"range\":null,\"total_lines\":300,\"raw_bytes\":4000,\"out_bytes\":400,\"raw_tokens\":1000,\"out_tokens\":100}}"
+    );
+    let ev2 = format!(
+        "{{\"ts\":1795696800,\"cmd\":\"read\",\"agent\":\"codex\",\"session\":\"{sid}\",\"provider\":\"unknown\",\"model\":\"unknown\",\"path\":\"/b.swift\",\"lang\":\"swift\",\"req_mode\":\"auto\",\"eff_mode\":\"outline\",\"range\":null,\"total_lines\":300,\"raw_bytes\":4000,\"out_bytes\":400,\"raw_tokens\":1000,\"out_tokens\":100}}"
+    );
+    fs::write(&log, format!("{ev1}\n{ev2}\n")).unwrap();
+
+    let stats = telemetry_command(&log)
+        .env("TRM_HOME", &fake_home)
+        .args(["stats", "--by-model"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let out = String::from_utf8(stats.stdout).unwrap();
+    assert!(
+        out.contains("openai/gpt-6.1-sol"),
+        "missing first model: {out}"
+    );
+    assert!(
+        out.contains("openai/gpt-6-luna"),
+        "missing switched model: {out}"
+    );
+
+    let _ = fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn reports_outline_drilldown_rate_for_targeted_headings_and_full_retries() {
+    let dir = temp_dir("outline_drilldown_rate");
+    let log = dir.join("events.jsonl");
+    let doc = dir.join("guide.md");
+    let prose = "An example paragraph with enough detail to outline. ".repeat(75);
+    fs::write(
+        &doc,
+        format!("# Start\n{prose}\n# Middle Section\n{prose}\n# End\n{prose}\n"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "outline-rate")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let file = doc.to_str().unwrap();
+    assert!(run(&["read", file]).contains("-s <heading>"));
+    let targeted = run(&["read", file, "-s", "Middle Section"]);
+    assert!(targeted.contains("# Middle Section") && !targeted.contains("# End"));
+    run(&["read", file]);
+    run(&["read", file, "--raw"]);
+    let expected = "markdown outline drill-down rate: 50.0% (targeted 1, possible misses 1)";
+    assert!(run(&["stats", "--by-lang"]).contains(expected));
+
+    let report = run(&["export", "--since", "all"]);
+    assert!(
+        report.contains(r#""outline_drilldown_pct": 50.0"#),
+        "{report}"
+    );
+    let report_path = dir.join("report.json");
+    fs::write(&report_path, report).unwrap();
+    assert!(run(&["inspect", report_path.to_str().unwrap()]).contains(expected));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
+    let dir = temp_dir("raw_mode_split");
+    let log = dir.join("events.jsonl");
+
+    // 1. Small file -> auto passthrough ("pass")
+    let small_file = dir.join("small.txt");
+    fs::write(&small_file, "line 1\nline 2\n").unwrap();
+    let _ = telemetry_command(&log)
+        .args(["read", small_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    // 2. Ranged read -> "slice"
+    let _ = telemetry_command(&log)
+        .args(["read", small_file.to_str().unwrap(), "-r", "1-2"])
+        .output()
+        .unwrap();
+
+    // 3. Explicit --raw -> "raw"
+    let _ = telemetry_command(&log)
+        .args(["read", small_file.to_str().unwrap(), "--raw"])
+        .output()
+        .unwrap();
+
+    // 4. Medium markdown (~100 lines, >300 tok, under outline_lines) -> large auto passthrough
+    let md_file = dir.join("notes.md");
+    let mut md = String::new();
+    for i in 0..100 {
+        md.push_str(&format!(
+            "Paragraph {i}: some prose line that has enough characters to pass 300 tokens.\n"
+        ));
+    }
+    fs::write(&md_file, &md).unwrap();
+    let _ = telemetry_command(&log)
+        .args(["read", md_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    let stats_out = telemetry_command(&log)
+        .args(["stats", "--since", "all"])
+        .output()
+        .unwrap();
+    assert!(stats_out.status.success());
+    let s = String::from_utf8_lossy(&stats_out.stdout);
+    assert!(s.contains("slice"), "expected slice in By mode: {s}");
+    assert!(s.contains("pass"), "expected pass in By mode: {s}");
+    assert!(s.contains("raw"), "expected explicit raw in By mode: {s}");
+
+    let exp_out = telemetry_command(&log)
+        .args(["export", "--with-text", "--since", "all"])
+        .output()
+        .unwrap();
+    assert!(exp_out.status.success());
+    let e = String::from_utf8_lossy(&exp_out.stdout);
+    assert!(e.contains("\"large_passthroughs_count\": 1"), "got: {e}");
+    assert!(
+        e.contains("notes.md"),
+        "expected notes.md in large_passthroughs: {e}"
+    );
+    assert!(
+        !e.contains("\"small.txt\""),
+        "small.txt should not be a large passthrough: {e}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
+    let dir = temp_dir("repeated_operations");
+    let log = dir.join("events.jsonl");
+    let mut events = String::new();
+    for (cmd, path, fp, requested, effective, tokens) in [
+        ("git", "git:diff", "a", "raw", "raw", 600),
+        ("git", "git:diff", "a", "all", "all", 600),
+        ("git", "git:diff", "a", "auto", "raw", 600),
+        ("git", "git:diff", "b", "auto", "raw", 2_000),
+        ("read", "AGENTS.md", "", "auto", "raw", 500),
+        ("read", "AGENTS.md", "", "raw", "raw", 500),
+        ("rg", "rg", "c", "auto", "grouped", 200),
+        ("rg", "rg", "c", "all", "all", 200),
+    ] {
+        let fingerprint = if fp.is_empty() {
+            "null".to_string()
+        } else {
+            format!(r#""{fp}""#)
+        };
+        events.push_str(&format!(
+            r#"{{"ts":100,"cmd":"{cmd}","path":"{path}","fp":{fingerprint},"lang":"text","req_mode":"{requested}","eff_mode":"{effective}","total_lines":100,"raw_bytes":10000,"out_bytes":1000,"raw_tokens":2500,"out_tokens":{tokens}}}"#
+        ));
+        events.push('\n');
+    }
+    fs::write(&log, events).unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let stats = run(&["stats", "--recommend"]);
+    let start = stats.find("Repeated operations by output tokens").unwrap();
+    let ranking = &stats[start..];
+    assert!(
+        ranking.contains("1,800 tok over 3 calls  git:diff"),
+        "{ranking}"
+    );
+    assert!(
+        ranking.contains("raw 1, all 1, auto passthrough 1"),
+        "{ranking}"
+    );
+    assert!(ranking.find("git:diff").unwrap() < ranking.find("AGENTS.md").unwrap());
+    assert!(!ranking.contains("2,000 tok"), "{ranking}");
+    assert!(ranking.contains("trm audit --context"), "{ranking}");
+
+    let report = run(&["export", "--since", "all", "--anon"]);
+    assert!(!report.contains("private-fixture-query"), "{report}");
+    let report_path = dir.join("report.json");
+    fs::write(&report_path, report).unwrap();
+    let inspect = run(&["inspect", report_path.to_str().unwrap()]);
+    assert!(inspect.contains("Repeated operations by output tokens"));
+    assert!(
+        inspect.contains("1,800 tok over 3 calls  git:diff"),
+        "{inspect}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn telemetry_opt_out_preserves_existing_events() {
+    let dir = temp_dir("telemetry_opt_out");
+    let log = dir.join("events.jsonl");
+    let src = dir.join("example.rs");
+    fs::write(&src, "fn main() {}\n").unwrap();
+    fs::write(&log, "existing log\n").unwrap();
+
+    let output = trm_command()
+        .env("TRM_NO_TELEMETRY", "1")
+        .env("TRM_LOG_PATH", &log)
+        .args(["read", src.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("fn main() {}"));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "existing log\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
+    let dir = temp_dir("turn_savings");
+    let transcripts = dir.join("sessions");
+    fs::create_dir(&transcripts).unwrap();
+    let mut transcript =
+        String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n");
+    for (index, start) in [0, 10, 20, 30].into_iter().enumerate() {
+        if index == 2 {
+            transcript.push_str("{\"type\":\"compacted\"}\n");
+        }
+        for (kind, seconds) in [("task_started", start), ("task_complete", start + 8)] {
+            transcript.push_str(&format!(
+                "{{\"timestamp\":\"1970-01-01T00:00:{seconds:02}.100Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\",\"turn_id\":\"{index}\"}}}}\n"
+            ));
+        }
+    }
+    fs::write(transcripts.join("session.jsonl"), transcript).unwrap();
+    let log = dir.join("events.jsonl");
+    let mut contents = String::new();
+    for (ts, session, saved) in [
+        (2, "session", 30),
+        (32, "session", 10),
+        (10, "session", 20),
+        (12, "missing", 40),
+    ] {
+        contents.push_str(&format!(
+            "{{\"ts\":{ts},\"agent\":\"codex\",\"session\":\"{session}\",\"cmd\":\"read\",\"path\":\"a.rs\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"minimal\",\"total_lines\":20,\"raw_bytes\":400,\"out_bytes\":100,\"raw_tokens\":{},\"out_tokens\":10}}\n",
+            saved + 10
+        ));
+    }
+    contents.push_str(r#"{"ts":3,"agent":"codex","session":"session","cmd":"read","path":"a.rs","lang":"rust","req_mode":"raw","eff_mode":"raw","raw_bytes":400,"out_bytes":400,"raw_tokens":40,"out_tokens":40}"#);
+    contents.push('\n');
+    for (ts, session, range) in [
+        (4, "session", "1-5"),
+        (5, "session", "3-7"),
+        (6, "other", "1-20"),
+        (32, "session", "6-9"),
+        (33, "session", "3-7"),
+    ] {
+        contents.push_str(&format!(
+            "{{\"ts\":{ts},\"agent\":\"codex\",\"session\":\"{session}\",\"cmd\":\"read\",\"path\":\"overlap.rs\",\"lang\":\"rust\",\"req_mode\":\"raw\",\"eff_mode\":\"raw\",\"range\":\"{range}\",\"total_lines\":20,\"raw_bytes\":40,\"out_bytes\":40,\"raw_tokens\":10,\"out_tokens\":10}}\n"
+        ));
+    }
+    // Output expansion in the fourth turn must not inflate the early share.
+    contents.push_str(r#"{"ts":34,"agent":"codex","session":"session","cmd":"read","path":"expanded.rs","lang":"rust","req_mode":"auto","eff_mode":"minimal","raw_bytes":40,"out_bytes":140,"raw_tokens":10,"out_tokens":35}"#);
+    contents.push('\n');
+    fs::write(&log, contents).unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_AUDIT_DIR", format!("codex:{}", transcripts.display()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let plain = run(&["stats", "--since", "all", "--json"]);
+    assert!(!plain.contains("turn_savings"));
+    let stats = run(&["stats", "--since", "all", "--recommend", "--json"]);
+    assert!(
+        stats.contains(
+            "\"overlapping_reads\":3,\"overlapping_lines\":10,\"early_overlapping_lines\":3"
+        ),
+        "{stats}"
+    );
+    let export = run(&["export", "--since", "all", "--anon"]);
+    for report in [stats, export.clone()] {
+        assert!(report.contains("\"matched_events\":8"), "{report}");
+        assert!(
+            report.contains("\"matched_gross_saved_tokens\":15"),
+            "{report}"
+        );
+        assert!(
+            report.contains("\"early_gross_saved_tokens\":30"),
+            "{report}"
+        );
+        assert!(report.contains("\"modeled_replay_tokens\":30"), "{report}");
+    }
+    let recommendations = run(&["stats", "--since", "all", "--recommend"]);
+    assert!(
+        recommendations.contains("10 modeled replay tokens (10 wasted × 1 later turns)"),
+        "{recommendations}"
+    );
+    assert!(
+        recommendations
+            .contains("10 overlapping requested lines across 3 reads (3 in matched early turns)"),
+        "{recommendations}"
+    );
+    let path = dir.join("report.json");
+    fs::write(&path, export).unwrap();
+    let inspect = run(&["inspect", path.to_str().unwrap()]);
+    assert!(
+        inspect.contains("75.0% of matched positive estimated savings"),
+        "{inspect}"
+    );
+    let source = dir.join("truncated.rs");
+    fs::write(
+        &source,
+        (1..=60)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    for (range, expected) in [("1-50", "line 1"), ("40-60", "line 40")] {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_SESSION", "truncation")
+            .args([
+                "read",
+                source.to_str().unwrap(),
+                "--raw",
+                "-r",
+                range,
+                "--max-lines",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().lines().next(),
+            Some(expected)
+        );
+    }
+    let stats = run(&["stats", "--since", "all", "--recommend", "--json"]);
+    assert!(
+        stats.contains("\"repeated_read_overlap_basis\":\"requested_ranges\""),
+        "{stats}"
+    );
+    assert!(
+        stats.contains("truncated.rs\",\"overlapping_reads\":1,\"overlapping_lines\":11"),
+        "{stats}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn map_before_discovery_suppresses_the_repo_orientation_hint() {
+    let dir = temp_dir("map_before_discovery");
+    let log = dir.join("events.jsonl");
+    for path in ["a.rs", "b.rs", "c.rs"] {
+        fs::write(dir.join(path), "fn test() {}\n").unwrap();
+    }
+
+    let run = |session: &str, args: &[&str]| {
+        let output = telemetry_command(&log)
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_SESSION", session)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::create_dir(dir.join("unrelated")).unwrap();
+    for session in ["before", "after", "no-map-1", "no-map-2", "unrelated"] {
+        if session == "before" {
+            run(session, &["map"]);
+        }
+        if session == "unrelated" {
+            run(session, &["map", "unrelated"]);
+        }
+        run(session, &["read", "a.rs", "b.rs", "c.rs", "a.rs", "--raw"]);
+        if session == "after" {
+            run(session, &["map"]);
+        }
+    }
+
+    let report = run("report", &["stats", "--since", "all", "--recommend"]);
+    assert!(
+        report.contains("4 of 5 sessions with qualifying discovery activity"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Run trm map before exploring a repo"),
+        "{report}"
+    );
+    assert!(
+        report.contains("Sessions by repo: 4 other or unidentified."),
+        "{report}"
+    );
+    fs::create_dir(dir.join(".git")).unwrap();
+    let contents = fs::read_to_string(&log).unwrap();
+    let maps: Vec<_> = contents
+        .lines()
+        .filter(|line| line.contains("\"cmd\":\"map\""))
+        .collect();
+    assert_eq!(maps.len(), 3);
+    assert!(
+        maps.iter()
+            .all(|event| event.contains("\"raw_tokens\":0") && event.contains("\"out_tokens\":0"))
+    );
+
+    // Move the early maps outside the window while keeping discovery inside it.
+    let windowed_log: String = contents
+        .lines()
+        .map(|line| {
+            let (stamp, fields) = line.split_once(',').unwrap();
+            assert!(stamp.starts_with("{\"ts\":"));
+            let earlier_map =
+                line.contains("\"cmd\":\"map\"") && !line.contains("\"session\":\"after\"");
+            let ts = if earlier_map { 100 } else { 101 };
+            format!("{{\"ts\":{ts},{fields}\n")
+        })
+        .collect();
+    fs::write(&log, windowed_log).unwrap();
+    let cutoff = "1970-01-01T00:01:41Z";
+    let report = run("report", &["stats", "--since", cutoff, "--recommend"]);
+    assert!(
+        report.contains("4 of 5 sessions with qualifying discovery activity"),
+        "{report}"
+    );
+    let repo = dir.file_name().unwrap().to_string_lossy();
+    assert!(
+        report.contains(&format!("Sessions by repo: {repo} (4).")),
+        "{report}"
+    );
+    let stats = run(
+        "report",
+        &["stats", "--since", cutoff, "--recommend", "--json"],
+    );
+    assert!(stats.starts_with("{\"events\":21,"), "{stats}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn folders_trm_creates_for_a_named_log_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp_dir("log_dir_modes");
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // An existing folder, which may hold other people's files: left as it is
+    let shared = base.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(base.join("f"), "needle\n").unwrap();
+    let work = base.join("work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("f"), "needle\n").unwrap();
+    for (label, log) in [
+        ("nested", base.join("a/b/c/events.jsonl")),
+        (
+            "inside an existing folder",
+            shared.join("new/deeper/events.jsonl"),
+        ),
+        (
+            "directly in an existing folder",
+            shared.join("events.jsonl"),
+        ),
+    ] {
+        // `umask 022`: what makes a plain `create_dir_all` give 0755
+        for args in [&["ls"][..], &["grep", "needle", "f"]] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 022; exec \"$0\" \"$@\"")
+                .arg(env!("CARGO_BIN_EXE_trm"))
+                .args(args)
+                .current_dir(&work)
+                .env("TRM_LOG_PATH", &log)
+                .env("TRM_HOME", base.join("home"))
+                .env_remove("TRM_NO_TELEMETRY")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{label} {args:?}");
+        }
+        assert_eq!(mode(&log), 0o600, "{label}: the log");
+        let mut folder = log.parent().unwrap();
+        while folder != base && folder != shared {
+            assert_eq!(mode(folder), 0o700, "{label}: {}", folder.display());
+            folder = folder.parent().unwrap();
+        }
+    }
+    assert_eq!(mode(&shared), 0o755, "an existing folder keeps its mode");
+    let _ = fs::remove_dir_all(&base);
+}

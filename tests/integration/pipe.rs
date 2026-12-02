@@ -1,0 +1,283 @@
+use super::*;
+
+#[test]
+fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = trm_command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&input).unwrap());
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    };
+    let items: Vec<String> = (0..80)
+        .map(|i| format!(r#"{{"id":{i},"payload":"abcdefghijklmnopqrstuvwxyz"}}"#))
+        .collect();
+    let json = format!("[{}]\n", items.join(","));
+    let rows: String = (0..40).map(|i| format!("| {i:<2} |\n")).collect();
+    let table = format!("+----+\n| id |\n+----+\n{rows}+----+\n");
+    let log = "INFO tick\n".repeat(200);
+    let binary = b"a\0b\xff\n".to_vec();
+    for input in [json.as_bytes(), table.as_bytes(), log.as_bytes(), &binary] {
+        for args in [
+            &["pipe", "--all"][..],
+            &["pipe", "--raw"],
+            &["pipe", "--logs", "--all"],
+            &["pipe", "--max-lines", "5", "--all"],
+        ] {
+            assert_eq!(run(args, input), input, "{args:?}");
+        }
+    }
+    // Log handling only on request; JSON and box tables identify themselves
+    assert_eq!(run(&["pipe"], log.as_bytes()), log.as_bytes());
+    let merged = String::from_utf8(run(&["pipe", "--logs"], log.as_bytes())).unwrap();
+    assert!(merged.contains("INFO tick (x200)"), "{merged}");
+    let distinct: String = (0..50).map(|i| format!("event {i}\n")).collect();
+    let capped = String::from_utf8(run(&["pipe", "-n", "10"], distinct.as_bytes())).unwrap();
+    assert!(capped.contains("omitted"), "{capped}");
+    assert_eq!(run(&["pipe"], json.as_bytes()), json.as_bytes());
+    assert!(run(&["pipe", "--summary"], json.as_bytes()).len() < json.len());
+    assert_eq!(run(&["pipe"], table.as_bytes()), table.as_bytes());
+    assert!(run(&["pipe", "--summary"], table.as_bytes()).len() < table.len());
+}
+
+#[test]
+fn plain_log_deduplicates_consecutive_identical_lines() {
+    let dir = temp_dir("log_dedup");
+    let log_file = dir.join("server.log");
+    let mut content = String::from("INFO server started\n");
+    for _ in 0..15 {
+        content.push_str("WARN retrying connection to 127.0.0.1:5432\n");
+    }
+    content.push_str("INFO connected\n");
+    fs::write(&log_file, &content).unwrap();
+
+    let out = trm_command()
+        .args([
+            "read",
+            log_file.to_str().unwrap(),
+            "--minimal",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("INFO server started"), "got: {s}");
+    assert!(
+        s.contains("WARN retrying connection to 127.0.0.1:5432  [×15]"),
+        "got: {s}"
+    );
+    assert!(s.contains("INFO connected"), "got: {s}");
+    assert_eq!(
+        s.lines().count(),
+        3,
+        "expected 3 lines after dedup, got: {s}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pipe_summarizes_json_and_collapses_logs() {
+    let dir = temp_dir("pipe_mode");
+    let log = dir.join("events.jsonl");
+
+    // 1. Bare `trm` with piped JSON stdin
+    let items: Vec<String> = (0..60)
+        .map(|i| format!(r#"{{"id":{i},"token":"value_payload_{i}"}}"#))
+        .collect();
+    let json_input = format!("[{}]", items.join(","));
+
+    for (args, summarized) in [(&[][..], false), (&["pipe", "--summary"], true)] {
+        let mut child = telemetry_command(&log)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(json_input.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        if summarized {
+            assert!(stdout.contains("array[60 items]"), "got: {stdout}");
+            assert!(stdout.contains("[trm: json summary"), "got: {stdout}");
+        } else {
+            // JSON is the caller's data: bare `trm` hands it back as it came
+            assert_eq!(stdout, json_input);
+        }
+    }
+
+    // 2. `trm pipe` on repeated log lines
+    let mut logs = String::new();
+    for _ in 0..80 {
+        logs.push_str("2026-11-27T12:00:00 INFO tick\n");
+    }
+    logs.push_str("2026-11-27T12:02:00 ERROR fatal failure\n");
+    let mut child2 = telemetry_command(&log)
+        .args(["pipe", "--logs"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child2
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(logs.as_bytes())
+            .unwrap();
+    }
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    let stdout2 = String::from_utf8(out2.stdout).unwrap();
+    assert!(stdout2.contains("(x80)"), "got: {stdout2}");
+    assert!(stdout2.contains("ERROR fatal failure"), "got: {stdout2}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pipe_raw_preserves_binary_and_non_utf8_bytes() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for payload in [b"A\0B".as_slice(), b"A\xffB".as_slice()] {
+        let mut child = trm_command()
+            .args(["pipe", "--raw", "--no-stats"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, payload, "raw pipe altered bytes");
+    }
+
+    let mut child = trm_command()
+        .args(["pipe", "--no-stats"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"A\0B").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("binary stdin"), "got: {stdout}");
+}
+
+#[test]
+fn json_passes_through_unless_a_summary_is_asked_for() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = trm_command()
+            .args(args)
+            .arg("--no-stats")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&input).unwrap());
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // One failure near the end of 100 rows: the row a summary would not show
+    let rows: Vec<String> = (0..100)
+        .map(|i| {
+            let status = if i == 93 { "FAILED" } else { "ok" };
+            format!(r#"{{"id":{i},"status":"{status}","detail":"row number {i}"}}"#)
+        })
+        .collect();
+    let json = format!("{{\"error\":null,\"rows\":[{}]}}\n", rows.join(",\n"));
+    assert!(json.len() > 2048);
+    for args in [&["pipe"][..], &["pipe", "--logs"]] {
+        assert_eq!(run(args, json.as_bytes()), json, "{args:?}");
+    }
+    let summary = run(&["pipe", "--summary"], json.as_bytes());
+    assert!(!summary.contains("FAILED"), "{summary}");
+    assert!(summary.contains("sample"), "{summary}");
+    assert!(summary.contains("not every row"), "{summary}");
+    assert!(summary.contains("without --summary"), "{summary}");
+    // Asking for everything wins
+    for args in [
+        &["pipe", "--summary", "--raw"][..],
+        &["pipe", "--summary", "--all"],
+    ] {
+        assert_eq!(run(args, json.as_bytes()), json, "{args:?}");
+    }
+}
+
+#[test]
+fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let run = |args: &[&str], input: &[u8]| {
+        let mut child = trm_command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = input.to_vec();
+        let writer = std::thread::spawn(move || stdin.write_all(&input).unwrap());
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // One failing row after the rows a preview shows (the first ten and the last three)
+    let rows: String = (0..40)
+        .map(|i| {
+            format!(
+                "| {i:<2} | {:<6} |\n",
+                if i == 20 { "FAILED" } else { "ok" }
+            )
+        })
+        .collect();
+    let table = format!(
+        "+----+--------+\n| id | status |\n+----+--------+\n{rows}+----+--------+\n40 rows in set\n"
+    );
+    // Bare `trm` reads standard input too
+    for args in [&[][..], &["pipe"], &["pipe", "--logs"]] {
+        assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
+    }
+    let preview = run(&["pipe", "--summary"], table.as_bytes());
+    assert!(!preview.contains("FAILED"), "{preview}");
+    assert!(preview.contains("rows omitted"), "{preview}");
+    assert!(preview.contains("a preview, not every row"), "{preview}");
+    assert!(preview.contains("without --summary"), "{preview}");
+    for args in [
+        &["pipe", "--summary", "--raw"][..],
+        &["pipe", "--summary", "--all"],
+    ] {
+        assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
+    }
+}

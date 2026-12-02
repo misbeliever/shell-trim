@@ -1,0 +1,483 @@
+use super::*;
+
+#[cfg(unix)]
+#[test]
+fn untrimmed_and_raw_build_commands_are_the_native_tool() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = temp_dir("build_passthrough");
+    // Writes to both streams, then waits for input before it can finish
+    for tool in ["cargo", "swift", "swiftc"] {
+        let path = dir.join(tool);
+        fs::write(
+            &path,
+            "#!/bin/sh\necho \"out $*\"\necho err >&2\nread line\necho \"got $line\"\nexit 7\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    let first_line = |stream: Box<dyn std::io::Read + Send>| {
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+            let mut rest = String::new();
+            std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+            rest
+        });
+        (rx, reader)
+    };
+
+    for (args, forwarded) in [
+        (&["cargo", "run"][..], "run"),
+        (&["cargo", "run", "--", "--raw"], "run -- --raw"),
+        (&["cargo", "fmt"], "fmt"),
+        (&["cargo", "+nightly", "run"], "+nightly run"),
+        (&["cargo", "test", "--raw"], "test"),
+        (&["cargo", "--raw", "build"], "build"),
+        (&["swift", "run", "tool"], "run tool"),
+        (&["swift", "package", "describe"], "package describe"),
+        (
+            &["swift", "build", "--show-bin-path"],
+            "build --show-bin-path",
+        ),
+        (&["swift", "test", "--raw"], "test"),
+        (&["swiftc", "--raw", "a.swift"], "a.swift"),
+    ] {
+        let mut child = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let (out, out_reader) = first_line(Box::new(child.stdout.take().unwrap()));
+        let (err, err_reader) = first_line(Box::new(child.stderr.take().unwrap()));
+        let wait = Duration::from_secs(10);
+        let early = (out.recv_timeout(wait), err.recv_timeout(wait));
+        let running = child.try_wait().unwrap().is_none();
+        let _ = stdin.write_all(b"typed\n");
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert_eq!(
+            early,
+            (Ok(format!("out {forwarded}\n")), Ok("err\n".to_string())),
+            "{args:?}"
+        );
+        assert!(running, "{args:?} had already exited");
+        assert_eq!(status.code(), Some(7), "{args:?}");
+        assert_eq!(out_reader.join().unwrap(), "got typed\n", "{args:?}");
+        assert_eq!(err_reader.join().unwrap(), "", "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_retries_match_only_the_previous_same_invocation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("cargo_retry");
+    let other_dir = dir.join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let log = dir.join("events.jsonl");
+    let cargo = dir.join("cargo");
+    fs::write(
+        &cargo,
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' 'running 1 test' 'test example::one ... ok' ",
+            "'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let out = telemetry_command(&log)
+            .current_dir(cwd)
+            .env("PATH", &dir)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "cargo_retry")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for _ in 0..3 {
+        let trimmed = run(&dir, &["cargo", "test"]);
+        assert!(!trimmed.contains("example::one"), "{trimmed}");
+    }
+    for (cwd, args) in [
+        (&dir, &["cargo", "test", "--all", "--raw"][..]),
+        (&other_dir, &["cargo", "test", "--raw"][..]),
+    ] {
+        let raw = run(cwd, args);
+        assert!(raw.contains("example::one"), "{raw}");
+    }
+    let unmatched = run(&dir, &["stats", "--json"]);
+    assert!(unmatched.contains(r#""trim_misses":0"#), "{unmatched}");
+
+    for _ in 0..2 {
+        run(&dir, &["cargo", "test", "--raw"]);
+    }
+    let matched = run(&dir, &["stats", "--json"]);
+    assert!(matched.contains(r#""events":7"#), "{matched}");
+    assert!(matched.contains(r#""trim_misses":1"#), "{matched}");
+
+    let legacy_log = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (before, fp_and_after) = line.split_once(r#","fp":"#).unwrap();
+            let (_, after) = fp_and_after.split_once(r#","lang":"#).unwrap();
+            format!(r#"{before},"lang":{after}"#) + "\n"
+        })
+        .collect::<String>();
+    fs::write(&log, legacy_log).unwrap();
+    let legacy = run(&dir, &["stats", "--json"]);
+    assert!(legacy.contains(r#""events":7"#), "{legacy}");
+    assert!(legacy.contains(r#""trim_misses":0"#), "{legacy}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cargo_test_trimming_works_live_and_preserves_summary() {
+    // Use an isolated CARGO_TARGET_DIR so the nested `cargo test` never re-links
+    // `target/debug/trm` while sibling integration tests are executing it in parallel.
+    let target_dir = temp_dir("cargo_trim_target");
+    let out = trm_command()
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .args(["cargo", "test", "--bin", "trm", "--no-stats"])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&target_dir);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("test result: ok."), "got: {s}");
+    assert!(
+        !s.contains("Compiling "),
+        "should strip Compiling noise: {s}"
+    );
+    assert!(
+        !s.contains("... ok"),
+        "should strip passing test lines: {s}"
+    );
+}
+
+/// A stand-in `cargo` and `swift`, run by `sh`, and the `PATH` that finds them.
+#[cfg(unix)]
+fn fake_build_tools(label: &str, script: &str) -> (PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir(label);
+    for tool in ["cargo", "swift"] {
+        let path = dir.join(tool);
+        fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    (dir, path)
+}
+
+/// Collect a stream in the background, so a test can look while the child runs.
+#[cfg(unix)]
+fn collect(
+    mut stream: impl std::io::Read + Send + 'static,
+) -> (
+    std::sync::Arc<std::sync::Mutex<String>>,
+    std::thread::JoinHandle<()>,
+) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let shared = seen.clone();
+    let reader = std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = stream.read(&mut chunk) {
+            let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+            shared.lock().unwrap().push_str(&text);
+        }
+    });
+    (seen, reader)
+}
+
+#[cfg(unix)]
+fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_build_has_already_shown_its_diagnostics() {
+    use std::process::Stdio;
+    // Progress, a diagnostic on stderr and a failure on stdout, then a stall
+    let (dir, path) = fake_build_tools(
+        "build_stall",
+        "echo '   Compiling dep v1.0.0' >&2\necho '[1/2] Compiling Dep' >&2\n\
+         echo 'error: broken here' >&2\necho '  --> src/lib.rs:1:1' >&2\n\
+         echo 'test a ... ok'\necho 'test b ... FAILED'\n\
+         while [ ! -e go ]; do sleep 0.05; done\nexit 7\n",
+    );
+    for args in [
+        &["cargo", "build"][..],
+        &["cargo", "test"],
+        &["swift", "build"],
+        &["swift", "test"],
+    ] {
+        let _ = fs::remove_file(dir.join("go"));
+        let mut child = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (out, out_reader) = collect(child.stdout.take().unwrap());
+        let (err, err_reader) = collect(child.stderr.take().unwrap());
+        let early = wait_until(|| {
+            err.lock().unwrap().contains("--> src/lib.rs:1:1")
+                && out.lock().unwrap().contains("test b ... FAILED")
+        });
+        let running = child.try_wait().unwrap().is_none();
+        fs::write(dir.join("go"), "").unwrap();
+        let status = child.wait().unwrap();
+        out_reader.join().unwrap();
+        err_reader.join().unwrap();
+        assert!(early && running, "{args:?}");
+        assert_eq!(status.code(), Some(7), "{args:?}");
+        let (out, err) = (out.lock().unwrap(), err.lock().unwrap());
+        assert!(err.contains("error: broken here"), "{args:?}: {err}");
+        assert!(!out.contains("broken here"), "{args:?}: {out}");
+        let progress = if args[0] == "cargo" {
+            "Compiling dep"
+        } else {
+            "[1/2]"
+        };
+        assert!(!err.contains(progress), "{args:?}: {err}");
+        assert_eq!(
+            out.contains("test a ... ok"),
+            args != ["cargo", "test"],
+            "{args:?}: {out}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_quiet_build_shows_its_unfinished_line_then_its_last_progress() {
+    use std::process::Stdio;
+    let (dir, path) = fake_build_tools(
+        "build_quiet",
+        "echo '   Compiling stuck v1.0.0' >&2\nprintf 'test slow ... '\n\
+         while [ ! -e go ]; do sleep 0.05; done\necho ok\n\
+         while [ ! -e end ]; do sleep 0.05; done\n",
+    );
+    let mut child = trm_command()
+        .args(["cargo", "test"])
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .env("TRM_QUIET_MS", "100")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (out, out_reader) = collect(child.stdout.take().unwrap());
+    let (err, err_reader) = collect(child.stderr.take().unwrap());
+    let partial = wait_until(|| out.lock().unwrap().contains("slow"));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let held = err.lock().unwrap().is_empty();
+    fs::write(dir.join("go"), "").unwrap();
+    let noticed = wait_until(|| err.lock().unwrap().contains("Compiling stuck"));
+    // Several more quiet periods must not repeat the notice
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let running = child.try_wait().unwrap().is_none();
+    fs::write(dir.join("end"), "").unwrap();
+    assert!(child.wait().unwrap().success());
+    out_reader.join().unwrap();
+    err_reader.join().unwrap();
+    assert!(partial && held && noticed && running);
+    assert_eq!(*out.lock().unwrap(), "test slow ... ok\n");
+    let err = err.lock().unwrap();
+    assert_eq!(err.matches("[trm: no output for").count(), 1, "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn build_streams_are_drained_together() {
+    // Each stream alone overflows a pipe, one after the other
+    let (dir, path) = fake_build_tools(
+        "build_drain",
+        "i=0; while [ $i -lt 4000 ]; do echo \"error: number $i padded padded padded\" >&2; i=$((i+1)); done\n\
+         i=0; while [ $i -lt 4000 ]; do echo \"output number $i padded padded padded\"; i=$((i+1)); done\n",
+    );
+    let out = trm_command()
+        .args(["cargo", "build"])
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    for stream in [out.stdout, out.stderr] {
+        assert!(stream.len() > 100_000);
+        assert_eq!(String::from_utf8(stream).unwrap().lines().count(), 4000);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_keeps_its_exit_status_when_the_reader_leaves() {
+    use std::process::Stdio;
+    let (dir, path) = fake_build_tools(
+        "build_closed",
+        "i=0; while [ $i -lt 4000 ]; do echo \"output number $i padded padded padded\"; i=$((i+1)); done\n\
+         : > finished\nexit 7\n",
+    );
+    let mut child = trm_command()
+        .args(["cargo", "build"])
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    assert!(dir.join("finished").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_quiet_notice_never_splits_a_stderr_line() {
+    use std::process::Stdio;
+    // Pauses in the middle of a line that also rejects a forwarded flag
+    let (dir, path) = fake_build_tools(
+        "build_split",
+        "echo '   Compiling dep v1.0.0' >&2\nprintf \"error: unexpected argument '--no-sta\" >&2\n\
+         while [ ! -e go ]; do sleep 0.05; done\necho \"ts' found\" >&2\n\
+         while [ ! -e end ]; do sleep 0.05; done\nexit 1\n",
+    );
+    let mut child = trm_command()
+        .args(["cargo", "build", "--frobnicate", "--no-stats"])
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .env("TRM_QUIET_MS", "100")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (err, err_reader) = collect(child.stderr.take().unwrap());
+    let partial = wait_until(|| err.lock().unwrap().contains("--no-sta"));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    fs::write(dir.join("go"), "").unwrap();
+    let noticed = wait_until(|| err.lock().unwrap().contains("Compiling dep"));
+    fs::write(dir.join("end"), "").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    err_reader.join().unwrap();
+    assert!(partial && noticed);
+    assert_eq!(
+        *err.lock().unwrap(),
+        "error: unexpected argument '--no-stats' found\n\
+         [trm: no output for 0s; last hidden lines:]\n   Compiling dep v1.0.0\n\
+         trm: if --no-stats was meant for trm, put it first: trm cargo --no-stats …\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_totals_start_a_new_line_after_a_very_long_unfinished_one() {
+    let (dir, path) = fake_build_tools(
+        "build_totals",
+        "echo 'test result: ok. 1 passed; 0 failed; 0 ignored'\n\
+         head -c 200000 /dev/zero | tr '\\0' x\n",
+    );
+    let out = trm_command()
+        .args(["cargo", "test"])
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let expected = format!(
+        "{}\ntest result: ok. 1 passed; 0 failed\n",
+        "x".repeat(200000)
+    );
+    assert!(out.stdout == expected.as_bytes());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn merged_output_keeps_an_unfinished_line_whole() {
+    for redirect in ["", " >&2"] {
+        // Progress, half a line, a pause, the rest, and an unfinished last line
+        let (dir, path) = fake_build_tools(
+            "build_merged",
+            &format!(
+                "echo '   Compiling dep v1.0.0' >&2\nprintf 'diagnostic: spl'{redirect}\n\
+                 while [ ! -e go ]; do sleep 0.05; done\necho 'it message'{redirect}\n\
+                 while [ ! -e end ]; do sleep 0.05; done\nprintf 'last words' >&2\nexit 1\n"
+            ),
+        );
+        let (reader, writer) = std::io::pipe().unwrap();
+        // The command holds the writers: drop it, or the reader never sees the end
+        let mut child = {
+            let mut command = trm_command();
+            command
+                .args(["cargo", "test"])
+                .current_dir(&dir)
+                .env("PATH", &path)
+                .env("TRM_QUIET_MS", "100")
+                .stdout(writer.try_clone().unwrap())
+                .stderr(writer);
+            command.spawn().unwrap()
+        };
+        let (seen, seen_reader) = collect(reader);
+        let partial = wait_until(|| seen.lock().unwrap().contains("diagnostic: spl"));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        fs::write(dir.join("go"), "").unwrap();
+        let noticed = wait_until(|| seen.lock().unwrap().contains("Compiling dep"));
+        fs::write(dir.join("end"), "").unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        seen_reader.join().unwrap();
+        assert!(partial && noticed, "{redirect:?}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            "diagnostic: split message\n\
+             [trm: no output for 0s; last hidden lines:]\n   Compiling dep v1.0.0\n\
+             last words\n",
+            "{redirect:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

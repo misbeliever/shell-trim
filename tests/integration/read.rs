@@ -1,0 +1,1476 @@
+use super::*;
+
+#[test]
+fn swift_nested_comments_and_strings_preserved() {
+    let dir = temp_dir("swift_comments");
+    let file = dir.join("Sample.swift");
+    let src = r#"import Foundation
+
+/// Doc comment that must stay in minimal mode.
+// Regular comment to strip
+/* Outer comment
+   /* Nested comment */
+   still inside outer comment
+*/
+// MARK: - Networking
+struct Client {
+    let url = "https://example.com/api/*not-a-comment*/"
+    // inline comment
+    func fetch() -> String {
+        return "ok // not a comment"
+    }
+}
+"#;
+    fs::write(&file, src).unwrap();
+
+    let out = trm_command()
+        .args(["read", file.to_str().unwrap(), "--minimal", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+
+    assert!(stdout.contains("/// Doc comment that must stay in minimal mode."));
+    assert!(stdout.contains("// MARK: - Networking"));
+    assert!(stdout.contains("https://example.com/api/*not-a-comment*/"));
+    assert!(stdout.contains("return \"ok // not a comment\""));
+    assert!(!stdout.contains("Regular comment to strip"));
+    assert!(!stdout.contains("Nested comment"));
+    assert!(!stdout.contains("inline comment"));
+
+    // Aggressive strips doc comments and MARK too
+    let agg = trm_command()
+        .args(["read", file.to_str().unwrap(), "--aggressive", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(agg.status.success());
+    let agg_out = String::from_utf8(agg.stdout).unwrap();
+    assert!(!agg_out.contains("/// Doc comment"));
+    assert!(!agg_out.contains("MARK:"));
+    assert!(agg_out.contains("https://example.com/api/*not-a-comment*/"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn swift_outline_extracts_types_marks_and_line_ranges() {
+    let dir = temp_dir("swift_outline");
+    let file = dir.join("BigView.swift");
+    let mut src = String::from(
+        "import Foundation\nimport SwiftUI\nimport AppKit\n\n// MARK: - Main\n@MainActor\nfinal class ChatStore: ObservableObject {\n",
+    );
+    src.push_str("    func loadMessages() async {\n");
+    for i in 0..10 {
+        src.push_str(&format!("        let x{i} = {i}\n"));
+    }
+    src.push_str("    }\n");
+    src.push_str("    private func reset() {\n        print(\"hi\")\n    }\n}\n");
+    fs::write(&file, &src).unwrap();
+
+    let out = trm_command()
+        .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+
+    assert!(stdout.contains("// 3 imports (Foundation, SwiftUI, AppKit)"));
+    assert!(stdout.contains("// MARK: - Main"));
+    assert!(stdout.contains("final class ChatStore: ObservableObject"));
+    assert!(stdout.contains("func loadMessages() async"));
+    assert!(stdout.contains("private func reset()"));
+    assert!(!stdout.contains("let x0 = 0"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn python_comments_docstrings_and_outline() {
+    let dir = temp_dir("py_test");
+    let file = dir.join("worker.py");
+    let src = r#"#!/usr/bin/env python3
+import os
+from pathlib import Path
+
+# strip me
+class Runner:
+    """Keeps docstring in minimal, strips in aggressive."""
+
+    def run(self, url: str = "http://x/#frag"):
+        # inner comment
+        return url
+"#;
+    fs::write(&file, src).unwrap();
+
+    let min = trm_command()
+        .args(["read", file.to_str().unwrap(), "--minimal", "--no-stats"])
+        .output()
+        .unwrap();
+    let min_s = String::from_utf8(min.stdout).unwrap();
+    assert!(min_s.contains("#!/usr/bin/env python3"));
+    assert!(min_s.contains("Keeps docstring in minimal"));
+    assert!(min_s.contains("http://x/#frag"));
+    assert!(!min_s.contains("# strip me"));
+    assert!(!min_s.contains("# inner comment"));
+
+    let agg = trm_command()
+        .args(["read", file.to_str().unwrap(), "--aggressive", "--no-stats"])
+        .output()
+        .unwrap();
+    let agg_s = String::from_utf8(agg.stdout).unwrap();
+    assert!(!agg_s.contains("Keeps docstring"));
+    assert!(agg_s.contains("http://x/#frag"));
+
+    let outline = trm_command()
+        .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
+        .output()
+        .unwrap();
+    let out_s = String::from_utf8(outline.stdout).unwrap();
+    assert!(out_s.contains("# 2 imports"));
+    assert!(out_s.contains("class Runner:"));
+    assert!(out_s.contains("def run("));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn range_slicing_and_auto_mode_thresholds() {
+    let dir = temp_dir("range_auto");
+    let file = dir.join("big.rs");
+    let mut src = String::from("use std::io;\nuse std::fs;\n\n");
+    for f in 0..40 {
+        src.push_str(&format!("// comment for fn_{f}\npub fn fn_{f}() {{\n"));
+        for j in 0..8 {
+            src.push_str(&format!("    let v{j} = {j};\n"));
+        }
+        src.push_str("}\n\n");
+    }
+    fs::write(&file, &src).unwrap();
+
+    // Auto mode on >300 line Rust file -> outline
+    let auto_out = trm_command()
+        .args(["read", file.to_str().unwrap(), "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(auto_out.status.success());
+    let auto_s = String::from_utf8(auto_out.stdout).unwrap();
+    assert!(auto_s.contains("[trm: outline of"));
+    assert!(auto_s.contains("pub fn fn_0()"));
+
+    // Explicit range -> raw (keeps comments & exact content; -L adds line numbers)
+    let range_out = trm_command()
+        .args([
+            "read",
+            file.to_str().unwrap(),
+            "-r",
+            "4-10",
+            "-L",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(range_out.status.success());
+    let range_s = String::from_utf8(range_out.stdout).unwrap();
+    assert!(range_s.contains(" 4| // comment for fn_0"));
+    assert!(range_s.contains(" 5| pub fn fn_0() {"));
+    assert!(!range_s.contains("fn_1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_file_is_safely_skipped() {
+    let dir = temp_dir("binary");
+    let file = dir.join("blob.bin");
+    fs::write(&file, [0x89, b'P', b'N', b'G', 0x00, 0x01, 0x02]).unwrap();
+
+    let out = trm_command()
+        .args(["read", file.to_str().unwrap(), "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("[trm: binary file"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn head_tail_and_max_chars_work() {
+    let dir = temp_dir("head_tail");
+    let file = dir.join("events.jsonl");
+    let mut lines = Vec::new();
+    for i in 1..=20 {
+        lines.push(format!("{{\"line\":{i},\"pad\":\"{}\"}}", "x".repeat(80)));
+    }
+    fs::write(&file, lines.join("\n")).unwrap();
+
+    let h = trm_command()
+        .args([
+            "read",
+            file.to_str().unwrap(),
+            "--head",
+            "3",
+            "-c",
+            "30",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(h.status.success());
+    let hs = String::from_utf8(h.stdout).unwrap();
+    assert_eq!(hs.lines().count(), 3);
+    assert!(hs.contains("\"line\":1"));
+    assert!(hs.contains("… [+"));
+
+    let t = trm_command()
+        .args(["read", file.to_str().unwrap(), "--tail", "2", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(t.status.success());
+    let ts = String::from_utf8(t.stdout).unwrap();
+    assert_eq!(ts.lines().count(), 2);
+    assert!(ts.contains("\"line\":19"));
+    assert!(ts.contains("\"line\":20"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quoted_home_path_expands_in_read_command() {
+    let home = temp_dir("tilde_home");
+    fs::write(home.join(".zshrc"), "quoted home file\n").unwrap();
+
+    let output = trm_command()
+        .env_remove("TRM_HOME")
+        .env("HOME", &home)
+        .args(["read", "~/.zshrc", "--raw", "--no-stats"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "quoted home file\n"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn filtered_read_announces_a_single_removed_comment() {
+    let dir = temp_dir("short_filter_gap");
+    let comment = format!("// {}\n", "explanatory text ".repeat(20));
+    fs::write(
+        dir.join("f.rs"),
+        format!("fn first() {{}}\n{comment}fn second() {{}}\n"),
+    )
+    .unwrap();
+    let out = trm_command()
+        .args(["read", "--minimal", "f.rs"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("short-gap omissions: 1"), "{text}");
+    assert!(!text.contains("explanatory text"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn symbol_jump_and_multi_file_read_work() {
+    let dir = temp_dir("sym_multi");
+    let f1 = dir.join("Alpha.swift");
+    let f2 = dir.join("Beta.swift");
+    fs::write(
+        &f1,
+        "import Foundation\n\nstruct Alpha {\n    func targetOp() -> Int {\n        return 42\n    }\n    func otherOp() -> Int {\n        return 0\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(&f2, "let beta = 99\n").unwrap();
+
+    // Symbol jump extracts only targetOp raw body
+    let sym = trm_command()
+        .args(["read", f1.to_str().unwrap(), "-s", "targetOp", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(sym.status.success());
+    let ss = String::from_utf8(sym.stdout).unwrap();
+    assert!(ss.contains("[L4-L6]"), "got: {ss}");
+    assert!(ss.contains("return 42"), "got: {ss}");
+    assert!(!ss.contains("otherOp"), "should not include sibling: {ss}");
+
+    // Multi-file read emits headers and both contents
+    let multi = trm_command()
+        .args([
+            "read",
+            f1.to_str().unwrap(),
+            f2.to_str().unwrap(),
+            "--head",
+            "1",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(multi.status.success());
+    let ms = String::from_utf8(multi.stdout).unwrap();
+    assert!(ms.contains("Alpha.swift <=="), "got: {ms}");
+    assert!(ms.contains("Beta.swift <=="), "got: {ms}");
+    assert!(ms.contains("import Foundation"));
+    assert!(ms.contains("let beta = 99"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
+    let dir = temp_dir("lexer_edges");
+
+    // Swift raw string #"..."# containing // and /*
+    let swift_file = dir.join("Raw.swift");
+    fs::write(
+        &swift_file,
+        "// strip me: this ordinary comment makes filtering worthwhile even with the omission notice\nlet a = #\"keep // and /* inside raw */\"#\nlet b = 2 // trailing\n",
+    )
+    .unwrap();
+    let sw = trm_command()
+        .args([
+            "read",
+            swift_file.to_str().unwrap(),
+            "--minimal",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    let sw_s = String::from_utf8(sw.stdout).unwrap();
+    assert!(sw_s.contains("keep // and /* inside raw */"), "got: {sw_s}");
+    assert!(!sw_s.contains("strip me"));
+    assert!(!sw_s.contains("trailing"));
+
+    // Rust raw string r#"..."# containing // and /*
+    let rs_file = dir.join("raw.rs");
+    fs::write(
+        &rs_file,
+        "// drop this ordinary comment to leave space for the omission notice\nconst S: &str = r#\"http://x /* keep */\"#;\n",
+    )
+    .unwrap();
+    let rs = trm_command()
+        .args(["read", rs_file.to_str().unwrap(), "--minimal", "--no-stats"])
+        .output()
+        .unwrap();
+    let rs_s = String::from_utf8(rs.stdout).unwrap();
+    assert!(rs_s.contains("http://x /* keep */"), "got: {rs_s}");
+    assert!(!rs_s.contains("// drop"));
+
+    // JS regex literal containing // and /* inside character class
+    let js_file = dir.join("re.js");
+    fs::write(
+        &js_file,
+        "// comment long enough for filtering to save space even with the omission notice\nconst re = /https?:\\/\\/[a-z/*]+/gi; // inline\n",
+    )
+    .unwrap();
+    let js = trm_command()
+        .args(["read", js_file.to_str().unwrap(), "--minimal", "--no-stats"])
+        .output()
+        .unwrap();
+    let js_s = String::from_utf8(js.stdout).unwrap();
+    assert!(js_s.contains("/https?:\\/\\/[a-z/*]+/gi;"), "got: {js_s}");
+    assert!(!js_s.contains("// inline"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_symbol_and_fuzzy_symbol_fallback_work() {
+    let dir = temp_dir("sym_fuzzy");
+    let f = dir.join("Recorder.swift");
+    fs::write(
+        &f,
+        r#"struct Recorder {
+    func startSession() {
+        print("start")
+    }
+
+    func finishCurrentRecording() {
+        print("finish")
+    }
+
+    func cancelRecording() {
+        print("cancel")
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // Multi-symbol `-s startSession,cancelRecording` returns both raw bodies in 1 call
+    let multi = trm_command()
+        .args([
+            "read",
+            f.to_str().unwrap(),
+            "-s",
+            "startSession,cancelRecording",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(multi.status.success());
+    let ms = String::from_utf8(multi.stdout).unwrap();
+    assert!(ms.contains("func startSession()"), "got: {ms}");
+    assert!(ms.contains("func cancelRecording()"), "got: {ms}");
+    assert!(
+        !ms.contains("finishCurrentRecording"),
+        "should not include unmatched symbol: {ms}"
+    );
+
+    // Fuzzy fallback when `-s finishRecording` misses exact name
+    let miss = trm_command()
+        .args([
+            "read",
+            f.to_str().unwrap(),
+            "-s",
+            "finishRecording",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(!miss.status.success());
+    let err = String::from_utf8(miss.stderr).unwrap();
+    assert!(
+        err.contains("Closest symbols:"),
+        "expected closest suggestions: {err}"
+    );
+    assert!(
+        err.contains("finishCurrentRecording"),
+        "expected finishCurrentRecording: {err}"
+    );
+    assert!(err.contains("[L"), "expected line range hint: {err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn raw_slices_preserve_crlf_line_endings() {
+    let dir = temp_dir("crlf_raw");
+    let file = dir.join("win.rs");
+    let src = "fn alpha() {\r\n    let x = 1;\r\n}\r\n\r\nfn beta() {\r\n    let y = 2;\r\n}\r\n";
+    fs::write(&file, src).unwrap();
+
+    // -r slice must preserve exact \r\n bytes
+    let range = trm_command()
+        .args(["read", file.to_str().unwrap(), "-r", "2-3", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(range.status.success());
+    assert_eq!(range.stdout, b"    let x = 1;\r\n}\r\n");
+
+    // --head and --tail must preserve \r\n
+    let head = trm_command()
+        .args(["read", file.to_str().unwrap(), "--head", "2", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    assert_eq!(head.stdout, b"fn alpha() {\r\n    let x = 1;\r\n");
+
+    let tail = trm_command()
+        .args(["read", file.to_str().unwrap(), "--tail", "2", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(tail.status.success());
+    assert_eq!(tail.stdout, b"    let y = 2;\r\n}\r\n");
+
+    // --raw must be byte-for-byte identical to the file
+    let raw = trm_command()
+        .args(["read", file.to_str().unwrap(), "--raw", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, src.as_bytes());
+
+    // -s symbol jump must preserve \r\n on the returned raw code lines
+    let sym = trm_command()
+        .args(["read", file.to_str().unwrap(), "-s", "beta", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(sym.status.success());
+    assert_eq!(
+        sym.stdout,
+        b"[L5-L7]\nfn beta() {\r\n    let y = 2;\r\n}\r\n"
+    );
+
+    // --outline still works cleanly on CRLF files
+    let outline = trm_command()
+        .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(outline.status.success());
+    let out_s = String::from_utf8(outline.stdout).unwrap();
+    assert!(out_s.contains("fn alpha()"), "got: {out_s}");
+    assert!(out_s.contains("fn beta()"), "got: {out_s}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn python_outline_and_symbol_include_decorators() {
+    let dir = temp_dir("py_decorators");
+    let file = dir.join("app.py");
+    let src = "\
+import functools
+
+@functools.lru_cache
+@app.route(
+    \"/top\",
+    methods=[\"GET\"],
+)
+def top():
+    return 1
+
+class Service:
+    @staticmethod
+    def ping():
+        return \"pong\"
+";
+    fs::write(&file, src).unwrap();
+
+    // Outline range for `top` must start at L3 (@functools.lru_cache) and `ping` at L12 (@staticmethod)
+    let outline = trm_command()
+        .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(outline.status.success());
+    let out_s = String::from_utf8(outline.stdout).unwrap();
+    assert!(out_s.contains("L3-9| def top():"), "got: {out_s}");
+    assert!(out_s.contains("L12-14|     def ping():"), "got: {out_s}");
+
+    // `-s top` must include both decorators and the function body
+    let sym = trm_command()
+        .args(["read", file.to_str().unwrap(), "-s", "top", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(sym.status.success());
+    let sym_s = String::from_utf8(sym.stdout).unwrap();
+    assert!(sym_s.contains("[L3-L9]"), "got: {sym_s}");
+    assert!(
+        sym_s.contains("@functools.lru_cache"),
+        "missing decorator: {sym_s}"
+    );
+    assert!(
+        sym_s.contains("@app.route("),
+        "missing multi-line decorator: {sym_s}"
+    );
+    assert!(sym_s.contains("def top():"), "got: {sym_s}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typescript_outline_and_symbol_include_decorators() {
+    let dir = temp_dir("ts_decorators");
+    let file = dir.join("foo.component.ts");
+    let src = "\
+@Component({
+  selector: 'app-foo',
+})
+export class Foo {
+  @Get('/items')
+  list() {
+    return [];
+  }
+}
+";
+    fs::write(&file, src).unwrap();
+
+    let sym = trm_command()
+        .args(["read", file.to_str().unwrap(), "-s", "Foo", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(sym.status.success());
+    let sym_s = String::from_utf8(sym.stdout).unwrap();
+    assert!(sym_s.contains("[L1-L9]"), "got: {sym_s}");
+    assert!(
+        sym_s.contains("@Component({"),
+        "missing @Component decorator: {sym_s}"
+    );
+    assert!(sym_s.contains("export class Foo {"), "got: {sym_s}");
+
+    let method = trm_command()
+        .args(["read", file.to_str().unwrap(), "-s", "list", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(method.status.success());
+    let m_s = String::from_utf8(method.stdout).unwrap();
+    assert!(m_s.contains("[L5-L8]"), "got: {m_s}");
+    assert!(
+        m_s.contains("@Get('/items')"),
+        "missing method decorator: {m_s}"
+    );
+
+    // Previous decorated field (`@Input() a = 1;` / `@Published var x = 1`) must NOT be pulled into next symbol
+    let ts_member = dir.join("d.ts");
+    fs::write(
+        &ts_member,
+        "\
+export class Panel {
+  @Input() a = 1;
+  @HostListener(\"click\", [\"$event\"])
+  onClick(e: Event) {
+    return e;
+  }
+}
+",
+    )
+    .unwrap();
+    let on_click = trm_command()
+        .args([
+            "read",
+            ts_member.to_str().unwrap(),
+            "-s",
+            "onClick",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(on_click.status.success());
+    let oc_s = String::from_utf8(on_click.stdout).unwrap();
+    assert!(oc_s.contains("[L3-L6]"), "got: {oc_s}");
+    assert!(
+        !oc_s.contains("@Input() a = 1"),
+        "pulled previous field: {oc_s}"
+    );
+    assert!(
+        oc_s.contains("@HostListener"),
+        "missing own decorator: {oc_s}"
+    );
+
+    let swift_member = dir.join("d.swift");
+    fs::write(
+        &swift_member,
+        "\
+final class ViewModel {
+    @Published var x = 1
+    @objc func tap() {
+        x += 1
+    }
+}
+",
+    )
+    .unwrap();
+    let tap = trm_command()
+        .args([
+            "read",
+            swift_member.to_str().unwrap(),
+            "-s",
+            "tap",
+            "--no-stats",
+        ])
+        .output()
+        .unwrap();
+    assert!(tap.status.success());
+    let tap_s = String::from_utf8(tap.stdout).unwrap();
+    assert!(tap_s.contains("[L3-L5]"), "got: {tap_s}");
+    assert!(
+        !tap_s.contains("@Published var x"),
+        "pulled previous property: {tap_s}"
+    );
+    assert!(tap_s.contains("@objc func tap()"), "got: {tap_s}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn piped_stdin_works_for_head_tail_and_go_symbol_includes_doc_comments() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    // Piped `trm head -n 2` and `trm tail -n 1` with no file argument
+    let mut head = trm_command()
+        .args(["head", "-n", "2", "--no-stats"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    head.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"one\ntwo\nthree\n")
+        .unwrap();
+    let head_out = head.wait_with_output().unwrap();
+    assert!(head_out.status.success());
+    assert_eq!(String::from_utf8(head_out.stdout).unwrap(), "one\ntwo\n");
+
+    let mut tail = trm_command()
+        .args(["tail", "-n", "1", "--no-stats"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tail.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"one\ntwo\nthree\n")
+        .unwrap();
+    let tail_out = tail.wait_with_output().unwrap();
+    assert!(tail_out.status.success());
+    assert_eq!(String::from_utf8(tail_out.stdout).unwrap(), "three\n");
+
+    // Go `-s Sum` includes directly adjacent `//` doc comments, and `-s T` returns type + methods
+    let dir = temp_dir("go_symbol_docs");
+    let file = dir.join("math.go");
+    fs::write(
+        &file,
+        "\
+package math
+
+// Detached package note
+
+// Sum adds two integers.
+// Second doc line.
+func Sum(a, b int) int {
+\treturn a + b
+}
+
+// T holds a value.
+type T struct {
+\tV int
+}
+
+// M returns V.
+func (t *T) M() int {
+\treturn t.V
+}
+",
+    )
+    .unwrap();
+
+    let sum = trm_command()
+        .args(["read", file.to_str().unwrap(), "-s", "Sum", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(sum.status.success());
+    let sum_s = String::from_utf8(sum.stdout).unwrap();
+    assert!(sum_s.contains("[L5-L9]"), "got: {sum_s}");
+    assert!(
+        sum_s.contains("// Sum adds two integers."),
+        "missing Go doc: {sum_s}"
+    );
+    assert!(
+        sum_s.contains("// Second doc line."),
+        "missing Go doc line 2: {sum_s}"
+    );
+    assert!(
+        !sum_s.contains("Detached package note"),
+        "pulled detached comment: {sum_s}"
+    );
+
+    let t_sym = trm_command()
+        .args(["read", file.to_str().unwrap(), "-s", "T", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(t_sym.status.success());
+    let t_s = String::from_utf8(t_sym.stdout).unwrap();
+    assert!(t_s.contains("type T struct"), "got: {t_s}");
+    assert!(t_s.contains("func (t *T) M() int"), "got: {t_s}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn markdown_auto_outline_uses_bytes_and_preserves_full_instruction_reads() {
+    let dir = temp_dir("markdown_outline_bytes");
+    let config = dir.join("config.toml");
+    let doc = dir.join("guide.md");
+    let prose = "Detailed paragraph content. ".repeat(130);
+    let structured = format!("# First\n{prose}\n## Second\n{prose}\n## Third\n{prose}\n");
+    fs::write(&doc, &structured).unwrap();
+    let run = |path: &std::path::Path, args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_CONFIG", &config)
+            .args(["read", path.to_str().unwrap(), "--no-stats"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let auto = run(&doc, &[]);
+    assert!(
+        auto.contains("outline of 6 lines") && auto.contains("Third"),
+        "{auto}"
+    );
+    assert!(!auto.contains(&prose), "{auto}");
+    assert_eq!(run(&doc, &["--raw"]), structured);
+    assert_eq!(run(&doc, &["-r", "2-2"]), format!("{prose}\n"));
+
+    let headings = "# First\n## Second\n## Third\n";
+    let below_threshold = format!("{headings}{}\n", "x".repeat(10_238 - headings.len()));
+    fs::write(&doc, &below_threshold).unwrap();
+    assert_eq!(run(&doc, &[]), below_threshold);
+    fs::write(&doc, format!("{below_threshold}\n")).unwrap();
+    assert!(run(&doc, &[]).contains("outline of"));
+
+    for name in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "SKILL.md",
+        "copilot-instructions.md",
+    ] {
+        let instructions = dir.join(name);
+        let full_text = structured.repeat(60);
+        fs::write(&instructions, &full_text).unwrap();
+        assert_eq!(run(&instructions, &[]), full_text, "{name}");
+        assert!(
+            run(&instructions, &["--outline"]).contains("outline of"),
+            "{name}"
+        );
+    }
+
+    let unstructured = format!("{}\n", prose.repeat(3));
+    fs::write(&doc, &unstructured).unwrap();
+    assert_eq!(run(&doc, &[]), unstructured);
+
+    let minified = format!("{}\n", prose.repeat(7));
+    fs::write(&doc, &minified).unwrap();
+    let compact = run(&doc, &[]);
+    assert!(compact.contains("minified"), "{compact}");
+    assert!(compact.len() < minified.len());
+    assert_eq!(run(&doc, &["--raw"]), minified);
+
+    fs::write(&doc, &structured).unwrap();
+    for threshold in [0, structured.len() + 1] {
+        fs::write(
+            &config,
+            format!("[read]\nmarkdown_outline_bytes = {threshold}\n"),
+        )
+        .unwrap();
+        assert_eq!(run(&doc, &[]), structured);
+    }
+
+    let only_headings = "# One\n## Two\n## Three\n";
+    fs::write(&doc, only_headings).unwrap();
+    fs::write(&config, "markdown_outline_bytes = 1\n").unwrap();
+    assert_eq!(run(&doc, &[]), only_headings);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
+    let dir = temp_dir("delta_reads");
+    let log = dir.join("events.jsonl");
+    let config = dir.join("config.toml");
+    let file = dir.join("notes.txt");
+    let first = "Original content. ".repeat(20) + "\n";
+    let changed = first.replace("Original", "Modified");
+    assert_eq!(first.len(), changed.len());
+    fs::write(&file, &first).unwrap();
+
+    let run = |session: &str, args: &[&str]| {
+        let out = telemetry_command(&log)
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", &config)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", session)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let dir_cache = dir.join(".cache/trm/read-delta-v1");
+    assert_eq!(run("first", &["read", "notes.txt"]), first);
+    assert!(!dir_cache.exists());
+    assert_ne!(
+        run(
+            "first",
+            &["read", "notes.txt", "--delta", "--max-chars", "10"]
+        ),
+        first
+    );
+    assert!(!dir_cache.exists());
+    assert_eq!(run("first", &["read", "notes.txt", "--delta"]), first);
+
+    let absolute = file.to_str().unwrap();
+    let stub = run("first", &["read", absolute, "--delta"]);
+    assert!(stub.contains("unchanged since full read"), "{stub}");
+    assert_eq!(stub.lines().count(), 1);
+    assert_eq!(run("first", &["read", absolute, "--raw"]), first);
+    assert_eq!(run("second", &["read", absolute, "--delta"]), first);
+
+    fs::write(&file, &changed).unwrap();
+    fs::write(&config, "[read]\ndelta = true\n").unwrap();
+    assert_eq!(run("first", &["read", absolute]), changed);
+    assert!(run("first", &["read", absolute]).contains("unchanged since full read"));
+
+    for entry in fs::read_dir(&dir_cache).unwrap().flatten() {
+        let path = entry.path();
+        let record = fs::read_to_string(&path).unwrap();
+        let mut fields = record.split_ascii_whitespace();
+        fs::write(
+            &path,
+            format!("{} {} 1\n", fields.next().unwrap(), fields.next().unwrap()),
+        )
+        .unwrap();
+    }
+    assert_eq!(run("first", &["read", absolute]), changed);
+    let stats = run("first", &["stats", "--json"]);
+    assert!(stats.contains(r#""delta_stubs":2"#), "{stats}");
+    assert!(stats.contains(r#""delta_raw_followups":1"#), "{stats}");
+    assert!(stats.contains(r#""trim_misses":0"#), "{stats}");
+    assert!(!stats.contains(r#""stub_tokens_avoided":0"#), "{stats}");
+    let stats = run("first", &["stats", "--recommend"]);
+    assert!(
+        stats.contains("Delta stubs: 2 (1 --raw follow-ups)"),
+        "{stats}"
+    );
+    assert!(!stats.contains("delta = false"), "{stats}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(unix)]
+fn delta_reads_fall_back_when_home_cache_is_unwritable() {
+    let dir = temp_dir("delta_fallback");
+    let user = format!(
+        "test-{}-{}",
+        std::process::id(),
+        dir.file_name().unwrap().to_string_lossy()
+    );
+    let fallback = PathBuf::from(format!("/tmp/trm-read-delta-v1-{user}"));
+    fs::write(dir.join(".cache"), "blocks cache directory creation").unwrap();
+    let content = "A line worth remembering in the fallback cache.\n".repeat(8);
+    fs::write(dir.join("notes.txt"), &content).unwrap();
+    let run = |flag: &str| {
+        let out = trm_command()
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_NO_TELEMETRY", "1")
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "fallback")
+            .env("USER", &user)
+            .args(["read", "notes.txt", flag])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run("--delta"), content);
+    assert!(run("--delta").contains("unchanged since full read"));
+    let slot = fs::read_dir(&fallback)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record = fs::read_to_string(&slot).unwrap();
+    let (hashes, _) = record.trim_end().rsplit_once(' ').unwrap();
+    fs::write(slot, format!("{hashes} 1\n")).unwrap();
+    assert_eq!(run("--raw"), content);
+    assert!(run("--delta").contains("unchanged since full read"));
+    fs::remove_dir_all(fallback).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn structured_data_auto_outline_uses_bytes_and_keeps_unicode_previews() {
+    let dir = temp_dir("structured_data_outline");
+    let config = dir.join("config.toml");
+    let value = "é".repeat(1_800);
+    let json = format!(
+        "{{\n  \"first\": \"a{value}\",\n  \"second\": \"third {value}\",\n  \"third\": \"{value}\"\n}}\n"
+    );
+    let yaml = format!("first: {value}\nsecond: third {value}\nthird: {value}\n");
+    for (name, content) in [("package.json", json), ("workflow.yml", yaml)] {
+        let path = dir.join(name);
+        fs::write(&path, &content).unwrap();
+        let run = |args: &[&str]| {
+            let out = trm_command()
+                .env("TRM_CONFIG", &config)
+                .args(["read", path.to_str().unwrap(), "--no-stats"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        fs::write(&config, "").unwrap();
+        let output = run(&[]);
+        for key in ["first", "second", "third"] {
+            assert!(output.contains(key), "{output}");
+        }
+        assert!(
+            output.contains("outline of") && output.contains("é…"),
+            "{output}"
+        );
+        assert!(output.contains("-s <key>"), "{output}");
+        let key = run(&["-s", "third"]);
+        assert!(key.contains("third") && !key.contains("second"), "{key}");
+        assert!(output.len() < content.len());
+        assert_eq!(run(&["--raw"]), content);
+        assert_eq!(
+            run(&["-r", "2-2"]),
+            format!("{}\n", content.lines().nth(1).unwrap())
+        );
+
+        fs::write(&config, "[read]\noutline_bytes = 0\n").unwrap();
+        assert_eq!(run(&[]), content);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_yaml_with_too_few_outline_entries_does_not_count_as_outline() {
+    let dir = temp_dir("yaml_short_outline_falls_back");
+    let file = dir.join("large.yaml");
+    let config = dir.join("config.toml");
+    let log = dir.join("events.jsonl");
+    let mut content = String::from("document: |\n");
+    for _ in 0..300 {
+        content.push_str("  text that is part of a scalar, not a mapping key\n");
+    }
+    fs::write(&file, content).unwrap();
+    fs::write(
+        &config,
+        "[read]\nsmall_lines = 80\noutline_lines = 100\noutline_bytes = 1\n",
+    )
+    .unwrap();
+
+    let read = telemetry_command(&log)
+        .env("TRM_CONFIG", &config)
+        .args(["read", file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    let events = fs::read_to_string(log).unwrap();
+    assert!(events.contains("\"eff_mode\":\"minimal\""), "{events}");
+    assert!(!events.contains("\"eff_mode\":\"outline\""), "{events}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn yaml_nested_outline_symbols_match_real_workflow_and_compose_ranges() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workflow = root.join(".github/workflows/release.yml");
+    let compose = root.join("tests/fixtures/compose.yaml");
+
+    let validate_advertised_paths = |path: &std::path::Path| {
+        let content = fs::read_to_string(path).unwrap();
+        let source_lines: Vec<_> = content.lines().collect();
+        let outlined = trm_command()
+            .args(["read", path.to_str().unwrap(), "--outline", "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(
+            outlined.status.success(),
+            "{}",
+            String::from_utf8_lossy(&outlined.stderr)
+        );
+        let outlined = String::from_utf8(outlined.stdout).unwrap();
+        let outlined_len = outlined.len();
+        let raw = trm_command()
+            .args(["read", path.to_str().unwrap(), "--raw", "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(raw.status.success());
+        let raw_len = raw.stdout.len();
+        let raw_content = String::from_utf8_lossy(&raw.stdout);
+        let mut advertised = Vec::new();
+
+        for line in outlined.lines() {
+            let Some((range, label)) = line.split_once('|') else {
+                continue;
+            };
+            let symbol = label.trim();
+            if !symbol.contains('.') || symbol.ends_with(':') {
+                continue;
+            }
+            let range = range.trim().strip_prefix('L').unwrap();
+            let (start, end) = range.split_once('-').unwrap_or((range, range));
+            let start: usize = start.parse().unwrap();
+            let end: usize = end.parse().unwrap();
+            let selected = trm_command()
+                .args(["read", path.to_str().unwrap(), "-s", symbol, "--no-stats"])
+                .output()
+                .unwrap();
+            assert!(
+                selected.status.success(),
+                "{}: {}",
+                symbol,
+                String::from_utf8_lossy(&selected.stderr)
+            );
+            let selected = String::from_utf8(selected.stdout).unwrap();
+            assert!(selected.starts_with(&format!("[L{start}-L{end}]\n")));
+            let expected = source_lines[start - 1..end]
+                .iter()
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                selected.split_once('\n').unwrap().1,
+                format!("{expected}\n")
+            );
+            assert!(raw_content.contains(&expected));
+            assert!(
+                selected.len() < raw_len,
+                "{symbol} was not smaller than raw"
+            );
+            assert!(outlined_len + selected.len() < outlined_len + raw_len);
+            advertised.push(symbol.to_string());
+        }
+        advertised
+    };
+
+    let workflow_symbols = validate_advertised_paths(&workflow);
+    assert!(workflow_symbols.iter().any(|symbol| symbol == "jobs.build"));
+    assert!(
+        workflow_symbols
+            .iter()
+            .any(|symbol| symbol == "jobs.release")
+    );
+    let compose_symbols = validate_advertised_paths(&compose);
+    assert!(compose_symbols.iter().any(|symbol| symbol == "services.db"));
+    assert!(
+        compose_symbols
+            .iter()
+            .any(|symbol| symbol == "services.api")
+    );
+
+    let dir = temp_dir("yaml_symbol_drilldown");
+    let log = dir.join("events.jsonl");
+    for args in [
+        vec!["read", workflow.to_str().unwrap(), "--outline"],
+        vec!["read", workflow.to_str().unwrap(), "-s", "jobs.build"],
+    ] {
+        let run = telemetry_command(&log)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "yaml-symbol-drilldown")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+    }
+    let stats = telemetry_command(&log)
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let stats = String::from_utf8(stats.stdout).unwrap();
+    assert!(stats.contains("\"outline_drilldowns\":1"), "{stats}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn yaml_symbol_lookup_prefers_a_complete_comma_containing_path() {
+    let dir = temp_dir("yaml_comma_symbol");
+    let file = dir.join("services.yaml");
+    fs::write(
+        &file,
+        "services:\n  \"db,blue\":\n    marker: quoted\n  db:\n    marker: db-only\n  blue:\n    marker: blue-only\n",
+    )
+    .unwrap();
+    let run = |symbol: &str| {
+        let output = trm_command()
+            .args(["read", file.to_str().unwrap(), "-s", symbol, "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let exact = run("services.db,blue");
+    assert!(exact.contains("marker: quoted"), "{exact}");
+    assert!(!exact.contains("db-only"), "{exact}");
+    assert!(!exact.contains("blue-only"), "{exact}");
+
+    let multiple = run("services.db,services.blue");
+    assert!(multiple.contains("marker: db-only"), "{multiple}");
+    assert!(multiple.contains("marker: blue-only"), "{multiple}");
+    assert!(!multiple.contains("marker: quoted"), "{multiple}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn minified_json_triggers_byte_guard_in_auto_and_passes_raw() {
+    let dir = temp_dir("minified_guard");
+    let log = dir.join("events.jsonl");
+    let min_file = dir.join("bundle.min.json");
+    let payload = format!("{{\"items\":[{}]}}", "\"abcdef1234567890\",".repeat(1200));
+    assert!(payload.len() > 12_288);
+    fs::write(&min_file, &payload).unwrap();
+
+    let auto_out = telemetry_command(&log)
+        .args(["read", min_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(auto_out.status.success());
+    let auto_str = String::from_utf8(auto_out.stdout).unwrap();
+    assert!(
+        auto_str.contains("[trm: minified/wide file ("),
+        "expected minified footer: {auto_str}"
+    );
+    assert!(auto_str.contains("lines truncated to 300 chars"));
+    assert!(
+        auto_str.len() < 1000,
+        "expected compact output, got {} bytes",
+        auto_str.len()
+    );
+
+    let raw_out = telemetry_command(&log)
+        .args(["read", min_file.to_str().unwrap(), "--raw"])
+        .output()
+        .unwrap();
+    assert!(raw_out.status.success());
+    assert_eq!(String::from_utf8(raw_out.stdout).unwrap(), payload);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_raw_read_prints_as_it_reads() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let mut child = trm_command()
+        .args(["read", "-", "--raw", "--no-stats"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut first = [0u8; 5];
+        stdout.read_exact(&mut first).unwrap();
+        tx.send(first).unwrap();
+        let mut rest = Vec::new();
+        stdout.read_to_end(&mut rest).unwrap();
+        rest
+    });
+    stdin.write_all(&b"line\n".repeat(40_000)).unwrap();
+    let early = rx.recv_timeout(std::time::Duration::from_secs(10));
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(early, Ok(*b"line\n"), "nothing before the input ended");
+    assert_eq!(reader.join().unwrap().len(), 5 * 40_000 - 5);
+}
+
+#[test]
+fn unformatted_reads_keep_bytes_across_chunks() {
+    let dir = temp_dir("read_chunks");
+    let file = dir.join("wide.txt");
+    // Multi-byte characters and invalid bytes across every chunk boundary
+    let mut bytes = Vec::new();
+    for i in 0..30_000 {
+        bytes.extend_from_slice(format!("{i} é€😀 ").as_bytes());
+        bytes.extend_from_slice(b"\xf0\x9f\x98 \xff\r\n");
+    }
+    bytes.extend_from_slice(b"no newline \xe2\x82");
+    fs::write(&file, &bytes).unwrap();
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
+    let read = |args: &[&str]| {
+        let out = trm_command()
+            .arg("read")
+            .arg(&file)
+            .args(args)
+            .arg("--no-stats")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        out.stdout
+    };
+    assert!(read(&["--raw"]) == bytes);
+    for (range, from, to) in [
+        ("1-1", 0, 1),
+        ("200-9000", 199, 9000),
+        ("29999-", 29998, 30001),
+    ] {
+        assert!(read(&["-r", range]) == lines[from..to].concat(), "{range}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_streamed_raw_read_records_the_same_content_as_an_automatic_one() {
+    let dir = temp_dir("raw_delta");
+    let file = dir.join("notes.txt");
+    fs::write(
+        &file,
+        "héllo wörld, long enough to be worth a notice\n".repeat(5),
+    )
+    .unwrap();
+    let run = |flag: &str| {
+        let out = trm_command()
+            .env("TRM_HOME", &dir)
+            .env("TRM_SESSION", "raw_delta")
+            .arg("read")
+            .arg(&file)
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flag}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("--delta");
+    run("--raw");
+    let again = run("--delta");
+    assert!(again.contains("unchanged since full read"), "{again}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const NOT_UTF8: &str = "[trm: invalid UTF-8 shown as \u{fffd} — use 'trm cat' for exact bytes]";
+
+fn read_output(file: &std::path::Path, args: &[&str]) -> Vec<u8> {
+    let out = trm_command()
+        .arg("read")
+        .arg(file)
+        .args(args)
+        .arg("--no-stats")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn unformatted_reads_keep_the_selected_bytes_and_text_reads_say_when_they_cannot() {
+    let dir = temp_dir("read_bytes");
+    let file = dir.join("mixed.txt");
+    let lines: [&[u8]; 5] = [
+        b"clean one\r\n",
+        b"bad, past ten \xff\n",
+        "literal \u{fffd}\n".as_bytes(),
+        b"clean four\r\n",
+        b"no newline \xfe",
+    ];
+    fs::write(&file, lines.concat()).unwrap();
+    for (args, selected) in [
+        (&["--raw"][..], 0..5),
+        (&["-r", "1-2"], 0..2),
+        (&["--raw", "-r", "2-4"], 1..4),
+        (&["-r", "5-"], 4..5),
+        (&["--head", "2"], 0..2),
+        (&["--raw", "--head", "9"], 0..5),
+        (&["--tail", "2"], 3..5),
+        (&["--raw", "--tail", "1"], 4..5),
+    ] {
+        assert_eq!(
+            read_output(&file, args),
+            lines[selected].concat(),
+            "{args:?}"
+        );
+    }
+    for (args, notices) in [
+        // Nothing replaced: a clean line, and a `\u{fffd}` that is really there
+        (&["-r", "1-1", "--minimal"][..], 0),
+        (&["-r", "3-4", "-L"], 0),
+        (&["--head", "1", "-L"], 0),
+        // The bad byte is cut off before it is shown
+        (&["-r", "2-2", "-c", "10"], 0),
+        (&["--max-lines", "1", "-L"], 0),
+        (&[], 1),
+        (&["--minimal"], 1),
+        (&["-r", "2-2", "-L"], 1),
+        (&["--tail", "1", "-c", "80"], 1),
+        (&["--raw", "-L"], 1),
+    ] {
+        let out = String::from_utf8(read_output(&file, args)).unwrap();
+        assert_eq!(out.matches(NOT_UTF8).count(), notices, "{args:?}:\n{out}");
+        assert!(
+            !out.contains(|c| ('\u{fdd0}'..='\u{fdef}').contains(&c)),
+            "{args:?}"
+        );
+        if notices == 1 {
+            assert!(out.ends_with(&format!("{NOT_UTF8}\n")), "{args:?}:\n{out}");
+        }
+    }
+
+    let code = dir.join("two.rs");
+    fs::write(
+        &code,
+        b"fn clean() {\n}\n\nfn dirty() {\n    \"\xff\";\n}\n",
+    )
+    .unwrap();
+    for (symbol, notices) in [("clean", 0), ("dirty", 1)] {
+        let out = String::from_utf8(read_output(&code, &["-s", symbol])).unwrap();
+        assert_eq!(out.matches(NOT_UTF8).count(), notices, "{symbol}:\n{out}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_literal_replacement_character_is_never_reported_as_replaced() {
+    let dir = temp_dir("marker_exhaustion");
+    let noncharacters: String = ('\u{fdd0}'..='\u{fdef}').collect();
+    let file = dir.join("markers.txt");
+    let mut bytes = format!("literal \u{fffd}\n{noncharacters}\n").into_bytes();
+    bytes.extend_from_slice(b"bad \xff\n");
+    fs::write(&file, &bytes).unwrap();
+    for (args, notices) in [
+        (&["--max-lines", "1"][..], 0),
+        (&["-r", "1-2", "-L"], 0),
+        (&["--head", "1", "-L"], 0),
+        (&["--minimal"], 1),
+    ] {
+        let out = String::from_utf8(read_output(&file, args)).unwrap();
+        assert_eq!(out.matches(NOT_UTF8).count(), notices, "{args:?}:\n{out}");
+    }
+    // The file's own characters come through as they are
+    let out = String::from_utf8(read_output(&file, &["--minimal"])).unwrap();
+    assert!(out.contains(&noncharacters), "{out}");
+
+    // No marker left: say so instead of guessing which characters were replaced
+    let all: String = noncharacters
+        .chars()
+        .chain('\u{e000}'..='\u{f8ff}')
+        .collect();
+    let mut bytes = format!("literal \u{fffd}\n{all}\n").into_bytes();
+    bytes.extend_from_slice(b"bad \xff\n");
+    fs::write(&file, &bytes).unwrap();
+    let out = trm_command()
+        .arg("read")
+        .arg(&file)
+        .args(["--max-lines", "1", "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("use --raw or 'trm cat'"), "{err}");
+    assert_eq!(read_output(&file, &["--raw"]), bytes);
+    let _ = fs::remove_dir_all(&dir);
+}
