@@ -2,11 +2,18 @@
 
 ## Unreleased
 
+## v0.3.12 — Safer Search, JSON Parsing, and Telemetry
+
 ### Fixes
 
 - **Handle malformed JSON Unicode escapes safely**. An unpaired surrogate (`"\ud83d"`, `"\ude00"`) now reads as one U+FFFD. Before, it was dropped, and a high surrogate followed by another escape such as `A` also swallowed that character. Escapes that are not four hex digits (`\u+123`) are rejected, and four bytes that end inside a multi-byte character (`\u1ééx`) return an error. The old code panicked on that input, for example in `trm hook` input.
 - **Preserve invalid UTF-8 in `trm grep` matches**. With `--max-chars`, including the hook's default limits, matches containing invalid UTF-8 are shown exactly as grep wrote them. Valid long matches can still be shortened.
 - **Create private directories for `TRM_LOG_PATH`**. On Unix, TRM creates missing parent directories for a custom log with owner-only permissions (`0700` before applying the umask). Existing directories keep their permissions.
+
+### Maintenance
+
+- Split integration tests by command family and move transcript scanning, event matching, shell classification, and reporting into separate audit modules. A seeded reference model checks audit matching across repeated calls and resumed sessions.
+- Move report command parsers into their own CLI module and refresh the README listing benchmarks with a reproducible script.
 
 ## v0.3.11 — Pipeline Audit and Native Git Passthrough
 
