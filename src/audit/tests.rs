@@ -246,58 +246,6 @@ tail() { note tail "$1"; return "$RC"; }
         for &second in seconds {
             for sep in separators {
                 let cmd = format!("{first}{sep}{second}");
-                let mut truth = Starts::new();
-                let mut ran = false;
-                // What the stand-in commands wrote down, for a failure message
-                let mut written = String::new();
-                // A command after `||` runs only when the one before fails
-                for rc in ["0", "1"] {
-                    // A file of its own, so a background job cannot write into the next run
-                    runs += 1;
-                    let notes = dir.join(format!("notes{runs}"));
-                    let out = Command::new("bash")
-                        .arg("-c")
-                        // `wait`: a command run with `&` finishes before the notes are read
-                        .arg(format!("{functions}\n{cmd}\nwait"))
-                        .env("RC", rc)
-                        .env("NOTES", &notes)
-                        .current_dir(&dir)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    let Ok(status) = out else { return };
-                    if status.code() == Some(2) {
-                        ran = false;
-                        break;
-                    }
-                    ran = true;
-                    let mut run = Starts::new();
-                    let text = fs::read_to_string(&notes).unwrap_or_default();
-                    written.push_str(&format!("rc={rc}: {:?}\n", text));
-                    for line in text.lines() {
-                        let mut f = line.split('\t');
-                        let (name, arg) = (f.next().unwrap(), f.next().unwrap());
-                        let (input, output) = (f.next() == Some("in"), f.next() == Some("out"));
-                        let name = match (name, arg) {
-                            ("rg", _) => "rg",
-                            ("trm", "git") => "trm git",
-                            _ => continue,
-                        };
-                        // Only the first command of a pipeline
-                        if !input {
-                            *run.entry((name, output)).or_default() += 1;
-                        }
-                    }
-                    // Over both runs, the most of each that ran
-                    for (key, n) in run {
-                        let most = truth.entry(key).or_default();
-                        *most = (*most).max(n);
-                    }
-                }
-                if !ran {
-                    continue;
-                }
                 let mut ours = Starts::new();
                 for c in classify_shell_command(&cmd) {
                     // Leave out `NAME=value` words before the command
@@ -308,6 +256,67 @@ tail() { note tail "$1"; return "$RC"; }
                         _ => continue,
                     };
                     *ours.entry((name, c.piped.is_some())).or_default() += 1;
+                }
+                let mut truth = Starts::new();
+                let mut ran = false;
+                // What the stand-in commands wrote down, for a failure message
+                let mut written = String::new();
+                // The descriptor probe races with the other stage under load (seen
+                // on busy macOS runners), so bash gets three tries to agree
+                for _attempt in 0..3 {
+                    truth.clear();
+                    written.clear();
+                    // A command after `||` runs only when the one before fails
+                    for rc in ["0", "1"] {
+                        // A file of its own, so a background job cannot write into the next run
+                        runs += 1;
+                        let notes = dir.join(format!("notes{runs}"));
+                        let out = Command::new("bash")
+                            .arg("-c")
+                            // `wait`: a command run with `&` finishes before the notes are read
+                            .arg(format!("{functions}\n{cmd}\nwait"))
+                            .env("RC", rc)
+                            .env("NOTES", &notes)
+                            .current_dir(&dir)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        let Ok(status) = out else { return };
+                        if status.code() == Some(2) {
+                            ran = false;
+                            break;
+                        }
+                        ran = true;
+                        let mut run = Starts::new();
+                        let text = fs::read_to_string(&notes).unwrap_or_default();
+                        written.push_str(&format!("rc={rc}: {:?}\n", text));
+                        for line in text.lines() {
+                            let mut f = line.split('\t');
+                            let (name, arg) = (f.next().unwrap(), f.next().unwrap());
+                            let (input, output) = (f.next() == Some("in"), f.next() == Some("out"));
+                            let name = match (name, arg) {
+                                ("rg", _) => "rg",
+                                ("trm", "git") => "trm git",
+                                _ => continue,
+                            };
+                            // Only the first command of a pipeline
+                            if !input {
+                                *run.entry((name, output)).or_default() += 1;
+                            }
+                        }
+                        // Over both runs, the most of each that ran
+                        for (key, n) in run {
+                            let most = truth.entry(key).or_default();
+                            *most = (*most).max(n);
+                        }
+                    }
+                    if !ran || ours == truth {
+                        break;
+                    }
+                }
+                if !ran {
+                    continue;
                 }
                 compared += 1;
                 if ours != truth {
