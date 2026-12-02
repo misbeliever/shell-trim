@@ -1104,17 +1104,24 @@ fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    let note = "Claude Code defaults to auto mode. The TRM hook leaves commands unchanged in auto mode. Run commands with trm explicitly to get trimming.";
+    let note = "Your Claude Code settings select Auto as the default.";
     let settings = home.join(".claude/settings.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     // No hook, even with auto as the default: nothing to explain
     fs::write(&settings, r#"{"permissions":{"defaultMode":"auto"}}"#).unwrap();
-    assert!(!run(&["doctor"]).contains("defaults to auto mode"));
+    let doctor = run(&["doctor"]);
+    assert!(!doctor.contains(note));
+    assert!(!doctor.contains("claude hook modes"));
     fs::remove_file(&settings).unwrap();
 
     run(&["install", "--hook", "--only", "claude"]);
-    assert!(!run(&["doctor"]).contains("defaults to auto mode"));
-    for (mode, noted) in [("auto", true), ("default", false), ("acceptEdits", false)] {
+    assert!(!run(&["doctor"]).contains(note));
+    for (mode, noted) in [
+        ("auto", true),
+        ("default", false),
+        ("acceptEdits", false),
+        ("plan", false),
+    ] {
         let original = fs::read_to_string(&settings).unwrap();
         let with_mode = original.replacen(
             '{',
@@ -1124,6 +1131,14 @@ fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
         fs::write(&settings, with_mode).unwrap();
         let doctor = run(&["doctor"]);
         assert_eq!(doctor.contains(note), noted, "{mode}: {doctor}");
+        for guidance in [
+            "In Manual and Accept edits",
+            "In Plan",
+            "In Auto",
+            "trm cargo test",
+        ] {
+            assert!(doctor.contains(guidance), "{mode}: {doctor}");
+        }
         fs::write(&settings, original).unwrap();
     }
 

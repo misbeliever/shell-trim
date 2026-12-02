@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improvements
+
+- **Explain Claude Code hook behavior by mode in `trm doctor`**. For a configured Bash hook, doctor describes eligible rewrites in Manual, Accept edits, and Plan, and shows how to use TRM explicitly in Auto.
+
 ### Performance
 
 - **Speed up compact Git status at repository roots**. TRM checks operation markers directly in a standard local `.git` directory and skips a second Git subprocess. It uses Git's directory lookup for other layouts and Git environment overrides.

@@ -130,11 +130,16 @@ pub fn run() -> Result<(), String> {
             );
             if claude_default_mode(&claude_settings_path).as_deref() == Some("auto") {
                 outln!(
-                    "  [{}] {:<22} Claude Code defaults to auto mode. The TRM hook leaves commands unchanged in auto mode. Run commands with trm explicitly to get trimming.",
+                    "  [{}] {:<22} Your Claude Code settings select Auto as the default.",
                     t.dim("inf"),
                     "claude auto mode"
                 );
             }
+            outln!(
+                "  [{}] {:<22} In Manual and Accept edits, the hook can rewrite eligible Bash commands. In Plan, it can rewrite eligible Bash commands that Claude Code allows. In Auto, the hook skips rewrites. Run 'trm cargo test' or other trm commands explicitly.",
+                t.dim("inf"),
+                "claude hook modes"
+            );
         }
         Ok(false) => outln!(
             "  [{}] {:<22} not configured for PreToolUse/Bash — run 'trm install --hook'",
