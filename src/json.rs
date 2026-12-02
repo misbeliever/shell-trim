@@ -384,26 +384,20 @@ impl<'a> JsonParser<'a> {
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
-                        let unit1 = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&unit1)
-                            && self.pos + 2 < self.bytes.len()
-                            && self.bytes[self.pos + 1] == b'\\'
-                            && self.bytes[self.pos + 2] == b'u'
-                        {
-                            self.pos += 2;
-                            let unit2 = self.parse_hex4()?;
-                            if (0xDC00..=0xDFFF).contains(&unit2) {
-                                let cp = 0x10000
-                                    + (((unit1 as u32 - 0xD800) << 10) | (unit2 as u32 - 0xDC00));
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
-                                }
-                            } else if let Some(ch) = char::from_u32(unit1 as u32) {
-                                out.push(ch);
-                            }
-                        } else if let Some(ch) = char::from_u32(unit1 as u32) {
-                            out.push(ch);
-                        }
+                        let unit = self.parse_hex4()?;
+                        // An unpaired surrogate is one U+FFFD; the next escape stays its own
+                        let ch = if (0xD800..=0xDBFF).contains(&unit) {
+                            self.low_surrogate_next().and_then(|low| {
+                                self.pos += 6;
+                                char::from_u32(
+                                    0x10000
+                                        + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00)),
+                                )
+                            })
+                        } else {
+                            char::from_u32(unit as u32)
+                        };
+                        out.push(ch.unwrap_or('\u{fffd}'));
                     }
                     other => {
                         return Err(format!("invalid string escape '\\{}'", other as char));
@@ -422,15 +416,30 @@ impl<'a> JsonParser<'a> {
         Err("unterminated JSON string".into())
     }
 
+    /// Reads the four hex digits after the `u` at `pos` and leaves `pos` on the last one.
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 >= self.bytes.len() {
-            return Err("incomplete \\uXXXX escape".into());
-        }
-        let hex = &self.src[self.pos + 1..self.pos + 5];
-        let val = u16::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid \\uXXXX escape '\\u{hex}'"))?;
+        // `get` because four bytes can end inside a character; digits only, as `from_str_radix` takes a `+`
+        let val = self
+            .src
+            .get(self.pos + 1..self.pos + 5)
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+            .ok_or("incomplete or invalid \\uXXXX escape")?;
         self.pos += 4;
         Ok(val)
+    }
+
+    /// The low surrogate of a `\uXXXX` escape that follows `pos`, without moving.
+    fn low_surrogate_next(&self) -> Option<u16> {
+        let hex = self
+            .src
+            .get(self.pos + 1..self.pos + 7)?
+            .strip_prefix("\\u")?;
+        let low = hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u16::from_str_radix(hex, 16).ok())??;
+        (0xDC00..=0xDFFF).contains(&low).then_some(low)
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
@@ -527,6 +536,162 @@ mod tests {
             // Neighbours do not add up
             let wide = format!("[{0},{0}]", nested(127));
             assert!(JsonParser::parse(&wide).is_ok(), "{open}");
+        }
+    }
+
+    fn string_of(src: &str) -> Result<String, String> {
+        match JsonParser::parse(src)? {
+            JsonValue::Str(s) => Ok(s),
+            other => Err(format!("not a string: {other:?}")),
+        }
+    }
+
+    #[test]
+    fn an_unpaired_surrogate_becomes_one_replacement_and_never_eats_the_next_character() {
+        for (src, want) in [
+            (r#""\ud83d""#, "\u{fffd}"),
+            (r#""\ude00""#, "\u{fffd}"),
+            (r#""\ud83d\u0041""#, "\u{fffd}A"),
+            (r#""\ud83dx""#, "\u{fffd}x"),
+            (r#""\ude00\u0041""#, "\u{fffd}A"),
+            (r#""\ud83d\ude00""#, "\u{1f600}"),
+            (r#""a\ud83d\ud83d\ude00b""#, "a\u{fffd}\u{1f600}b"),
+            (r#""\ude00\ud83d""#, "\u{fffd}\u{fffd}"),
+            (r#""\uD83D\uDE00""#, "\u{1f600}"),
+        ] {
+            assert_eq!(string_of(src).as_deref(), Ok(want), "{src}");
+        }
+    }
+
+    #[test]
+    fn broken_unicode_escapes_are_errors_and_never_panic() {
+        for src in [
+            r#""\u""#,
+            r#""\u12""#,
+            r#""\u12G4""#,
+            r#""\u+123""#,
+            r#""\u-123""#,
+            r#""\u 123""#,
+            // Four bytes after \u that end inside a character
+            "\"\\u1\u{e9}\u{e9}x\"",
+            "\"\\u\u{1f600}\u{1f600}\"",
+            "\"\\ud83d\\u12\u{e9}\u{e9}x\"",
+            r#""\ud83d\u12""#,
+            r#""\"#,
+        ] {
+            assert!(JsonParser::parse(src).is_err(), "{src}");
+            assert!(JsonParser::parse_string_at(src, 0).is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn every_proper_prefix_of_a_document_is_an_error() {
+        let doc = JsonParser::parse(
+            r#"{"a":[1,-2.5e3,true,null,"x\n\u00e9\ud83d\ude00"],"b":{"c":[]},"d":"\\"}"#,
+        )
+        .unwrap();
+        for text in [doc.to_compact_string(), doc.to_pretty_string(2)] {
+            for end in (0..text.trim_end().len()).filter(|&i| text.is_char_boundary(i)) {
+                assert!(
+                    JsonParser::parse(&text[..end]).is_err(),
+                    "{:?}",
+                    &text[..end]
+                );
+            }
+        }
+    }
+
+    /// Small seeded generator, so a failure can be replayed from its seed.
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn random_string(dice: &mut Dice) -> String {
+        const PIECES: [&str; 18] = [
+            "a",
+            "Z",
+            "0",
+            " ",
+            "\"",
+            "\\",
+            "/",
+            "\n",
+            "\t",
+            "\u{1}",
+            "\u{1f}",
+            "\u{7f}",
+            "\u{e9}",
+            "\u{2028}",
+            "\u{ffff}",
+            "\u{1f600}",
+            "\u{10ffff}",
+            "{}[]:,",
+        ];
+        (0..dice.below(7))
+            .map(|_| PIECES[dice.below(PIECES.len())])
+            .collect()
+    }
+
+    fn random_number(dice: &mut Dice) -> f64 {
+        match dice.below(7) {
+            0 => 0.0,
+            1 => (dice.next() % 2001) as f64 - 1000.0,
+            2 => (dice.next() >> 11) as f64 - (1u64 << 52) as f64,
+            3 => (dice.next() % 100_000) as f64 / 1000.0 - 50.0,
+            4 => [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 1e-7, 1e21, -1e300][dice.below(6)],
+            5 => 9_007_199_254_740_991.0 * if dice.below(2) == 0 { 1.0 } else { -1.0 },
+            _ => (dice.next() % 1000) as f64 * 10f64.powi(dice.below(40) as i32 - 20),
+        }
+    }
+
+    fn random_value(dice: &mut Dice, depth: usize) -> JsonValue {
+        let leaf_only = depth == 0;
+        match dice.below(if leaf_only { 4 } else { 6 }) {
+            0 => JsonValue::Null,
+            1 => JsonValue::Bool(dice.below(2) == 0),
+            2 => JsonValue::Num(random_number(dice)),
+            3 => JsonValue::Str(random_string(dice)),
+            4 => JsonValue::Array(
+                (0..dice.below(4))
+                    .map(|_| random_value(dice, depth - 1))
+                    .collect(),
+            ),
+            _ => JsonValue::Object(
+                (0..dice.below(4))
+                    .map(|_| (random_string(dice), random_value(dice, depth - 1)))
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn random_values_survive_both_serializers() {
+        for seed in 1..=2000u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let value = random_value(&mut dice, 4);
+            let compact = value.to_compact_string();
+            for (name, text) in [
+                ("compact", compact.clone()),
+                ("pretty 2", value.to_pretty_string(2)),
+                ("pretty 4", value.to_pretty_string(4)),
+            ] {
+                let parsed = JsonParser::parse(&text)
+                    .unwrap_or_else(|e| panic!("seed {seed}, {name}: {e}\n{compact}"));
+                assert_eq!(parsed, value, "seed {seed}, {name}\n{compact}");
+                // A second round writes the same text
+                assert_eq!(parsed.to_compact_string(), compact, "seed {seed}, {name}");
+            }
         }
     }
 }
