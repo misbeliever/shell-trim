@@ -147,13 +147,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     crate::output::write(bytes)?;
 
     if opts.log_stats {
-        let req_mode = if opts.raw {
-            "raw"
-        } else if opts.all {
-            "all"
-        } else {
-            "auto"
-        };
+        let req_mode = requested_search_mode(opts);
         let total_lines = raw_str_line_count(&output.stdout);
         // `rg:block` intentionally adds enclosing context to save a follow-up `read` turn;
         // log neutral baseline (`out_bytes`) like `read:slice` so it neither inflates nor penalizes net%.
@@ -302,7 +296,7 @@ fn warn_unapplied(opts: &SearchOptions, why: &str, which: Unapplied) {
 fn run_native_rg(opts: &SearchOptions) -> Result<ExitCode, String> {
     if opts.log_stats {
         // Sizes are unknown: rg writes straight to our stdout
-        let req_mode = if opts.raw { "raw" } else { "auto" };
+        let req_mode = requested_search_mode(opts);
         telemetry::log_search_event("rg", &opts.rg_args, req_mode, "raw", 0, 0, 0);
     }
     let mut cmd = Command::new("rg");
@@ -330,17 +324,21 @@ fn file_list(records: &str) -> Option<String> {
     Some(list)
 }
 
-/// grep's flags, pattern syntax and file selection differ from ripgrep's, so run the
-/// real tool. Its output may feed a script, so it is intercepted and cut only when a limit
-/// is asked for and every flag is known to be safe to shorten.
-fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
-    let req_mode = if opts.raw {
+fn requested_search_mode(opts: &SearchOptions) -> &'static str {
+    if opts.raw {
         "raw"
     } else if opts.all {
         "all"
     } else {
         "auto"
-    };
+    }
+}
+
+/// grep's flags, pattern syntax and file selection differ from ripgrep's, so run the
+/// real tool. Its output may feed a script, so it is intercepted and cut only when a limit
+/// is asked for and every flag is known to be safe to shorten.
+fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
+    let req_mode = requested_search_mode(opts);
     let log = |eff_mode: &str, lines: usize, raw_bytes: usize, out_bytes: usize| {
         if opts.log_stats {
             telemetry::log_search_event(

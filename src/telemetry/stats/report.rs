@@ -58,6 +58,17 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         .map(|turns| repeated_read_overlap(&events, &turns.early_events));
 
     if opts.json {
+        let reduction_json = format!(
+            ",\"output_reduction\":{{\"token_counts_estimated\":true,\"sized_calls\":{},\"median_gross_tokens\":{},\"rg_all_calls\":{},\"rg_all_raw_share_pct\":{},\"net_pct_without_rg_all\":{}}}",
+            snap.sized_calls,
+            snap.median_reduction
+                .map_or_else(|| "null".into(), |n| format!("{n:.1}")),
+            snap.rg_all_calls,
+            snap.rg_all_raw_share_pct
+                .map_or_else(|| "null".into(), |n| format!("{n:.1}")),
+            snap.net_pct_without_rg_all
+                .map_or_else(|| "null".into(), |n| format!("{n:.1}"))
+        );
         let turn_json = turns.as_ref().map_or_else(String::new, |summary| {
             let overlap_json = overlaps.iter().flatten().take(10).map(|(path, overlap)| {
                 format!("{{\"path\":{},\"overlapping_reads\":{},\"overlapping_lines\":{},\"early_overlapping_lines\":{}}}",
@@ -67,7 +78,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             format!(",\"turn_savings\":{},\"repeated_read_overlap_basis\":\"requested_ranges\",\"repeated_read_overlap\":[{overlap_json}]", summary.json())
         });
         outln!(
-            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{turn_json}}}",
+            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}}}",
             snap.events_count,
             total_raw_bytes,
             total_out_bytes,
@@ -92,9 +103,10 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         "{}",
         theme.header_rule("trm stats", &format!("{} commands", snap.events_count))
     );
+    outln!("  Estimated tool-output reduction (tokens estimated from bytes)");
     outln!(
         "  {:<16} {:>9} tokens  {}",
-        theme.dim("Raw input:"),
+        theme.dim("Raw tool output:"),
         fmt_num(snap.raw_tokens),
         theme.dim(&format!("({})", crate::style::fmt_bytes(total_raw_bytes)))
     );
@@ -127,11 +139,33 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     );
     outln!(
         "  {:<16} {:>9} tokens  {}  {}",
-        theme.bold("Net saved:"),
+        theme.bold("Net reduction:"),
         theme.bold(&fmt_signed(snap.net_saved)),
         theme.pct_color(snap.net_pct, &format!("{:>5.1}%", snap.net_pct)),
         theme.bar(snap.net_pct, 12)
     );
+    if let Some(median) = snap.median_reduction {
+        outln!(
+            "  Median gross reduction: {median:.1} estimated tokens across {} calls with recorded baselines",
+            snap.sized_calls
+        );
+    }
+    if snap.rg_all_calls > 0 {
+        if let Some(share) = snap.rg_all_raw_share_pct {
+            outln!(
+                "  rg --all calls: {}, {share:.1}% of recorded raw tool output",
+                snap.rg_all_calls
+            );
+        } else {
+            outln!(
+                "  rg --all calls: {}, output size unknown",
+                snap.rg_all_calls
+            );
+        }
+        if let Some(pct) = snap.net_pct_without_rg_all {
+            outln!("  Net reduction excluding rg --all and matching retry adjustments: {pct:.1}%");
+        }
+    }
 
     if snap.delta_stubs > 0 {
         outln!(

@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn native_ripgrep_preserves_requested_all_mode_in_stats() {
+    let dir = temp_dir("rg_native_all_stats");
+    let log = dir.join("events.jsonl");
+    fs::write(dir.join("f"), "needle\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .current_dir(&dir)
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(run(&["rg", "--all", "--stats", "needle", "f"]).contains("matches"));
+    let stats = run(&["stats", "--since", "all", "--json"]);
+    assert!(
+        stats.starts_with("{\"events\":1,\"raw_bytes\":0,"),
+        "{stats}"
+    );
+    assert!(stats.contains("\"rg_all_calls\":1"), "{stats}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rg_groups_caps_truncates_and_tracks_misses() {
     let dir = temp_dir("rg_search");
     let log = dir.join("events.jsonl");

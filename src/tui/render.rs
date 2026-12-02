@@ -226,7 +226,7 @@ pub(super) fn render_kpi_header(
         return vec![
             format!(
                 "  {} {}  {}    {} {}  {}",
-                t.dim("Net Saved:"),
+                t.dim("Est. net reduction:"),
                 t.pct_color(stats.net_pct, &net_str),
                 t.bar(stats.net_pct, 10),
                 t.dim("Adoption:"),
@@ -266,7 +266,7 @@ pub(super) fn render_kpi_header(
     let card1 = make_card(
         t,
         card_w,
-        "NET SAVED",
+        "EST. NET REDUCTION",
         &t.pct_color(stats.net_pct, &truncate(&net_val, inner)),
         &format!(
             "{} {}",

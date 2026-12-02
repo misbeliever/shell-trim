@@ -176,6 +176,81 @@ fn telemetry_tracks_gross_net_drilldowns_and_misses() {
 }
 
 #[test]
+fn stats_explains_estimated_reduction_and_ripgrep_all_concentration() {
+    let dir = temp_dir("output_reduction");
+    let log = dir.join("events.jsonl");
+    let search = |ts, path, requested, effective, fp, raw, out| {
+        format!(
+            "{{\"ts\":{ts},\"cmd\":\"rg\",\"path\":\"{path}\",\"lang\":\"text\",\"req_mode\":\"{requested}\",\"eff_mode\":\"{effective}\",\"fp\":\"{fp}\",\"total_lines\":10,\"raw_bytes\":{raw},\"out_bytes\":{out},\"raw_tokens\":{raw},\"out_tokens\":{out}}}\n"
+        )
+    };
+    let mut records = String::new();
+    for (ts, cmd, path, mode, fp, raw, out) in [
+        (1, "rg", "rg", "grouped", "same", 100, 20),
+        (2, "rg", "rg", "all", "same", 900, 300),
+        (3, "rg", "grep", "all", "different", 50, 25),
+        (4, "map", "map", "auto", "", 0, 0),
+    ] {
+        let req_mode = if mode == "all" { "all" } else { "auto" };
+        records.push_str(&format!(
+            "{{\"ts\":{ts},\"cmd\":\"{cmd}\",\"path\":\"{path}\",\"lang\":\"text\",\"req_mode\":\"{req_mode}\",\"eff_mode\":\"{mode}\",\"fp\":\"{fp}\",\"total_lines\":10,\"raw_bytes\":{raw},\"out_bytes\":{out},\"raw_tokens\":{raw},\"out_tokens\":{out}}}\n"
+        ));
+    }
+    fs::write(&log, records).unwrap();
+    let report = |flags: &[&str]| {
+        let output = telemetry_command(&log)
+            .args(["stats", "--since", "all"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let json = report(&["--json"]);
+    for expected in [
+        "\"wasted_tokens\":20",
+        "\"net_saved_tokens\":685",
+        "\"token_counts_estimated\":true",
+        "\"sized_calls\":3",
+        "\"median_gross_tokens\":80.0",
+        "\"rg_all_calls\":1",
+        "\"rg_all_raw_share_pct\":85.7",
+        "\"net_pct_without_rg_all\":70.0",
+    ] {
+        assert!(json.contains(expected), "missing {expected}: {json}");
+    }
+    let text = report(&[]);
+    assert!(text.contains("Estimated tool-output reduction"), "{text}");
+    assert!(text.contains("70.0%"), "{text}");
+
+    fs::write(
+        &log,
+        search(1, "rg", "auto", "grouped", "same", 100, 20)
+            + &search(2, "rg", "all", "raw", "same", 0, 0),
+    )
+    .unwrap();
+    let json = report(&["--json"]);
+    for expected in [
+        "\"net_saved_pct\":60.0",
+        "\"rg_all_calls\":1",
+        "\"rg_all_raw_share_pct\":0.0",
+        "\"net_pct_without_rg_all\":80.0",
+    ] {
+        assert!(json.contains(expected), "missing {expected}: {json}");
+    }
+    fs::write(&log, search(2, "rg", "all", "raw", "same", 0, 0)).unwrap();
+    let json = report(&["--json"]);
+    assert!(json.contains("\"rg_all_raw_share_pct\":null"), "{json}");
+    assert!(json.contains("\"net_pct_without_rg_all\":null"), "{json}");
+    let text = report(&[]);
+    assert!(
+        text.contains("rg --all calls: 1, output size unknown"),
+        "{text}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn telemetry_scopes_misses_per_agent_and_model() {
     let dir = temp_dir("telemetry_agents");
     let log = dir.join("events.jsonl");
