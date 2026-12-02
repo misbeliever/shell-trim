@@ -753,7 +753,7 @@ fn atomic_write_with(
     atomic_write_with_mode(path, contents, None, write_contents, |_| Ok(()))
 }
 
-fn atomic_write_with_mode(
+pub(crate) fn atomic_write_with_mode(
     path: &Path,
     contents: &[u8],
     requested_mode: Option<u32>,
@@ -812,7 +812,7 @@ fn set_file_mode(_: &File, _: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn resolve_write_path(path: &Path, depth: usize) -> io::Result<PathBuf> {
+pub(crate) fn resolve_write_path(path: &Path, depth: usize) -> io::Result<PathBuf> {
     if depth >= 40 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

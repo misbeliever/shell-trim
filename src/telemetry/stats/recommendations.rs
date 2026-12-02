@@ -26,9 +26,11 @@ pub(in crate::telemetry) fn collect_recommendations(
                     snap.delta_stubs,
                     rate * 100.0
                 ),
-                next_step: Some(
-                    "Consider: delta = false under [read] in your active config".into(),
-                ),
+                next_step: Some(if delta_enabled {
+                    "Run: trm delta off".into()
+                } else {
+                    "Omit --delta for these reads".into()
+                }),
             });
         }
     }
@@ -41,7 +43,7 @@ pub(in crate::telemetry) fn collect_recommendations(
                     "{repeats} of {eligible} eligible automatic full reads repeated at the same size within 15m (~{} tokens).",
                     fmt_num(tokens)
                 ),
-                next_step: Some("Consider: delta = true under [read] in your active config".into()),
+                next_step: Some("Try: trm read --delta <file> · Enable by default: trm delta on".into()),
             });
         }
     }

@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         Ok(cli::Command::Git(opts)) => finish_code(git_cmd::run(&opts), "trm git", 2),
         Ok(cli::Command::Ls(opts)) => finish_code(fs_cmd::run_ls(&opts), "trm ls", 2),
         Ok(cli::Command::Map(opts)) => finish(map::run(&opts), "trm map", 1),
+        Ok(cli::Command::Delta(enabled)) => finish(config::run_delta(enabled), "trm delta", 1),
         Ok(cli::Command::Find(opts)) => finish_code(fs_cmd::run_find(&opts), "trm find", 2),
         Ok(cli::Command::Pipe(opts)) => finish(pipe::run(&opts), "trm pipe", 1),
         Ok(cli::Command::Hook(target)) => finish(hook::run(target), "trm hook", 1),

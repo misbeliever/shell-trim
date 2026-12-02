@@ -457,15 +457,21 @@ fn delta_recommendation_requires_enough_stubs_and_raw_followups() {
             delta_raw_followups,
             ..StatsSnapshot::default()
         };
-        let report = collect_recommendations(&[], &snap, false, 260, 10_240);
+        let report = collect_recommendations(&[], &snap, true, 260, 10_240);
         let hint = report.actions.iter().find(|hint| {
             hint.next_step
                 .as_deref()
-                .is_some_and(|step| step.contains("delta = false"))
+                .is_some_and(|step| step == "Run: trm delta off")
         });
         assert_eq!(hint.is_some(), expected.is_some());
         if let Some(expected) = expected {
             assert!(hint.unwrap().evidence.contains(expected));
+            let report = collect_recommendations(&[], &snap, false, 260, 10_240);
+            assert!(
+                report.actions.iter().any(|hint| {
+                    hint.next_step.as_deref() == Some("Omit --delta for these reads")
+                })
+            );
         }
     }
 }
@@ -504,7 +510,7 @@ fn recommends_delta_and_map_for_repeated_qualifying_activity() {
             .any(|hint| {
                 hint.next_step
                     .as_deref()
-                    .is_some_and(|step| step.contains("delta = true"))
+                    .is_some_and(|step| step.contains("trm delta on"))
             })
     };
     assert!(recommends_delta(&repeats, false));
@@ -514,7 +520,7 @@ fn recommends_delta_and_map_for_repeated_qualifying_activity() {
         .find(|hint| {
             hint.next_step
                 .as_deref()
-                .is_some_and(|step| step.contains("delta = true"))
+                .is_some_and(|step| step.contains("trm delta on"))
         })
         .unwrap();
     assert!(
