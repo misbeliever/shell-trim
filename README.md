@@ -367,7 +367,7 @@ Use `trm read --delta <file>` or set `delta = true` in the config to opt in. An 
 
 ## Design Principles
 
-- **Zero external crates** — pure Rust stdlib, ~2ms startup. TRM builds offline with an installed Rust toolchain. Cargo needs no dependency downloads.
+- **Zero external crates** — TRM builds offline with an installed Rust toolchain. Cargo needs no dependency downloads.
 - **Never-expand guarantee** — if trimming doesn't save bytes, `trm` transparently falls back to raw output.
 - **Edit-safe by default** — slices (`-r`), peeks (`--head`/`--tail`), and symbol jumps (`-s`) always return exact unmodified lines.
 - **Measure what matters** — tracks both **net savings** (after re-read waste) and **real adoption** (via session log audits).

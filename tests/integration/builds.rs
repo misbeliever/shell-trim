@@ -160,30 +160,41 @@ fn cargo_retries_match_only_the_previous_same_invocation() {
 
 #[test]
 fn cargo_test_trimming_works_live_and_preserves_summary() {
-    // Use an isolated CARGO_TARGET_DIR so the nested `cargo test` never re-links
-    // `target/debug/trm` while sibling integration tests are executing it in parallel.
-    let target_dir = temp_dir("cargo_trim_target");
+    let project = temp_dir("cargo_trim_fixture");
+    fs::create_dir(project.join("src")).unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"trim-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("src/lib.rs"),
+        "#[test]\nfn fixture_passes() { assert_eq!(2 + 2, 4); }\n",
+    )
+    .unwrap();
     let out = trm_command()
-        .env("CARGO_TARGET_DIR", &target_dir)
-        .args(["cargo", "test", "--bin", "trm", "--no-stats"])
+        .current_dir(&project)
+        .env("CARGO_TARGET_DIR", project.join("target"))
+        .env_remove("TRM_QUIET_MS")
+        .args(["cargo", "test", "--offline", "--lib"])
         .output()
         .unwrap();
-    let _ = fs::remove_dir_all(&target_dir);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    fs::remove_dir_all(&project).unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let diagnostics = format!(
+        "status: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
     );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(s.contains("test result: ok."), "got: {s}");
-    assert!(
-        !s.contains("Compiling "),
-        "should strip Compiling noise: {s}"
+    assert!(out.status.success(), "{diagnostics}");
+    assert_eq!(
+        stdout.trim(),
+        "test result: ok. 1 passed; 0 failed",
+        "{diagnostics}"
     );
-    assert!(
-        !s.contains("... ok"),
-        "should strip passing test lines: {s}"
-    );
+    assert!(!stderr.contains("Compiling "), "{diagnostics}");
+    assert!(!stderr.contains("fixture_passes"), "{diagnostics}");
 }
 
 /// A stand-in `cargo` and `swift`, run by `sh`, and the `PATH` that finds them.

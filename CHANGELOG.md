@@ -8,6 +8,11 @@
 
 - **Compact migrated telemetry logs**. When 32 readable fragments accumulate, TRM combines them into one private archive. Interrupted cleanup resumes on the next maintenance pass, and readers use the combined copy while cleanup is pending. This reduces the number of files that stats and audit need to open.
 
+### Maintenance
+
+- Run the Cargo output integration test on a tiny offline fixture to avoid rebuilding TRM inside the test suite. Test failures now show both output streams.
+- Remove stale startup, build-time, and binary-size figures from the documentation.
+
 ## v0.3.13 — Safer Hook Updates and Stricter JSON Parsing
 
 ### Fixes

@@ -58,7 +58,7 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 
 ## 7. Zero External Crates (Including `trm ui`) & TTY-Aware Output
 
-- **Zero dependencies:** Pure Rust `std` across the entire CLI—including JSONL parsing, ISO-8601 dates, ANSI 256-color styling, and the full-screen `trm ui` TUI (`stty` + alternate screen + RAII terminal restore). Keeps startup `< 2ms`, binary ~850 KB, and offline builds `< 1s`.
+- **Zero external crates.** The CLI uses the Rust standard library for JSONL parsing, ISO-8601 dates, ANSI styling, and terminal UI code. It builds offline with an installed Rust toolchain.
 - **TTY-aware styling (`src/style.rs`):** Colors and Unicode progress bars activate only when stdout is a TTY and `NO_COLOR` is unset—agent tool calls and pipes always receive 100% plain text (zero ANSI escape tokens).
 
 ## 8. Collapse `rg → read` Automatically (Zero New Flags to Memorize)
@@ -67,4 +67,4 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 
 ## 9. Scope & Non-Goals (Repo & Shell Traces Only)
 - **In scope:** Deterministic, lossless/drill-down compaction of local repo & shell outputs — source files, code searches, directory trees, git status/diff/log, compiler/test runners, and plain-text logs (consecutive-line deduplication).
-- **Out of scope (left unfiltered):** External documentation, web fetches/HTML, and local PDFs/specs. Unlike structured code and traces, stripping prose risks silently dropping requirements or edge cases and would break `trm`'s zero-dependency, `< 2ms` startup design.
+- **Out of scope (left unfiltered):** External documentation, web fetches/HTML, and local PDFs/specs. Stripping prose risks silently dropping requirements or edge cases.
