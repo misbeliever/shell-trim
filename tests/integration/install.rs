@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn delta_commands_update_only_the_active_read_setting() {
+    let home = temp_dir("delta_command");
+    let default = home.join(".config/trm/config.toml");
+    let run = |action: &str, config: Option<&str>| {
+        let mut cmd = trm_command();
+        cmd.current_dir(&home)
+            .env("TRM_HOME", &home)
+            .env_remove("TRM_CONFIG");
+        if let Some(config) = config {
+            cmd.env("TRM_CONFIG", config);
+        }
+        cmd.args(["delta", action]).output().unwrap()
+    };
+    let success = |action, config| {
+        let out = run(action, config);
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(success("status", None).contains("Delta: off"));
+    assert!(!default.exists());
+    assert!(success("on", None).contains(&format!("Delta: on ({})", default.display())));
+    assert_eq!(
+        fs::read_to_string(&default).unwrap(),
+        "[read]\ndelta = true\n"
+    );
+
+    let path = home.join("custom.toml");
+    let original = "# Header\r\n[read] # Keep\r\n  delta  =  true  # Keep\r\n[stats]\r\nreread_window_secs = 75";
+    fs::write(&path, original).unwrap();
+    assert!(success("off", Some("custom.toml")).contains("Delta: off (custom.toml)"));
+    let expected = original.replace("true", "false");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    assert!(success("status", Some("custom.toml")).contains("Delta: off"));
+    assert!(success("status", None).contains("Delta: on"));
+    success("off", Some("custom.toml"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+
+    for (before, after) in [
+        (
+            "[read]\noutline_lines = 200\n",
+            "[read]\ndelta = true\noutline_lines = 200\n",
+        ),
+        (
+            "delta = false # legacy\n[rg]\n",
+            "delta = true # legacy\n[rg]\n",
+        ),
+        ("read.delta = false\n", "read.delta = true\n"),
+    ] {
+        fs::write(&path, before).unwrap();
+        success("on", Some("custom.toml"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), after);
+    }
+
+    let unsupported = "example = '''\n[read]\ndelta = false\n'''\n";
+    fs::write(&path, unsupported).unwrap();
+    let out = run("on", Some("custom.toml"));
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot safely edit"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), unsupported);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn install_and_uninstall_refuse_damaged_markers_without_touching_the_file() {
     const START: &str = "<!-- trm:start -->";
     const END: &str = "<!-- trm:end -->";

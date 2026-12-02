@@ -208,6 +208,7 @@ pub enum Command {
     Version,
     Read(ReadOptions),
     Map(MapOptions),
+    Delta(Option<bool>),
     Search(SearchOptions),
     /// `head`, `tail` and `sed`: always the real tool
     Native(NativeOptions),
@@ -235,6 +236,7 @@ USAGE:
   trm read <file|-> [files...] [options]   shortened, language-aware reading
   trm cat|head|tail|sed <args...>          the real tool, exact output
   trm map [dir] [--budget N]              repo shape and declarations (default: 600 estimated tokens)
+  trm delta on|off|status                manage unchanged-read stubs in the active config
   trm rg [options] <rg-args...>            grouped ripgrep search
   trm grep [options] <grep-args...>        real grep, exact unless --max/--max-chars
   trm swift [options] <args...>            trim swift build/test output (also: trm swiftc)
@@ -349,6 +351,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "-V" | "--version" | "version" => Ok(Command::Version),
         "read" => parse_read(&args[1..]),
         "map" => parse_map(&args[1..]),
+        "delta" => match &args[1..] {
+            [action] if action == "on" => Ok(Command::Delta(Some(true))),
+            [action] if action == "off" => Ok(Command::Delta(Some(false))),
+            [action] if action == "status" => Ok(Command::Delta(None)),
+            _ => Err("usage: trm delta on|off|status".into()),
+        },
         "cat" => parse_cat_alias(&args[1..]),
         "head" => parse_head_tail_alias(&args[1..], false),
         "tail" => parse_head_tail_alias(&args[1..], true),

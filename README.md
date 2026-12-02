@@ -363,7 +363,7 @@ In automatic mode, Markdown, JSON, and YAML files of at least 10 KiB (10,240 byt
 
 ### Experimental unchanged-read stubs
 
-Use `trm read --delta <file>` or set `delta = true` in the config to opt in. An automatic full-file read can return a one-line stub if the same agent session received the complete, unchanged file within 15 minutes. The timer starts at the last full read. A stub does not extend it. Use `--raw` to print the file again and refresh an active cache entry. The cache stores fingerprints and timestamps locally. Agent instructions, stdin, ranges, symbols, line-numbered reads, and capped output remain outside the experiment. Stats and exported reports show stub counts, estimated tokens avoided, and raw follow-ups within the configured retry window.
+Try it on one file with `trm read --delta <file>`. Use `trm delta on` to enable it by default, `trm delta off` to disable it, and `trm delta status` to see the setting and active config path. An automatic full-file read can return a one-line stub if the same agent session received the complete, unchanged file within 15 minutes. The timer starts at the last full read. A stub does not extend it. Use `--raw` to print the file again and refresh an active cache entry. The cache stores fingerprints and timestamps locally. Agent instructions, stdin, ranges, symbols, line-numbered reads, and capped output remain outside the experiment. Stats and exported reports show stub counts, estimated tokens avoided, and raw follow-ups within the configured retry window.
 
 ## Design Principles
 
