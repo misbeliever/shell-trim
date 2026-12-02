@@ -611,7 +611,7 @@ mod tests {
             &aud,
             &ctx,
         );
-        assert!(overview.contains("NET SAVED"));
+        assert!(overview.contains("EST. NET REDUCTION"));
         assert!(overview.contains("INITIAL CONTEXT"));
         assert!(overview.contains("agy: 3.0K tok"));
         assert!(overview.contains("[24h]"));

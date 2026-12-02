@@ -73,6 +73,11 @@ pub struct StatsSnapshot {
     pub net_saved: isize,
     pub gross_pct: f64,
     pub net_pct: f64,
+    pub median_reduction: Option<f64>,
+    pub sized_calls: usize,
+    pub rg_all_calls: usize,
+    pub rg_all_raw_share_pct: Option<f64>,
+    pub net_pct_without_rg_all: Option<f64>,
     pub wasted_tokens: usize,
     pub misses_count: usize,
     pub drilldowns: usize,
@@ -327,11 +332,28 @@ fn compute_stats(
         ..StatsSnapshot::default()
     };
 
+    let mut reductions = Vec::new();
+    let mut rg_all_raw = 0;
+    let mut rg_all_output = 0;
+    let mut rg_all_retry_waste = 0;
+    let is_rg_all = |e: &Event| e.cmd == "rg" && e.path == "rg" && e.req_mode == "all";
     for e in &events {
         total_raw_bytes += e.raw_bytes;
         total_out_bytes += e.out_bytes;
         snap.raw_tokens += e.raw_tokens;
         snap.out_tokens += e.out_tokens;
+        if is_rg_all(e) {
+            snap.rg_all_calls += 1;
+            rg_all_raw += e.raw_tokens;
+            rg_all_output += e.out_tokens;
+        }
+        if e.raw_bytes > 0
+            && !matches!(e.eff_mode.as_str(), "delta" | "block" | "symbol" | "slice")
+            && !(e.cmd == "read" && e.range.is_some())
+            && !(e.cmd == "git" && matches!(e.path.as_str(), "git:status" | "git:log"))
+        {
+            reductions.push(e.raw_tokens as isize - e.out_tokens as isize);
+        }
         let dmode = e.display_mode().to_string();
         for b in [
             snap.by_cmd.entry(e.cmd.clone()).or_default(),
@@ -445,6 +467,9 @@ fn compute_stats(
         let followup_mode = if is_read { "raw" } else { &next.req_mode };
         snap.misses_count += 1;
         snap.wasted_tokens += e.out_tokens;
+        if is_rg_all(e) || is_rg_all(next) {
+            rg_all_retry_waste += e.out_tokens;
+        }
         snap.misses.push(TrimMiss {
             session: e.session.clone(),
             ts: e.ts,
@@ -473,6 +498,24 @@ fn compute_stats(
     snap.net_saved = snap.gross_saved - snap.wasted_tokens as isize;
     snap.gross_pct = pct(snap.gross_saved, snap.raw_tokens);
     snap.net_pct = pct(snap.net_saved, snap.raw_tokens);
+    snap.sized_calls = reductions.len();
+    if !reductions.is_empty() {
+        reductions.sort_unstable();
+        let mid = reductions.len() / 2;
+        snap.median_reduction =
+            Some((reductions[(reductions.len() - 1) / 2] as f64 + reductions[mid] as f64) / 2.0);
+    }
+    if snap.rg_all_calls > 0 {
+        snap.rg_all_raw_share_pct =
+            (snap.raw_tokens > 0).then(|| pct(rg_all_raw as isize, snap.raw_tokens));
+        let remaining_raw = snap.raw_tokens - rg_all_raw;
+        if remaining_raw > 0 {
+            let remaining_net = snap.net_saved - rg_all_raw as isize
+                + rg_all_output as isize
+                + rg_all_retry_waste as isize;
+            snap.net_pct_without_rg_all = Some(pct(remaining_net, remaining_raw));
+        }
+    }
 
     // Count verified `rg:block` turns saved (not followed by a `read` within window)
     for (i, e) in events.iter().enumerate() {

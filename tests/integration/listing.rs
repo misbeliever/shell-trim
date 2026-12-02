@@ -76,7 +76,7 @@ fn ls_find_and_ui_once_work() {
     let ui_s = String::from_utf8(ui.stdout).unwrap();
     assert!(ui_s.contains("1 Overview"), "got: {ui_s}");
     assert!(ui_s.contains("5 Context"), "got: {ui_s}");
-    assert!(ui_s.contains("Net Saved:"), "got: {ui_s}");
+    assert!(ui_s.contains("Est. net reduction:"), "got: {ui_s}");
 
     let _ = fs::remove_dir_all(&dir);
 }

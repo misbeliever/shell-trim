@@ -14,6 +14,24 @@ pub(super) fn render_overview_tab(
     aud: &AuditSummary,
     body: &mut Vec<String>,
 ) {
+    body.push(t.dim("Estimated tool-output reduction · tokens estimated from bytes"));
+    if let Some(median) = stats.median_reduction {
+        body.push(t.dim(&format!(
+            "Median gross reduction: {median:.1} tok ({} sized calls)",
+            stats.sized_calls
+        )));
+    }
+    if stats.rg_all_calls > 0 {
+        let share = stats.rg_all_raw_share_pct.map_or_else(
+            || "output size unknown".into(),
+            |share| format!("{share:.1}% of recorded raw output"),
+        );
+        body.push(t.dim(&format!("rg --all calls: {} · {share}", stats.rg_all_calls)));
+        if let Some(pct) = stats.net_pct_without_rg_all {
+            body.push(t.dim(&format!("Net reduction without rg --all: {pct:.1}%")));
+        }
+    }
+    body.push(String::new());
     let recommendation_count = stats.recommendations.actions.len();
     body.push(if recommendation_count == 0 {
         t.dim("Recommendations: 0  ·  press 6 to view")

@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- **Show what drives estimated tool-output reduction**. Stats and the dashboard show the median reduction across calls with recorded baselines, the share of raw output from `rg --all`, and the net estimate after excluding those calls and their matched retry adjustments. Native ripgrep passthrough counts toward `rg --all` usage, with output size reported as unknown when no baseline is available.
+
 - **Explain Claude Code hook behavior by mode in `trm doctor`**. For a configured Bash hook, doctor describes eligible rewrites in Manual, Accept edits, and Plan, and shows how to use TRM explicitly in Auto.
 
 ### Performance
