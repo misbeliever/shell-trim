@@ -4,6 +4,8 @@
 
 ### Performance
 
+- **Speed up compact Git status at repository roots**. TRM checks operation markers directly in a standard local `.git` directory and skips a second Git subprocess. It uses Git's directory lookup for other layouts and Git environment overrides.
+
 - **Compact migrated telemetry logs**. When 32 readable fragments accumulate, TRM combines them into one private archive. Interrupted cleanup resumes on the next maintenance pass, and readers use the combined copy while cleanup is pending. This reduces the number of files that stats and audit need to open.
 
 ## v0.3.13 — Safer Hook Updates and Stricter JSON Parsing

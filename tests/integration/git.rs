@@ -2,6 +2,71 @@ use super::*;
 
 #[cfg(unix)]
 #[test]
+fn compact_status_skips_git_dir_lookup_at_a_normal_repo_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("git_status_lookup");
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join("nested")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(repo.join(".git/BISECT_LOG"), "").unwrap();
+    let blocked = repo.join("blocked");
+    let fake_git = blocked.join(".git");
+    fs::create_dir_all(fake_git.join("objects")).unwrap();
+    fs::create_dir_all(fake_git.join("refs")).unwrap();
+    fs::write(fake_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::set_permissions(fake_git.join("refs"), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let trace = dir.join("trace");
+    let git = dir.join("git");
+    fs::write(&git, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$TRM_TEST_GIT_TRACE\"\nPATH=\"$TRM_TEST_NATIVE_PATH\" exec git \"$@\"\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let native_path = std::env::var("PATH").unwrap();
+    for (cwd, explicit_git_dir, expected) in [
+        (repo.clone(), false, "status\n"),
+        (repo.join("nested"), false, "status\nrev-parse\n"),
+        (repo.clone(), true, "status\nrev-parse\n"),
+        (blocked.clone(), false, "status\nrev-parse\n"),
+    ] {
+        // A privileged process can traverse the fixture despite its mode.
+        if cwd == blocked && fs::metadata(fake_git.join("refs/.")).is_ok() {
+            continue;
+        }
+        fs::write(&trace, "").unwrap();
+        let mut cmd = trm_command();
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"GIT_") {
+                cmd.env_remove(key);
+            }
+        }
+        if explicit_git_dir {
+            cmd.env("GIT_DIR", repo.join(".git"));
+        }
+        let out = cmd
+            .args(["git", "status"])
+            .current_dir(cwd)
+            .env("PATH", format!("{}:{native_path}", dir.display()))
+            .env("TRM_TEST_NATIVE_PATH", &native_path)
+            .env("TRM_TEST_GIT_TRACE", &trace)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("bisect in progress"));
+        assert_eq!(fs::read_to_string(&trace).unwrap(), expected);
+    }
+    fs::set_permissions(fake_git.join("refs"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn git_summaries_keep_operation_state_modes_and_requested_commits() {
     let dir = temp_dir("git_state");
     let git = |args: &[&str]| {

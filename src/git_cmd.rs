@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use crate::cli::ExecTrimOptions;
@@ -157,15 +158,9 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
 
 /// What porcelain output leaves out: an unfinished merge, rebase and the like.
 fn operations_in_progress() -> Vec<&'static str> {
-    // This worktree's own git directory
-    let Ok(out) = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .output()
-    else {
+    let Some(dir) = status_git_dir() else {
         return Vec::new();
     };
-    let dir = String::from_utf8_lossy(&out.stdout);
-    let dir = std::path::Path::new(dir.trim_end_matches(['\r', '\n']));
     [
         ("MERGE_HEAD", "merge"),
         ("rebase-merge", "rebase"),
@@ -179,6 +174,33 @@ fn operations_in_progress() -> Vec<&'static str> {
     .filter(|(marker, _)| dir.join(marker).exists())
     .map(|(_, name)| name)
     .collect()
+}
+
+fn status_git_dir() -> Option<PathBuf> {
+    let local = Path::new(".git");
+    // Let Git resolve discovery overrides, gitfiles, and unusual repository layouts.
+    if !std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_"))
+        && local.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        // Looking up "." also requires permission to traverse the directory.
+        && local.join("objects/.").is_dir()
+        && local.join("refs/.").is_dir()
+        && !local.join("commondir").exists()
+        && let Ok(head) = std::fs::read_to_string(local.join("HEAD"))
+        && head
+            .trim_end()
+            .strip_prefix("ref: refs/")
+            .is_some_and(|name| !name.is_empty())
+    {
+        return Some(local.to_path_buf());
+    }
+
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .ok()?;
+    let dir = String::from_utf8_lossy(&out.stdout);
+    let dir = dir.trim_end_matches(['\r', '\n']);
+    (out.status.success() && !dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
 pub fn format_porcelain_status(porcelain: &str) -> String {
