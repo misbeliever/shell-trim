@@ -2533,6 +2533,47 @@ fn grep_matches_native_stdio_and_status_without_ripgrep_on_path() {
 }
 
 #[test]
+fn grep_keeps_the_bytes_of_a_line_that_is_not_utf8() {
+    let dir = temp_dir("grep_invalid_utf8");
+    // The stray byte sits inside the part a cut would show, so a lossy cut would change it
+    let mut text = b"needle a\xffb ".to_vec();
+    text.extend(b"x".repeat(200));
+    text.extend(b"\nneedle ");
+    text.extend(b"y".repeat(200));
+    text.push(b'\n');
+    fs::write(dir.join("f"), &text).unwrap();
+
+    // The C locale makes grep match bytes that are not valid UTF-8
+    let native = Command::new("grep")
+        .args(["-n", "needle", "f"])
+        .current_dir(&dir)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let wrapped = trm_command()
+        .args(["grep", "--max-chars", "40", "-n", "needle", "f"])
+        .current_dir(&dir)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+
+    assert_eq!(wrapped.status, native.status);
+    let shown = wrapped.stdout.split(|&b| b == b'\n').collect::<Vec<_>>();
+    let original = native.stdout.split(|&b| b == b'\n').collect::<Vec<_>>();
+    assert_eq!(
+        shown[0], original[0],
+        "the line with a stray byte is shown as grep wrote it"
+    );
+    assert!(
+        shown[1].len() < original[1].len(),
+        "a valid long line is still cut"
+    );
+    assert!(wrapped.stderr.is_empty(), "{:?}", wrapped.stderr);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn grep_limits_are_taken_only_before_greps_own_arguments() {
     let dir = temp_dir("grep_limit_place");
     fs::write(dir.join("many.txt"), "needle\n".repeat(60)).unwrap();

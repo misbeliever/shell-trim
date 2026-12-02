@@ -424,9 +424,12 @@ fn stream_capped(
             continue;
         }
         let text = line.strip_suffix(b"\n").unwrap_or(&line);
-        // Short and binary lines keep their original bytes
+        // Short, binary and non-UTF-8 lines keep their original bytes: a cut would show
+        // U+FFFD where the file has other bytes, and an edit copied from it would not match
         let cut = (text.len() > max_chars && !text.contains(&0))
-            .then(|| truncate_clean(&String::from_utf8_lossy(text), max_chars) + "\n")
+            .then(|| std::str::from_utf8(text).ok())
+            .flatten()
+            .map(|text| truncate_clean(text, max_chars) + "\n")
             .filter(|cut| cut.len() < line.len());
         let shown = cut.as_ref().map_or(&line[..], |cut| cut.as_bytes());
         crate::output::write_flush(shown)?;

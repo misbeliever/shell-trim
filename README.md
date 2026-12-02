@@ -79,7 +79,7 @@ trm doctor
 ```
 
 <details>
-<summary>Or build from source (Rust, zero dependencies, compiles offline in &lt; 10s)</summary>
+<summary>Or build from source (Rust, offline, zero dependencies)</summary>
 
 ```bash
 git clone https://github.com/misbeliever/shell-trim.git
@@ -123,6 +123,8 @@ trm read src/big.ts --outline
 ```
 
 **Exact bytes.** `--raw`, `-r`, `--head` and `--tail` print the selected bytes unchanged, including CRLF line endings, invalid UTF-8 and a missing final newline. Adding `-L`, `-c` or `--max-lines`, choosing a text mode, or using `auto` or `-s` produces text: if invalid bytes show up in it as `�`, a notice says so. `trm read` skips binary files (a NUL byte near the start); `trm cat` copies any file exactly.
+
+**Large files.** Default trimming can buffer the whole file, even when it prints only a short result. For large text files, `--raw`, `-r`, `--head` and `--tail` stream the selected bytes when used without text-formatting options.
 
 **How `auto` mode stays edit-safe:**
 | Condition | Effective Mode | Behavior |
@@ -365,7 +367,7 @@ Use `trm read --delta <file>` or set `delta = true` in the config to opt in. An 
 
 ## Design Principles
 
-- **Zero external crates** — pure Rust stdlib, compiles offline in `< 1s`, ~2ms startup.
+- **Zero external crates** — pure Rust stdlib, ~2ms startup. TRM builds offline with an installed Rust toolchain. Cargo needs no dependency downloads.
 - **Never-expand guarantee** — if trimming doesn't save bytes, `trm` transparently falls back to raw output.
 - **Edit-safe by default** — slices (`-r`), peeks (`--head`/`--tail`), and symbol jumps (`-s`) always return exact unmodified lines.
 - **Measure what matters** — tracks both **net savings** (after re-read waste) and **real adoption** (via session log audits).

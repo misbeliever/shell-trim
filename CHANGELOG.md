@@ -4,6 +4,7 @@
 
 ### Fixes
 
+- **Preserve invalid UTF-8 in `trm grep` matches**. With `--max-chars`, including the hook's default limits, matches containing invalid UTF-8 are shown exactly as grep wrote them. Valid long matches can still be shortened.
 - **Create private directories for `TRM_LOG_PATH`**. On Unix, TRM creates missing parent directories for a custom log with owner-only permissions (`0700` before applying the umask). Existing directories keep their permissions.
 
 ## v0.3.11 — Pipeline Audit and Native Git Passthrough
