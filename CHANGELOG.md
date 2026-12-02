@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.13 — Safer Hook Updates and Stricter JSON Parsing
+
 ### Fixes
 
 - **Reject invalid JSON numbers and strings**. The shared parser rejects leading zeros in numbers and unescaped control characters in strings. Antigravity uninstall preserves malformed hook files while still cleaning up managed rules.
