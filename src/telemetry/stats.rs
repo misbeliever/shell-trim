@@ -97,7 +97,7 @@ pub struct StatsSnapshot {
     pub delta_retries: Vec<(u64, Option<String>)>,
     /// Of `block_expansions`, those no `trm read` followed within the window
     pub turns_saved: usize,
-    /// `rg` block expansions whose session is known
+    /// `rg` block expansions older than the window whose session is known
     pub block_expansions: usize,
     pub daily_saved: Vec<usize>, // last 7 days net tokens saved (oldest -> newest)
     pub by_cmd: BTreeMap<String, Bucket>,
@@ -571,7 +571,9 @@ fn compute_stats(
     // Block expansions that no `trm read` followed. Other follow-ups are not recorded, and
     // without a session id one agent's read could be taken for another's
     for (i, e) in events.iter().enumerate() {
-        if e.cmd == "rg" && e.eff_mode == "block" && e.session.is_some() {
+        // A newer expansion may still get its read
+        let settled = now.saturating_sub(e.ts) > reread_window_secs;
+        if e.cmd == "rg" && e.eff_mode == "block" && e.session.is_some() && settled {
             snap.block_expansions += 1;
             let followed_by_read = events[i + 1..]
                 .iter()

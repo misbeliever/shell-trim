@@ -280,9 +280,9 @@ trm map src --budget 400
 The map shows entry points, directory counts, and selected top-level declarations with line references. It uses tracked files when Git is available and a filtered directory walk otherwise. It favors source directories and public declarations, caps declarations per file, and shows tests and fixtures as counts unless you map those directories directly. The default budget is 600 estimated output tokens. Roughly one quarter is available for repo shape, with the rest used for symbols and omission counts. Use `--budget N` for a different budget (minimum 32).
 
 ### `trm stats` (alias: `trm gain`) — Net Savings & Auto-Tuning
-`trm stats` also reports how many `rg` block expansions no `trm read` followed within that window, out of those with a known session. Native reads and edits are not recorded, so this is not a count of saved turns.
-
 `trm stats` estimates net token savings and flags **possible trim misses** when an agent requests raw or full output after a matching trimmed run within 180 seconds by default. Each retry is compared with the immediately preceding matching run for that agent and session. Command matches use the original arguments and working directory. Older command events without a fingerprint still contribute to savings. A narrow reread after an outline counts as a drill-down. A raw retry can also be a deliberate verification run.
+
+`trm stats` also reports how many `rg` block expansions no `trm read` followed within that window, out of those with a known session that are older than the window. Native reads and edits are not recorded, so this is not a count of saved turns.
 
 ```bash
 trm stats -s 7d -a -m -l --misses --recommend

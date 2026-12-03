@@ -8,7 +8,7 @@
 
 ### Improvements
 
-- **Count block expansions honestly**. `trm stats` shows how many `rg` block expansions had no follow-up `trm read`, out of the total. Events without a session id are no longer counted, here or in the dashboard's "1-call rg".
+- **Count block expansions honestly**. `trm stats` shows how many `rg` block expansions had no follow-up `trm read`, out of the total. Events without a session id, and expansions too new to have had their follow-up, are not counted, here or in the dashboard's "1-call rg".
 
 - **Say how much changed in files `trm git diff` skips**. Skipped files now show `+N/-M`, or that a binary file changed. Generated `*.pb.go` files are skipped like lockfiles; `--all` or `--raw` shows them.
 

@@ -2104,22 +2104,34 @@ fn folders_trm_creates_for_a_named_log_are_private() {
 }
 
 #[test]
-fn stats_counts_block_expansions_only_where_the_session_is_known() {
+fn stats_counts_settled_block_expansions_followed_within_their_session() {
     let dir = temp_dir("block_follow_ups");
     let log = dir.join("events.jsonl");
-    let event = |ts: u32, cmd: &str, mode: &str, session: &str| {
+    let event = |ts: u64, cmd: &str, mode: &str, session: &str| {
         format!(
             "{{\"ts\":{ts},\"cmd\":\"{cmd}\",\"path\":\"x\",\"lang\":\"text\",\"req_mode\":\"{mode}\",\"eff_mode\":\"{mode}\",\"raw_bytes\":10,\"out_bytes\":10,\"raw_tokens\":3,\"out_tokens\":3{session}}}\n"
         )
     };
     let (a, b) = (",\"session\":\"a\"", ",\"session\":\"b\"");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     fs::write(
         &log,
         [
+            // Another session's read inside the window does not follow it
             event(1000, "rg", "block", a),
+            event(1001, "read", "raw", b),
+            // Followed on the last second of the window
             event(2000, "rg", "block", b),
-            event(2001, "read", "raw", b),
-            event(3000, "rg", "block", ""),
+            event(2180, "read", "raw", b),
+            // Read one second too late
+            event(3000, "rg", "block", a),
+            event(3181, "read", "raw", a),
+            // Not counted: no session, and too new to tell
+            event(4000, "rg", "block", ""),
+            event(now, "rg", "block", a),
         ]
         .concat(),
     )
@@ -2130,7 +2142,7 @@ fn stats_counts_block_expansions_only_where_the_session_is_known() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("rg block expansions with no follow-up trm read: 1 of 2"),
+        text.contains("rg block expansions with no follow-up trm read: 2 of 3"),
         "{text}"
     );
     let _ = fs::remove_dir_all(&dir);
