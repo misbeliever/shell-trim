@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.14 — Delta Controls, Clearer Savings, and Faster Git Status
 
 ### Improvements
 
@@ -18,6 +18,9 @@
 
 ### Maintenance
 
+- Add repeatable local benchmarks for read latency and Claude tool output. Report the build version in MCP probes.
+- Use a stable hash and expand the unchanged-read cache to 4,096 slots to reduce collisions.
+- Run release artifact downloads and publishing on Node.js 24 using pinned GitHub Actions.
 - Run the Cargo output integration test on a tiny offline fixture to avoid rebuilding TRM inside the test suite. Test failures now show both output streams.
 - Remove stale startup, build-time, and binary-size figures from the documentation.
 
