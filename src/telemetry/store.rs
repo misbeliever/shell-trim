@@ -319,7 +319,13 @@ fn fallback_log_path() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("TRM_TELEMETRY_DIR") {
         return Some(PathBuf::from(dir).join("fallback/events.jsonl"));
     }
-    Some(PathBuf::from(format!("/tmp/trm-telemetry-{}", effective_uid())).join("events.jsonl"))
+    Some(
+        PathBuf::from(format!(
+            "/tmp/trm-telemetry-{}",
+            crate::sys::effective_uid()
+        ))
+        .join("events.jsonl"),
+    )
 }
 
 fn legacy_fallback_log_path() -> Option<PathBuf> {
@@ -393,20 +399,6 @@ pub(super) fn migrated_log_paths_in(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(unix)]
-pub(crate) fn effective_uid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: geteuid has no preconditions and does not access memory.
-    unsafe { geteuid() }
-}
-
-#[cfg(not(unix))]
-fn effective_uid() -> u32 {
-    0
-}
-
 fn prepare_log_path(path: &Path) -> bool {
     if env::var("TRM_LOG_PATH").is_err()
         && path == primary_log_path()
@@ -456,7 +448,7 @@ pub(super) fn prepare_private_dir(path: &Path) -> bool {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
-        if !meta.is_dir() || meta.uid() != effective_uid() {
+        if !meta.is_dir() || meta.uid() != crate::sys::effective_uid() {
             return false;
         }
         if meta.mode() & 0o777 != 0o700
@@ -490,7 +482,7 @@ pub(super) fn open_log(path: &Path) -> Option<File> {
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.uid() != effective_uid() {
+        if !meta.is_file() || meta.uid() != crate::sys::effective_uid() {
             return None;
         }
         if meta.mode() & 0o777 != 0o600 {
@@ -523,7 +515,7 @@ fn open_log_readonly(path: &Path) -> Option<File> {
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.uid() != effective_uid() {
+        if !meta.is_file() || meta.uid() != crate::sys::effective_uid() {
             return None;
         }
         if meta.mode() & 0o777 != 0o600 {
@@ -545,7 +537,7 @@ fn read_log(path: &Path) -> Option<String> {
 fn owned_regular_file(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == effective_uid())
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == crate::sys::effective_uid())
 }
 
 #[cfg(test)]
@@ -624,18 +616,8 @@ pub(super) struct TelemetryLock(File);
 impl Drop for TelemetryLock {
     fn drop(&mut self) {
         #[cfg(unix)]
-        unsafe {
-            flock(self.0.as_raw_fd(), 8);
-        }
+        crate::sys::unlock_file(&self.0);
     }
-}
-
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 fn telemetry_lock(shared: bool) -> Option<TelemetryLock> {
@@ -679,10 +661,8 @@ fn lock_file(path: PathBuf, shared: bool) -> Option<TelemetryLock> {
         open_log(&path)?
     };
     #[cfg(unix)]
-    {
-        if unsafe { flock(file.as_raw_fd(), if shared { 1 } else { 2 }) } != 0 {
-            return None;
-        }
+    if !crate::sys::lock_file(&file, shared) {
+        return None;
     }
     Some(TelemetryLock(file))
 }

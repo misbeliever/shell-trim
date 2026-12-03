@@ -7,8 +7,6 @@
 //! Every other I/O error is still reported with its message.
 
 use std::io::{self, Write};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -161,7 +159,7 @@ fn is_agent_capture(file: &std::fs::File) -> bool {
     let Ok(session) = std::env::var("CLAUDE_CODE_SESSION_ID") else {
         return false;
     };
-    let Some(path) = file_path(file) else {
+    let Some(path) = crate::sys::file_path(file) else {
         return false;
     };
     // macOS reports /tmp as /private/tmp
@@ -172,39 +170,10 @@ fn is_agent_capture(file: &std::fs::File) -> bool {
         return false;
     };
     let parts: Vec<_> = rest.iter().collect();
-    let user = format!("claude-{}", crate::telemetry::effective_uid());
+    let user = format!("claude-{}", crate::sys::effective_uid());
     matches!(parts[..], [root, _project, id, tasks, _]
         if root == user.as_str() && id == session.as_str() && tasks == "tasks")
         && path.extension().is_some_and(|ext| ext == "output")
-}
-
-#[cfg(target_os = "linux")]
-fn file_path(file: &std::fs::File) -> Option<PathBuf> {
-    use std::os::fd::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
-}
-
-#[cfg(target_os = "macos")]
-fn file_path(file: &std::fs::File) -> Option<PathBuf> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStringExt;
-
-    unsafe extern "C" {
-        fn fcntl(fd: i32, command: i32, ...) -> i32;
-    }
-    const F_GETPATH: i32 = 50;
-    let mut buffer = vec![0u8; 1024]; // MAXPATHLEN
-    // SAFETY: F_GETPATH writes a NUL-terminated path of at most MAXPATHLEN bytes.
-    if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buffer.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    buffer.truncate(buffer.iter().position(|&b| b == 0)?);
-    Some(std::ffi::OsString::from_vec(buffer).into())
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn file_path(_: &std::fs::File) -> Option<std::path::PathBuf> {
-    None
 }
 
 #[cfg(not(unix))]

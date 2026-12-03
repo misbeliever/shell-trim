@@ -110,11 +110,7 @@ fn is_private_dir(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        // SAFETY: geteuid takes no arguments and returns the process's effective user ID.
-        let uid = unsafe { geteuid() };
+        let uid = crate::sys::effective_uid();
         fs::symlink_metadata(path)
             .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
     }
