@@ -101,7 +101,10 @@ fn private_log_open_creates_and_repairs_permissions() {
         writeln!(file, "new event").unwrap();
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), "old event\nnew event\n");
-    assert_eq!(fs::metadata(&path).unwrap().uid(), effective_uid());
+    assert_eq!(
+        fs::metadata(&path).unwrap().uid(),
+        crate::sys::effective_uid()
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

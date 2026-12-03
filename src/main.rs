@@ -25,6 +25,7 @@ mod search;
 mod stream;
 mod style;
 mod swift;
+mod sys;
 mod telemetry;
 mod tui;
 mod turn_savings;
