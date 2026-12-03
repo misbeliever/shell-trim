@@ -870,7 +870,8 @@ fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
     let log = dir.join("events.jsonl");
     let config = dir.join("config.toml");
     let file = dir.join("notes.txt");
-    let first = "Original content. ".repeat(20) + "\n";
+    let first = "Original content. ".repeat(9_000) + "\n";
+    fs::write(&config, "[read]\nminified_bytes = 1000000\n").unwrap();
     let changed = first.replace("Original", "Modified");
     assert_eq!(first.len(), changed.len());
     fs::write(&file, &first).unwrap();
@@ -893,7 +894,7 @@ fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let dir_cache = dir.join(".cache/trm/read-delta-v1");
+    let dir_cache = dir.join(".cache/trm/read-delta-v2");
     assert_eq!(run("first", &["read", "notes.txt"]), first);
     assert!(!dir_cache.exists());
     assert_ne!(
@@ -906,6 +907,12 @@ fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
     assert!(!dir_cache.exists());
     assert_eq!(run("first", &["read", "notes.txt", "--delta"]), first);
 
+    let old_cache = dir.join(".cache/trm/read-delta-v1");
+    fs::rename(&dir_cache, &old_cache).unwrap();
+    // Even a matching record in the old namespace must not suppress a read.
+    assert_eq!(run("first", &["read", "notes.txt", "--delta"]), first);
+    assert!(old_cache.is_dir());
+
     let absolute = file.to_str().unwrap();
     let stub = run("first", &["read", absolute, "--delta"]);
     assert!(stub.contains("unchanged since full read"), "{stub}");
@@ -913,8 +920,14 @@ fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
     assert_eq!(run("first", &["read", absolute, "--raw"]), first);
     assert_eq!(run("second", &["read", absolute, "--delta"]), first);
 
+    assert_eq!(
+        run("streamed", &["read", absolute, "--raw", "--delta"]),
+        first
+    );
+    assert!(run("streamed", &["read", absolute, "--delta"]).contains("unchanged since full read"));
+
     fs::write(&file, &changed).unwrap();
-    fs::write(&config, "[read]\ndelta = true\n").unwrap();
+    fs::write(&config, "[read]\ndelta = true\nminified_bytes = 1000000\n").unwrap();
     assert_eq!(run("first", &["read", absolute]), changed);
     assert!(run("first", &["read", absolute]).contains("unchanged since full read"));
 
@@ -930,18 +943,100 @@ fn delta_reads_require_a_recent_complete_read_in_the_same_session() {
     }
     assert_eq!(run("first", &["read", absolute]), changed);
     let stats = run("first", &["stats", "--json"]);
-    assert!(stats.contains(r#""delta_stubs":2"#), "{stats}");
+    assert!(stats.contains(r#""delta_stubs":3"#), "{stats}");
     assert!(stats.contains(r#""delta_raw_followups":1"#), "{stats}");
     assert!(stats.contains(r#""trim_misses":0"#), "{stats}");
     assert!(!stats.contains(r#""stub_tokens_avoided":0"#), "{stats}");
     let stats = run("first", &["stats", "--recommend"]);
     assert!(
-        stats.contains("Delta stubs: 2 (1 --raw follow-ups)"),
+        stats.contains("Delta stubs: 3 (1 --raw follow-ups)"),
         "{stats}"
     );
     assert!(!stats.contains("delta = false"), "{stats}");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_read_ignores_nonregular_delta_cache_entries() {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = temp_dir("delta_special_slot");
+    let content = "A line with sufficient content for a Delta stub.\n".repeat(12);
+    fs::write(dir.join("notes.txt"), &content).unwrap();
+    let command = || {
+        let mut command = trm_command();
+        command
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_AGENT", "codex")
+            .env("TRM_SESSION", "special-slot")
+            .env_remove("USER");
+        command
+    };
+    let initial = command()
+        .args(["read", "--raw", "--delta", "notes.txt"])
+        .output()
+        .unwrap();
+    assert!(initial.status.success());
+    assert_eq!(initial.stdout, content.as_bytes());
+
+    let slot = fs::read_dir(dir.join(".cache/trm/read-delta-v2"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let old = dir.join("old-slot");
+    fs::rename(&slot, &old).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&slot)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut child = command()
+        .args(["read", "--raw", "notes.txt"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    let output = rx.recv_timeout(Duration::from_secs(5));
+    if output.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert_eq!(
+        output.expect("raw read blocked on a cache FIFO").unwrap(),
+        content.as_bytes()
+    );
+    assert!(status.success());
+
+    fs::remove_file(&slot).unwrap();
+    symlink(&old, &slot).unwrap();
+    let before = fs::read(&old).unwrap();
+    let full = command()
+        .args(["read", "--delta", "notes.txt"])
+        .output()
+        .unwrap();
+    assert!(full.status.success());
+    assert_eq!(full.stdout, content.as_bytes());
+    assert_eq!(fs::read(&old).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -953,7 +1048,7 @@ fn delta_reads_fall_back_when_home_cache_is_unwritable() {
         std::process::id(),
         dir.file_name().unwrap().to_string_lossy()
     );
-    let fallback = PathBuf::from(format!("/tmp/trm-read-delta-v1-{user}"));
+    let fallback = PathBuf::from(format!("/tmp/trm-read-delta-v2-{user}"));
     fs::write(dir.join(".cache"), "blocks cache directory creation").unwrap();
     let content = "A line worth remembering in the fallback cache.\n".repeat(8);
     fs::write(dir.join("notes.txt"), &content).unwrap();

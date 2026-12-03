@@ -3,7 +3,6 @@ use std::cell::OnceCell;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::fs::File;
-use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -13,6 +12,7 @@ use crate::config::ConfigSnapshot;
 use crate::filter::{self, FilterStrength, FilteredItem};
 use crate::lang::Language;
 use crate::outline;
+use crate::read_delta::{DeltaRead, Fingerprint};
 use crate::telemetry;
 
 const BINARY_SNIFF_BYTES: usize = 8192;
@@ -393,17 +393,21 @@ fn run_single(
         && path != "-"
         && (delta_enabled || opts.mode == ReadMode::Raw)
     {
-        let mut hasher = DefaultHasher::new();
-        hasher.write(&input.bytes);
-        crate::read_delta::DeltaRead::load(path, hasher.finish(), delta_enabled)
+        DeltaRead::load(path, delta_enabled).map(|entry| {
+            let mut fingerprint = Fingerprint::new();
+            fingerprint.write(&input.bytes);
+            (entry, fingerprint.finish())
+        })
     } else {
         None
     };
     if delta_enabled
         && mode == ReadMode::Auto
-        && let Some((now, since)) = delta_read.as_ref().and_then(|entry| {
+        && let Some((now, since)) = delta_read.as_ref().and_then(|(entry, content)| {
             let now = telemetry::now_secs();
-            entry.unchanged_since(now).map(|since| (now, since))
+            entry
+                .unchanged_since(*content, now)
+                .map(|since| (now, since))
         })
     {
         let message = format!(
@@ -441,8 +445,8 @@ fn run_single(
         opts.log_stats,
         (!opts.delta).then_some(snapshot),
     )?;
-    if let Some(entry) = delta_read {
-        entry.remember(telemetry::now_secs());
+    if let Some((entry, content)) = delta_read {
+        entry.remember(content, telemetry::now_secs());
     }
     Ok(())
 }
@@ -648,10 +652,15 @@ fn run_raw_stream(
         .then(|| config.get_or_init(|| ConfigSnapshot::load(opts.log_stats)));
     let (mut bytes, mut newlines) = (0usize, 0usize);
     let mut last = b'\n';
-    let mut hasher = DefaultHasher::new();
+    let mut delta_read = snapshot.and_then(|snapshot| {
+        DeltaRead::load(path, opts.delta || snapshot.settings.delta)
+            .map(|entry| (entry, Fingerprint::new()))
+    });
     while count > 0 {
         let chunk = &buf[..count];
-        hasher.write(chunk);
+        if let Some((_, fingerprint)) = delta_read.as_mut() {
+            fingerprint.write(chunk);
+        }
         bytes += chunk.len();
         newlines += chunk.iter().filter(|&&b| b == b'\n').count();
         last = chunk[count - 1];
@@ -677,11 +686,8 @@ fn run_raw_stream(
             snapshot.filter(|_| !opts.delta),
         );
     }
-    if let Some(snapshot) = snapshot {
-        let delta = opts.delta || snapshot.settings.delta;
-        if let Some(entry) = crate::read_delta::DeltaRead::load(path, hasher.finish(), delta) {
-            entry.remember(telemetry::now_secs());
-        }
+    if let Some((entry, fingerprint)) = delta_read {
+        entry.remember(fingerprint.finish(), telemetry::now_secs());
     }
     Ok(())
 }
