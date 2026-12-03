@@ -276,11 +276,17 @@ mod tests {
 
     #[test]
     fn probes_mock_stdio_mcp_server() {
-        let script = r#"read line; read line; read line; echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"Runs alpha","inputSchema":{"type":"object"}}]}}'"#;
+        let script = r#"IFS= read -r line
+case "$line" in
+    *"\"version\":\"$TRM_TEST_VERSION\""*) ;;
+    *) exit 1 ;;
+esac
+read line; read line
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"Runs alpha","inputSchema":{"type":"object"}}]}}'"#;
         let transport = McpTransport::Stdio {
             command: "sh".into(),
             args: vec!["-c".into(), script.into()],
-            env: Vec::new(),
+            env: vec![("TRM_TEST_VERSION".into(), env!("CARGO_PKG_VERSION").into())],
         };
         let res = probe_mcp_server(&transport, &std::env::temp_dir());
         assert!(res.status.starts_with("ok "), "status={}", res.status);

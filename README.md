@@ -46,6 +46,10 @@ trm cargo build --release --locked
 python3 scripts/benchmark-listings.py target/release/trm
 ```
 
+### Search and test output benchmark
+
+Run `python3 scripts/benchmark-claude-tools.py target/release/trm` with Cargo and ripgrep installed. It compares five synthetic searches with identical match sets and runs passing and failing Cargo tests. The report counts stdout and stderr together and shows exit status alongside estimated tokens. Use paired Claude sessions to measure adoption and follow-up output.
+
 ### Historical token estimates
 
 Earlier measurements on a 74-file production Swift macOS codebase and `shell-trim` itself used per-language estimates of roughly 3.2–4.2 bytes per token. These rows have yet to be rerun on the current code.
