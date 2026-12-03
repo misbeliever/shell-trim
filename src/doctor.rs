@@ -128,17 +128,16 @@ pub fn run() -> Result<(), String> {
                 t.green("ok "),
                 "claude hook settings"
             );
-            if claude_default_mode(&claude_settings_path).as_deref() == Some("auto") {
-                outln!(
-                    "  [{}] {:<22} Your Claude Code settings select Auto as the default.",
-                    t.dim("inf"),
-                    "claude auto mode"
-                );
-            }
+            let auto = claude_default_mode(&claude_settings_path).as_deref() == Some("auto");
             outln!(
-                "  [{}] {:<22} In Manual and Accept edits, the hook can rewrite eligible Bash commands. In Plan, it can rewrite eligible Bash commands that Claude Code allows. In Auto, the hook skips rewrites. Run 'trm cargo test' or other trm commands explicitly.",
+                "  [{}] {:<22} {}",
                 t.dim("inf"),
-                "claude hook modes"
+                "claude hook modes",
+                if auto {
+                    "skipped in Auto (your default): only 'trm …' commands are trimmed"
+                } else {
+                    "rewrites in Manual, Accept edits and Plan; skipped in Auto"
+                }
             );
         }
         Ok(false) => outln!(

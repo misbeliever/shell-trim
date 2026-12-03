@@ -1167,7 +1167,7 @@ fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    let note = "Your Claude Code settings select Auto as the default.";
+    let note = "skipped in Auto (your default)";
     let settings = home.join(".claude/settings.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     // No hook, even with auto as the default: nothing to explain
@@ -1194,14 +1194,12 @@ fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
         fs::write(&settings, with_mode).unwrap();
         let doctor = run(&["doctor"]);
         assert_eq!(doctor.contains(note), noted, "{mode}: {doctor}");
-        for guidance in [
-            "In Manual and Accept edits",
-            "In Plan",
-            "In Auto",
-            "trm cargo test",
-        ] {
-            assert!(doctor.contains(guidance), "{mode}: {doctor}");
-        }
+        assert_eq!(
+            doctor.contains("rewrites in Manual, Accept edits and Plan; skipped in Auto"),
+            !noted,
+            "{mode}: {doctor}"
+        );
+        assert_eq!(doctor.matches("claude hook modes").count(), 1, "{doctor}");
         fs::write(&settings, original).unwrap();
     }
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Improvements
+
+- **Shorter Claude hook notes in `trm doctor`**. One line replaces two, and says what matters for your default mode.
+
 ### Performance
 
 - **Order files faster in `trm map`**. Each file's priority is worked out once while sorting. On a generated 100,000-file Git repository on an Apple Silicon Mac, `trm map` took about 11% less time, with identical output.
