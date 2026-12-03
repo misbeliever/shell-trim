@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Performance
+
+- **Spend less on noisy Cargo and Swift builds**. Streamed output is read in 32 KiB chunks and each line reuses the previous line's buffer. On 50 MB of generated compiler-style output on an Apple Silicon Mac, `trm cargo build` took about 8% less time and 19% less CPU, with identical output.
+
 ### Development
 
 - **Measure peak memory and more cases before a release**. `scripts/benchmark-latency.py` now covers startup, a 10 KiB read, `trm pipe --logs` and `trm map`, and reports peak memory for each process. The release steps compare the previous binary with the new one.

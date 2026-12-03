@@ -119,23 +119,24 @@ impl Lines<'_> {
 
     fn finish_line(&mut self, stream: usize) {
         self.see(stream);
-        let bytes = std::mem::take(&mut self.partial[stream]);
         // An open line is already printed
-        if std::mem::take(&mut self.open[stream]) || bytes.is_empty() {
-            return;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.trim_end_matches(['\n', '\r']);
-        match self.filter.line(stream == 1, text) {
-            Keep::Show => self.printed.write(stream, &bytes),
-            Keep::Hide => {}
-            Keep::Progress => {
-                if self.progress.len() == PROGRESS_KEPT {
-                    self.progress.pop_front();
+        if !std::mem::take(&mut self.open[stream]) && !self.partial[stream].is_empty() {
+            let bytes = &self.partial[stream];
+            let text = String::from_utf8_lossy(bytes);
+            let text = text.trim_end_matches(['\n', '\r']);
+            match self.filter.line(stream == 1, text) {
+                Keep::Show => self.printed.write(stream, bytes),
+                Keep::Hide => {}
+                Keep::Progress => {
+                    if self.progress.len() == PROGRESS_KEPT {
+                        self.progress.pop_front();
+                    }
+                    self.progress.push_back(text.to_string());
                 }
-                self.progress.push_back(text.to_string());
             }
         }
+        // Cleared, not replaced: the next line reuses the buffer
+        self.partial[stream].clear();
     }
 
     /// Show what is being held back. Says nothing again until there is something new.
@@ -158,7 +159,7 @@ impl Lines<'_> {
 }
 
 fn read_into(mut from: impl Read, stream: usize, to: SyncSender<(usize, Vec<u8>)>) {
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 32 * 1024];
     loop {
         match from.read(&mut chunk) {
             Ok(0) => break,
