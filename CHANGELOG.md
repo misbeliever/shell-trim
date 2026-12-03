@@ -4,6 +4,8 @@
 
 ### Improvements
 
+- **Shorter headers for counted `git log`**. `git log -5`, `-n 5` and `--max-count=5` now show every requested commit with its full message and notes under a one-line header (short hash, date, author), then say so. The full hash, email, time, merge line and ref names are left out; `trm git --raw log …` shows them. Any other argument runs Git as before.
+
 - **Shorter Claude hook notes in `trm doctor`**. One line replaces two, and says what matters for your default mode.
 
 ### Performance

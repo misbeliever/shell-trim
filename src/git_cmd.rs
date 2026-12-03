@@ -36,10 +36,24 @@ pub(crate) fn shortens(args: &[String]) -> bool {
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
         Some("status") => !has_short_status_flag(rest),
-        // Any argument says what the caller wants to see
-        Some("log") => rest.is_empty(),
+        // Beyond a count, any argument says what the caller wants to see
+        Some("log") => rest.is_empty() || is_commit_count(rest),
         Some("diff") => !is_already_compact_diff(rest),
         Some("show") => !is_already_compact_show(rest),
+        _ => false,
+    }
+}
+
+/// Whether these are one commit limit and nothing else.
+fn is_commit_count(args: &[String]) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match args {
+        [flag, count] => matches!(flag.as_str(), "-n" | "--max-count") && digits(count),
+        [one] => one
+            .strip_prefix("--max-count=")
+            .or_else(|| one.strip_prefix("-n"))
+            .or_else(|| one.strip_prefix('-'))
+            .is_some_and(digits),
         _ => false,
     }
 }
@@ -53,7 +67,11 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     if shorten && !opts.all && subcmd == "log" {
-        return run_compact_log(opts);
+        return if opts.args.len() > 1 {
+            run_counted_log(opts)
+        } else {
+            run_compact_log(opts)
+        };
     }
 
     let mut command = Command::new("git");
@@ -293,6 +311,27 @@ fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let event = Some(("git", "git:log".to_string(), "git"));
     // The full log is never produced, so no savings are claimed
     git_tool(command, opts, event).run(Mode::Summary, |output, _| cut_log(&output.stdout))
+}
+
+/// As many commits as were asked for, each with a one-line header and its whole message.
+// shortcut: a configured `format.pretty` shorter than git's default is overridden too;
+// read the setting first if anyone relies on it
+fn run_counted_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
+    let mut command = Command::new("git");
+    command
+        .args(["log", "--no-show-signature", "--notes", "--date=short"])
+        .arg("--format=commit %h %ad %aN%n%B%N")
+        .args(&opts.args[1..]);
+    let event = Some(("git", "git:log".to_string(), "git"));
+    // The full log is never produced, so no savings are claimed
+    git_tool(command, opts, event).run(Mode::Summary, |output, _| {
+        (!output.stdout.is_empty()).then(|| {
+            format!(
+                "{}[trm: short commit headers — 'trm git --raw log …' for full]\n",
+                String::from_utf8_lossy(&output.stdout)
+            )
+        })
+    })
 }
 
 /// The first commits and a notice, or `None` when every line is shown as it is.

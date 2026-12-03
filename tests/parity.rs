@@ -728,6 +728,44 @@ fn a_plain_git_log_shows_twenty_commits_and_says_when_there_are_more() {
 }
 
 #[test]
+fn a_counted_git_log_keeps_every_commit_and_message() {
+    let dir = repository("git_log_count");
+    for i in 0..30 {
+        let body = format!("subject {i}\n\nwhy {i}\n  indented {i}");
+        git(&dir, &["commit", "-qm", &body, "--allow-empty"]);
+    }
+    git(&dir, &["notes", "add", "-m", "a note"]);
+    let notice = "[trm: short commit headers — 'trm git --raw log …' for full]\n";
+    for count in [
+        &["-1"][..],
+        &["-n", "25"],
+        &["-n7"],
+        &["--max-count=3"],
+        &["--max-count", "4"],
+    ] {
+        let mut args = vec![
+            "log",
+            "--no-show-signature",
+            "--notes",
+            "--date=short",
+            "--format=commit %h %ad %aN%n%B%N",
+        ];
+        args.extend_from_slice(count);
+        let expected = git(&dir, &args) + notice;
+        let mut ours = vec!["git", "log"];
+        ours.extend_from_slice(count);
+        let ours = text(&trm(&dir, &ours).stdout);
+        assert_eq!(ours, expected, "{count:?}");
+        assert!(ours.contains("why 29\n  indented 29") && ours.contains("a note"));
+        let mut native = vec!["log"];
+        native.extend_from_slice(count);
+        assert!(ours.len() < git(&dir, &native).len(), "{count:?}");
+    }
+    assert_eq!(text(&trm(&dir, &["git", "log", "-0"]).stdout), "");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn git_log_with_any_argument_is_git_as_typed() {
     let dir = repository("git_log_args");
     for i in 0..30 {
@@ -741,8 +779,17 @@ fn git_log_with_any_argument_is_git_as_typed() {
         &["log", "--since=1.week"],
         &["log", "--all"],
         &["log", "--", "long"],
-        &["log", "-n", "25"],
         &["log", "--oneline"],
+        &["log", "-5", "--oneline"],
+        &["log", "-5", "--stat"],
+        &["log", "-p", "-n", "2"],
+        &["log", "--graph", "-n5"],
+        &["log", "--format=%s", "--max-count=5"],
+        &["log", "-5", "HEAD"],
+        &["log", "-5", "--reverse"],
+        &["log", "-n", "-1"],
+        &["log", "-n", "five"],
+        &["log", "-n"],
         &["log", "--no-such-option"],
     ] {
         let real = run(&dir, "git", args);

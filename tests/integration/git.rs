@@ -152,7 +152,10 @@ fn git_summaries_keep_operation_state_modes_and_requested_commits() {
         trm.extend_from_slice(args);
         let real = String::from_utf8(git(args).stdout).unwrap();
         assert!(real.contains("the body"), "{real}");
-        assert_eq!(ours(&trm), real, "{args:?}");
+        let short = ours(&trm);
+        assert!(short.contains("\nthe body"), "{args:?}: {short}");
+        assert!(short.contains("[trm: short commit headers"), "{short}");
+        assert!(short.len() < real.len(), "{args:?}: {short}");
     }
     let short = ours(&["git", "log"]);
     assert!(!short.contains("the body"), "{short}");
