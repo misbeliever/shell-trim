@@ -1,12 +1,17 @@
 # Changelog
 
-## Unreleased
+## v0.3.15 — Actionable Dashboard Recommendations and Stable Delta Reads
 
 ### Improvements
 
 - Apply map, Delta, read-mode, and search tuning recommendations directly from the dashboard. Trials show fresh evidence before suggesting another change.
 - Manage map preferences per checkout with `trm map on|off|status` and language preferences with `trm read-mode`.
 - Use stable Delta content fingerprints across buffered and streamed reads. The first read after upgrading rebuilds the cached fingerprint.
+
+### Fixes
+
+- Preserve the Rust 1.88 minimum version for Recommend keyboard actions.
+- Treat named pipes, symlinks, and oversized Delta cache entries as cache misses so a malformed slot cannot hold up raw output.
 
 ## v0.3.14 — Delta Controls, Clearer Savings, and Faster Git Status
 
