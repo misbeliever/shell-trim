@@ -52,7 +52,7 @@ Run `python3 scripts/benchmark-claude-tools.py target/release/trm` with Cargo an
 
 ### Read latency benchmark
 
-Build with `cargo build --release --locked` and run `python3 scripts/benchmark-latency.py target/release/trm`. The script reports median and p95 latency, input throughput, and stdout size for 1 MiB and 10 MiB text reads and a 10,000-line Rust outline. Timings include process startup and pipe capture. Use the same machine and sample count when comparing builds.
+Build with `cargo build --release --locked` and run `python3 scripts/benchmark-latency.py target/release/trm`. The script reports median and p95 latency, input throughput, stdout size, and peak memory for startup, 10 KiB, 1 MiB and 10 MiB text reads, a 10,000-line Rust outline, 100,000 log lines through `trm pipe --logs`, and `trm map` on 5,000 generated files. Timings include process startup and pipe capture. Use the same machine and sample count when comparing builds.
 
 The benchmark scripts disable telemetry. Set `TRM_NO_TELEMETRY=1` for ad hoc benchmarks too, so repeated test calls stay out of Live and savings reports.
 

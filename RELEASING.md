@@ -9,6 +9,7 @@
    - Build the release binary and check `./target/release/trm --version` and `--help`.
    - Smoke-test the README's `trm` command examples against that binary; update examples if command syntax or output changed.
    - Check the release binary size (`du -h target/release/trm`) against the previous release and investigate unexpected growth.
+   - Run `python3 scripts/benchmark-latency.py <binary>` on the previous release binary and the new one, back to back on the same machine, and explain any rise over about 20% in median, p95 or peak RSS before tagging.
 2. **Bump version & changelog**
    - Update `version` in `Cargo.toml` and run `cargo check` so `Cargo.lock` updates.
    - Add a top `## vX.Y.Z — Short Title` section to `CHANGELOG.md`.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Development
+
+- **Measure peak memory and more cases before a release**. `scripts/benchmark-latency.py` now covers startup, a 10 KiB read, `trm pipe --logs` and `trm map`, and reports peak memory for each process. The release steps compare the previous binary with the new one.
+
 ## v0.3.15 — Actionable Dashboard Recommendations and Stable Delta Reads
 
 ### Improvements
