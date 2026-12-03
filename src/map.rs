@@ -40,11 +40,8 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
     let (mut files, partial_walk) =
         tracked_files(&root).map_or_else(|| walk_files(&root), |files| (files, false));
     files.retain(|path| !is_noisy_path(path));
-    files.sort_by(|a, b| {
-        file_priority(a)
-            .cmp(&file_priority(b))
-            .then_with(|| a.cmp(b))
-    });
+    // Cached: the priority detects each file's language, too slow to repeat per comparison
+    files.sort_by_cached_key(|path| (file_priority(path), path.clone()));
     files.dedup();
 
     let mut groups = BTreeMap::new();

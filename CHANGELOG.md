@@ -4,6 +4,8 @@
 
 ### Performance
 
+- **Order files faster in `trm map`**. Each file's priority is worked out once while sorting. On a generated 100,000-file Git repository on an Apple Silicon Mac, `trm map` took about 11% less time, with identical output.
+
 - **Spend less on noisy Cargo and Swift builds**. Streamed output is read in 32 KiB chunks and each line reuses the previous line's buffer. On 50 MB of generated compiler-style output on an Apple Silicon Mac, `trm cargo build` took about 8% less time and 19% less CPU, with identical output.
 
 ### Development
