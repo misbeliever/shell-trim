@@ -142,6 +142,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         }
     });
     let mut refresh_in_flight = false;
+    let mut action_message = String::new();
+    let mut discard_refresh = false;
 
     let mut stdin = io::stdin();
     let mut buf = [0u8; 8];
@@ -153,6 +155,9 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             if let Some(c) = new_ctx {
                 ctx = c;
                 needs_redraw = true;
+            }
+            if std::mem::take(&mut discard_refresh) {
+                continue;
             }
             if resp_win == win_idx {
                 let previous_recommendation = stats
@@ -206,7 +211,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         if needs_redraw {
             let (cols, rows) = last_size;
             let pending_win = (data_win_idx != win_idx).then_some(WINDOWS[win_idx].0);
-            let frame = render_frame(
+            let mut frame = render_frame(
                 &theme,
                 tab,
                 WINDOWS[data_win_idx].0,
@@ -221,6 +226,15 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 &aud,
                 &ctx,
             );
+            if tab == 5
+                && !action_message.is_empty()
+                && let Some((body, _)) = frame.trim_end_matches('\n').rsplit_once('\n')
+            {
+                frame = format!(
+                    "{body}\n{}\n",
+                    render::truncate(&action_message, cols.saturating_sub(1))
+                );
+            }
             if frame != last_frame {
                 let mut painted = String::with_capacity(frame.len() + 256);
                 painted.push_str("\x1b[?2026h\x1b[H");
@@ -334,6 +348,52 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                             );
                         } else {
                             scroll = scroll.saturating_sub(1);
+                        }
+                        needs_redraw = true;
+                    }
+                    b"b" | [127] | [8] if tab == 5 && recommendation_detail => {
+                        recommendation_detail = false;
+                        scroll = 0;
+                        action_message.clear();
+                        needs_redraw = true;
+                    }
+                    b"\r" | b"\n" | b"R"
+                        if tab == 5
+                            && (last_size.0.saturating_sub(1).max(20) >= 108
+                                || recommendation_detail)
+                            && let Some(action) = stats
+                                .recommendations
+                                .actions
+                                .get(selected_recommendation)
+                                .and_then(|rec| rec.action.as_ref())
+                            && (slice != b"R" || action.can_choose_raw()) =>
+                    {
+                        if matches!(action, telemetry::RecommendationAction::InspectMisses) {
+                            tab = 2;
+                            scroll = 0;
+                            needs_redraw = true;
+                            continue;
+                        }
+                        let result = action.apply(slice == b"R");
+                        let refresh = result.is_ok()
+                            || matches!(
+                                action,
+                                telemetry::RecommendationAction::Config(_)
+                                    | telemetry::RecommendationAction::Preference(_)
+                            );
+                        action_message = match result {
+                            Ok(()) => "Recommendation applied.".into(),
+                            Err(error) => error.chars().filter(|c| !c.is_control()).collect(),
+                        };
+                        if refresh {
+                            // Ignore an in-flight snapshot built before the config was checked.
+                            discard_refresh = refresh_in_flight;
+                            stats = telemetry::load_snapshot(WINDOWS[win_idx].1);
+                            data_win_idx = win_idx;
+                            selected_recommendation = selected_recommendation
+                                .min(stats.recommendations.actions.len().saturating_sub(1));
+                            recommendation_detail = false;
+                            scroll = 0;
                         }
                         needs_redraw = true;
                     }
@@ -670,14 +730,18 @@ mod tests {
         let t = Theme { color: true };
         let mut stats = StatsSnapshot::default();
         stats.recommendations = telemetry::RecommendationReport {
+            collecting: Vec::new(),
+            completed: Vec::new(),
             actions: vec![telemetry::Recommendation {
                 title: "Inspect YAML trim misses".into(),
                 evidence: "1 of 5 trimmed YAML reads was followed by a raw retry.".into(),
+                action: None,
                 next_step: Some("Run: trm stats --by-lang --misses".into()),
             }],
             working_well: vec![telemetry::Recommendation {
                 title: "rg --block".into(),
                 evidence: "68 expansions, 0 follow-ups (0%).".into(),
+                action: None,
                 next_step: None,
             }],
         };
@@ -739,6 +803,7 @@ mod tests {
             .map(|idx| telemetry::Recommendation {
                 title: format!("Recommendation {idx}"),
                 evidence: format!("distinctive evidence for recommendation {idx}"),
+                action: None,
                 next_step: Some(format!("Run: command-{idx}")),
             })
             .collect();
@@ -775,6 +840,7 @@ mod tests {
         let rec = telemetry::Recommendation {
             title: "Map".into(),
             evidence: text.into(),
+            action: None,
             next_step: Some(text.into()),
         };
         let lines = recommendation_detail_lines(&Theme { color: false }, &rec, text.len());

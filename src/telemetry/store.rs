@@ -1,11 +1,19 @@
 //! Recording events: the local logs, their locks, privacy and size limits.
 
-use crate::config::Config;
+use crate::config::{Config, ConfigSnapshot};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+// Independent facts needed by ripgrep tuning recommendations.
+pub(crate) const RG_DEFAULT_LIMITS: u8 = 1;
+// Bit 2 in older records said only that some default cap was hit.
+pub(crate) const RG_TOTAL_CAP_HIT: u8 = 8;
+pub(crate) const RG_PER_FILE_CAP_HIT: u8 = 16;
+pub(crate) const SEARCH_SINGLE_FILE: u8 = 32;
+pub(crate) const RG_AUTO_BLOCK_ELIGIBLE: u8 = 4;
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -28,9 +36,28 @@ pub struct Event {
     pub raw_tokens: usize,
     pub out_tokens: usize,
     pub map_output_tokens: Option<usize>,
+    pub search_tuning: u8,
+    pub config_profiles: Option<[String; 2]>,
+}
+
+pub(super) fn config_profile<'a>(
+    cmd: &str,
+    key: &str,
+    profiles: Option<&'a [String; 2]>,
+) -> Option<&'a str> {
+    let index = match (cmd, key) {
+        ("read", "outline") | ("rg", "search-limits") => 0,
+        ("read", "delta") | ("rg", "auto-block") => 1,
+        _ => return None,
+    };
+    Some(&profiles?[index])
 }
 
 impl Event {
+    pub(super) fn config_profile(&self, key: &str) -> Option<&str> {
+        config_profile(&self.cmd, key, self.config_profiles.as_ref())
+    }
+
     pub(super) fn model_key(&self) -> String {
         if self.provider == "unknown" && self.model == "unknown" {
             "unknown".to_string()
@@ -717,6 +744,7 @@ pub fn log_read_event(
     total_lines: usize,
     raw_bytes: usize,
     out_bytes: usize,
+    config: Option<&ConfigSnapshot>,
 ) {
     if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
         return;
@@ -741,6 +769,8 @@ pub fn log_read_event(
         raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
         out_tokens: estimate_tokens_for_lang(out_bytes, lang),
         map_output_tokens: None,
+        search_tuning: 0,
+        config_profiles: config.and_then(|cfg| cfg.trial_profiles(["outline", "delta"])),
         location: None,
     };
 
@@ -1165,7 +1195,7 @@ pub(super) fn prune_logs(paths: &[PathBuf], limit: usize) -> bool {
 }
 
 /// Only record paths from search forms whose operands we can identify.
-fn rg_location(cwd: &Path, args: &[String]) -> Option<String> {
+fn rg_location(cwd: &Path, args: &[String]) -> Option<(String, bool)> {
     let mut args = args.iter().map(String::as_str);
     let mut explicit_pattern = false;
     let mut positional = Vec::new();
@@ -1210,7 +1240,7 @@ fn rg_location(cwd: &Path, args: &[String]) -> Option<String> {
     search_path_label(cwd, paths)
 }
 
-fn grep_location(cwd: &Path, args: &[String]) -> Option<String> {
+fn grep_location(cwd: &Path, args: &[String]) -> Option<(String, bool)> {
     let mut args = args.iter().map(String::as_str);
     let mut explicit_pattern = false;
     let mut positional = Vec::new();
@@ -1259,19 +1289,21 @@ fn grep_location(cwd: &Path, args: &[String]) -> Option<String> {
     search_path_label(cwd, positional.get(usize::from(!explicit_pattern)..)?)
 }
 
-fn search_path_label(cwd: &Path, paths: &[&str]) -> Option<String> {
+fn search_path_label(cwd: &Path, paths: &[&str]) -> Option<(String, bool)> {
     let first = *paths.first()?;
-    let path = if first == "-" {
-        "stdin".to_string()
+    let (path, single_file) = if first == "-" {
+        ("stdin".to_string(), false)
     } else {
         let path = cwd.join(first).canonicalize().ok()?;
-        path.to_str()?.to_string()
+        let single_file = paths.len() == 1 && path.is_file();
+        (path.to_str()?.to_owned(), single_file)
     };
-    Some(if paths.len() > 1 {
+    let label = if paths.len() > 1 {
         format!("{path} +{} paths", paths.len() - 1)
     } else {
         path
-    })
+    };
+    Some((label, single_file))
 }
 
 pub(crate) fn command_location(cmd: &str, args: &[String]) -> Option<String> {
@@ -1334,17 +1366,25 @@ pub fn log_search_event(
     total_lines: usize,
     raw_bytes: usize,
     out_bytes: usize,
+    search_tuning: u8,
+    config: Option<&ConfigSnapshot>,
 ) {
     if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
         return;
     }
     let key = fingerprint_key();
     let cwd = env::current_dir().ok();
-    let location = cwd.as_deref().and_then(|cwd| match engine {
+    let target = cwd.as_deref().and_then(|cwd| match engine {
         "rg" => rg_location(cwd, args),
         "grep" => grep_location(cwd, args),
         _ => None,
     });
+    let search_tuning = if target.as_ref().is_some_and(|(_, single_file)| *single_file) {
+        search_tuning | SEARCH_SINGLE_FILE
+    } else {
+        search_tuning
+    };
+    let location = target.map(|(label, _)| label);
     // Until one cleanup of older search text has fully succeeded, every search retries.
     // The marker is separate from the key: an interrupted cleanup leaves it missing.
     // Named after the log: several custom logs may share one folder
@@ -1356,7 +1396,7 @@ pub fn log_search_event(
     }
     // The search text is never written: the engine labels the event, and retries are
     // matched by a keyed hash that cannot be guessed against without the local key
-    log_cmd_event(
+    log_cmd_event_with_tuning(
         "rg",
         engine,
         key.zip(cwd)
@@ -1368,6 +1408,8 @@ pub fn log_search_event(
         total_lines,
         raw_bytes,
         out_bytes,
+        search_tuning,
+        config.and_then(|cfg| cfg.trial_profiles(["search-limits", "auto-block"])),
     );
 }
 
@@ -1383,6 +1425,37 @@ pub fn log_cmd_event(
     total_lines: usize,
     raw_bytes: usize,
     out_bytes: usize,
+) {
+    log_cmd_event_with_tuning(
+        cmd,
+        path,
+        fp,
+        location,
+        lang,
+        req_mode,
+        eff_mode,
+        total_lines,
+        raw_bytes,
+        out_bytes,
+        0,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_cmd_event_with_tuning(
+    cmd: &str,
+    path: &str,
+    fp: Option<String>,
+    location: Option<String>,
+    lang: &str,
+    req_mode: &str,
+    eff_mode: &str,
+    total_lines: usize,
+    raw_bytes: usize,
+    out_bytes: usize,
+    search_tuning: u8,
+    config_profiles: Option<[String; 2]>,
 ) {
     if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
         return;
@@ -1415,6 +1488,8 @@ pub fn log_cmd_event(
         raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
         out_tokens: estimate_tokens_for_lang(out_bytes, lang),
         map_output_tokens,
+        search_tuning,
+        config_profiles,
     };
 
     let line = serialize_event(&ev);
@@ -1501,8 +1576,19 @@ pub(super) fn serialize_event(e: &Event) -> String {
     let map_cost_json = e.map_output_tokens.map_or_else(String::new, |tokens| {
         format!(",\"map_output_tokens\":{tokens}")
     });
+    let search_tuning_json = if e.search_tuning == 0 {
+        String::new()
+    } else {
+        format!(",\"search_tuning\":{}", e.search_tuning)
+    };
+    let config_profiles_json = e
+        .config_profiles
+        .as_ref()
+        .map_or_else(String::new, |[first, second]| {
+            format!(",\"config_profiles\":[{},{}]", jstr(first), jstr(second))
+        });
     format!(
-        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{map_cost_json}{location_json}}}",
+        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{map_cost_json}{location_json}{search_tuning_json}{config_profiles_json}}}",
         e.ts,
         jstr(&e.cmd),
         jstr(&e.agent),
@@ -1574,6 +1660,18 @@ pub(super) fn parse_event(line: &str) -> Option<Event> {
         out_bytes: obj.get("out_bytes").and_then(JsonValue::as_u64)? as usize,
         raw_tokens: obj.get("raw_tokens").and_then(JsonValue::as_u64)? as usize,
         out_tokens: obj.get("out_tokens").and_then(JsonValue::as_u64)? as usize,
+        config_profiles: obj
+            .get("config_profiles")
+            .and_then(JsonValue::as_array)
+            .and_then(|values| {
+                let [first, second] = values else { return None };
+                Some([first.as_str()?.into(), second.as_str()?.into()])
+            }),
+        search_tuning: obj
+            .get("search_tuning")
+            .and_then(JsonValue::as_u64)
+            .and_then(|flags| u8::try_from(flags).ok())
+            .unwrap_or_default(),
         map_output_tokens: obj
             .get("map_output_tokens")
             .and_then(JsonValue::as_u64)

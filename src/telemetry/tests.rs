@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::io::Write;
 
+use crate::config::{Config, ConfigSnapshot};
+
 use super::stats::*;
 use super::store::*;
 
@@ -26,6 +28,8 @@ fn unknown_slice_totals_serialize_as_null_and_skip_coverage() {
         raw_tokens: 2,
         out_tokens: 2,
         map_output_tokens: None,
+        search_tuning: 0,
+        config_profiles: None,
         location: None,
     };
     let json = serialize_event(&event);
@@ -284,6 +288,8 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
             raw_tokens: 2000,
             out_tokens: 200,
             map_output_tokens: None,
+            search_tuning: 0,
+            config_profiles: None,
             location: None,
         });
         events.push(Event {
@@ -305,6 +311,8 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
             raw_tokens: 250,
             out_tokens: 75,
             map_output_tokens: None,
+            search_tuning: 0,
+            config_profiles: None,
             location: None,
         });
     }
@@ -315,6 +323,9 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
         path: "/tmp/f0.swift".into(),
         agent: "codex".into(),
         model_key: "openai/gpt-5".into(),
+        first_requested_mode: "auto".into(),
+        first_search_tuning: 0,
+        first_config_profiles: None,
         first_mode: "outline".into(),
         followup_mode: "raw".into(),
         followup_range: None,
@@ -328,9 +339,8 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
             misses,
             ..StatsSnapshot::default()
         },
-        false,
-        260,
-        10_240,
+        &ConfigSnapshot::fixture(Config::default()),
+        &Default::default(),
     );
     assert!(
         recommendations.actions.iter().any(|recommendation| {
@@ -356,6 +366,12 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
 
 #[test]
 fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
+    let config = ConfigSnapshot::fixture(Config {
+        outline_lines: 220,
+        outline_bytes: 1_024,
+        ..Config::default()
+    });
+    let profiles = config.trial_profiles(["outline", "delta"]);
     let mut events = Vec::new();
     let mut misses = Vec::new();
     for (idx, total_lines) in [210, 230, 230, 230, 230].into_iter().enumerate() {
@@ -378,6 +394,8 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
             raw_tokens: 250,
             out_tokens: 125,
             map_output_tokens: None,
+            search_tuning: 0,
+            config_profiles: profiles.clone(),
             location: None,
         };
         misses.push(TrimMiss {
@@ -387,6 +405,9 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
             agent: event.agent.clone(),
             session: event.session.clone(),
             model_key: event.model_key(),
+            first_requested_mode: "auto".into(),
+            first_search_tuning: 0,
+            first_config_profiles: profiles.clone(),
             first_mode: "outline".into(),
             followup_mode: "raw".into(),
             followup_range: None,
@@ -416,7 +437,7 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
         ..StatsSnapshot::default()
     };
 
-    let report = collect_recommendations(&events, &snap, false, 220, 1_024);
+    let report = collect_recommendations(&events, &snap, &config, &Default::default());
     let outline = report
         .actions
         .iter()
@@ -435,7 +456,12 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
         Some("Consider: outline_lines = 260")
     );
 
-    let report = collect_recommendations(&events, &snap, false, 260, 1_024);
+    let config = ConfigSnapshot::fixture(Config {
+        outline_lines: 260,
+        outline_bytes: 1_024,
+        ..Config::default()
+    });
+    let report = collect_recommendations(&events, &snap, &config, &Default::default());
     assert!(
         !report
             .actions
@@ -444,41 +470,8 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
     );
 }
 
-#[test]
-fn delta_recommendation_requires_enough_stubs_and_raw_followups() {
-    for (delta_stubs, delta_raw_followups, expected) in [
-        (4, 4, None),
-        (5, 1, None),
-        (5, 2, Some("2 of 5 delta stubs")),
-        (10, 3, Some("3 of 10 delta stubs")),
-    ] {
-        let snap = StatsSnapshot {
-            delta_stubs,
-            delta_raw_followups,
-            ..StatsSnapshot::default()
-        };
-        let report = collect_recommendations(&[], &snap, true, 260, 10_240);
-        let hint = report.actions.iter().find(|hint| {
-            hint.next_step
-                .as_deref()
-                .is_some_and(|step| step == "Run: trm delta off")
-        });
-        assert_eq!(hint.is_some(), expected.is_some());
-        if let Some(expected) = expected {
-            assert!(hint.unwrap().evidence.contains(expected));
-            let report = collect_recommendations(&[], &snap, false, 260, 10_240);
-            assert!(
-                report.actions.iter().any(|hint| {
-                    hint.next_step.as_deref() == Some("Omit --delta for these reads")
-                })
-            );
-        }
-    }
-}
-
-#[test]
-fn recommends_delta_and_map_for_repeated_qualifying_activity() {
-    let read = Event {
+fn delta_fixture_event() -> Event {
+    Event {
         ts: 100,
         cmd: "read".into(),
         agent: "codex".into(),
@@ -497,14 +490,64 @@ fn recommends_delta_and_map_for_repeated_qualifying_activity() {
         raw_tokens: 300,
         out_tokens: 300,
         map_output_tokens: None,
+        search_tuning: 0,
+        config_profiles: None,
         location: None,
+    }
+}
+
+#[test]
+fn delta_recommendation_requires_enough_stubs_and_raw_followups() {
+    let config = ConfigSnapshot::fixture(Config {
+        delta: true,
+        ..Config::default()
+    });
+    let profiles = config.trial_profiles(["outline", "delta"]);
+    for (delta_stubs, delta_raw_followups, expected) in [
+        (4, 4, None),
+        (5, 1, None),
+        (5, 2, Some("2 of 5 delta stubs")),
+        (10, 3, Some("3 of 10 delta stubs")),
+    ] {
+        let event = Event {
+            eff_mode: "delta".into(),
+            config_profiles: profiles.clone(),
+            ..delta_fixture_event()
+        };
+        let events = vec![event; delta_stubs];
+        let snap = StatsSnapshot {
+            delta_retries: vec![(100, config.trial_profile("delta")); delta_raw_followups],
+            ..StatsSnapshot::default()
+        };
+        let report = collect_recommendations(&events, &snap, &config, &Default::default());
+        let hint = report
+            .actions
+            .iter()
+            .find(|hint| hint.next_step.as_deref() == Some("Run: trm delta off"));
+        assert_eq!(hint.is_some(), expected.is_some());
+        if let Some(expected) = expected {
+            assert!(hint.unwrap().evidence.contains(expected));
+        }
+    }
+}
+
+#[test]
+fn recommends_delta_for_repeated_qualifying_activity() {
+    let config = ConfigSnapshot::fixture(Config::default());
+    let read = Event {
+        config_profiles: config.trial_profiles(["outline", "delta"]),
+        ..delta_fixture_event()
     };
     let mut repeats = vec![read.clone(); 6];
     repeats[0].req_mode = "raw".into();
     repeats[5].ts += crate::read_delta::TTL_SECS;
     let snap = StatsSnapshot::default();
     let recommends_delta = |events: &[Event], enabled| {
-        collect_recommendations(events, &snap, enabled, 260, 10_240)
+        let config = ConfigSnapshot::fixture(Config {
+            delta: enabled,
+            ..Config::default()
+        });
+        collect_recommendations(events, &snap, &config, &Default::default())
             .actions
             .iter()
             .any(|hint| {
@@ -514,7 +557,7 @@ fn recommends_delta_and_map_for_repeated_qualifying_activity() {
             })
     };
     assert!(recommends_delta(&repeats, false));
-    let delta = collect_recommendations(&repeats, &snap, false, 260, 10_240)
+    let delta = collect_recommendations(&repeats, &snap, &config, &Default::default())
         .actions
         .into_iter()
         .find(|hint| {
@@ -535,40 +578,4 @@ fn recommends_delta_and_map_for_repeated_qualifying_activity() {
     repeats[5].ts -= 1;
     repeats[2].path = "AGENTS.md".into();
     assert!(!recommends_delta(&repeats, false));
-
-    let mut exploration = Vec::new();
-    for session in ["first", "second", "third"] {
-        for (cmd, path) in [
-            ("fs", "ls:."),
-            ("read", "src/main.rs"),
-            ("read", "src/lib.rs"),
-            ("read", "Cargo.toml"),
-        ] {
-            exploration.push(Event {
-                cmd: cmd.into(),
-                path: path.into(),
-                session: Some(session.into()),
-                ..read.clone()
-            });
-        }
-    }
-    let recommends_map = |events: &[Event]| {
-        collect_recommendations(events, &snap, false, 260, 10_240)
-            .actions
-            .iter()
-            .any(|hint| hint.next_step.as_deref() == Some("Run: trm map"))
-    };
-    assert!(recommends_map(&exploration));
-    let map = collect_recommendations(&exploration, &snap, false, 260, 10_240)
-        .actions
-        .into_iter()
-        .find(|hint| hint.next_step.as_deref() == Some("Run: trm map"))
-        .unwrap();
-    assert!(
-        map.evidence
-            .contains("3 of 3 sessions with qualifying discovery activity")
-    );
-    assert!(!recommends_map(&exploration[..8]));
-    exploration[11].ts += 181;
-    assert!(!recommends_map(&exploration));
 }

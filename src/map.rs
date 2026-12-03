@@ -11,11 +11,31 @@ const OUTLINE_FILE_LIMIT: usize = 256;
 const FILE_BYTES_LIMIT: usize = 256 * 1024;
 const DECLS_PER_FILE: usize = 5;
 
+pub(crate) fn run_setting(setting: Option<bool>, dir: &str) -> Result<(), String> {
+    let path = fs::canonicalize(dir).map_err(|error| format!("{dir}: {error}"))?;
+    if !path.is_dir() {
+        return Err(format!("{dir} is not a directory"));
+    }
+    let root = crate::repo_preferences::root(&path).ok_or("map settings require a Git checkout")?;
+    if let Some(enabled) = setting {
+        crate::repo_preferences::set(root, "map", if enabled { "on" } else { "off" })?;
+    }
+    let (value, _) = crate::repo_preferences::get(root, "map")
+        .unwrap_or_else(|| ("available (no preference)".into(), 0));
+    outln!("Map: {value} ({})", root.display());
+    Ok(())
+}
+
 pub fn run(opts: &MapOptions) -> Result<(), String> {
     let dir = Path::new(&opts.dir);
     let root = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !root.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
+    }
+    if let Some(checkout) = crate::repo_preferences::root(&root)
+        && crate::repo_preferences::get(checkout, "map").is_some_and(|(value, _)| value == "off")
+    {
+        return Err("map is off for this checkout; run trm map on to enable it".into());
     }
     let (mut files, partial_walk) =
         tracked_files(&root).map_or_else(|| walk_files(&root), |files| (files, false));

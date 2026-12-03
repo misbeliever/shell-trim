@@ -31,6 +31,24 @@ pub(super) fn recommendation_detail_lines(
                 .map(|line| format!("  {}", t.cyan(&line))),
         );
     }
+    if let Some(action) = &rec.action {
+        let keys = match action {
+            _ if action.can_choose_raw() => "Enter: try outline · R: try raw",
+            telemetry::RecommendationAction::InspectMisses => "Enter: open Misses",
+            _ => "Enter: apply",
+        };
+        detail.push(String::new());
+        if let telemetry::RecommendationAction::Config(action) = action {
+            let path: String = action
+                .target()
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            detail.push(t.dim(&format!("Config: {path}")));
+        }
+        detail.push(t.cyan(keys));
+    }
     detail
 }
 
@@ -97,23 +115,7 @@ pub(super) fn render_recommendations_tab(
             report.actions.len()
         )));
         body.push(String::new());
-        body.push(t.bold(&rec.title));
-        body.push(String::new());
-        body.push(t.dim("Why it appeared:"));
-        body.extend(
-            wrap_words(&rec.evidence, w.saturating_sub(4))
-                .into_iter()
-                .map(|line| format!("  {line}")),
-        );
-        if let Some(next_step) = &rec.next_step {
-            body.push(String::new());
-            body.push(t.dim("Next step:"));
-            body.extend(
-                wrap_words(next_step, w.saturating_sub(4))
-                    .into_iter()
-                    .map(|line| format!("  {}", t.cyan(&line))),
-            );
-        }
+        body.extend(recommendation_detail_lines(t, rec, w));
         append_working_well(t, body, &report.working_well, w);
     } else {
         body.push(t.bold(&format!("Recommendations ({})", report.actions.len())));
@@ -136,6 +138,20 @@ pub(super) fn render_recommendations_tab(
         }
         append_working_well(t, body, &report.working_well, w);
     }
+    if !report.collecting.is_empty() {
+        body.push(String::new());
+        body.push(t.bold("Collecting data"));
+        for trial in &report.collecting {
+            body.extend(wrap_words(trial, w.saturating_sub(2)));
+        }
+    }
+    if !report.completed.is_empty() {
+        body.push(String::new());
+        body.push(t.bold("Trial results"));
+        for trial in &report.completed {
+            body.extend(wrap_words(trial, w.saturating_sub(2)));
+        }
+    }
 }
 
 fn append_working_well(
@@ -148,7 +164,7 @@ fn append_working_well(
         return;
     }
     body.push(String::new());
-    body.push(t.bold("Low retry rates:"));
+    body.push(t.bold("Working well:"));
     for item in items {
         let line = format!("{}: {}", item.title, item.evidence);
         body.extend(

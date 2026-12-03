@@ -492,6 +492,20 @@ fn each_log_file_has_its_own_cleanup_marker() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn recommendations_with_config(log: &std::path::Path, config: &std::path::Path) -> String {
+    let output = telemetry_command(log)
+        .env("TRM_CONFIG", config)
+        .args(["stats", "--recommend", "--since", "all"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[test]
 fn stats_recommendations_pair_evidence_actions_and_working_well() {
     let dir = temp_dir("recommend");
@@ -589,6 +603,13 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
     assert!(s.contains("Working well:"), "got: {s}");
     assert!(s.contains("5 expansions, 0 follow-ups (0%)"), "got: {s}");
 
+    let other = dir.join("other.toml");
+    fs::copy(&config, &other).unwrap();
+    let unrelated = recommendations_with_config(&log, &other);
+    assert!(
+        !unrelated.contains("Review the outline threshold"),
+        "{unrelated}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1064,18 +1085,7 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     }
 
     let report = run("report", &["stats", "--since", "all", "--recommend"]);
-    assert!(
-        report.contains("4 of 5 sessions with qualifying discovery activity"),
-        "{report}"
-    );
-    assert!(
-        report.contains("Run trm map before exploring a repo"),
-        "{report}"
-    );
-    assert!(
-        report.contains("Sessions by repo: 4 other or unidentified."),
-        "{report}"
-    );
+    assert!(!report.contains("Run: trm map on"), "{report}");
     fs::create_dir(dir.join(".git")).unwrap();
     let contents = fs::read_to_string(&log).unwrap();
     let maps: Vec<_> = contents
@@ -1103,21 +1113,866 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     fs::write(&log, windowed_log).unwrap();
     let cutoff = "1970-01-01T00:01:41Z";
     let report = run("report", &["stats", "--since", cutoff, "--recommend"]);
-    assert!(
-        report.contains("4 of 5 sessions with qualifying discovery activity"),
-        "{report}"
-    );
-    let repo = dir.file_name().unwrap().to_string_lossy();
-    assert!(
-        report.contains(&format!("Sessions by repo: {repo} (4).")),
-        "{report}"
-    );
+    assert!(report.contains("4 sessions in "), "{report}");
+    assert!(report.contains("5 qualifying sessions overall"), "{report}");
+    assert!(report.contains("Run: trm map on "), "{report}");
+    assert!(run("report", &["map", "on"]).contains("Map: on"));
+    let trial = run("report", &["stats", "--since", cutoff, "--recommend"]);
+    assert!(!trial.contains("Run: trm map on "), "{trial}");
+    assert!(trial.contains("waiting for first use"), "{trial}");
+    assert!(run("report", &["map", "status"]).contains("Map: on"));
+    assert!(run("report", &["map", "off"]).contains("Map: off"));
+    let off = run("report", &["stats", "--since", cutoff, "--recommend"]);
+    assert!(!off.contains("Run: trm map on "), "{off}");
+
     let stats = run(
         "report",
         &["stats", "--since", cutoff, "--recommend", "--json"],
     );
     assert!(stats.starts_with("{\"events\":21,"), "{stats}");
 
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
+    let dir = temp_dir("recommend_language_trial");
+    fs::create_dir(dir.join(".git")).unwrap();
+    fs::create_dir(dir.join("src")).unwrap();
+    let log = dir.join("events.jsonl");
+    let file = dir.join("src/example.py");
+    let text = (0..35)
+        .map(|i| format!("def example_{i}():\n    return {i}\n\n"))
+        .collect::<String>();
+    fs::write(&file, &text).unwrap();
+    let run = |args: &[&str]| {
+        let result = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .current_dir(dir.join("src"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    for _ in 0..5 {
+        run(&["read", "example.py"]);
+    }
+    let report = || run(&["stats", "--since", "all", "--recommend"]);
+    assert!(report().contains("Try outline or raw for python"));
+    run(&["read-mode", "outline", "python"]);
+    let pending = report();
+    assert!(
+        !pending.contains("Try outline or raw for python"),
+        "{pending}"
+    );
+    assert!(
+        pending.contains("python outline · 0 fresh reads"),
+        "{pending}"
+    );
+    fs::write(dir.join("src/tiny.py"), "def tiny():\n    return 17\n").unwrap();
+    assert_eq!(run(&["read", "tiny.py"]), "def tiny():\n    return 17\n");
+    let outline = run(&["read", "example.py"]);
+    assert!(!outline.contains("    return 17"), "{outline}");
+    assert!(run(&["read", "--mode", "minimal", "example.py"]).contains("    return 17"));
+    assert_eq!(run(&["read", "example.py", "-r", "2-2"]), "    return 0\n");
+    fs::write(
+        dir.join("src/one_symbol.py"),
+        format!("def only():\n{}", "    x = 1\n".repeat(100)),
+    )
+    .unwrap();
+    let setting = dir.join(".git/trm-read-python");
+    fs::write(&setting, "outline 1\n").unwrap();
+    for _ in 0..8 {
+        assert!(run(&["read", "one_symbol.py"]).contains("    x = 1"));
+    }
+    let collecting = report();
+    assert!(
+        collecting.contains("9 attempts · 1 outlined · 8 fell back to Minimal"),
+        "{collecting}"
+    );
+    assert!(!collecting.contains("Try raw for python"), "{collecting}");
+    run(&["read", "one_symbol.py"]);
+    let fallback = report();
+    assert!(fallback.contains("9 of 10 Outline attempts"), "{fallback}");
+    assert!(
+        fallback.contains("Run: trm read-mode raw python"),
+        "{fallback}"
+    );
+    run(&["read-mode", "raw", "python"]);
+    fs::write(dir.join(".git/trm-read-python"), "raw 1\n").unwrap();
+    for _ in 0..10 {
+        assert_eq!(run(&["read", "example.py"]), text);
+    }
+    let complete = report();
+    assert!(complete.contains("Trial results:"), "{complete}");
+    assert!(
+        complete.contains("10 reads used the raw preference"),
+        "{complete}"
+    );
+    assert!(
+        !complete.contains("python raw · 10 fresh reads"),
+        "{complete}"
+    );
+    run(&["read-mode", "auto", "python"]);
+    assert!(report().contains("Try outline or raw for python"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn map_trial_excludes_sessions_already_in_progress_at_the_report_cutoff() {
+    let dir = temp_dir("map_trial_cutoff");
+    fs::create_dir(dir.join(".git")).unwrap();
+    let setting = dir.join(".git/trm-map");
+    fs::write(&setting, "on 10\n").unwrap();
+    let log = dir.join("events.jsonl");
+    let run = |args: &[&str]| {
+        let output = telemetry_command(&log)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["map", "on"]);
+    assert_eq!(fs::read_to_string(setting).unwrap(), "on 10\n");
+    let root = dir.canonicalize().unwrap();
+    let path = root.join("file.rs");
+    let mut records = String::new();
+    for i in 0..5 {
+        for (ts, session, cmd, path, cost) in [
+            (11, format!("resumed-{i}"), "read", &path, 0),
+            (21, format!("resumed-{i}"), "map", &root, 600),
+            (22, format!("resumed-{i}"), "read", &path, 0),
+            (22, format!("fresh-{i}"), "read", &path, 0),
+        ] {
+            records.push_str(&format!(
+                "{{\"ts\":{ts},\"session\":{session:?},\"cmd\":{cmd:?},\"path\":{:?},\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":{cmd:?},\"raw_bytes\":100,\"out_bytes\":100,\"raw_tokens\":20,\"out_tokens\":20,\"map_output_tokens\":{cost}}}\n",
+                path.to_str().unwrap()
+            ));
+        }
+    }
+    fs::write(&log, &records).unwrap();
+    let report = run(&["stats", "--recommend", "--since", "1970-01-01T00:00:20Z"]);
+    assert!(!report.contains("Turn map off"), "{report}");
+    assert!(report.contains("waiting for first use"), "{report}");
+    let fresh_log = records
+        .lines()
+        .filter(|line| !line.starts_with("{\"ts\":11,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&log, &fresh_log).unwrap();
+    let fresh = run(&["stats", "--recommend", "--since", "1970-01-01T00:00:20Z"]);
+    assert!(fresh.contains("Turn map off"), "{fresh}");
+    let other = temp_dir("map_trial_other_checkout");
+    fs::create_dir(other.join(".git")).unwrap();
+    let outside = other.join("outside.txt");
+    fs::write(&outside, "needle\n".repeat(800)).unwrap();
+    fs::write(dir.join("inside.txt"), "needle\n".repeat(800)).unwrap();
+    let search_log = dir.join("search-events.jsonl");
+    let compare = |args: &[&str]| {
+        fs::write(&search_log, "").unwrap();
+        for i in 0..5 {
+            let output = telemetry_command(&search_log)
+                .current_dir(&dir)
+                .env("TRM_AGENT", "unknown")
+                .env("TRM_SESSION", format!("fresh-{i}"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let searches = fs::read_to_string(&search_log)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (_, fields) = line.split_once(',').unwrap();
+                format!("\n{{\"ts\":23,{fields}")
+            })
+            .collect::<String>();
+        assert_eq!(searches.lines().filter(|line| !line.is_empty()).count(), 5);
+        fs::write(&log, format!("{fresh_log}{searches}")).unwrap();
+        run(&["stats", "--recommend", "--since", "1970-01-01T00:00:20Z"])
+    };
+
+    let measured = compare(&["grep", "--max", "600", "needle", "inside.txt"]);
+    assert!(!measured.contains("Turn map off"), "{measured}");
+    assert!(measured.contains("Map in "), "{measured}");
+
+    let unknown = compare(&["grep", "needle", "inside.txt"]);
+    assert!(!unknown.contains("Turn map off"), "{unknown}");
+    assert!(
+        unknown.contains("5 comparable sessions with an early map, 0 without"),
+        "{unknown}"
+    );
+
+    let spanning = compare(&[
+        "grep",
+        "--max",
+        "50",
+        "needle",
+        "inside.txt",
+        outside.to_str().unwrap(),
+    ]);
+    assert!(!spanning.contains("Turn map off"), "{spanning}");
+    assert!(
+        spanning.contains("5 comparable sessions with an early map, 0 without"),
+        "{spanning}"
+    );
+    let _ = fs::remove_dir_all(other);
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn last_config_profiles(log: &std::path::Path) -> (String, String) {
+    let events = fs::read_to_string(log).unwrap();
+    let line = events.lines().last().unwrap();
+    let (_, values) = line.split_once("\"config_profiles\":[\"").unwrap();
+    let (first, rest) = values.split_once("\",\"").unwrap();
+    let (second, _) = rest.split_once("\"]").unwrap();
+    (first.into(), second.into())
+}
+
+#[test]
+fn ripgrep_tuning_uses_only_searches_affected_by_its_settings() {
+    let dir = temp_dir("recommend_ripgrep_limits");
+    let log = dir.join("events.jsonl");
+    fs::write(dir.join("a.txt"), "needle\n".repeat(30)).unwrap();
+    let run = |session: &str, args: &[&str]| {
+        let output = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env_remove("TRM_CONFIG")
+            .env("TRM_SESSION", session)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for i in 0..5 {
+        let session = format!("grep-{i}");
+        run(&session, &["grep", "--max", "2", "needle", "a.txt"]);
+        run(&session, &["grep", "--raw", "needle", "a.txt"]);
+    }
+    let report = || run("report", &["stats", "--recommend", "--since", "all"]);
+    let grep_only = report();
+    assert!(
+        !grep_only.contains("Review rg search limits"),
+        "{grep_only}"
+    );
+
+    if Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        let nested = dir.join("long_repeated_directory_name_for_test_file_list");
+        fs::create_dir(&nested).unwrap();
+        for i in 0..80 {
+            fs::write(nested.join(format!("file_{i}.txt")), "other\n").unwrap();
+        }
+        for i in 0..5 {
+            let session = format!("explicit-{i}");
+            run(&session, &["rg", "--max", "2", "needle", "a.txt"]);
+            run(&session, &["rg", "--raw", "needle", "a.txt"]);
+            let session = format!("files-{i}");
+            run(&session, &["rg", "--files"]);
+            run(&session, &["rg", "--raw", "--files"]);
+        }
+        fs::write(dir.join("uncapped.txt"), "needle\n".repeat(4)).unwrap();
+        for i in 0..5 {
+            let session = format!("uncapped-{i}");
+            run(&session, &["rg", "needle", "uncapped.txt"]);
+            run(&session, &["rg", "--raw", "needle", "uncapped.txt"]);
+        }
+        let unaffected = report();
+        assert!(
+            !unaffected.contains("Review rg search limits"),
+            "{unaffected}"
+        );
+        for i in 0..5 {
+            let session = format!("ripgrep-{i}");
+            run(&session, &["rg", "needle", "a.txt"]);
+            run(&session, &["rg", "--raw", "needle", "a.txt"]);
+        }
+        let mixed = report();
+        assert!(
+            mixed.contains("5 of 10 searches that used default match limits hit a cap"),
+            "{mixed}"
+        );
+
+        assert!(
+            mixed.contains("Raise the default match limit to 12 per file."),
+            "{mixed}"
+        );
+
+        let other = dir.join("other.toml");
+        fs::write(&other, "").unwrap();
+        let unrelated = recommendations_with_config(&log, &other);
+        assert!(
+            !unrelated.contains("Review rg search limits"),
+            "{unrelated}"
+        );
+
+        fs::remove_file(&log).unwrap();
+        let config = dir.join(".config/trm/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        for i in 0..125 {
+            fs::write(nested.join(format!("total_{i:03}.txt")), "needle\n").unwrap();
+        }
+        let target = nested.file_name().unwrap().to_str().unwrap();
+        for total in [100, 50] {
+            fs::write(
+                &config,
+                format!("[rg]\nmax_total = {total}\nper_file = 6\n"),
+            )
+            .unwrap();
+            for i in 0..5 {
+                let session = format!("total-{total}-{i}");
+                let capped = run(&session, &["rg", "needle", target]);
+                assert!(capped.contains("over the total limit"), "{capped}");
+                run(&session, &["rg", "--raw", "needle", target]);
+            }
+            let totals = report();
+            if total == 100 {
+                assert!(!totals.contains("Review rg search limits"), "{totals}");
+            } else {
+                assert!(
+                    totals.contains("Raise the default match limit to 100 total."),
+                    "{totals}"
+                );
+            }
+            fs::remove_file(&log).unwrap();
+        }
+
+        fs::write(dir.join("one.rs"), "fn demo() {\n    let needle = 1;\n}\n").unwrap();
+        fs::write(&config, "[rg]\nauto_block = true\n").unwrap();
+        run("before-profile", &["rg", "needle", "one.rs"]);
+        let (search_before, block_before) = last_config_profiles(&log);
+        fs::write(&config, "[rg]\nauto_block = false\nmax_total = 100\n").unwrap();
+        run("after-profile", &["rg", "needle", "one.rs"]);
+        let (search_after, block_after) = last_config_profiles(&log);
+        fs::remove_file(&log).unwrap();
+        let marker = format!(
+            "[rg]\nauto_block = false\nmax_total = 100\n# trm-trial search-limits 1 {search_before} {search_after}\n# trm-trial auto-block 1 {block_before} {block_after}\n"
+        );
+        fs::write(&config, &marker).unwrap();
+        run("grep", &["grep", "needle", "a.txt"]);
+        run("files", &["rg", "--files"]);
+        run("explicit-cap", &["rg", "--max", "2", "needle", "a.txt"]);
+        run("forced-block", &["rg", "--block", "needle", "one.rs"]);
+        run("no-block", &["rg", "--no-block", "needle", "one.rs"]);
+        run("wide", &["rg", "needle", "a.txt"]);
+        run("narrow", &["rg", "needle", "one.rs"]);
+        let trials = report();
+        assert!(
+            trials.contains("Search limits · 3 fresh eligible calls"),
+            "{trials}"
+        );
+        assert!(
+            trials.contains("Automatic block expansion · 1 fresh eligible calls"),
+            "{trials}"
+        );
+
+        for i in 0..9 {
+            run(&format!("after-{i}"), &["rg", "needle", "one.rs"]);
+        }
+        let results = report();
+        assert!(results.contains("Trial results:"), "{results}");
+        assert!(
+            results.contains("Automatic block expansion · after: 10 calls"),
+            "{results}"
+        );
+        assert!(
+            results.contains("Search limits · after: 12 calls"),
+            "{results}"
+        );
+        assert!(
+            results.contains("Earlier sample too small for comparison"),
+            "{results}"
+        );
+        let after = fs::read_to_string(&log).unwrap();
+        let mut baseline = String::new();
+        for line in after.lines().rev().take(10) {
+            let (_, rest) = line.split_once(',').unwrap();
+            let rest = rest
+                .replace(&search_after, &search_before)
+                .replace(&block_after, &block_before);
+            baseline.push_str(&format!("{{\"ts\":0,{rest}\n"));
+        }
+        fs::write(&log, format!("{baseline}{after}")).unwrap();
+        let comparison = report();
+        assert!(
+            comparison.contains("Automatic block expansion · before: 10 calls"),
+            "{comparison}"
+        );
+        assert!(
+            comparison.contains("Search limits · before: 10 calls"),
+            "{comparison}"
+        );
+
+        let changed = fs::read_to_string(&config)
+            .unwrap()
+            .replace("auto_block = false", "auto_block = true");
+        fs::write(&config, changed).unwrap();
+        let reverted = report();
+        assert!(
+            !reverted.contains("Automatic block expansion ·"),
+            "{reverted}"
+        );
+        assert!(
+            reverted.contains("Search limits · before: 10 calls"),
+            "{reverted}"
+        );
+
+        let changed = fs::read_to_string(&config)
+            .unwrap()
+            .replace("max_total = 100", "max_total = 75");
+        fs::write(&config, changed).unwrap();
+        let reverted_limits = report();
+        assert!(
+            !reverted_limits.contains("Search limits ·"),
+            "{reverted_limits}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn delta_setting_recommendation_uses_only_automatic_reads_in_the_active_config() {
+    let dir = temp_dir("recommend_delta_config_scope");
+    let log = dir.join("events.jsonl");
+    let active = dir.join("active.toml");
+    let other = dir.join("other.toml");
+    for config in [&active, &other] {
+        fs::write(config, "[read]\ndelta = true\n").unwrap();
+    }
+    fs::write(
+        dir.join("a.txt"),
+        "ordinary text with enough content for a Delta stub\n".repeat(30),
+    )
+    .unwrap();
+    let run = |config: &std::path::Path, session: &str, args: &[&str]| {
+        let output = telemetry_command(&log)
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", config)
+            .env("TRM_SESSION", session)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (config, prefix, args) in [
+        (&active, "explicit", &["read", "--delta", "a.txt"][..]),
+        (&other, "other-config", &["read", "a.txt"][..]),
+    ] {
+        for i in 0..5 {
+            let session = format!("{prefix}-{i}");
+            run(config, &session, args);
+            assert!(run(config, &session, args).contains("unchanged since full read"));
+            run(config, &session, &["read", "--raw", "a.txt"]);
+        }
+    }
+    let report = || {
+        run(
+            &active,
+            "report",
+            &["stats", "--recommend", "--since", "all"],
+        )
+    };
+    let unrelated = report();
+    assert!(!unrelated.contains("Run: trm delta off"), "{unrelated}");
+    for i in 0..5 {
+        let session = format!("active-{i}");
+        run(&active, &session, &["read", "a.txt"]);
+        assert!(run(&active, &session, &["read", "a.txt"]).contains("unchanged since full read"));
+        run(&active, &session, &["read", "--raw", "a.txt"]);
+    }
+    let related = report();
+    assert!(related.contains("Run: trm delta off"), "{related}");
+    assert!(related.contains("5 of 5 delta stubs"), "{related}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn config_trials_ignore_searches_using_a_different_config() {
+    if !Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let dir = temp_dir("recommend_shared_log_configs");
+    let log = dir.join("events.jsonl");
+    let trial = dir.join("trial.toml");
+    let other = dir.join("other.toml");
+    fs::write(&other, "[rg]\nauto_block = true\n").unwrap();
+    fs::write(dir.join("a.rs"), "fn demo() {\n    let needle = 1;\n}\n").unwrap();
+    let run = |config: &std::path::Path, args: &[&str]| {
+        let output = telemetry_command(&log)
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(&trial, "[rg]\nauto_block = true\n").unwrap();
+    run(&trial, &["rg", "needle", "a.rs"]);
+    let (_, before) = last_config_profiles(&log);
+    fs::write(&trial, "[rg]\nauto_block = false\n").unwrap();
+    run(&trial, &["rg", "needle", "a.rs"]);
+    let (_, after) = last_config_profiles(&log);
+    fs::remove_file(&log).unwrap();
+    let active = format!("[rg]\nauto_block = false\n# trm-trial auto-block 1 {before} {after}\n");
+    fs::write(&trial, &active).unwrap();
+
+    for _ in 0..10 {
+        assert!(run(&other, &["rg", "needle", "a.rs"]).contains("(match L"));
+    }
+    let other_baseline = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (_, fields) = line.split_once(',').unwrap();
+            format!("{{\"ts\":0,{fields}\n")
+        })
+        .collect::<String>();
+    fs::write(&log, other_baseline).unwrap();
+    fs::write(&other, "[rg]\nauto_block = false\n").unwrap();
+    for _ in 0..10 {
+        run(&other, &["rg", "needle", "a.rs"]);
+    }
+    fs::write(
+        &trial,
+        active.replace("auto_block = false", "auto_block = true"),
+    )
+    .unwrap();
+    for _ in 0..10 {
+        run(&trial, &["rg", "needle", "a.rs"]);
+    }
+    fs::write(&trial, &active).unwrap();
+    let report = || run(&trial, &["stats", "--recommend", "--since", "all"]);
+    let unscoped = report();
+    assert!(
+        unscoped.contains("Automatic block expansion · 0 fresh eligible calls"),
+        "{unscoped}"
+    );
+    for _ in 0..10 {
+        run(&trial, &["rg", "needle", "a.rs"]);
+    }
+    let scoped = report();
+    assert!(
+        scoped.contains("Automatic block expansion · after: 10 calls"),
+        "{scoped}"
+    );
+    assert!(
+        scoped.contains("Earlier sample too small for comparison (0 of 10 calls"),
+        "{scoped}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn outline_trial_counts_only_reads_using_the_applied_config() {
+    let dir = temp_dir("recommend_shared_log_read_configs");
+    let log = dir.join("events.jsonl");
+    let trial = dir.join("trial.toml");
+    let other = dir.join("other.toml");
+    let source = (0..70)
+        .map(|i| format!("def example_{i}():\n    return {i}\n\n"))
+        .collect::<String>();
+    fs::write(dir.join("a.py"), source).unwrap();
+    let run = |config: &std::path::Path, args: &[&str]| {
+        let output = telemetry_command(&log)
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(&trial, "[read]\noutline_lines = 200\n").unwrap();
+    run(&trial, &["read", "a.py"]);
+    let (before, _) = last_config_profiles(&log);
+    fs::write(&trial, "[read]\noutline_lines = 260\n").unwrap();
+    run(&trial, &["read", "a.py"]);
+    let (after, _) = last_config_profiles(&log);
+    fs::remove_file(&log).unwrap();
+    fs::write(
+        &trial,
+        format!("[read]\noutline_lines = 260\n# trm-trial outline 1 {before} {after}\n"),
+    )
+    .unwrap();
+    fs::write(&other, "[read]\noutline_lines = 260\n").unwrap();
+    for _ in 0..10 {
+        run(&other, &["read", "a.py"]);
+    }
+    let report = || run(&trial, &["stats", "--recommend", "--since", "all"]);
+    let unscoped = report();
+    assert!(
+        unscoped.contains("Outline threshold · 0 fresh eligible calls"),
+        "{unscoped}"
+    );
+    for _ in 0..10 {
+        run(&trial, &["read", "a.py"]);
+    }
+    let scoped = report();
+    assert!(
+        scoped.contains("Outline threshold · after: 10 calls"),
+        "{scoped}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_keeps_its_config_snapshot_when_a_symlink_is_retargeted() {
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+
+    let dir = temp_dir("read_config_snapshot");
+    let log = dir.join("events.jsonl");
+    let first = dir.join("first.toml");
+    let second = dir.join("second.toml");
+    let active = dir.join("active.toml");
+    for config in [&first, &second] {
+        fs::write(
+            config,
+            "[read]\nsmall_lines = 200\nminified_bytes = 9999999\n",
+        )
+        .unwrap();
+    }
+    let source = format!("x = \"{}\"\n", "x".repeat(13_000)).repeat(101);
+    fs::write(dir.join("big.py"), &source).unwrap();
+    let command = |config: &std::path::Path| {
+        let mut command = telemetry_command(&log);
+        command
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", config);
+        command
+    };
+    assert!(
+        command(&first)
+            .args(["read", "big.py"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let first_profiles = last_config_profiles(&log);
+    assert!(
+        command(&second)
+            .args(["read", "big.py"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_ne!(first_profiles, last_config_profiles(&log));
+    fs::remove_file(&log).unwrap();
+
+    symlink(&first, &active).unwrap();
+    let mut child = command(&active)
+        .args(["read", "big.py", "big.py"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut prefix = [0; 128];
+    // Read beyond the file header. The remaining output fills the pipe and prevents
+    // this command from finishing before the test switches the config symlink.
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut prefix)
+        .unwrap();
+    let replacement = dir.join("replacement.toml");
+    symlink(&second, &replacement).unwrap();
+    fs::rename(replacement, &active).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.len() > source.len() * 2 - prefix.len());
+
+    let events = fs::read_to_string(&log).unwrap();
+    assert_eq!(events.lines().count(), 2);
+    for line in events.lines() {
+        let (first, second) = &first_profiles;
+        assert!(
+            line.contains(&format!("\"config_profiles\":[\"{first}\",\"{second}\"]")),
+            "{line}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_preferences_in_linked_worktrees_do_not_launch_git() {
+    let dir = temp_dir("recommend_worktree_read");
+    let repo = dir.join("repo");
+    fs::create_dir(&repo).unwrap();
+    native(&repo, "git", &["init", "-q"]);
+    let text = (0..35)
+        .map(|i| format!("def example_{i}():\n    return {i}\n\n"))
+        .collect::<String>();
+    fs::write(repo.join("a.py"), text).unwrap();
+    native(&repo, "git", &["add", "a.py"]);
+    native(
+        &repo,
+        "git",
+        &[
+            "-c",
+            "user.name=TRM Tests",
+            "-c",
+            "user.email=trm@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+    );
+    native(
+        &repo,
+        "git",
+        &["worktree", "add", "--detach", "../checkout"],
+    );
+    let checkout = dir.join("checkout");
+    let trace = dir.join("git-trace");
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        let output = trm_command()
+            .current_dir(cwd)
+            .env("GIT_TRACE", &trace)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run(&checkout, &["read", "a.py"]).contains("    return 17"));
+    assert!(
+        run(&checkout, &["read-mode", "outline", "python"]).contains("python read mode: outline")
+    );
+    assert!(!run(&checkout, &["read", "a.py"]).contains("    return 17"));
+    assert!(run(&repo, &["read-mode", "status", "python"]).contains("python read mode: auto"));
+    fs::write(
+        checkout.join(".git"),
+        "gitdir: ../repo/.git/worktrees/checkout\r\n",
+    )
+    .unwrap();
+    assert!(
+        run(&checkout, &["read-mode", "status", "python"]).contains("python read mode: outline")
+    );
+    assert!(!trace.exists(), "TRM launched Git during preference lookup");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_automatic_rg_block_retries_can_recommend_disabling_auto_block() {
+    if !Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let dir = temp_dir("recommend_auto_block");
+    let log = dir.join("events.jsonl");
+    fs::write(
+        dir.join("a.rs"),
+        "fn demo() {\n    let audit_needle = 1;\n    println!(\"{}\", audit_needle);\n}\n",
+    )
+    .unwrap();
+    let run = |session: &str, args: &[&str]| {
+        let output = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env_remove("TRM_CONFIG")
+            .env("TRM_SESSION", session)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for i in 0..5 {
+        let session = format!("explicit-{i}");
+        run(&session, &["rg", "--block", "let audit_needle", "a.rs"]);
+        run(&session, &["rg", "--raw", "let audit_needle", "a.rs"]);
+    }
+    let report = || run("report", &["stats", "--recommend", "--since", "all"]);
+    let explicit = report();
+    assert!(
+        !explicit.contains("Disable automatic block expansion"),
+        "{explicit}"
+    );
+    for i in 0..5 {
+        let session = format!("automatic-{i}");
+        run(&session, &["rg", "let audit_needle", "a.rs"]);
+        run(&session, &["rg", "--raw", "let audit_needle", "a.rs"]);
+    }
+    let automatic = report();
+    assert!(
+        automatic.contains("5 of 5 automatic block expansions"),
+        "{automatic}"
+    );
+    let other = dir.join("other.toml");
+    fs::write(&other, "").unwrap();
+    let unrelated = recommendations_with_config(&log, &other);
+    assert!(
+        !unrelated.contains("Disable automatic block expansion"),
+        "{unrelated}"
+    );
     let _ = fs::remove_dir_all(dir);
 }
 

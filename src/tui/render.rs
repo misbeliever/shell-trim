@@ -155,7 +155,7 @@ pub fn render_frame(
 
     let footer_left = if tab == 5 && w < 108 {
         if recommendation_detail {
-            "  [1-6/←→] view  [Enter] list  [↑↓/PgUp/Dn] scroll  [w] time  [q] quit"
+            "  [1-6/←→] view  [b] list  [↑↓/PgUp/Dn] scroll  [w] time  [q] quit"
         } else {
             "  [1-6/←→] view  [↑↓] select  [Enter] details  [w] time  [q] quit"
         }

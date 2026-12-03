@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use crate::cli::SearchOptions;
-use crate::config::Config;
+use crate::config::{Config, ConfigSnapshot};
 use crate::lang::Language;
 use crate::outline;
 use crate::telemetry;
@@ -80,6 +80,8 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     let text = std::str::from_utf8(&output.stdout).ok();
 
     // `None` returns every captured row
+    let mut search_tuning = 0;
+    let mut search_config = None;
     let (rendered, eff_mode) = match (text, form) {
         (None, RgForm::Files) => (None, "raw"),
         (None, RgForm::Search { .. }) => {
@@ -104,18 +106,29 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             (None, "raw")
         }
         (Some(text), RgForm::Search { expand }) => {
-            // Auto-expand to enclosing blocks when 1..=3 matches (or --block forced)
-            let try_block = expand
-                && match opts.block {
-                    Some(forced) => forced,
-                    // A limit asks for fewer lines than whole blocks would show
-                    None => {
-                        !opts.all
-                            && opts.max_total.is_none()
-                            && opts.per_file.is_none()
-                            && opts.max_chars.is_none()
-                    }
-                };
+            let snapshot = search_config.insert(ConfigSnapshot::load(opts.log_stats));
+            let cfg = &snapshot.settings;
+            let default_limits = !opts.all
+                && opts.max_total.is_none()
+                && opts.per_file.is_none()
+                && opts.max_chars.is_none();
+            let automatic_block = expand && opts.block.is_none() && default_limits;
+            if opts.log_stats
+                && automatic_block
+                && text.lines().take(AUTO_BLOCK_MAX_MATCHES + 1).count() <= AUTO_BLOCK_MAX_MATCHES
+                && parse_rows(text).is_some_and(|rows| {
+                    !rows.is_empty()
+                        && rows.iter().all(|(path, line, sep, _)| {
+                            *path != "<stdin>"
+                                && *sep == ':'
+                                && line.parse::<usize>().is_ok_and(|n| n > 0)
+                        })
+                })
+            {
+                search_tuning |= telemetry::RG_AUTO_BLOCK_ELIGIBLE;
+            }
+            // Auto-expand to enclosing blocks when eligible, or when explicitly forced.
+            let try_block = expand && opts.block.unwrap_or(automatic_block && cfg.rg_auto_block);
             let expanded = try_block
                 .then(|| try_expand_blocks(text, opts.block == Some(true)))
                 .flatten();
@@ -136,7 +149,12 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
                         "-v, context and -m searches are not expanded; results are grouped"
                     };
                     warn_unapplied(opts, why, Unapplied::Block);
-                    format_grouped_or_raw(text, raw_bytes, opts)
+                    let (rendered, mode, cap_hits) =
+                        format_grouped_or_raw(text, raw_bytes, opts, cfg);
+                    if default_limits {
+                        search_tuning |= telemetry::RG_DEFAULT_LIMITS | cap_hits;
+                    }
+                    (rendered, mode)
                 }
             }
         }
@@ -147,7 +165,15 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     crate::output::write(bytes)?;
 
     if opts.log_stats {
-        let req_mode = requested_search_mode(opts);
+        let req_mode = if eff_mode == "block" && !opts.all {
+            if opts.block == Some(true) {
+                "block"
+            } else {
+                "auto-block"
+            }
+        } else {
+            requested_search_mode(opts)
+        };
         let total_lines = raw_str_line_count(&output.stdout);
         // `rg:block` intentionally adds enclosing context to save a follow-up `read` turn;
         // log neutral baseline (`out_bytes`) like `read:slice` so it neither inflates nor penalizes net%.
@@ -164,6 +190,8 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             total_lines,
             logged_raw,
             out_bytes,
+            search_tuning,
+            search_config.as_ref(),
         );
     }
 
@@ -297,7 +325,7 @@ fn run_native_rg(opts: &SearchOptions) -> Result<ExitCode, String> {
     if opts.log_stats {
         // Sizes are unknown: rg writes straight to our stdout
         let req_mode = requested_search_mode(opts);
-        telemetry::log_search_event("rg", &opts.rg_args, req_mode, "raw", 0, 0, 0);
+        telemetry::log_search_event("rg", &opts.rg_args, req_mode, "raw", 0, 0, 0, 0, None);
     }
     let mut cmd = Command::new("rg");
     cmd.args(&opts.rg_args);
@@ -349,6 +377,8 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
                 lines,
                 raw_bytes,
                 out_bytes,
+                0,
+                None,
             );
         }
     };
@@ -485,8 +515,8 @@ fn format_grouped_or_raw(
     raw_str: &str,
     raw_bytes: usize,
     opts: &SearchOptions,
-) -> (Option<String>, &'static str) {
-    let cfg = Config::load();
+    cfg: &Config,
+) -> (Option<String>, &'static str, u8) {
     let max_total = if opts.all {
         usize::MAX
     } else {
@@ -503,12 +533,17 @@ fn format_grouped_or_raw(
     let asked = opts.max_total.is_some() || opts.per_file.is_some() || opts.max_chars.is_some();
     let cuts = asked
         && !opts.all
-        && formatted != format_matches(raw_str, usize::MAX, usize::MAX, usize::MAX);
+        && formatted.as_ref().map(|(text, _)| text)
+            != format_matches(raw_str, usize::MAX, usize::MAX, usize::MAX)
+                .as_ref()
+                .map(|(text, _)| text);
     match formatted {
-        Some(formatted) if formatted.len() < raw_bytes || cuts => {
-            (Some(formatted), if opts.all { "all" } else { "grouped" })
-        }
-        _ => (None, "raw"),
+        Some((formatted, cap_hits)) if formatted.len() < raw_bytes || cuts => (
+            Some(formatted),
+            if opts.all { "all" } else { "grouped" },
+            cap_hits,
+        ),
+        _ => (None, "raw", 0),
     }
 }
 
@@ -651,7 +686,7 @@ fn format_matches(
     max_total: usize,
     per_file: usize,
     max_chars: usize,
-) -> Option<String> {
+) -> Option<(String, u8)> {
     let mut order: Vec<&str> = Vec::new();
     let mut groups: BTreeMap<&str, Vec<MatchLine<'_>>> = BTreeMap::new();
 
@@ -672,6 +707,7 @@ fn format_matches(
 
     let mut out = String::with_capacity(raw.len().min(16_384));
     let mut shown_total: usize = 0;
+    let mut cap_hits = 0;
     let mut overflow_files: Vec<(&str, usize)> = Vec::new();
     let mut overflow_matches: usize = 0;
 
@@ -680,6 +716,7 @@ fn format_matches(
     for path in order {
         let items = &groups[path];
         if shown_total >= max_total {
+            cap_hits |= telemetry::RG_TOTAL_CAP_HIT;
             overflow_files.push((path, items.len()));
             overflow_matches += items.len();
             continue;
@@ -693,6 +730,14 @@ fn format_matches(
             "total"
         };
 
+        let binding_caps = match per_file.cmp(&remaining_budget) {
+            std::cmp::Ordering::Less => telemetry::RG_PER_FILE_CAP_HIT,
+            std::cmp::Ordering::Greater => telemetry::RG_TOTAL_CAP_HIT,
+            std::cmp::Ordering::Equal => {
+                telemetry::RG_PER_FILE_CAP_HIT | telemetry::RG_TOTAL_CAP_HIT
+            }
+        };
+
         if stdin_only {
             let take = items.len().min(limit);
             for m in &items[..take] {
@@ -704,6 +749,7 @@ fn format_matches(
                 out.push('\n');
             }
             if items.len() > take {
+                cap_hits |= binding_caps;
                 let omitted = items.len() - take;
                 out.push_str(&format!(
                     "… (+{omitted} more matches over the {cap} limit — pass --all)\n"
@@ -740,6 +786,7 @@ fn format_matches(
             }
             shown_total += take;
             if items.len() > take {
+                cap_hits |= binding_caps;
                 let rem = items.len() - take;
                 out.push_str(&format!("  … (+{rem} more over the {cap} limit)\n"));
             }
@@ -770,7 +817,7 @@ fn format_matches(
         ));
     }
 
-    Some(out)
+    Some((out, cap_hits))
 }
 
 fn format_files_list(raw: &str, show_all: bool) -> String {
