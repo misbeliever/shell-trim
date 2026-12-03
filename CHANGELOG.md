@@ -8,6 +8,8 @@
 
 ### Improvements
 
+- **Count block expansions honestly**. `trm stats` shows how many `rg` block expansions had no follow-up `trm read`, out of the total. Events without a session id are no longer counted, here or in the dashboard's "1-call rg".
+
 - **Say how much changed in files `trm git diff` skips**. Skipped files now show `+N/-M`, or that a binary file changed. Generated `*.pb.go` files are skipped like lockfiles; `--all` or `--raw` shows them.
 
 - **Shorter headers for counted `git log`**. `git log -5`, `-n 5` and `--max-count=5` now show every requested commit with its full message and notes under a one-line header (short hash, date, author), then say so. The full hash, email, time, merge line and ref names are left out; `trm git --raw log …` shows them. Any other argument runs Git as before.

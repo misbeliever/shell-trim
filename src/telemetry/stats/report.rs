@@ -167,6 +167,14 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         }
     }
 
+    if snap.block_expansions > 0 {
+        outln!(
+            "  rg block expansions with no follow-up trm read: {} of {}",
+            snap.turns_saved,
+            snap.block_expansions
+        );
+    }
+
     if snap.delta_stubs > 0 {
         outln!(
             "  Delta stubs: {} ({} --raw follow-ups)",

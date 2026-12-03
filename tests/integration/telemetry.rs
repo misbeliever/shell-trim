@@ -2102,3 +2102,36 @@ fn folders_trm_creates_for_a_named_log_are_private() {
     assert_eq!(mode(&shared), 0o755, "an existing folder keeps its mode");
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stats_counts_block_expansions_only_where_the_session_is_known() {
+    let dir = temp_dir("block_follow_ups");
+    let log = dir.join("events.jsonl");
+    let event = |ts: u32, cmd: &str, mode: &str, session: &str| {
+        format!(
+            "{{\"ts\":{ts},\"cmd\":\"{cmd}\",\"path\":\"x\",\"lang\":\"text\",\"req_mode\":\"{mode}\",\"eff_mode\":\"{mode}\",\"raw_bytes\":10,\"out_bytes\":10,\"raw_tokens\":3,\"out_tokens\":3{session}}}\n"
+        )
+    };
+    let (a, b) = (",\"session\":\"a\"", ",\"session\":\"b\"");
+    fs::write(
+        &log,
+        [
+            event(1000, "rg", "block", a),
+            event(2000, "rg", "block", b),
+            event(2001, "read", "raw", b),
+            event(3000, "rg", "block", ""),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let out = telemetry_command(&log)
+        .args(["stats", "--since", "all"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("rg block expansions with no follow-up trm read: 1 of 2"),
+        "{text}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
