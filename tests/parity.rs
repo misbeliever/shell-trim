@@ -1575,3 +1575,69 @@ fn git_commands_trm_does_not_shorten_look_the_same_on_a_terminal() {
     assert!(diff.contains("skipped"), "{diff}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
+    let dir = repository("pretty_formats");
+    let lock: String = (0..200).map(|i| format!("dep {i}\n")).collect();
+    for n in 0..22 {
+        std::fs::write(dir.join("Cargo.lock"), format!("{lock}{n}\n")).unwrap();
+        std::fs::write(dir.join("a.txt"), format!("- {n}\nno newline")).unwrap();
+        git(&dir, &["add", "-A"]);
+        let message = format!("- subject {n}\n\nindex of the body {n}");
+        git(&dir, &["commit", "-qm", &message]);
+    }
+    for (format, trims_log) in [
+        ("medium", true),
+        ("full", true),
+        ("fuller", true),
+        ("raw", true),
+        ("short", false),
+        ("oneline", false),
+        ("reference", false),
+        ("email", false),
+        ("format:%s", false),
+        ("tformat:%B", false),
+    ] {
+        git(&dir, &["config", "format.pretty", format]);
+        let native = git(&dir, &["log", "-3"]);
+        let ours = trm(&dir, &["git", "log", "-3"]).stdout;
+        if trims_log {
+            assert!(ours.len() < native.len(), "{format}");
+        } else {
+            assert_eq!(text(&ours), native, "{format}");
+        }
+
+        let args = ["show", "HEAD", "HEAD~1", "HEAD~2"];
+        let native = git(&dir, &args);
+        let ours = trm(&dir, &[&["git"][..], &args].concat()).stdout;
+        assert!(ours.len() < native.len(), "{format}");
+        // Everything but the diffs' own lines is there, in order
+        let ours = text(&ours);
+        let mut rest = ours.as_str();
+        let mut in_diff = false;
+        for line in native.lines() {
+            in_diff |= line.starts_with("diff --git ");
+            if line.contains("subject ") || line.contains("of the body ") {
+                in_diff = false;
+            }
+            if !in_diff {
+                let at = rest.find(line);
+                let at = at.unwrap_or_else(|| panic!("{format}: lost {line:?}\n{ours}"));
+                rest = &rest[at + line.len()..];
+            }
+        }
+        assert_eq!(
+            ours.matches("Cargo.lock (skipped, +1/-1 ").count(),
+            3,
+            "{format}: {ours}"
+        );
+    }
+    // A cut plain log in another encoding keeps its bytes
+    git(&dir, &["config", "--unset", "format.pretty"]);
+    git(&dir, &["commit", "-qm", "caf\u{e9}", "--allow-empty"]);
+    git(&dir, &["config", "i18n.logOutputEncoding", "latin1"]);
+    let out = trm(&dir, &["git", "log"]);
+    assert!(out.stdout.windows(4).any(|w| w == b"caf\xe9"));
+    assert!(text(&out.stderr).contains("newest 21 commits"));
+}

@@ -4,7 +4,9 @@
 
 ### Fixes
 
-- **Keep every commit in `trm git show`**. A later commit's header and message were lost after a skipped file, or cut after a long one. Skipped files now keep their rename and copy lines, long commit messages are no longer cut, and word diffs (`--word-diff`, `--color-words`) run as Git.
+- **Keep every commit in `trm git show`**. A later commit's header and message were lost after a skipped file, or cut after a long one. Skipped files now keep their rename and copy lines, long commit messages are no longer cut, and word diffs (`--word-diff`, `--color-words`), `--binary` and `--output-indicator-*` run as Git. This holds under any `format.pretty`.
+
+- **Respect `format.pretty` and other encodings in `trm git log`**. A counted log runs as Git when `format.pretty` is set to anything but `medium`, `full`, `fuller` or `raw`, and a plain log no longer replaces non-UTF-8 bytes.
 
 ### Improvements
 

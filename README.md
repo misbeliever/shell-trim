@@ -205,7 +205,7 @@ trm cargo --raw test
 ### `trm git` — Compact Git Output
 Compacts verbose `git status` (grouped staged, modified, and untracked files), eligible `git diff` and `git show`, bare `git log` (the newest 20 commits in `--oneline` form, with a notice when there are more), and `git log` with only a commit count (`-5`, `-n 5`, `--max-count=5`): every requested commit with its full message and notes under a one-line header of short hash, date and author. `status` names an unfinished merge, rebase, `am`, cherry-pick, revert, or bisect. Eligible `diff` and `show` capture output to remove header boilerplate, replace lockfiles, `*.min.js`, `*.min.css` and `*.pb.go` with a one-line `+N/-M` stand-in, and cap large diffs while preserving file mode lines. Use `--all` to lift diff limits or `--raw` for native output.
 
-Other forms, including `git log` with any other argument, `git show <rev>:<path>`, and `trm git --raw diff`, run as Git itself and keep its terminal behavior and exit status. Native passthrough records usage without output sizes for tracked verbs (`diff`, `status`, `log`, and `show`).
+A counted log also runs as Git when `format.pretty` is set to a format other than `medium`, `full`, `fuller` or `raw`. Other forms, including `git log` with any other argument, `git show <rev>:<path>`, and `trm git --raw diff`, run as Git itself and keep its terminal behavior and exit status. Native passthrough records usage without output sizes for tracked verbs (`diff`, `status`, `log`, and `show`).
 
 ```bash
 trm git status

@@ -67,11 +67,12 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     }
 
     if shorten && !opts.all && subcmd == "log" {
-        return if opts.args.len() > 1 {
-            run_counted_log(opts)
-        } else {
-            run_compact_log(opts)
-        };
+        if opts.args.len() == 1 {
+            return run_compact_log(opts);
+        }
+        if counted_log_is_shorter() {
+            return run_counted_log(opts);
+        }
     }
 
     let mut command = Command::new("git");
@@ -137,7 +138,7 @@ fn options(args: &[String]) -> impl Iterator<Item = &String> {
     args.iter().take_while(|a| *a != "--")
 }
 
-/// Summaries, and word diffs, whose lines do not start with what was done to them.
+/// Summaries, binary patches, and diffs whose lines do not start with what was done to them.
 fn is_already_compact_diff(args: &[String]) -> bool {
     options(args).any(|a| {
         matches!(
@@ -145,6 +146,8 @@ fn is_already_compact_diff(args: &[String]) -> bool {
             "--stat" | "--shortstat" | "--numstat" | "--name-only" | "--name-status"
         ) || a.starts_with("--word-diff")
             || a.starts_with("--color-words")
+            || a.starts_with("--output-indicator")
+            || a == "--binary"
     })
 }
 
@@ -315,9 +318,22 @@ fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     git_tool(command, opts, event).run(Mode::Summary, |output, _| cut_log(&output.stdout))
 }
 
+/// Whether the one-line header beats the format git would use. A configured `short` or
+/// one-line format is smaller still, and what another one holds is unknown.
+fn counted_log_is_shorter() -> bool {
+    // Git resolves its global, local and included settings. Unset prints nothing
+    Command::new("git")
+        .args(["config", "--get", "format.pretty"])
+        .output()
+        .is_ok_and(|out| {
+            matches!(
+                out.stdout.trim_ascii(),
+                b"" | b"medium" | b"full" | b"fuller" | b"raw"
+            )
+        })
+}
+
 /// As many commits as were asked for, each with a one-line header and its whole message.
-// shortcut: a configured `format.pretty` shorter than git's default is overridden too;
-// read the setting first if anyone relies on it
 fn run_counted_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let mut command = Command::new("git");
     command
@@ -350,10 +366,17 @@ fn cut_log(oneline: &[u8]) -> Option<String> {
         .copied()
         .collect();
     lines.next()?;
-    Some(format!(
-        "{}[trm: showing the newest {PLAIN_LOG_COMMITS} commits — 'trm git --raw log' for the full list]\n",
-        String::from_utf8_lossy(&shown)
-    ))
+    let notice = |count| {
+        format!("[trm: showing the newest {count} commits — 'trm git --raw log' for the full list]")
+    };
+    match String::from_utf8(shown) {
+        Ok(shown) => Some(format!("{shown}{}\n", notice(PLAIN_LOG_COMMITS))),
+        // Another output encoding: every commit read is printed as git wrote it
+        Err(_) => {
+            eprintln!("{}", notice(PLAIN_LOG_COMMITS + 1));
+            None
+        }
+    }
 }
 
 fn is_skipped_file(path: &str) -> bool {
@@ -389,11 +412,55 @@ impl Skipped {
     }
 }
 
+/// Lines that say a file was created, removed, moved or changed mode.
+const MODE_LINES: [&str; 8] = [
+    "old mode ",
+    "new mode ",
+    "new file mode ",
+    "deleted file mode ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+];
+
+/// Whether a line between hunks is still part of the file's diff. `headers`: no hunk yet.
+fn is_file_line(line: &str, headers: bool) -> bool {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| line.starts_with(p));
+    starts(&["diff --git ", "@@ ", "\\"])
+        || headers
+            && (starts(&MODE_LINES)
+                || starts(&[
+                    "index ",
+                    "--- ",
+                    "+++ ",
+                    "similarity index ",
+                    "dissimilarity index ",
+                    "Binary files ",
+                ]))
+}
+
+/// The old and new lines that follow a `@@ -1,2 +3 @@` header.
+fn hunk_size(line: &str) -> Option<(usize, usize)> {
+    let mut ranges = line.strip_prefix("@@ -")?.split(' ');
+    let count = |range: &str| match range.split_once(',') {
+        Some((_, count)) => count.parse().ok(),
+        None => Some(1),
+    };
+    let old = count(ranges.next()?)?;
+    let new = count(ranges.next()?.strip_prefix('+')?)?;
+    Some((old, new))
+}
+
 pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
     let mut out = Vec::new();
     let mut cur_file = String::new();
     let mut skipping: Option<Skipped> = None;
-    let mut in_hunk = false;
+    // Between a file's `diff` line and its first hunk
+    let mut headers = false;
+    // The old and new lines the current hunk has yet to give. They end where its header
+    // says, so what follows is known in any `format.pretty` of a `git show`
+    let mut hunk = (0usize, 0usize);
     // The line cap is per file: what `git show` prints about a commit is outside it
     let mut in_file = false;
     let mut file_lines_shown = 0usize;
@@ -410,14 +477,29 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
     };
 
     for line in raw.lines() {
-        // The next commit or tag of a `git show` ends the file. No diff line starts so
-        if line.starts_with("commit ") || line.starts_with("tag ") {
+        let in_body = hunk != (0, 0);
+        let (mut added, mut removed) = (false, false);
+        if in_body {
+            match line.bytes().next() {
+                Some(b'+') => {
+                    hunk.1 = hunk.1.saturating_sub(1);
+                    added = true;
+                }
+                Some(b'-') => {
+                    hunk.0 = hunk.0.saturating_sub(1);
+                    removed = true;
+                }
+                // "\ No newline at end of file"
+                Some(b'\\') => {}
+                _ => hunk = (hunk.0.saturating_sub(1), hunk.1.saturating_sub(1)),
+            }
+        } else if in_file && !is_file_line(line, headers) {
             if let Some(skipped) = skipping.take() {
                 skipped.finish(&mut out, &cur_file);
             }
             flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
             in_file = false;
-            in_hunk = false;
+            headers = false;
         }
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -431,7 +513,7 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
                 .map(|(_, b)| b.to_string())
                 .unwrap_or_else(|| rest.to_string());
             file_lines_shown = 0;
-            in_hunk = false;
+            headers = true;
             in_file = true;
             if !show_all && is_skipped_file(&cur_file) {
                 skipping = Some(Skipped {
@@ -447,35 +529,27 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
             continue;
         }
 
-        // A skipped file still shows that it was created, removed, moved or changed mode
-        let mode_line = [
-            "old mode ",
-            "new mode ",
-            "new file mode ",
-            "deleted file mode ",
-            "rename from ",
-            "rename to ",
-            "copy from ",
-            "copy to ",
-        ]
-        .iter()
-        .any(|p| line.starts_with(p));
+        // A merge's combined diff has headers of its own
+        headers |= line.starts_with("diff --cc ") || line.starts_with("diff --combined ");
+        let was_header = headers;
+        if !in_body && line.starts_with("@@") {
+            headers = false;
+            hunk = hunk_size(line).unwrap_or_default();
+        }
+
         if let Some(skipped) = &mut skipping {
-            if mode_line {
+            // A skipped file still shows what happened to the file itself
+            if !in_body && MODE_LINES.iter().any(|p| line.starts_with(p)) {
                 out.push(line.to_string());
             }
-            // Only inside a hunk is a leading + or - a changed line, not a file header
-            skipped.added += usize::from(in_hunk && line.starts_with('+'));
-            skipped.removed += usize::from(in_hunk && line.starts_with('-'));
-            skipped.binary |=
-                line.starts_with("Binary files ") || line.starts_with("GIT binary patch");
-            in_hunk |= line.starts_with("@@");
+            skipped.added += usize::from(added);
+            skipped.removed += usize::from(removed);
+            skipped.binary |= !in_body && line.starts_with("Binary files ");
             continue;
         }
 
-        in_hunk |= line.starts_with("@@");
-        // Drop noisy file headers. Inside a hunk the same text is a changed line
-        if !in_hunk
+        // Drop noisy file headers. Anywhere else the same text is content
+        if was_header
             && (line.starts_with("index ")
                 || line.starts_with("--- a/")
                 || line.starts_with("+++ b/"))
@@ -511,11 +585,12 @@ mod tests {
 
     #[test]
     fn what_follows_a_skipped_or_cut_file_stays() {
-        let long = "+x\n".repeat(MAX_DIFF_LINES_PER_FILE + 5);
+        let size = MAX_DIFF_LINES_PER_FILE + 5;
+        let long = "+x\n".repeat(size);
         let message = "    why\n".repeat(MAX_DIFF_LINES_PER_FILE + 5);
         for file in ["a.pb.go", "a.rs"] {
             let raw = format!(
-                "commit 1\n{message}diff --git a/{file} b/{file}\nrename from old\nrename to {file}\n@@ -0,0 +1 @@\n{long}\ncommit 2\n{message}    last\n"
+                "commit 1\n{message}diff --git a/{file} b/{file}\nrename from old\nrename to {file}\n@@ -0,0 +1,{size} @@\n{long}\ncommit 2\n{message}    last\n"
             );
             let trimmed = trim_git_diff(&raw, false);
             let (_, second) = trimmed.split_once("commit 2\n").expect(&trimmed);
