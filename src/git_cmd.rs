@@ -137,12 +137,14 @@ fn options(args: &[String]) -> impl Iterator<Item = &String> {
     args.iter().take_while(|a| *a != "--")
 }
 
+/// Summaries, and word diffs, whose lines do not start with what was done to them.
 fn is_already_compact_diff(args: &[String]) -> bool {
     options(args).any(|a| {
         matches!(
             a.as_str(),
             "--stat" | "--shortstat" | "--numstat" | "--name-only" | "--name-status"
-        )
+        ) || a.starts_with("--word-diff")
+            || a.starts_with("--color-words")
     })
 }
 
@@ -325,12 +327,16 @@ fn run_counted_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let event = Some(("git", "git:log".to_string(), "git"));
     // The full log is never produced, so no savings are claimed
     git_tool(command, opts, event).run(Mode::Summary, |output, _| {
-        (!output.stdout.is_empty()).then(|| {
-            format!(
-                "{}[trm: short commit headers — 'trm git --raw log …' for full]\n",
-                String::from_utf8_lossy(&output.stdout)
-            )
-        })
+        const NOTICE: &str = "[trm: short commit headers — 'trm git --raw log …' for full]";
+        match std::str::from_utf8(&output.stdout) {
+            Ok("") => None,
+            Ok(log) => Some(format!("{log}{NOTICE}\n")),
+            // Another output encoding: the bytes are printed as git wrote them
+            Err(_) => {
+                eprintln!("{NOTICE}");
+                None
+            }
+        }
     })
 }
 
@@ -350,19 +356,46 @@ fn cut_log(oneline: &[u8]) -> Option<String> {
     ))
 }
 
-fn is_lockfile(path: &str) -> bool {
+fn is_skipped_file(path: &str) -> bool {
     let name = std::path::Path::new(path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path);
-    LOCKFILES.contains(&name) || name.ends_with(".min.js") || name.ends_with(".min.css")
+    LOCKFILES.contains(&name)
+        || [".min.js", ".min.css", ".pb.go"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+}
+
+/// A file left out of the diff, counted while its lines go by.
+struct Skipped {
+    /// Where its one-line stand-in goes, once the counts are known
+    at: usize,
+    added: usize,
+    removed: usize,
+    binary: bool,
+}
+
+impl Skipped {
+    fn finish(self, out: &mut [String], file: &str) {
+        let size = if self.binary {
+            "binary changed".to_string()
+        } else {
+            format!("+{}/-{}", self.added, self.removed)
+        };
+        out[self.at] = format!(
+            "=== {file} (skipped, {size} — lockfile/minified/generated; --all or --raw to view) ==="
+        );
+    }
 }
 
 pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
     let mut out = Vec::new();
     let mut cur_file = String::new();
-    let mut skipping_file = false;
+    let mut skipping: Option<Skipped> = None;
     let mut in_hunk = false;
+    // The line cap is per file: what `git show` prints about a commit is outside it
+    let mut in_file = false;
     let mut file_lines_shown = 0usize;
     let mut file_lines_omitted = 0usize;
 
@@ -377,7 +410,20 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
     };
 
     for line in raw.lines() {
+        // The next commit or tag of a `git show` ends the file. No diff line starts so
+        if line.starts_with("commit ") || line.starts_with("tag ") {
+            if let Some(skipped) = skipping.take() {
+                skipped.finish(&mut out, &cur_file);
+            }
+            flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
+            in_file = false;
+            in_hunk = false;
+        }
+
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(skipped) = skipping.take() {
+                skipped.finish(&mut out, &cur_file);
+            }
             flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
             // Extract `b/path` from `a/path b/path`
             cur_file = rest
@@ -386,31 +432,44 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
                 .unwrap_or_else(|| rest.to_string());
             file_lines_shown = 0;
             in_hunk = false;
-            if !show_all && is_lockfile(&cur_file) {
-                skipping_file = true;
-                out.push(format!(
-                    "=== {cur_file} (skipped — lockfile/minified, pass --raw to view) ==="
-                ));
+            in_file = true;
+            if !show_all && is_skipped_file(&cur_file) {
+                skipping = Some(Skipped {
+                    at: out.len(),
+                    added: 0,
+                    removed: 0,
+                    binary: false,
+                });
+                out.push(String::new());
             } else {
-                skipping_file = false;
                 out.push(format!("=== {cur_file} ==="));
             }
             continue;
         }
 
-        // A skipped file still shows that it was created, removed or changed mode
+        // A skipped file still shows that it was created, removed, moved or changed mode
         let mode_line = [
             "old mode ",
             "new mode ",
             "new file mode ",
             "deleted file mode ",
+            "rename from ",
+            "rename to ",
+            "copy from ",
+            "copy to ",
         ]
         .iter()
         .any(|p| line.starts_with(p));
-        if skipping_file {
+        if let Some(skipped) = &mut skipping {
             if mode_line {
                 out.push(line.to_string());
             }
+            // Only inside a hunk is a leading + or - a changed line, not a file header
+            skipped.added += usize::from(in_hunk && line.starts_with('+'));
+            skipped.removed += usize::from(in_hunk && line.starts_with('-'));
+            skipped.binary |=
+                line.starts_with("Binary files ") || line.starts_with("GIT binary patch");
+            in_hunk |= line.starts_with("@@");
             continue;
         }
 
@@ -424,7 +483,7 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
             continue;
         }
 
-        if !show_all && file_lines_shown >= MAX_DIFF_LINES_PER_FILE {
+        if !show_all && in_file && file_lines_shown >= MAX_DIFF_LINES_PER_FILE {
             file_lines_omitted += 1;
             continue;
         }
@@ -433,6 +492,9 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
         file_lines_shown += 1;
     }
 
+    if let Some(skipped) = skipping {
+        skipped.finish(&mut out, &cur_file);
+    }
     flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
 
     if out.is_empty() {
@@ -446,6 +508,44 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_follows_a_skipped_or_cut_file_stays() {
+        let long = "+x\n".repeat(MAX_DIFF_LINES_PER_FILE + 5);
+        let message = "    why\n".repeat(MAX_DIFF_LINES_PER_FILE + 5);
+        for file in ["a.pb.go", "a.rs"] {
+            let raw = format!(
+                "commit 1\n{message}diff --git a/{file} b/{file}\nrename from old\nrename to {file}\n@@ -0,0 +1 @@\n{long}\ncommit 2\n{message}    last\n"
+            );
+            let trimmed = trim_git_diff(&raw, false);
+            let (_, second) = trimmed.split_once("commit 2\n").expect(&trimmed);
+            assert_eq!(second, format!("{message}    last\n"), "{file}");
+            assert!(
+                trimmed.starts_with(&format!("commit 1\n{message}===")),
+                "{file}"
+            );
+            assert!(trimmed.contains("rename from old"), "{file}: {trimmed}");
+        }
+    }
+
+    #[test]
+    fn a_skipped_file_is_counted() {
+        let raw = "diff --git a/api.pb.go b/api.pb.go\nindex 1..2 100644\n--- a/api.pb.go\n+++ b/api.pb.go\n@@ -1,2 +1,3 @@\n same\n--- looks like a header\n+one\n+++ two\n\
+diff --git a/logo.min.js b/logo.min.js\nBinary files a/logo.min.js and b/logo.min.js differ\n\
+diff --git a/Cargo.lock b/Cargo.lock\n@@ -1 +1 @@\n-a\n+b\n\
+diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
+        let trimmed = trim_git_diff(raw, false);
+        for expected in [
+            "=== api.pb.go (skipped, +2/-1 ",
+            "=== logo.min.js (skipped, binary changed ",
+            "=== Cargo.lock (skipped, +1/-1 ",
+            "+shown",
+        ] {
+            assert!(trimmed.contains(expected), "{expected}: {trimmed}");
+        }
+        assert!(!trimmed.contains("looks like a header"), "{trimmed}");
+        assert!(trim_git_diff(raw, true).contains("looks like a header"));
+    }
 
     #[test]
     fn decides_what_it_shortens_from_the_options_only() {

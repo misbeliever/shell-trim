@@ -762,6 +762,12 @@ fn a_counted_git_log_keeps_every_commit_and_message() {
         assert!(ours.len() < git(&dir, &native).len(), "{count:?}");
     }
     assert_eq!(text(&trm(&dir, &["git", "log", "-0"]).stdout), "");
+    // Output in another encoding keeps its bytes
+    git(&dir, &["commit", "-qm", "caf\u{e9}", "--allow-empty"]);
+    git(&dir, &["config", "i18n.logOutputEncoding", "latin1"]);
+    let out = trm(&dir, &["git", "log", "-1"]);
+    assert!(out.stdout.windows(4).any(|w| w == b"caf\xe9"));
+    assert!(text(&out.stderr).contains("short commit headers"));
     let _ = fs::remove_dir_all(&dir);
 }
 

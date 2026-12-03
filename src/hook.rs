@@ -299,6 +299,8 @@ mod tests {
             ("git log my-pr", false),
             ("git log -p", false),
             ("git log --oneline", false),
+            ("git diff --word-diff", false),
+            ("git show --color-words", false),
             ("git log -5", true),
             ("git log -n 20", true),
             ("git log --max-count=3", true),

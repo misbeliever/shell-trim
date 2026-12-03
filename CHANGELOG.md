@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Keep every commit in `trm git show`**. A later commit's header and message were lost after a skipped file, or cut after a long one. Skipped files now keep their rename and copy lines, long commit messages are no longer cut, and word diffs (`--word-diff`, `--color-words`) run as Git.
+
 ### Improvements
+
+- **Say how much changed in files `trm git diff` skips**. Skipped files now show `+N/-M`, or that a binary file changed. Generated `*.pb.go` files are skipped like lockfiles; `--all` or `--raw` shows them.
 
 - **Shorter headers for counted `git log`**. `git log -5`, `-n 5` and `--max-count=5` now show every requested commit with its full message and notes under a one-line header (short hash, date, author), then say so. The full hash, email, time, merge line and ref names are left out; `trm git --raw log …` shows them. Any other argument runs Git as before.
 
