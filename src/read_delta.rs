@@ -1,25 +1,43 @@
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{config::Config, telemetry};
 
 pub(crate) const TTL_SECS: u64 = 15 * 60;
 const CACHE_SLOTS: u64 = 4096;
+const CACHE_NAMESPACE: &str = "read-delta-v2";
+
+/// A stable FNV-1a fingerprint for cache keys and streamed file bytes.
+pub(crate) struct Fingerprint(u64);
+
+impl Fingerprint {
+    pub(crate) fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn finish(self) -> u64 {
+        self.0
+    }
+}
 
 pub(crate) struct DeltaRead {
     slot: PathBuf,
     fallback: Option<PathBuf>,
     key: u64,
-    content: u64,
     previous: Option<(u64, u64)>,
 }
 
 impl DeltaRead {
-    /// `content` is a `DefaultHasher` over the file's bytes, fed in one or more pieces.
-    pub(crate) fn load(path: &str, content: u64, enabled: bool) -> Option<Self> {
-        let dir = Config::home_dir().join(".cache/trm/read-delta-v1");
+    pub(crate) fn load(path: &str, enabled: bool) -> Option<Self> {
+        let dir = Config::home_dir().join(".cache/trm").join(CACHE_NAMESPACE);
         let session = telemetry::detect_session()?;
         let path = fs::canonicalize(path).ok()?;
         if path.to_str().is_some_and(crate::read::is_agent_instruction) {
@@ -45,26 +63,25 @@ impl DeltaRead {
             slot,
             fallback,
             key,
-            content,
             previous,
         })
     }
 
-    pub(crate) fn unchanged_since(&self, now: u64) -> Option<u64> {
+    pub(crate) fn unchanged_since(&self, content: u64, now: u64) -> Option<u64> {
         let (hash, ts) = self.previous?;
         let age = now.checked_sub(ts)?;
-        (hash == self.content && age <= TTL_SECS).then_some(ts)
+        (hash == content && age <= TTL_SECS).then_some(ts)
     }
 
-    pub(crate) fn remember(&self, now: u64) {
-        if !self.write_slot(&self.slot, now, false)
+    pub(crate) fn remember(&self, content: u64, now: u64) {
+        if !self.write_slot(&self.slot, content, now, false)
             && let Some(slot) = &self.fallback
         {
-            self.write_slot(slot, now, true);
+            self.write_slot(slot, content, now, true);
         }
     }
 
-    fn write_slot(&self, slot: &Path, now: u64, private: bool) -> bool {
+    fn write_slot(&self, slot: &Path, content: u64, now: u64, private: bool) -> bool {
         let Some(dir) = slot.parent() else {
             return false;
         };
@@ -75,8 +92,7 @@ impl DeltaRead {
         let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&tmp) else {
             return false;
         };
-        if writeln!(file, "{} {} {now}", self.key, self.content).is_ok()
-            && fs::rename(&tmp, slot).is_ok()
+        if writeln!(file, "{} {content} {now}", self.key).is_ok() && fs::rename(&tmp, slot).is_ok()
         {
             return true;
         }
@@ -86,7 +102,41 @@ impl DeltaRead {
 }
 
 fn read_slot(path: &Path, key: u64) -> Option<(u64, u64)> {
-    let record = fs::read_to_string(path).ok()?;
+    // A slot contains three decimal u64s, two spaces, and a newline.
+    const MAX_RECORD_BYTES: u64 = 63;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A slot can be replaced after the metadata check.
+        const O_NOFOLLOW: i32 = if cfg!(target_os = "macos") {
+            0x100
+        } else {
+            0x20000
+        };
+        const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
+            0x4
+        } else {
+            0x800
+        };
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut record = String::new();
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_string(&mut record)
+        .ok()?;
+    if record.len() as u64 > MAX_RECORD_BYTES {
+        return None;
+    }
     let mut fields = record.split_ascii_whitespace();
     if fields.next()?.parse::<u64>().ok()? != key {
         return None;
@@ -103,7 +153,7 @@ fn fallback_dir() -> Option<PathBuf> {
     {
         return None;
     }
-    Some(PathBuf::from(format!("/tmp/trm-read-delta-v1-{user}")))
+    Some(PathBuf::from(format!("/tmp/trm-{CACHE_NAMESPACE}-{user}")))
 }
 
 fn is_private_dir(path: &Path) -> bool {
@@ -133,32 +183,39 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn slot_name(key: u64) -> String {
-    // Three digits keep the new slots separate from the old two-digit slots.
     format!("{:03x}", key % CACHE_SLOTS)
 }
 
 fn cache_key(agent: &str, session: &str, path: &Path) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut hash = Fingerprint::new();
     for field in [
         agent.as_bytes(),
         session.as_bytes(),
         path.as_os_str().as_encoded_bytes(),
     ] {
         // Length prefixes distinguish fields even when their bytes contain separators.
-        for byte in (field.len() as u64)
-            .to_le_bytes()
-            .into_iter()
-            .chain(field.iter().copied())
-        {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        hash.write(&(field.len() as u64).to_le_bytes());
+        hash.write(field);
     }
-    hash
+    hash.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_matches_fnv1a_and_is_independent_of_chunk_boundaries() {
+        let mut whole = Fingerprint::new();
+        whole.write(b"hello");
+        assert_eq!(whole.finish(), 0xa430_d846_80aa_bd0b);
+
+        let mut streamed = Fingerprint::new();
+        for chunk in [b"he".as_slice(), b"", b"l", b"lo"] {
+            streamed.write(chunk);
+        }
+        assert_eq!(streamed.finish(), 0xa430_d846_80aa_bd0b);
+    }
 
     #[test]
     fn colliding_delta_keys_do_not_reuse_other_records() {
