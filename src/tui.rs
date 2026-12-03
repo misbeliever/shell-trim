@@ -357,54 +357,52 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                         action_message.clear();
                         needs_redraw = true;
                     }
-                    b"\r" | b"\n" | b"R"
-                        if tab == 5
-                            && (last_size.0.saturating_sub(1).max(20) >= 108
-                                || recommendation_detail)
+                    b"\r" | b"\n" | b"R" if tab == 5 => {
+                        let narrow = last_size.0.saturating_sub(1).max(20) < 108;
+                        if (!narrow || recommendation_detail)
                             && let Some(action) = stats
                                 .recommendations
                                 .actions
                                 .get(selected_recommendation)
                                 .and_then(|rec| rec.action.as_ref())
-                            && (slice != b"R" || action.can_choose_raw()) =>
-                    {
-                        if matches!(action, telemetry::RecommendationAction::InspectMisses) {
-                            tab = 2;
+                            && (slice != b"R" || action.can_choose_raw())
+                        {
+                            if matches!(action, telemetry::RecommendationAction::InspectMisses) {
+                                tab = 2;
+                                scroll = 0;
+                                needs_redraw = true;
+                                continue;
+                            }
+                            let result = action.apply(slice == b"R");
+                            let refresh = result.is_ok()
+                                || matches!(
+                                    action,
+                                    telemetry::RecommendationAction::Config(_)
+                                        | telemetry::RecommendationAction::Preference(_)
+                                );
+                            action_message = match result {
+                                Ok(()) => "Recommendation applied.".into(),
+                                Err(error) => error.chars().filter(|c| !c.is_control()).collect(),
+                            };
+                            if refresh {
+                                // Ignore an in-flight snapshot built before the config was checked.
+                                discard_refresh = refresh_in_flight;
+                                stats = telemetry::load_snapshot(WINDOWS[win_idx].1);
+                                data_win_idx = win_idx;
+                                selected_recommendation = selected_recommendation
+                                    .min(stats.recommendations.actions.len().saturating_sub(1));
+                                recommendation_detail = false;
+                                scroll = 0;
+                            }
+                            needs_redraw = true;
+                        } else if slice != b"R"
+                            && narrow
+                            && !stats.recommendations.actions.is_empty()
+                        {
+                            recommendation_detail = !recommendation_detail;
                             scroll = 0;
                             needs_redraw = true;
-                            continue;
                         }
-                        let result = action.apply(slice == b"R");
-                        let refresh = result.is_ok()
-                            || matches!(
-                                action,
-                                telemetry::RecommendationAction::Config(_)
-                                    | telemetry::RecommendationAction::Preference(_)
-                            );
-                        action_message = match result {
-                            Ok(()) => "Recommendation applied.".into(),
-                            Err(error) => error.chars().filter(|c| !c.is_control()).collect(),
-                        };
-                        if refresh {
-                            // Ignore an in-flight snapshot built before the config was checked.
-                            discard_refresh = refresh_in_flight;
-                            stats = telemetry::load_snapshot(WINDOWS[win_idx].1);
-                            data_win_idx = win_idx;
-                            selected_recommendation = selected_recommendation
-                                .min(stats.recommendations.actions.len().saturating_sub(1));
-                            recommendation_detail = false;
-                            scroll = 0;
-                        }
-                        needs_redraw = true;
-                    }
-                    b"\r" | b"\n"
-                        if tab == 5
-                            && last_size.0.saturating_sub(1).max(20) < 108
-                            && !stats.recommendations.actions.is_empty() =>
-                    {
-                        recommendation_detail = !recommendation_detail;
-                        scroll = 0;
-                        needs_redraw = true;
                     }
                     b"\x1b[6~" | [4] => {
                         if tab == 5
