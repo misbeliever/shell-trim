@@ -117,7 +117,9 @@ pub(super) fn probe_mcp_server(transport: &McpTransport, folder: &Path) -> McpPr
 
     if let Some(ref mut w) = stdin {
         let reqs = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"trm\",\"version\":\"0.2.0\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"trm\",\"version\":\"",
+            env!("CARGO_PKG_VERSION"),
+            "\"}}}\n",
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
         );

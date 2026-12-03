@@ -1,13 +1,12 @@
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::{config::Config, telemetry};
 
 pub(crate) const TTL_SECS: u64 = 15 * 60;
-const CACHE_SLOTS: u64 = 256;
+const CACHE_SLOTS: u64 = 4096;
 
 pub(crate) struct DeltaRead {
     slot: PathBuf,
@@ -26,8 +25,8 @@ impl DeltaRead {
         if path.to_str().is_some_and(crate::read::is_agent_instruction) {
             return None;
         }
-        let key = hash((telemetry::detect_agent(), session, path));
-        let name = format!("{:02x}", key % CACHE_SLOTS);
+        let key = cache_key(&telemetry::detect_agent(), &session, &path);
+        let name = slot_name(key);
         let slot = dir.join(&name);
         let fallback = fallback_dir().map(|dir| dir.join(&name));
         let previous = read_slot(&slot, key);
@@ -137,8 +136,48 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
-fn hash(value: impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
+fn slot_name(key: u64) -> String {
+    // Three digits keep the new slots separate from the old two-digit slots.
+    format!("{:03x}", key % CACHE_SLOTS)
+}
+
+fn cache_key(agent: &str, session: &str, path: &Path) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for field in [
+        agent.as_bytes(),
+        session.as_bytes(),
+        path.as_os_str().as_encoded_bytes(),
+    ] {
+        // Length prefixes distinguish fields even when their bytes contain separators.
+        for byte in (field.len() as u64)
+            .to_le_bytes()
+            .into_iter()
+            .chain(field.iter().copied())
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colliding_delta_keys_do_not_reuse_other_records() {
+        let dir = env::temp_dir().join(format!("trm_delta_collision_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let key = cache_key("ab", "c", Path::new("file"));
+        assert_ne!(key, cache_key("a", "bc", Path::new("file")));
+        let other = key ^ CACHE_SLOTS;
+        let name = slot_name(key);
+        assert_eq!(name, slot_name(other));
+        assert_eq!(name.len(), 3);
+        let slot = dir.join(name);
+        fs::write(&slot, format!("{key} 123 456\n")).unwrap();
+        assert_eq!(read_slot(&slot, key), Some((123, 456)));
+        assert_eq!(read_slot(&slot, other), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

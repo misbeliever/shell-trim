@@ -46,7 +46,7 @@ fn rule_block_for(agent: &str) -> String {
             "- For code files over 260 lines, prefer `trm read <file>`. Use native `read_file` for images, PDFs, and small slices.",
         ),
         "claude" => Some(
-            "- For code files over 260 lines, prefer `trm read <file>`. For broad searches, prefer `trm grep <pattern> <path>`. Use native `Read` for images, PDFs, and small slices.",
+            "- For code files over 260 lines, prefer `trm read <file>`. For broad searches, prefer `trm grep <pattern> <path>`. Use native `Read` for images and PDFs.",
         ),
         "copilot" => {
             Some("- For code files over 260 lines, prefer `trm read <file>` over full-file `view`.")
