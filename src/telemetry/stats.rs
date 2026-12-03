@@ -38,11 +38,20 @@ pub struct TrimMiss {
     pub agent: String,
     pub model_key: String,
     pub first_mode: String,
+    pub first_requested_mode: String,
+    pub first_search_tuning: u8,
+    pub first_config_profiles: Option<[String; 2]>,
     pub followup_mode: String,
     pub followup_range: Option<String>,
     pub total_lines: usize,
     pub delta_secs: u64,
     pub wasted_tokens: usize,
+}
+
+impl TrimMiss {
+    fn config_profile(&self, key: &str) -> Option<&str> {
+        super::store::config_profile(&self.cmd, key, self.first_config_profiles.as_ref())
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -66,6 +75,7 @@ impl Bucket {
 #[derive(Debug, Default, Clone)]
 pub struct StatsSnapshot {
     pub(super) earlier_maps: Vec<Event>,
+    pub(super) session_starts: BTreeMap<(String, String), u64>,
     pub events_count: usize,
     pub raw_tokens: usize,
     pub out_tokens: usize,
@@ -84,6 +94,7 @@ pub struct StatsSnapshot {
     pub delta_stubs: usize,
     pub stub_tokens_avoided: usize,
     pub delta_raw_followups: usize,
+    pub delta_retries: Vec<(u64, Option<String>)>,
     pub turns_saved: usize,
     pub daily_saved: Vec<usize>, // last 7 days net tokens saved (oldest -> newest)
     pub by_cmd: BTreeMap<String, Bucket>,
@@ -102,6 +113,8 @@ pub struct StatsSnapshot {
 pub struct RecommendationReport {
     pub actions: Vec<Recommendation>,
     pub working_well: Vec<Recommendation>,
+    pub collecting: Vec<String>,
+    pub completed: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +122,28 @@ pub struct Recommendation {
     pub title: String,
     pub evidence: String,
     pub next_step: Option<String>,
+    pub action: Option<RecommendationAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecommendationAction {
+    Preference(crate::repo_preferences::PreferenceAction),
+    InspectMisses,
+    Config(crate::config::ConfigAction),
+}
+
+impl RecommendationAction {
+    pub fn can_choose_raw(&self) -> bool {
+        matches!(self, Self::Preference(action) if action.can_choose_raw())
+    }
+
+    pub fn apply(&self, raw: bool) -> Result<(), String> {
+        match self {
+            Self::Preference(action) => action.apply(raw),
+            Self::InspectMisses => Ok(()),
+            Self::Config(action) => action.apply(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -300,10 +335,17 @@ fn compute_stats(
 
     let now = now_secs();
     let mut earlier_maps = Vec::new();
+    let mut session_starts = BTreeMap::new();
     let mut events: Vec<Event> = raw
         .lines()
         .filter_map(parse_event)
         .filter_map(|event| {
+            if recommend && let Some(session) = event.session.as_ref().filter(|id| !id.is_empty()) {
+                let start = session_starts
+                    .entry((event.agent.clone(), session.clone()))
+                    .or_insert(event.ts);
+                *start = (*start).min(event.ts);
+            }
             if cutoff.is_none_or(|cutoff| event.ts >= cutoff) {
                 Some(event)
             } else {
@@ -328,6 +370,7 @@ fn compute_stats(
     let mut total_out_bytes = 0usize;
     let mut snap = StatsSnapshot {
         earlier_maps,
+        session_starts,
         events_count: events.len(),
         ..StatsSnapshot::default()
     };
@@ -418,6 +461,8 @@ fn compute_stats(
         if e.eff_mode == "delta" {
             if is_read && next.req_mode == "raw" && next.range.is_none() {
                 snap.delta_raw_followups += 1;
+                snap.delta_retries
+                    .push((e.ts, e.config_profile("delta").map(str::to_owned)));
             }
             continue;
         }
@@ -478,6 +523,9 @@ fn compute_stats(
             agent: e.agent.clone(),
             model_key: e.model_key(),
             first_mode: e.eff_mode.clone(),
+            first_requested_mode: e.req_mode.clone(),
+            first_search_tuning: e.search_tuning,
+            first_config_profiles: e.config_profiles.clone(),
             followup_mode: followup_mode.to_string(),
             followup_range: next.range.clone(),
             total_lines: e.total_lines,
@@ -591,14 +639,8 @@ fn compute_stats(
         .collect();
 
     if recommend {
-        let config = crate::config::Config::load();
-        snap.recommendations = collect_recommendations(
-            &events,
-            &snap,
-            config.delta,
-            config.outline_lines,
-            config.outline_bytes,
-        );
+        let (config, trials) = crate::config::ConfigSnapshot::for_report();
+        snap.recommendations = collect_recommendations(&events, &snap, &config, &trials);
     }
 
     StatsLoad::Ready {

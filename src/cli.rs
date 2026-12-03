@@ -208,6 +208,8 @@ pub enum Command {
     Version,
     Read(ReadOptions),
     Map(MapOptions),
+    MapSetting(Option<bool>, String),
+    ReadModeSetting(String, String, String),
     Delta(Option<bool>),
     Search(SearchOptions),
     /// `head`, `tail` and `sed`: always the real tool
@@ -235,6 +237,8 @@ trm — fast, language-aware shell output trimmer for AI coding agents
 USAGE:
   trm read <file|-> [files...] [options]   shortened, language-aware reading
   trm cat|head|tail|sed <args...>          the real tool, exact output
+  trm read-mode outline|raw|auto|status <language> [dir]
+  trm map on|off|status [dir]            manage the map setting for a Git checkout
   trm map [dir] [--budget N]              repo shape and declarations (default: 600 estimated tokens)
   trm delta on|off|status                manage unchanged-read stubs in the active config
   trm rg [options] <rg-args...>            grouped ripgrep search
@@ -351,6 +355,19 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "-V" | "--version" | "version" => Ok(Command::Version),
         "read" => parse_read(&args[1..]),
         "map" => parse_map(&args[1..]),
+        "read-mode" => match &args[1..] {
+            [mode, lang] => Ok(Command::ReadModeSetting(
+                mode.clone(),
+                lang.clone(),
+                ".".into(),
+            )),
+            [mode, lang, dir] => Ok(Command::ReadModeSetting(
+                mode.clone(),
+                lang.clone(),
+                expand_home_path(dir),
+            )),
+            _ => Err("usage: trm read-mode outline|raw|auto|status <language> [dir]".into()),
+        },
         "delta" => match &args[1..] {
             [action] if action == "on" => Ok(Command::Delta(Some(true))),
             [action] if action == "off" => Ok(Command::Delta(Some(false))),
@@ -395,6 +412,22 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_map(args: &[String]) -> Result<Command, String> {
+    if let Some((action, rest)) = args.split_first() {
+        let setting = match action.as_str() {
+            "on" => Some(Some(true)),
+            "off" => Some(Some(false)),
+            "status" => Some(None),
+            _ => None,
+        };
+        if let Some(setting) = setting {
+            let dir = match rest {
+                [] => ".",
+                [dir] if !dir.starts_with('-') => dir,
+                _ => return Err("usage: trm map on|off|status [dir]".into()),
+            };
+            return Ok(Command::MapSetting(setting, expand_home_path(dir)));
+        }
+    }
     let mut dir = None;
     let mut budget = 600;
     let mut args = args.iter();

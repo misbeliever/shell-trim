@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- Apply map, Delta, read-mode, and search tuning recommendations directly from the dashboard. Trials show fresh evidence before suggesting another change.
+- Manage map preferences per checkout with `trm map on|off|status` and language preferences with `trm read-mode`.
+
 ## v0.3.14 — Delta Controls, Clearer Savings, and Faster Git Status
 
 ### Improvements

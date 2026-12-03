@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::fs::File;
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use crate::cli::{LineRange, NativeOptions, ReadMode, ReadOptions};
-use crate::config::Config;
+use crate::config::ConfigSnapshot;
 use crate::filter::{self, FilterStrength, FilteredItem};
 use crate::lang::Language;
 use crate::outline;
@@ -79,6 +80,7 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
             0,
             bytes,
             bytes,
+            None,
         );
     }
     Ok(ExitCode::from(crate::output::exit_status(status)))
@@ -98,6 +100,7 @@ fn log_identity(path: &str) -> (String, Language) {
 }
 
 pub fn run(opts: &ReadOptions) -> Result<(), String> {
+    let config = OnceCell::new();
     let multi = opts.paths.len() > 1;
     for (idx, path) in opts.paths.iter().enumerate() {
         if multi {
@@ -108,12 +111,16 @@ pub fn run(opts: &ReadOptions) -> Result<(), String> {
             };
             crate::output::write(header.as_bytes())?;
         }
-        run_single(path, opts)?;
+        run_single(path, opts, &config)?;
     }
     Ok(())
 }
 
-fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
+fn run_single(
+    path: &str,
+    opts: &ReadOptions,
+    config: &OnceCell<ConfigSnapshot>,
+) -> Result<(), String> {
     if opts.range.is_none() && opts.symbol.is_none() {
         if let Some(n) = opts.head {
             return run_head_tail(path, n, true, opts);
@@ -123,12 +130,9 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         }
     }
 
-    if opts.mode == ReadMode::Raw
-        && opts.range.is_none()
-        && opts.symbol.is_none()
-        && unformatted(opts)
-    {
-        return run_raw_stream(path, opts);
+    let mode = opts.mode;
+    if mode == ReadMode::Raw && opts.range.is_none() && opts.symbol.is_none() && unformatted(opts) {
+        return run_raw_stream(path, opts, config);
     }
 
     // A symbol is searched for in the whole file; a range only needs its own lines
@@ -154,7 +158,15 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         }
         check_start(r, total_lines)?;
         let lang = Language::detect(path, opts.lang_override.as_deref());
-        return emit_exact(path, lang, opts, &input.bytes, r.format(), total_lines);
+        return emit_exact(
+            path,
+            lang,
+            opts,
+            &input.bytes,
+            opts.mode.as_str(),
+            Some(r.format()),
+            total_lines,
+        );
     }
 
     let (content, marker) = decode_marked(path, &input.bytes)?;
@@ -189,9 +201,10 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
     };
 
     // Decide effective mode (honoring optional ~/.config/trm/config.toml thresholds)
-    let cfg = Config::load();
+    let snapshot = config.get_or_init(|| ConfigSnapshot::load(opts.log_stats));
+    let cfg = &snapshot.settings;
     let is_markdown_instruction = lang == Language::Markdown && is_agent_instruction(path);
-    let byte_outline = (opts.mode == ReadMode::Auto
+    let byte_outline = (mode == ReadMode::Auto
         && range.is_none()
         && !is_markdown_instruction
         && matches!(lang, Language::Markdown | Language::Json | Language::Yaml)
@@ -201,7 +214,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
     let outline_by_bytes = byte_outline
         .as_ref()
         .is_some_and(|entries| entries.len() >= 3);
-    let is_minified_auto = opts.mode == ReadMode::Auto
+    let is_minified_auto = mode == ReadMode::Auto
         && range.is_none()
         && !is_markdown_instruction
         && !outline_by_bytes
@@ -211,7 +224,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
     let mut eff_mode_label: Option<&'static str> = None;
     let mut skip_max_chars_in_limits = false;
 
-    let mut eff_mode = match opts.mode {
+    let mut eff_mode = match mode {
         ReadMode::Auto => {
             if range.is_some() || is_markdown_instruction {
                 ReadMode::Raw
@@ -227,6 +240,41 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         }
         explicit => explicit,
     };
+
+    let mut requested_mode = mode.as_str();
+    if mode == ReadMode::Auto
+        && eff_mode == ReadMode::Minimal
+        && !is_minified_auto
+        && range.is_none()
+        && unformatted(opts)
+        && path != "-"
+        && !is_agent_instruction(path)
+        && let Ok(path_on_disk) = fs::canonicalize(path)
+        && let Some(root) = path_on_disk
+            .parent()
+            .and_then(crate::repo_preferences::root)
+        && let Some((value, _)) =
+            crate::repo_preferences::get(root, &format!("read-{}", lang.name()))
+    {
+        match value.as_str() {
+            "outline" if lang.supports_outline() => {
+                requested_mode = "trial-outline";
+                eff_mode = ReadMode::Outline;
+            }
+            "raw" => {
+                return emit_exact(
+                    path,
+                    lang,
+                    opts,
+                    &input.bytes,
+                    "trial-raw",
+                    None,
+                    total_lines,
+                );
+            }
+            _ => {}
+        }
+    }
 
     let mut output_lines: Vec<String> = if is_minified_auto {
         let cap = opts.max_chars.unwrap_or(300);
@@ -292,7 +340,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                 let outlined = byte_outline.unwrap_or_else(|| {
                     outline::extract_outline(&strip_cr_lines(slice_lines), lang)
                 });
-                if outlined.len() < 3 && opts.mode == ReadMode::Auto {
+                if outlined.len() < 3 && mode == ReadMode::Auto {
                     eff_mode = ReadMode::Minimal;
                     let clean_slice = strip_cr_lines(slice_lines);
                     let items = filter::filter_lines(
@@ -317,7 +365,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                         "[trm: outline of {total_lines} lines ({}) — 'trm read {path} -r START-END' or '-s <{target}>' for {result}]",
                         lang.name()
                     ));
-                    if opts.mode == ReadMode::Auto
+                    if mode == ReadMode::Auto
                         && outline_by_bytes
                         && !opts.line_numbers
                         && v.iter().map(|line| line.len() + 1).sum::<usize>() >= baseline_bytes
@@ -352,7 +400,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         None
     };
     if delta_enabled
-        && opts.mode == ReadMode::Auto
+        && mode == ReadMode::Auto
         && let Some((now, since)) = delta_read.as_ref().and_then(|entry| {
             let now = telemetry::now_secs();
             entry.unchanged_since(now).map(|since| (now, since))
@@ -374,6 +422,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
                 &[message],
                 None,
                 opts.log_stats,
+                (!opts.delta).then_some(snapshot),
             );
         }
     }
@@ -382,7 +431,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
     emit_and_log(
         path,
         lang,
-        opts.mode.as_str(),
+        requested_mode,
         eff_mode_label.unwrap_or_else(|| eff_mode.as_str()),
         range.map(|r| r.format()),
         total_lines,
@@ -390,6 +439,7 @@ fn run_single(path: &str, opts: &ReadOptions) -> Result<(), String> {
         &output_lines,
         marker,
         opts.log_stats,
+        (!opts.delta).then_some(snapshot),
     )?;
     if let Some(entry) = delta_read {
         entry.remember(telemetry::now_secs());
@@ -541,7 +591,8 @@ fn emit_exact(
     lang: Language,
     opts: &ReadOptions,
     bytes: &[u8],
-    range: String,
+    requested_mode: &str,
+    range: Option<String>,
     total_lines: usize,
 ) -> Result<(), String> {
     crate::output::write_flush(bytes)?;
@@ -549,12 +600,13 @@ fn emit_exact(
         telemetry::log_read_event(
             &log_identity(path).0,
             lang.name(),
-            opts.mode.as_str(),
+            requested_mode,
             "raw",
-            Some(range),
+            range,
             total_lines,
             bytes.len(),
             bytes.len(),
+            None,
         );
     }
     Ok(())
@@ -572,7 +624,11 @@ fn read_some(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 /// `--raw` of a whole file: its bytes, copied through in chunks, so memory does not
 /// grow with it.
-fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
+fn run_raw_stream(
+    path: &str,
+    opts: &ReadOptions,
+    config: &OnceCell<ConfigSnapshot>,
+) -> Result<(), String> {
     let failed = |e| read_failed(path, e);
     let mut input = open_input(path).map_err(failed)?;
     let mut buf = vec![0u8; CHUNK_BYTES];
@@ -588,6 +644,8 @@ fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
         let rest = io::copy(&mut input, &mut io::sink()).map_err(failed)?;
         return skip_binary(count + rest as usize);
     }
+    let snapshot = (path != "-" && !is_agent_instruction(path))
+        .then(|| config.get_or_init(|| ConfigSnapshot::load(opts.log_stats)));
     let (mut bytes, mut newlines) = (0usize, 0usize);
     let mut last = b'\n';
     let mut hasher = DefaultHasher::new();
@@ -616,10 +674,11 @@ fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
             newlines + usize::from(last != b'\n'),
             bytes,
             bytes,
+            snapshot.filter(|_| !opts.delta),
         );
     }
-    if path != "-" && !is_agent_instruction(path) {
-        let delta = opts.delta || Config::load().delta;
+    if let Some(snapshot) = snapshot {
+        let delta = opts.delta || snapshot.settings.delta;
         if let Some(entry) = crate::read_delta::DeltaRead::load(path, hasher.finish(), delta) {
             entry.remember(telemetry::now_secs());
         }
@@ -734,7 +793,15 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
     let total_lines = slice.total_lines.unwrap_or(0);
     if unformatted(opts) {
         let range = range.unwrap_or_default();
-        return emit_exact(path, lang, opts, &selected, range, total_lines);
+        return emit_exact(
+            path,
+            lang,
+            opts,
+            &selected,
+            opts.mode.as_str(),
+            Some(range),
+            total_lines,
+        );
     }
     let (content, marker) = decode_marked(path, &selected)?;
     let line_refs = split_lines_preserving_cr(&content);
@@ -752,6 +819,7 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
         &output_lines,
         marker,
         opts.log_stats,
+        None,
     )
 }
 
@@ -1034,6 +1102,7 @@ fn run_symbol_read(
         &output_lines,
         marker,
         opts.log_stats,
+        None,
     )
 }
 
@@ -1109,6 +1178,7 @@ fn emit_and_log(
     output_lines: &[String],
     marker: Option<char>,
     log_stats: bool,
+    config: Option<&ConfigSnapshot>,
 ) -> Result<(), String> {
     // Written in chunks: a second copy of a large output is not built
     let mut out_bytes = 0;
@@ -1147,6 +1217,7 @@ fn emit_and_log(
             total_lines,
             baseline_bytes,
             out_bytes,
+            config,
         );
     }
 

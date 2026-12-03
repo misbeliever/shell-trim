@@ -287,7 +287,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             );
         }
         if snap.recommendations.actions.is_empty() {
-            outln!("  All metrics look healthy — no threshold adjustments needed.");
+            outln!("  No changes recommended for this window.");
         } else {
             for rec in &snap.recommendations.actions {
                 outln!("\n{}", rec.title);
@@ -295,6 +295,18 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                 if let Some(next_step) = &rec.next_step {
                     outln!("  {next_step}");
                 }
+            }
+        }
+        if !snap.recommendations.collecting.is_empty() {
+            outln!("\nCollecting data:");
+            for trial in &snap.recommendations.collecting {
+                outln!("  {trial}");
+            }
+        }
+        if !snap.recommendations.completed.is_empty() {
+            outln!("\nTrial results:");
+            for trial in &snap.recommendations.completed {
+                outln!("  {trial}");
             }
         }
         if !snap.recommendations.working_well.is_empty() {

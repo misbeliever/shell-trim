@@ -54,6 +54,8 @@ Run `python3 scripts/benchmark-claude-tools.py target/release/trm` with Cargo an
 
 Build with `cargo build --release --locked` and run `python3 scripts/benchmark-latency.py target/release/trm`. The script reports median and p95 latency, input throughput, and stdout size for 1 MiB and 10 MiB text reads and a 10,000-line Rust outline. Timings include process startup and pipe capture. Use the same machine and sample count when comparing builds.
 
+The benchmark scripts disable telemetry. Set `TRM_NO_TELEMETRY=1` for ad hoc benchmarks too, so repeated test calls stay out of Live and savings reports.
+
 ### Historical token estimates
 
 Earlier measurements on a 74-file production Swift macOS codebase and `shell-trim` itself used per-language estimates of roughly 3.2–4.2 bytes per token. These rows have yet to be rerun on the current code.
@@ -259,6 +261,14 @@ trm ui --once       # single snapshot frame
 ```
 
 ---
+
+#### Apply recommendations
+
+In the Recommend tab, press Enter to apply the selected change. Diagnostic cards open Misses. For an automatic read-mode recommendation, press Enter for outline or **Shift+R** for raw. On narrow terminals, open the detail first. Check **Collecting data** to see how much fresh evidence has arrived.
+
+Use `trm map on|off|status [dir]` to manage a checkout's map setting. `on` starts a trial. An agent still needs to run `trm map` before exploring for the overview to reach its context. Use `trm read-mode auto <language> [dir]` to undo a language trial. Read-mode preferences affect automatic full reads that would otherwise use Minimal in the checkout and preserve explicit modes and ranges.
+
+Recommendations that edit the active config use calls recorded with that config and its relevant settings. If the config or checkout target or the applicable setting changes while a card is open, applying it refreshes the report without writing. Global trials compare calls recorded with the same config and the relevant before or after settings. Trials stop reporting while the active setting differs from the one applied. Map cost comparisons use measured output from reads and verified single-file searches in the same checkout. They leave out sessions with discovery output of unknown size or scope.
 
 ### `trm map` — Repository orientation
 

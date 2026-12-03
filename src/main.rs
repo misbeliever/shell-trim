@@ -20,6 +20,7 @@ mod outline;
 mod pipe;
 mod read;
 mod read_delta;
+mod repo_preferences;
 mod search;
 mod stream;
 mod style;
@@ -60,6 +61,14 @@ fn main() -> ExitCode {
         Ok(cli::Command::Cargo(opts)) => finish_code(cargo_cmd::run(&opts), "trm cargo", 2),
         Ok(cli::Command::Git(opts)) => finish_code(git_cmd::run(&opts), "trm git", 2),
         Ok(cli::Command::Ls(opts)) => finish_code(fs_cmd::run_ls(&opts), "trm ls", 2),
+        Ok(cli::Command::ReadModeSetting(mode, lang, dir)) => finish(
+            repo_preferences::run_read_mode(&mode, &lang, &dir),
+            "trm read-mode",
+            1,
+        ),
+        Ok(cli::Command::MapSetting(setting, dir)) => {
+            finish(map::run_setting(setting, &dir), "trm map", 1)
+        }
         Ok(cli::Command::Map(opts)) => finish(map::run(&opts), "trm map", 1),
         Ok(cli::Command::Delta(enabled)) => finish(config::run_delta(enabled), "trm delta", 1),
         Ok(cli::Command::Find(opts)) => finish_code(fs_cmd::run_find(&opts), "trm find", 2),
