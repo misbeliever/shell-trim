@@ -429,6 +429,8 @@ fn a_long_command_is_read_in_linear_time() {
         format!("rg a{}", " | tail".repeat(8_000)),
         format!("rg a{}", " & rg b".repeat(8_000)),
         format!("rg a{}", "\nrg b".repeat(8_000)),
+        // Nothing closes these
+        format!("rg a{}", " ((".repeat(60_000)),
     ] {
         let start = Instant::now();
         let found = classify_shell_command(&command).len();
@@ -932,4 +934,115 @@ fn assignment_serves_as_many_as_it_can_and_earlier_ones_first() {
     // Too few events: the earlier ones keep theirs
     assert_eq!(assign(&[vec![1], vec![1], vec![1, 2]]), [true, false, true]);
     assert_eq!(assign::<u8>(&[vec![], vec![]]), [false, false]);
+}
+
+#[test]
+fn heredoc_bodies_are_not_counted_as_commands() {
+    for (command, counted) in [
+        (
+            "cat > f <<'EOF'\nfrag=['cat a']\ncat a\nEOF\ncat real",
+            vec!["cat real"],
+        ),
+        ("python3 - <<-X\n\tcat a\n\tX\ncat b", vec!["cat b"]),
+        (
+            "git commit -m \"$(cat <<'EOF'\nit's \"x\n cat a\nEOF\n)\" && cat b",
+            vec!["cat b"],
+        ),
+        ("true <<A <<\\B\ncat 1\nA\ncat 2\nB\ncat 3", vec!["cat 3"]),
+        ("true <<EOF\ncat never ends", vec![]),
+        ("true <<'E F'\n$((\nE F\ncat b", vec!["cat b"]),
+        ("true <<EOF\nx\\\nEOF\ncat in\nEOF\ncat b", vec!["cat b"]),
+        ("true <<'EOF'\nx\\\nEOF\ncat b", vec!["cat b"]),
+        ("true <<123\ncat in\n123\ncat b", vec!["cat b"]),
+        ("true<<123\ncat in\n123\ncat b", vec!["cat b"]),
+        ("echo $[1<<2]\ncat b", vec!["cat b"]),
+        ("true <<$'END'\ncat in\nEND\ncat b", vec!["cat b"]),
+        ("true <<$'\\x45ND'\ncat in\nEND\ncat b", vec!["cat b"]),
+        ("true <<$'\\105ND'\ncat in\nEND\ncat b", vec!["cat b"]),
+        // `\u` as zsh and bash 4.2 or later read it; the bash 3.2 of macOS keeps it as written
+        ("true <<$'\\u0045ND'\ncat in\nEND\ncat b", vec!["cat b"]),
+        ("true <<$'\\U00000045ND'\ncat in\nEND\ncat b", vec!["cat b"]),
+        ("true <<$'E\\x4eD'\ncat in\nEND\ncat b", vec!["cat b"]),
+        (
+            "true <<$'\\x45\\x4E\\x44'\ncat in\nEND\ncat b",
+            vec!["cat b"],
+        ),
+        ("true <<$'E\\tND'\ncat in\nE\tND\ncat b", vec!["cat b"]),
+        ("true <<$'\\xEND'\ncat in\ncat b", vec![]),
+        ("true <<$'E\\'F'\ncat in\nE'F\ncat b", vec!["cat b"]),
+        ("true <<$'\\u00e9'\ncat in\né\ncat b", vec!["cat b"]),
+        ("true <<$'E\\'F'\ncat in\nE'F\ncat b", vec!["cat b"]),
+        ("true <<$'A\\\\B'\ncat in\nA\\B\ncat b", vec!["cat b"]),
+        ("true <<EO\\\nF\ncat in\nEOF\ncat b", vec!["cat b"]),
+        ("true <<\"EO\\\nF\"\ncat in\nEOF\ncat b", vec!["cat b"]),
+        ("true <<E$X\ncat in\nE$X\ncat b", vec!["cat b"]),
+        ("echo $'a' <<E\ncat in\nE\ncat b", vec!["cat b"]),
+        ("echo $((( (1)) <<2))\ncat b", vec!["cat b"]),
+        (
+            "echo $(( ((1)) <<2 ))\ncat a\ntrue <<E\ncat in\nE\ncat b",
+            vec!["cat a", "cat b"],
+        ),
+        ("(( (1) <<2 ))\ncat b", vec!["cat b"]),
+        (
+            "echo \"$(( (1)<<2 ))\" <<E\ncat in\nE\ncat b",
+            vec!["cat b"],
+        ),
+        ("true <<\"A\\$B\"\ncat in\nA$B\ncat b", vec!["cat b"]),
+        ("true <<\"A\\\\B\"\ncat in\nA\\B\ncat b", vec!["cat b"]),
+        ("true <<\"A\\xB\"\ncat in\nA\\xB\ncat b", vec!["cat b"]),
+        ("true <<'A\\$B'\ncat in\nA\\$B\ncat b", vec!["cat b"]),
+        ("true <<\"A\\\"B\"\ncat in\nA\"B\ncat b", vec!["cat b"]),
+        ("true <<A\\$B\ncat in\nA$B\ncat b", vec!["cat b"]),
+        ("true $((1<<2))\ncat b", vec!["cat b"]),
+        ("(( x = 1 << 2 ))\ncat b", vec!["cat b"]),
+        ("echo $(( (1<<2) + 1 ))\ncat b", vec!["cat b"]),
+        ("echo $(( (1<<2)))\ncat b", vec!["cat b"]),
+        ("echo $((1)) <<E\ncat in\nE\ncat b", vec!["cat b"]),
+        ("x=$((1)); y=$((2<<1))\ncat b", vec!["cat b"]),
+        ("((i++)) && true <<E\ncat in\nE\ncat b", vec!["cat b"]),
+        ("echo '((' && true <<E\ncat in\nE\ncat b", vec!["cat b"]),
+        ("echo \"((\" && true <<E\ncat in\nE\ncat b", vec!["cat b"]),
+        ("true <<$X\ncat in\n$X\ncat b", vec!["cat b"]),
+        ("true <<{\ncat in\n{\ncat b", vec!["cat b"]),
+        ("true <<-.E\n\tcat in\n\t.E\ncat b", vec!["cat b"]),
+        ("true <<=\ncat in\n=\ncat b", vec!["cat b"]),
+        ("true <<!\ncat in\n!\ncat b", vec!["cat b"]),
+        ("echo a<<b\ncat in\nb\ncat b", vec!["cat b"]),
+        ("true <<E\ncat in\nE\n((1))\ncat b", vec!["cat b"]),
+        (
+            "true <<E\n((\nE\ncat a\ntrue <<F\n))\nF\ncat b",
+            vec!["cat a", "cat b"],
+        ),
+        ("echo $((1\n<<2))\ncat b", vec!["cat b"]),
+        (
+            "true $((2)) <<E\ncat in\nE\necho $((3))\ncat b",
+            vec!["cat b"],
+        ),
+        ("true<<.END\ncat in\n.END\ncat b", vec!["cat b"]),
+        ("true <<@x-1\ncat in\n@x-1\ncat b", vec!["cat b"]),
+        ("echo $[a[1]<<2]\ncat b", vec!["cat b"]),
+        ("[ -f x ] && true <<E\ncat in\nE\ncat b", vec!["cat b"]),
+        // bash and zsh read this `<<2` as a heredoc too
+        ("let x=1<<2\ncat b", vec![]),
+        (
+            &format!("echo $((1<<2{}))\ncat b", " ".repeat(300)),
+            vec!["cat b"],
+        ),
+        ("echo $'it\\'s <<EOF'\ncat b", vec!["cat b"]),
+        ("echo $'a\\'; cat in' | head; cat b", vec!["cat b"]),
+        ("echo \\$'a\\'; cat b", vec!["cat b"]),
+        ("echo $((x<<2)) $((1<<n))\ncat b", vec!["cat b"]),
+        ("echo \"$((a<<b))\"; (( x <<= y ))\ncat b", vec!["cat b"]),
+        ("true <<< \"EOF\"\ncat b", vec!["cat b"]),
+        ("echo '<<EOF'\ncat b", vec!["cat b"]),
+        ("true # <<EOF\ncat b", vec!["cat b"]),
+        ("true <<EOF\nEO\\\nF\ncat b", vec!["cat b"]),
+        ("echo ${v:-a<<EOF}\ncat b", vec!["cat b"]),
+    ] {
+        let found: Vec<_> = classify_shell_command(command)
+            .into_iter()
+            .map(|segment| segment.cmd)
+            .collect();
+        assert_eq!(found, counted, "{command:?}");
+    }
 }

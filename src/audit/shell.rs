@@ -47,6 +47,8 @@ pub(super) struct Classified {
 /// from piped filters (`rg foo | head -n 10`), heredoc writes (`cat <<EOF > f`), and edits (`sed -i`).
 /// A pipeline counts once, for its first command.
 pub(super) fn classify_shell_command(cmd: &str) -> Vec<Classified> {
+    // A heredoc's lines are a command's input, not commands
+    let cmd = &without_heredoc_bodies(cmd);
     if has_case_in_substitution(cmd) {
         return Vec::new();
     }
@@ -296,18 +298,269 @@ fn has_file_arg_for_head_tail(rest: &[&str]) -> bool {
     false
 }
 
+/// The command without the lines that feed its heredocs. Each `<<WORD` stays, so a
+/// `cat <<EOF > f` still reads as a write.
+fn without_heredoc_bodies(cmd: &str) -> String {
+    let bytes = cmd.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    // The open `(` of the command line, then of each `$(…)` inside double quotes
+    let mut code = vec![0usize];
+    let mut in_double = false;
+    // Braces open in a `${…}` outside quotes, where `<<` is text, and `$[…]`, where it shifts
+    let (mut braces, mut brackets) = (0usize, 0usize);
+    // The heredocs whose lines have not come yet
+    let mut waiting: Vec<Heredoc> = Vec::new();
+    // The next `))`, looked for again only once the scan has passed it: looking from every
+    // `((` would take quadratic time. A `((` with none after it opens subshells
+    let (mut close, mut searched) = (None, false);
+    // Parentheses open in a `((…))` or `$((…))`, where a `<<` shifts
+    let mut arithmetic = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let mut end = i + 1;
+        let opens = bytes[i..].starts_with(b"$((") || !in_double && bytes[i..].starts_with(b"((");
+        if opens && arithmetic == 0 && (!searched || close.is_some_and(|at| at < i)) {
+            searched = true;
+            close = bytes[i..]
+                .windows(2)
+                .position(|pair| pair == b"))")
+                .map(|at| i + at);
+        }
+        if arithmetic > 0 {
+            match b {
+                b'(' => arithmetic += 1,
+                b')' => arithmetic -= 1,
+                _ => {}
+            }
+        } else if opens && close.is_some() {
+            arithmetic = 2;
+            end = i + 2 + usize::from(b == b'$');
+        } else if b == b'\\' {
+            end += 1;
+        } else if in_double {
+            if b == b'"' {
+                in_double = false;
+            } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                code.push(0);
+                in_double = false;
+                end += 1;
+            }
+        } else if b == b'\'' {
+            let escapes = opens_ansi_quote(bytes, i);
+            while end < bytes.len() && bytes[end] != b'\'' {
+                end += 1 + usize::from(escapes && bytes[end] == b'\\');
+            }
+            end += 1;
+        } else if b == b'"' {
+            in_double = true;
+        } else if bytes[i..].starts_with(b"${") {
+            braces += 1;
+            end = i + 2;
+        } else if b == b'}' {
+            braces = braces.saturating_sub(1);
+        } else if bytes[i..].starts_with(b"$[") {
+            brackets += 1;
+            end = i + 2;
+        } else if b == b'[' && brackets > 0 {
+            brackets += 1;
+        } else if b == b']' {
+            brackets = brackets.saturating_sub(1);
+        } else if b == b'#' && (i == 0 || b" \t\n;&|(".contains(&bytes[i - 1])) {
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
+        } else if b == b'(' {
+            *code.last_mut().unwrap() += 1;
+        } else if b == b')' {
+            let depth = code.last_mut().unwrap();
+            if *depth > 0 {
+                *depth -= 1;
+            } else if code.len() > 1 {
+                code.pop();
+                in_double = true;
+            }
+        } else if bytes[i..].starts_with(b"<<<") {
+            end = i + 3;
+        } else if braces == 0
+            && brackets == 0
+            && bytes[i..].starts_with(b"<<")
+            && let Some((heredoc, after)) = heredoc_start(bytes, i + 2)
+        {
+            waiting.push(heredoc);
+            end = after;
+        } else if b == b'\n' && !waiting.is_empty() {
+            out.push(b'\n');
+            for heredoc in waiting.drain(..) {
+                // With an unquoted end word a last `\` joins the next line to this one
+                let mut joined = Vec::new();
+                while end < bytes.len() {
+                    let line_end = bytes[end..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(bytes.len(), |at| end + at);
+                    let mut line = &bytes[end..line_end];
+                    while heredoc.tabs && line.first() == Some(&b'\t') {
+                        line = &line[1..];
+                    }
+                    end = line_end + 1;
+                    joined.extend_from_slice(line);
+                    let backslashes = line.iter().rev().take_while(|&&b| b == b'\\').count();
+                    if !heredoc.quoted && backslashes % 2 == 1 {
+                        joined.pop();
+                        continue;
+                    }
+                    if joined == heredoc.word {
+                        break;
+                    }
+                    joined.clear();
+                }
+            }
+            i = end;
+            continue;
+        }
+        let end = end.min(bytes.len());
+        out.extend_from_slice(&bytes[i..end]);
+        i = end;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+struct Heredoc {
+    word: Vec<u8>,
+    /// Part of the end word was quoted, so the lines are taken as they are
+    quoted: bool,
+    /// `<<-` allows tabs before the end word
+    tabs: bool,
+}
+
+/// The heredoc whose `<<` ends at `at`, and where its end word stops. Shifts such as `1<<2`
+/// are inside `((…))`, which is skipped before this.
+fn heredoc_start(bytes: &[u8], mut at: usize) -> Option<(Heredoc, usize)> {
+    let tabs = bytes.get(at) == Some(&b'-');
+    at += usize::from(tabs);
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    // Any word, as bash reads it: up to a blank, a line end or `;&|<>()`
+    if bytes.get(at).is_none_or(|b| b" \t\n;&|<>()".contains(b)) {
+        return None;
+    }
+    let (mut word, mut quoted, mut quote) = (Vec::new(), false, None);
+    while let Some(&b) = bytes.get(at) {
+        match quote {
+            // `$'…'`, with its escapes decoded
+            Some(b'$') if b == b'\'' => quote = None,
+            Some(b'$') if b == b'\\' => at = ansi_escape(bytes, at + 1, &mut word),
+            Some(b'$') => word.push(b),
+            Some(q) if b == q => quote = None,
+            // In `"…"` a `\` escapes only these, and a line end goes with it
+            Some(b'"')
+                if b == b'\\' && bytes.get(at + 1).is_some_and(|n| b"$`\"\\\n".contains(n)) =>
+            {
+                at += 1;
+                word.extend(bytes.get(at).filter(|&&n| n != b'\n'));
+            }
+            Some(_) => word.push(b),
+            None if b == b'\'' || b == b'"' => (quote, quoted) = (Some(b), true),
+            None if b == b'$' && bytes.get(at + 1) == Some(&b'\'') => {
+                (quote, quoted) = (Some(b'$'), true);
+                at += 1;
+            }
+            // A `\` before a line end joins the lines
+            None if b == b'\\' && bytes.get(at + 1) == Some(&b'\n') => at += 1,
+            None if b == b'\\' => {
+                quoted = true;
+                at += 1;
+                word.extend(bytes.get(at));
+            }
+            None if b" \t\n;&|<>()".contains(&b) => break,
+            None => word.push(b),
+        }
+        at += 1;
+    }
+    Some((Heredoc { word, quoted, tabs }, at))
+}
+
+/// Adds to `word` what the `$'…'` escape whose letter is at `at` stands for, as bash
+/// decodes it, and returns where the escape ends.
+fn ansi_escape(bytes: &[u8], at: usize, word: &mut Vec<u8>) -> usize {
+    let Some(&letter) = bytes.get(at) else {
+        return at;
+    };
+    // Up to `max` digits in `radix`, `skip` bytes after the letter: where they end, and
+    // their value
+    let number = |skip: usize, max: usize, radix: u32| {
+        let start = at + skip;
+        let digits = bytes[start.min(bytes.len())..]
+            .iter()
+            .take(max)
+            .take_while(|&&b| char::from(b).is_digit(radix))
+            .count();
+        let text = std::str::from_utf8(&bytes[start..start + digits]).unwrap_or_default();
+        (start + digits - 1, u32::from_str_radix(text, radix).ok())
+    };
+    let (end, code) = match letter {
+        b'0'..=b'7' => number(0, 3, 8),
+        b'x' => number(1, 2, 16),
+        b'u' => number(1, 4, 16),
+        b'U' => number(1, 8, 16),
+        b'c' => (at + 1, bytes.get(at + 1).map(|&c| u32::from(c & 0x1f))),
+        b'a' => (at, Some(7)),
+        b'b' => (at, Some(8)),
+        b'e' | b'E' => (at, Some(27)),
+        b'f' => (at, Some(12)),
+        b'n' => (at, Some(10)),
+        b'r' => (at, Some(13)),
+        b't' => (at, Some(9)),
+        b'v' => (at, Some(11)),
+        b'\\' | b'\'' | b'"' | b'?' => (at, Some(u32::from(letter))),
+        _ => (at, None),
+    };
+    match (letter, code) {
+        (b'u' | b'U', Some(code)) => {
+            let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+            word.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        // Octal and `\x` give a byte
+        (_, Some(code)) => word.push(code as u8),
+        // Bash keeps an escape it does not know, and `\x` without digits, as written
+        (_, None) => word.extend_from_slice(&[b'\\', letter]),
+    }
+    end
+}
+
+/// Whether the quote at `at` opens `$'…'`, where a backslash escapes the next character.
+fn opens_ansi_quote(bytes: &[u8], at: usize) -> bool {
+    if at == 0 || bytes[at - 1] != b'$' {
+        return false;
+    }
+    // `\$'…'` is a plain `$`, and `$$'…'` the shell's own number
+    let before = &bytes[..at - 1];
+    let backslashes = before.iter().rev().take_while(|&&b| b == b'\\').count();
+    backslashes % 2 == 0 && before.last() != Some(&b'$')
+}
+
 fn split_shell_statements(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let bytes = cmd.as_bytes();
     let mut i = 0;
     let mut in_single = false;
+    let mut ansi = false;
     let mut in_double = false;
     let mut nest = Nesting::default();
 
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
+            if ansi && b == b'\\' && i + 1 < bytes.len() {
+                let ch = cmd[i + 1..].chars().next().unwrap();
+                cur.push('\\');
+                cur.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
             if b == b'\'' {
                 in_single = false;
             }
@@ -334,6 +587,7 @@ fn split_shell_statements(cmd: &str) -> Vec<String> {
         }
         if b == b'\'' {
             in_single = true;
+            ansi = opens_ansi_quote(bytes, i);
             cur.push('\'');
             i += 1;
             continue;
@@ -453,11 +707,13 @@ fn has_case_in_substitution(cmd: &str) -> bool {
     let mut nest = Nesting::default();
     let mut word = String::new();
     let mut i = 0;
+    let mut ansi = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_single || in_double {
             // Quoted text is never a keyword
             match (in_single, b) {
+                (true, b'\\') if ansi => i += 1,
                 (true, b'\'') => in_single = false,
                 (false, b'\\') => i += 1,
                 (false, b'"') => in_double = false,
@@ -471,7 +727,10 @@ fn has_case_in_substitution(cmd: &str) -> bool {
             b'\'' | b'"' | b'\\' => {
                 word.push('x');
                 match b {
-                    b'\'' => in_single = true,
+                    b'\'' => {
+                        in_single = true;
+                        ansi = opens_ansi_quote(bytes, i);
+                    }
                     b'"' => in_double = true,
                     _ => i += 1,
                 }
@@ -518,9 +777,13 @@ fn pipe_stages(stmt: &str) -> Vec<&str> {
     // Where the last `>` that redirects stood: an escaped or quoted one is text
     let mut redirect_at = usize::MAX;
     let mut nest = Nesting::default();
+    let mut ansi = false;
     while i < bytes.len() {
         let b = bytes[i];
         if in_single {
+            if ansi && b == b'\\' {
+                i += 1;
+            }
             in_single = b != b'\'';
         } else if in_double {
             if b == b'\\' && i + 1 < bytes.len() {
@@ -530,6 +793,7 @@ fn pipe_stages(stmt: &str) -> Vec<&str> {
             }
         } else if b == b'\'' {
             in_single = true;
+            ansi = opens_ansi_quote(bytes, i);
         } else if b == b'"' {
             in_double = true;
         } else if b == b'\\' {

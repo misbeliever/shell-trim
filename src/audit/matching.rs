@@ -326,6 +326,7 @@ fn record_sample(
         agent: agent.to_string(),
         model: model.to_string(),
         kind,
-        cmd,
+        // A quoted argument may span lines; a report lists each command on one
+        cmd: cmd.replace(['\n', '\r'], " "),
     });
 }

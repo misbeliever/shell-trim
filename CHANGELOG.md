@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Do not count heredoc lines as commands in `trm audit`**. The input of a `<<EOF` heredoc, such as the text of a script being written, appeared as bypassed commands and lowered adoption. A bypassed command that spans lines is now listed on one.
+
 ## v0.3.16 — More Complete Git Output and Faster Build Output Trimming
 
 ### Fixes
