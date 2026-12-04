@@ -9,6 +9,7 @@
 ### Improvements
 
 - **Rewrite eligible builds, tests, and Git commands in Claude Code Auto mode**. A chain qualifies when at least one rewritten segment is an eligible Cargo or Swift build or test, or a supported Git diff, show, or log. Claude Code still reviews the command.
+- **Show matched lines for `rg` searches with 1–3 hits**. Automatic block expansion is now off by default. In a review of past sessions, agents rarely used the added code, and the blocks added more output than the follow-up reads they might have avoided. `--block` still expands matches, and `rg_auto_block = true` restores automatic expansion.
 
 ## v0.3.18 — Preserve Cargo Output Order
 

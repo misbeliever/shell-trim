@@ -443,7 +443,7 @@ fn grep_matches_real_grep_and_caps_only_on_request() {
 }
 
 #[test]
-fn rg_auto_expands_focused_matches_to_enclosing_block() {
+fn rg_expands_focused_matches_only_when_asked() {
     let dir = temp_dir("rg_block");
     let file = dir.join("Calc.swift");
     fs::write(
@@ -451,21 +451,38 @@ fn rg_auto_expands_focused_matches_to_enclosing_block() {
         "import Foundation\n\nstruct Calc {\n    func computeSpecial() -> Int {\n        let secret = 42\n        return secret * 2\n    }\n    func unrelated() -> Int {\n        return 0\n    }\n}\n",
     )
     .unwrap();
+    let search = |config: &std::path::Path, flags: &[&str]| {
+        let out = trm_command()
+            .env("TRM_CONFIG", config)
+            .arg("rg")
+            .args(flags)
+            .args(["secret", dir.to_str().unwrap(), "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{flags:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
 
-    // 1 match -> auto-expands to the enclosing `computeSpecial` function body!
-    let out = trm_command()
-        .args(["rg", "secret", dir.to_str().unwrap(), "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(s.contains("[L4-L7] (match L5)"), "got: {s}");
-    assert!(s.contains("func computeSpecial() -> Int"), "got: {s}");
-    assert!(s.contains("return secret * 2"), "got: {s}");
-    assert!(
-        !s.contains("unrelated"),
-        "should not include sibling fn: {s}"
-    );
+    // No config: the matched lines only
+    let none = dir.join("missing.toml");
+    let s = search(&none, &[]);
+    assert!(!s.contains("(match L"), "got: {s}");
+    assert!(s.contains("5: let secret = 42"), "got: {s}");
+    assert!(s.contains("6: return secret * 2"), "got: {s}");
+
+    // `auto_block = true` brings back the enclosing `computeSpecial` body for 1-3 hits
+    let on = dir.join("on.toml");
+    fs::write(&on, "[rg]\nauto_block = true\n").unwrap();
+    for (config, flags) in [(&on, &[][..]), (&none, &["--block"])] {
+        let s = search(config, flags);
+        assert!(s.contains("[L4-L7] (match L5)"), "{flags:?} got: {s}");
+        assert!(s.contains("func computeSpecial() -> Int"), "got: {s}");
+        assert!(
+            !s.contains("unrelated"),
+            "should not include sibling fn: {s}"
+        );
+    }
+    assert!(!search(&on, &["--no-block"]).contains("(match L"));
 
     let _ = fs::remove_dir_all(&dir);
 }

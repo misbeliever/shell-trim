@@ -165,7 +165,7 @@ fn rg_matches_are_native_and_omissions_are_counted() {
 #[test]
 fn rg_expanded_blocks_are_the_files_own_lines() {
     let dir = rg_fixture("rg_block");
-    let out = text(&trm(&dir, &["rg", "needle 17", "d"]).stdout);
+    let out = text(&trm(&dir, &["rg", "--block", "needle 17", "d"]).stdout);
     let mut lines = out.lines();
     let header = lines.next().unwrap();
     assert!(header.starts_with("d/many.txt [L"), "{out}");
@@ -312,7 +312,7 @@ fn rg_ungrouped_output_is_native_bytes() {
 fn rg_blocks_open_files_whose_names_look_like_separators() {
     let dir = workspace("rg_block_names");
     write(&dir, "d/a:7:b-2-x.txt", "one\nneedle\nthree\n");
-    let out = text(&trm(&dir, &["rg", "needle", "d"]).stdout);
+    let out = text(&trm(&dir, &["rg", "--block", "needle", "d"]).stdout);
     assert!(
         out.starts_with("d/a:7:b-2-x.txt [L1-L3] (match L2):\none\nneedle\nthree\n"),
         "{out}"
@@ -1280,6 +1280,12 @@ fn rg_prints_everything_it_captured_when_a_row_is_not_understood() {
 #[test]
 fn rg_expands_blocks_only_for_plain_searches() {
     let dir = rg_fixture("rg_expand");
+    // Automatic expansion is opt-in
+    write(
+        &dir,
+        ".trm-home/.config/trm/config.toml",
+        "[rg]\nauto_block = true\n",
+    );
     let expanded = |flags: &[&str]| {
         let args = [&["rg"][..], flags, &["needle 17", "d/many.txt"]].concat();
         text(&trm(&dir, &args).stdout).contains("(match L")

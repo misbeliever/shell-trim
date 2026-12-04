@@ -103,7 +103,7 @@ impl Default for Config {
             rg_max_total: 50,
             rg_per_file: 6,
             rg_max_chars: 180,
-            rg_auto_block: true,
+            rg_auto_block: false,
             reread_window_secs: 180,
         }
     }

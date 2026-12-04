@@ -1929,6 +1929,9 @@ fn only_automatic_rg_block_retries_can_recommend_disabling_auto_block() {
         "fn demo() {\n    let audit_needle = 1;\n    println!(\"{}\", audit_needle);\n}\n",
     )
     .unwrap();
+    let config = dir.join(".config/trm/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(&config, "[rg]\nauto_block = true\n").unwrap();
     let run = |session: &str, args: &[&str]| {
         let output = telemetry_command(&log)
             .env("TRM_HOME", &dir)
@@ -1972,6 +1975,13 @@ fn only_automatic_rg_block_retries_can_recommend_disabling_auto_block() {
     assert!(
         !unrelated.contains("Disable automatic block expansion"),
         "{unrelated}"
+    );
+    // The default already leaves automatic expansion off
+    fs::remove_file(&config).unwrap();
+    let default = report();
+    assert!(
+        !default.contains("Disable automatic block expansion"),
+        "{default}"
     );
     let _ = fs::remove_dir_all(dir);
 }

@@ -283,8 +283,8 @@ reads an option right after one of its own flags as that flag's value.
 The defaults below apply to rg. grep output is cut only when you set a limit
 and its flags are among -rRniwxEFHIsv, -A/-B/-C, --include=, --exclude[-dir]=):
       --all              disable match caps (show all matches, grouped)
-      --block            expand matches to enclosing function/context block (auto for 1-3 hits)
-      --no-block         disable auto block expansion on 1-3 hits
+      --block            expand matches to enclosing function/context block
+      --no-block         skip the automatic expansion that rg_auto_block = true turns on
       --max <N>          cap total shown matches (rg default: 50); for grep, give it
                          before grep's own arguments
       --per-file <N>     rg only: cap matches per file (default: 6)

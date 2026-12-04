@@ -149,12 +149,12 @@ trm read src/big.ts --outline
 
 ---
 
-### `trm rg` — Grouped Search + Auto-Block Expansion
+### `trm rg` — Grouped Search + Block Expansion
 `trm rg` wraps ripgrep and accepts its flags. It shortens only searches it understands:
 
 | Options | Result |
 |---|---|
-| `-n`, `-i`, `-S`, `-s`, `-w`, `-x`, `-F`, `-e`, `-g`, `-t`, `-T`, `-u`, `-H`, `--hidden`, `--no-ignore`, `--sort` and their long forms | Grouped, with block expansion for 1–3 hits |
+| `-n`, `-i`, `-S`, `-s`, `-w`, `-x`, `-F`, `-e`, `-g`, `-t`, `-T`, `-u`, `-H`, `--hidden`, `--no-ignore`, `--sort` and their long forms | Grouped; `--block` expands matches |
 | The same with `-v`, `-m`, `-A`, `-B` or `-C` | Grouped, never expanded |
 | `-l`, `--files`, `--files-without-match` | Grouped file list |
 | Anything else, including `-c`, `-o`, `-r`, `--column`, `--json` and `--stats` | `rg` itself: its own bytes, exit status and terminal |
@@ -164,10 +164,10 @@ trm read src/big.ts --outline
 `trm grep` runs the real `grep`, so flags, patterns and searched files behave exactly as in `grep`. Its output is exact unless you ask for a limit with `--max N` or `--max-chars N`, and a limit applies only when every flag is on the safe list: `-r -R -n -i -w -x -E -F -H -I -s -v`, `-A/-B/-C N`, `--include=`, `--exclude=`, `--exclude-dir=`. Any other flag (`-c`, `-l`, `-o`, `-e`, `--line-buffered`, …) runs exactly like `grep`, streaming included. The `--hook` rewrite touches only safe-list `grep` commands with no pipe or redirect, where the output goes straight to the agent, and adds both limits (`--all` to opt out). Shortened matches are printed as they arrive, so a search that times out still shows them; the omitted-line count follows when `grep` finishes. `tail -f` is always handed to the real `tail`. `--max` and `--max-chars` go **before** `grep`'s own arguments (`trm grep --max 50 -rn foo .`): later, `grep` would read `--max` as its per-file `--max-count`, so `trm` stops with an error. They stay literal after `--` or as the value of a flag such as `-e`. `--max` limits the total lines across all files, and a notice counts the lines it dropped. Other `trm` options (`--all`, `--raw`, `--no-stats`) work before or after the pattern and paths, but directly after a `grep` flag they are passed to `grep` as that flag's value. The grouping and block expansion below apply to `trm rg` only.
 
 - **Broad searches (> 3 hits):** grouped by file, trimmed indentation, capped at 6/file & 50 total (180 chars/line); each omission notice names the limit that applied.
-- **Focused searches (1–3 hits):** automatically expands each match to its **enclosing function/method body** (or `±8` raw lines) so agents can edit in **1 tool call instead of `rg` → `read`**.
+- **Block expansion (`--block`):** expands up to three matches to their **enclosing function/method bodies** (or `±8` raw lines), so an agent that needs the code gets it in the same call. It is off by default because agents rarely used the added code. Set `rg_auto_block = true` to expand searches with 1–3 hits automatically.
 
 ```bash
-# Grouped & capped on broad queries; auto-expands enclosing block on 1-3 hits
+# Grouped & capped
 trm rg "func " Sources/
 trm rg "estimate_tokens" src/
 
@@ -176,8 +176,8 @@ trm rg --files Sources/
 
 # Escape hatches
 trm rg --all "TODO" Sources/
-trm rg --block "foo" src/         # force block expansion
-trm rg --no-block "foo" src/      # force compact 1-line list
+trm rg --block "foo" src/         # expand matches to their enclosing block
+trm rg --no-block "foo" src/      # compact list even with rg_auto_block = true
 ```
 
 ---
@@ -185,7 +185,9 @@ trm rg --no-block "foo" src/      # force compact 1-line list
 ### `trm swift` / `trm swiftc` & `trm cargo` — Build & Test Trimming
 Strips compile progress (`[12/54] Compiling ...`, `Compiling foo v...`) and passing test lines (`Test Case ... passed`, `✔ Test ...`, `test ... ok`), keeping all compiler errors, warnings, failing test assertions, and a crisp summary.
 
-`cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `swift build`, and `swift test` stream diagnostics on their original output streams. After 30 seconds of silence, TRM flushes any unfinished line. It waits for both streams to finish their current lines before printing recent hidden progress. Cargo test and XCTest totals print at completion. Cargo’s test harness and Swift may buffer some output before TRM receives it.
+`cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `swift build`, and `swift test` stream diagnostics as they arrive. Separate streams stay separate. After 30 seconds of silence, TRM flushes any unfinished line. It waits for both streams to finish their current lines before printing recent hidden progress. Cargo test and XCTest totals print at completion. Cargo’s test harness and Swift may buffer some output before TRM receives it.
+
+When Cargo's stdout and stderr go to the same pipe or a recognized Claude Code capture file, TRM reads both through one pipe to preserve the order of retained lines. This also applies to an explicit `trm cargo test 2>&1` captured through a shared pipe. In a shared capture, test runs that request test output with `--nocapture`, `--no-capture`, `--show-output`, or `RUST_TEST_NOCAPTURE` set to a value other than `0` pass through unfiltered.
 
 ```bash
 trm swift build
@@ -343,7 +345,7 @@ Adoption and bypasses come from local agent transcripts, which can predate your 
 ---
 
 ### `trm install` / `trm uninstall` / `trm doctor`
-**Claude Code auto mode.** When Claude Code reports `"permission_mode": "auto"`, the Claude hook rewrites only commands that `trm` shortens a lot: `cargo build`, `test`, `check` and `clippy`, `swift build` and `test`, and `git diff`, `show` and `log`. Forms the wrapper passes through whole stay as written, such as a `cargo test` that asks for test output (`--nocapture`, `--show-output`) or `swift build --show-bin-path`. Auto mode runs a rewritten command, but refuses the other calls Claude made in the same response, and Claude makes them again in a turn of its own. Rewriting `cat`, `sed -n` or `grep`, which `trm` returns unchanged or nearly so, would cost that turn for nothing, so they run as submitted; the installed rules ask Claude to use `trm` for them, including examples that show how to run tests directly. `trm doctor` notes this when the hook is installed and your Claude Code default mode is `auto`, and flags rule text left by an older version (run `trm install` to update it). Other permission modes and the Antigravity hook work as before.
+**Claude Code Auto mode.** The hook rewrites eligible Cargo and Swift builds and tests, plus supported forms of `git diff`, `git show`, and `git log`. A supported chain can also rewrite other eligible segments when it contains one of these commands. Claude Code still reviews the command. In testing, rewriting one call could cause other calls in the same response to be refused and retried. Use `trm` explicitly when you want trimming on a standalone command the Auto hook leaves unchanged. `trm doctor` explains hook coverage and reports outdated managed rules.
 
 ```bash
 trm install --dry-run            # preview changes
@@ -375,6 +377,7 @@ delta = false
 rg_max_total = 50
 rg_per_file = 6
 rg_max_chars = 180
+rg_auto_block = false
 reread_window_secs = 180
 ```
 
