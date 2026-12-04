@@ -8,6 +8,24 @@ use super::stats::*;
 use super::store::*;
 
 #[test]
+fn provider_model_uses_the_recorded_agent_when_both_are_unknown() {
+    for (agent, provider, model, expected) in [
+        ("ghostty", "unknown", "unknown", "ghostty"),
+        ("antigravity", "unknown", "unknown", "agy"),
+        ("unknown", "unknown", "unknown", "unknown"),
+        ("", "unknown", "unknown", "unknown"),
+        ("agy", "google", "unknown", "google/unknown"),
+        ("agy", "google", "gemini", "google/gemini"),
+        ("agy", "unknown", "gemini", "gemini"),
+    ] {
+        let line = format!(
+            r#"{{"ts":1,"cmd":"fs","path":"ls","agent":"{agent}","provider":"{provider}","model":"{model}","lang":"text","req_mode":"raw","eff_mode":"raw","raw_bytes":0,"out_bytes":0,"raw_tokens":0,"out_tokens":0}}"#
+        );
+        assert_eq!(parse_event(&line).unwrap().model_key(), expected);
+    }
+}
+
+#[test]
 fn unknown_slice_totals_serialize_as_null_and_skip_coverage() {
     let event = Event {
         ts: 1,

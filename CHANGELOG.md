@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Show the recorded source when model attribution is missing**. The dashboard and `trm stats --by-model` show sources such as `ghostty` and `agy` when neither the provider nor the model is known.
+
 - **Do not count heredoc lines as commands in `trm audit`**. The input of a `<<EOF` heredoc, such as the text of a script being written, appeared as bypassed commands and lowered adoption. A bypassed command that spans lines is now listed on one.
 
 ### Improvements

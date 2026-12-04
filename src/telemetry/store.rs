@@ -60,7 +60,10 @@ impl Event {
 
     pub(super) fn model_key(&self) -> String {
         if self.provider == "unknown" && self.model == "unknown" {
-            "unknown".to_string()
+            match self.agent.trim() {
+                "" => "unknown".to_string(),
+                agent => agent.to_string(),
+            }
         } else if self.provider == "unknown" {
             self.model.clone()
         } else if self.model == "unknown" {

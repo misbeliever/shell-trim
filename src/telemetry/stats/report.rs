@@ -193,8 +193,8 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         print_bucket_table(&theme, "By agent", "agent", &snap.by_agent)?;
     }
 
-    let has_known_model = snap.by_model.keys().any(|k| k != "unknown");
-    if opts.by_model || has_known_model {
+    let has_attribution = snap.by_model.keys().any(|k| k != "unknown");
+    if opts.by_model || has_attribution {
         print_bucket_table(&theme, "By model", "provider/model", &snap.by_model)?;
     }
 
