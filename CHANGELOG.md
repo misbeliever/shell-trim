@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.18 — Preserve Cargo Output Order
 
 ### Fixes
 
