@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.17 — Safer Hook Rewrites and Clearer Attribution
 
 ### Fixes
 
