@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.16 — More Complete Git Output and Faster Build Output Trimming
 
 ### Fixes
 
