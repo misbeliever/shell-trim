@@ -6,6 +6,12 @@
 
 - **Do not count heredoc lines as commands in `trm audit`**. The input of a `<<EOF` heredoc, such as the text of a script being written, appeared as bypassed commands and lowered adoption. A bypassed command that spans lines is now listed on one.
 
+### Improvements
+
+- **Rewrite more of what agents run**. The hooks now rewrite commands chained with `;`, and `/bin/…` or `/usr/bin/…` paths when the same program is first on `PATH`.
+
+- **Rewrite only chains that are safe to rewrite**. A line chaining commands with `&&` or `;` is rewritten only when every command on it is a wrapped tool or a listed harmless one. Lines that set variables, source a script or define a function are now left as written; rewriting some of them made the command fail.
+
 ## v0.3.16 — More Complete Git Output and Faster Build Output Trimming
 
 ### Fixes

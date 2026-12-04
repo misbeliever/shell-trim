@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn workspace(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("trm_parity_{}_{label}", std::process::id()));
@@ -1640,4 +1640,90 @@ fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
     let out = trm(&dir, &["git", "log"]);
     assert!(out.stdout.windows(4).any(|w| w == b"caf\xe9"));
     assert!(text(&out.stderr).contains("newest 21 commits"));
+}
+
+/// What the hook makes of a command, with `PATH` as given.
+fn hooked(dir: &Path, command: &str, path: &str) -> Option<String> {
+    let input = format!(
+        "{{\"tool_input\":{{\"command\":\"{}\"}}}}",
+        command.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trm"))
+        .args(["hook", "claude"])
+        .env("PATH", path)
+        .env("TRM_HOME", dir.join(".trm-home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+    let out = text(&child.wait_with_output().unwrap().stdout);
+    let (_, rest) = out.split_once("\"command\":\"")?;
+    let (command, _) = rest.rsplit_once("\"}}}")?;
+    Some(command.replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
+#[test]
+fn a_rewritten_chain_prints_and_exits_like_the_command_as_written() {
+    let dir = workspace("hook_chains");
+    write(&dir, "sub/f", "one\ntwo\nthree\n");
+    write(&dir, "sub/a;b", "semi\n");
+    let bin = Path::new(env!("CARGO_BIN_EXE_trm")).parent().unwrap();
+    let system = "/usr/bin:/bin";
+    let path = format!("{}:{system}", bin.display());
+    let cat = if Path::new("/bin/cat").exists() {
+        "/bin/cat"
+    } else {
+        "/usr/bin/cat"
+    };
+    for command in [
+        "cd sub; /usr/bin/sed -n 1,2p f".to_string(),
+        format!("cd sub; {cat} f 'a;b';"),
+        "cd sub && sed -n 2p f; echo ====== ;cat missing".to_string(),
+        "cd sub; head -n 1 f; tail -n 1 f; false".to_string(),
+    ] {
+        let rewritten = hooked(&dir, &command, system).expect(&command);
+        assert!(rewritten.contains("trm "), "{rewritten}");
+        assert!(!rewritten.contains("bin/"), "{rewritten}");
+        let shell = |program: &str, line: &str| {
+            Command::new(program)
+                .args(["-c", line])
+                .current_dir(&dir)
+                .env("PATH", &path)
+                .env("LC_ALL", "C")
+                .env("TRM_HOME", dir.join(".trm-home"))
+                .env("TRM_NO_TELEMETRY", "1")
+                .output()
+                .unwrap()
+        };
+        // Not every Linux image has zsh
+        let zsh = Path::new("/bin/zsh").exists().then_some("/bin/zsh");
+        for program in ["bash"].into_iter().chain(zsh) {
+            let (native, ours) = (shell(program, &command), shell(program, &rewritten));
+            assert_eq!(ours.stdout, native.stdout, "{program}: {rewritten}");
+            assert_eq!(ours.stderr, native.stderr, "{program}: {rewritten}");
+            assert_eq!(
+                ours.status.code(),
+                native.status.code(),
+                "{program}: {rewritten}"
+            );
+        }
+    }
+    // Another tool of the same name comes first, or the command picks its own PATH
+    write(&dir, "other/cat", "#!/bin/sh\n");
+    let other = dir.join("other/cat");
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&other)
+        .status()
+        .unwrap();
+    let shadowed = format!("{}:{system}", dir.join("other").display());
+    let full = format!("{cat} sub/f");
+    assert_eq!(hooked(&dir, &full, &shadowed), None);
+    assert_eq!(hooked(&dir, &full, &format!(".:{system}")), None);
+    assert_eq!(
+        hooked(&dir, &format!("export PATH=/x; {full}"), system),
+        None
+    );
+    assert_eq!(hooked(&dir, "/opt/bin/cat sub/f", system), None);
 }

@@ -95,29 +95,105 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
         return None;
     }
 
-    let parts = split_and_outside_quotes(cmd)?;
+    let parts = split_commands(cmd)?;
+    // A chain, and a full path, are rewritten only on a line of commands known to leave
+    // the shell as it was, so a name still runs the tool `trm` runs. Anything else could
+    // change that: `PATH`, a function, `eval`, `source` and so on
+    let plain = !cmd.contains("${")
+        && !cmd.contains("$[")
+        && parts.iter().all(|(part, _)| is_plain_step(part));
+    if !plain && parts.len() > 1 {
+        return None;
+    }
     let mut changed = false;
-    let mut new_parts = Vec::with_capacity(parts.len());
+    let mut rewritten = String::with_capacity(cmd.len());
 
-    for part in parts {
+    for (part, separator) in parts {
         // Only the blanks the shell splits on: another space is part of a word
         let s = part.trim_matches([' ', '\t']);
-        let wrapped = should_wrap(s).then(|| format!("trm {s}"));
+        let direct = plain.then(|| by_name(s)).flatten().unwrap_or(s);
+        let wrapped = should_wrap(direct).then(|| format!("trm {direct}"));
         let command = wrapped.as_deref().unwrap_or(s);
         match limit_grep(command).or(wrapped) {
+            // The blanks around the command stay as written
             Some(new) => {
-                new_parts.push(new);
+                let start = part.len() - part.trim_start_matches([' ', '\t']).len();
+                rewritten.push_str(&part[..start]);
+                rewritten.push_str(&new);
+                rewritten.push_str(&part[start + s.len()..]);
                 changed = true;
             }
-            None => new_parts.push(s.to_string()),
+            None => rewritten.push_str(&part),
         }
+        rewritten.push_str(separator);
     }
 
-    if changed {
-        Some(new_parts.join(" && "))
-    } else {
-        None
+    changed.then_some(rewritten)
+}
+
+/// Commands that cannot give another command's name a new meaning: the wrapped tools,
+/// builtins that change no names, and common programs, which run in a process of their own.
+const PLAIN_COMMANDS: &[&str] = &[
+    "cat", "head", "tail", "sed", "rg", "grep", "ls", "find", "git", "cargo", "swift", "swiftc",
+    "trm", "cd", "echo", "pwd", "true", "false", "wc", "mkdir", "cp", "mv", "rm", "touch", "chmod",
+    "date", "sleep", "make", "npm", "npx", "node", "python", "python3", "pytest", "go",
+];
+
+/// Whether this is one of those commands, or nothing, with no grouping, function or
+/// background job around it.
+fn is_plain_step(part: &str) -> bool {
+    let step = part.trim_matches([' ', '\t']);
+    let name = step.split([' ', '\t']).next().unwrap_or_default();
+    let name = name
+        .strip_prefix("/usr/bin/")
+        .or_else(|| name.strip_prefix("/bin/"))
+        .unwrap_or(name);
+    if !(step.is_empty() || PLAIN_COMMANDS.contains(&name)) {
+        return false;
     }
+    let mut quote = None;
+    let mut chars = step.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' => _ = chars.next(),
+            Some(_) => {}
+            None if c == '\\' => _ = chars.next(),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if "(){}&".contains(c) => return false,
+            None => {}
+        }
+    }
+    true
+}
+
+/// `/usr/bin/sed …` as `sed …`, when the `sed` that `trm` would find on `PATH` is that very
+/// file. Another one there, such as GNU `sed` from Homebrew, may not read the same flags.
+// shortcut: this reads the hook's own `PATH`; pass the full path on to the wrapper if an
+// agent's shell is ever found to search another one
+fn by_name(seg: &str) -> Option<&str> {
+    let named = seg
+        .strip_prefix("/usr/bin/")
+        .or_else(|| seg.strip_prefix("/bin/"))?;
+    let name = named.split([' ', '\t']).next()?;
+    let written = &seg[..seg.len() - named.len() + name.len()];
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        // What a relative entry holds depends on where the command runs
+        if !dir.is_absolute() {
+            return None;
+        }
+        let found = dir.join(name);
+        if is_program(&found) {
+            let same = std::fs::canonicalize(found).ok()? == std::fs::canonicalize(written).ok()?;
+            return same.then_some(named);
+        }
+    }
+    None
+}
+
+fn is_program(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// Pipes and redirects never get this far, so this grep output goes straight to the
@@ -140,7 +216,9 @@ fn limit_grep(cmd: &str) -> Option<String> {
     ))
 }
 
-fn split_and_outside_quotes(cmd: &str) -> Option<Vec<String>> {
+/// The commands of a line, each with the `&&` or `;` written after it, or `None` when the
+/// line holds a pipe, a redirect, a comment or the `;;` of a `case`.
+fn split_commands(cmd: &str) -> Option<Vec<(String, &'static str)>> {
     let mut parts = Vec::new();
     let mut buf = String::new();
     let mut quote: Option<char> = None;
@@ -165,11 +243,23 @@ fn split_and_outside_quotes(cmd: &str) -> Option<Vec<String>> {
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
             buf.push(ch);
-        } else if matches!(ch, '|' | '>' | '<' | ';') {
+        } else if matches!(ch, '|' | '>' | '<') {
             return None;
+        } else if ch == '#'
+            && buf
+                .chars()
+                .next_back()
+                .is_none_or(|c| matches!(c, ' ' | '\t'))
+        {
+            return None; // a comment: a command after it would not run
         } else if ch == '&' && chars.peek() == Some(&'&') {
             chars.next();
-            parts.push(std::mem::take(&mut buf));
+            parts.push((std::mem::take(&mut buf), "&&"));
+        } else if ch == ';' {
+            if matches!(chars.peek(), Some(';' | '&')) {
+                return None;
+            }
+            parts.push((std::mem::take(&mut buf), ";"));
         } else {
             buf.push(ch);
         }
@@ -178,7 +268,7 @@ fn split_and_outside_quotes(cmd: &str) -> Option<Vec<String>> {
     if quote.is_some() {
         return None;
     }
-    parts.push(buf);
+    parts.push((buf, ""));
     Some(parts)
 }
 
@@ -395,8 +485,71 @@ mod tests {
         // Other commands of the line keep what they have
         assert_eq!(
             rewrite_shell_command("  cat a\u{a0} &&\tgit status \t").as_deref(),
-            Some("trm cat a\u{a0} && trm git status")
+            Some("  trm cat a\u{a0} &&\ttrm git status \t")
         );
+    }
+
+    #[test]
+    fn rewrites_a_chain_only_when_every_command_is_plain() {
+        for (command, rewritten) in [
+            ("cd /r; cat a;ls", "cd /r; trm cat a;trm ls"),
+            (
+                "echo ====== ; sed -n 1,5p f;",
+                "echo ====== ; trm sed -n 1,5p f;",
+            ),
+            ("git status -s; cargo test", "git status -s; trm cargo test"),
+            ("echo a#b; cat f#1", "echo a#b; trm cat f#1"),
+            (
+                "mkdir -p x && npm ci && cargo test",
+                "mkdir -p x && npm ci && trm cargo test",
+            ),
+            (
+                "cat 'a;b' && cat 'f(1)'; true",
+                "trm cat 'a;b' && trm cat 'f(1)'; true",
+            ),
+            ("echo a\\;b; cat $F *.rs", "echo a\\;b; trm cat $F *.rs"),
+        ] {
+            assert_eq!(
+                rewrite_shell_command(command).as_deref(),
+                Some(rewritten),
+                "{command}"
+            );
+        }
+        for command in [
+            "cat a; cat b | head",
+            "cat a; cat b > out",
+            "cat a & cat b; cat c",
+            "case x in x) cat a;; esac",
+            "echo 'cat a; cat b'",
+            "export PATH=/x; cat f",
+            "PATH=/x; cat f",
+            "unset PATH; cat f",
+            "source env.sh; cat f",
+            ". ./env.sh; cat f",
+            "eval x; cat f",
+            "alias cat=x; cat f",
+            "hash -p /bin/echo cat; cat f",
+            "printf -v PATH x; cat f",
+            "cat() { :; }; cat f",
+            "cat () ( : ); cat f",
+            "function cat { :; }; cat f",
+            "if true; then PATH=/x; fi; cat f",
+            "for i in 1; do :; cat f; done",
+            "{ cat f; }",
+            "echo ${v:-a}; cat f",
+            "echo $[PATH=1]; cat f",
+            "echo hi # note; cat f",
+            "cat f # note",
+            "true;# cat f",
+            "true && export PATH=/x && cat f",
+            "export A=1 && cargo test",
+            "source env.sh && cargo test",
+            "echo ${v:-a&&cat b}",
+            "cat a & cat b && ls",
+            "./build.sh && cargo test",
+        ] {
+            assert_eq!(rewrite_shell_command(command), None, "{command}");
+        }
     }
 
     #[test]
