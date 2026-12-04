@@ -134,9 +134,9 @@ pub fn run() -> Result<(), String> {
                 t.dim("inf"),
                 "claude hook modes",
                 if auto {
-                    "skipped in Auto (your default): only 'trm …' commands are trimmed"
+                    "in Auto (your default) only cargo, swift and git diff/show/log are rewritten"
                 } else {
-                    "rewrites in Manual, Accept edits and Plan; skipped in Auto"
+                    "rewrites in Manual, Accept edits and Plan; in Auto only cargo, swift and git diff/show/log"
                 }
             );
         }

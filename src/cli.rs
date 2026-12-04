@@ -642,12 +642,15 @@ where
     }))
 }
 
+/// The options `trm` may take for itself from a wrapped command.
+pub(crate) const TRM_FLAGS: &[&str] = &["--raw", "--all", "--no-stats"];
+
 /// Whether an option before `--` is one `trm` takes for itself: it would not reach the
 /// tool.
 pub(crate) fn has_trm_flag(args: &[String]) -> bool {
     args.iter()
         .take_while(|a| *a != "--")
-        .any(|a| matches!(a.as_str(), "--raw" | "--all" | "--no-stats"))
+        .any(|a| TRM_FLAGS.contains(&a.as_str()))
 }
 
 /// `git log`, `diff`, `status` and `show` switches that never take the next argument.
@@ -941,7 +944,7 @@ pub fn rejected_flag(forwarded: &[String], stderr: &str) -> Option<usize> {
         .iter()
         .take_while(|a| *a != "--")
         .position(|flag| {
-            matches!(flag.as_str(), "--no-stats" | "--raw" | "--all")
+            TRM_FLAGS.contains(&flag.as_str())
                 && stderr.lines().any(|line| rejects_flag(line, flag))
         })
 }

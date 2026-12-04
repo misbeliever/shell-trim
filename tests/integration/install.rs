@@ -1116,29 +1116,107 @@ fn hooks_leave_a_command_alone_when_input_nests_too_deeply() {
     }
 }
 
+/// What `trm hook claude` prints for this command, which has no `"` or `\`.
+fn claude_hook(mode: Option<&str>, command: &str) -> String {
+    let mode = mode.map_or_else(String::new, |m| format!("\"permission_mode\":\"{m}\","));
+    let input = format!("{{{mode}\"tool_input\":{{\"command\":\"{command}\"}}}}");
+    let mut child = trm_command()
+        .args(["hook", "claude"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{input}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
 #[test]
-fn the_claude_hook_leaves_commands_alone_in_auto_mode() {
-    let hook = |mode: Option<&str>| {
-        let mode = mode.map_or_else(String::new, |m| format!("\"permission_mode\":\"{m}\","));
-        let input = format!("{{{mode}\"tool_input\":{{\"command\":\"cargo test\"}}}}");
-        let mut child = trm_command()
-            .args(["hook", "claude"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{input}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    // No output: Claude Code reviews and runs the command as it was submitted
-    assert_eq!(hook(Some("auto")), "");
+#[cfg(unix)]
+fn a_word_the_shell_makes_into_a_trm_flag_stops_the_chain_as_it_would_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("hidden_trm_flag");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let calls = dir.join("cargo-calls");
+    // Like Cargo: `--raw` is an unknown option, and `--help` succeeds
+    let cargo = bin.join("cargo");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nfor a; do [ \"$a\" = --raw ] && exit 1; done\nexit 0\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(dir.join("--raw"), "").unwrap();
+    fs::write(dir.join("file"), "text\n").unwrap();
+    let trm_dir = std::path::Path::new(trm_bin()).parent().unwrap();
+
+    // The shell joins `--r''aw` into `--raw`, and the quoted `--` is not the end of
+    // options: as `trm cargo test`, trm would take `--raw`, `--help` would succeed and
+    // `cargo check` would run
+    for (chain, call) in [
+        (
+            "cargo test --r''aw --help && cargo check",
+            "test --raw --help\n",
+        ),
+        (
+            "cargo test 'a -- b' --raw --help foo* && cargo check",
+            "test a -- b --raw --help foo*\n",
+        ),
+        // Beside a file named `--raw`, the glob is that flag: the real `cat` rejects it
+        ("cat --r[[:alpha:]]w file && cargo check", ""),
+    ] {
+        for mode in ["default", "auto"] {
+            let out = claude_hook(Some(mode), chain);
+            let rewritten = out
+            .trim_end()
+            .strip_prefix(
+                "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"command\":\"",
+            )
+            .and_then(|rest| rest.strip_suffix("\"}}}"))
+            .unwrap_or_else(|| panic!("{mode}: {out}"));
+            let _ = fs::remove_file(&calls);
+            let status = Command::new("bash")
+                .args(["-c", rewritten])
+                .current_dir(&dir)
+                .env(
+                    "PATH",
+                    format!("{}:{}:/usr/bin:/bin", bin.display(), trm_dir.display()),
+                )
+                .env("TRM_NO_TELEMETRY", "1")
+                .env("TRM_HOME", dir.join("home"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "{mode}: {rewritten}");
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap_or_default(),
+                call,
+                "{mode}: {rewritten}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_claude_hook_in_auto_mode_rewrites_only_builds_tests_and_git_history() {
+    let hook = claude_hook;
+    // Auto mode voids the other calls in a response with a rewritten one: only commands
+    // trm shortens a lot are worth that
+    assert!(hook(Some("auto"), "cargo test").contains("trm cargo test"));
+    assert!(hook(Some("auto"), "git diff").contains("trm git diff"));
+    assert_eq!(hook(Some("auto"), "cat Cargo.toml"), "");
+    assert_eq!(hook(Some("auto"), "sed -n 1,5p Cargo.toml"), "");
     for mode in [
         None,
         Some("default"),
@@ -1147,7 +1225,14 @@ fn the_claude_hook_leaves_commands_alone_in_auto_mode() {
         Some("dontAsk"),
         Some("bypassPermissions"),
     ] {
-        assert!(hook(mode).contains("trm cargo test"), "{mode:?}");
+        assert!(
+            hook(mode, "cargo test").contains("trm cargo test"),
+            "{mode:?}"
+        );
+        assert!(
+            hook(mode, "cat Cargo.toml").contains("trm cat Cargo.toml"),
+            "{mode:?}"
+        );
     }
 }
 
@@ -1167,7 +1252,7 @@ fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    let note = "skipped in Auto (your default)";
+    let note = "in Auto (your default) only cargo, swift and git diff/show/log";
     let settings = home.join(".claude/settings.json");
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     // No hook, even with auto as the default: nothing to explain
@@ -1195,7 +1280,9 @@ fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
         let doctor = run(&["doctor"]);
         assert_eq!(doctor.contains(note), noted, "{mode}: {doctor}");
         assert_eq!(
-            doctor.contains("rewrites in Manual, Accept edits and Plan; skipped in Auto"),
+            doctor.contains(
+                "rewrites in Manual, Accept edits and Plan; in Auto only cargo, swift and git diff/show/log"
+            ),
             !noted,
             "{mode}: {doctor}"
         );

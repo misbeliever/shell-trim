@@ -9,13 +9,23 @@ use crate::wrap::{Mode, Tool, combine_streams};
 /// with `2>&1` the lines keep the order cargo printed them in.
 pub(crate) const STREAMED: &[&str] = &["test", "build", "check", "clippy", "b", "c"];
 
+/// Whether `trm cargo` with these arguments filters the output. `merged`: both streams
+/// reach one reader, as in an agent's capture or after `2>&1`.
+pub(crate) fn filters(args: &[String], merged: bool) -> bool {
+    match args.first().map(String::as_str).unwrap_or("") {
+        // From one pipe a test's own line cannot be told from Cargo's
+        "test" => !(merged && shows_test_output(args)),
+        s if STREAMED.contains(&s) => true,
+        "fmt" => args.iter().any(|arg| arg == "--check"),
+        _ => false,
+    }
+}
+
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
-    let trims = match subcmd {
-        s if STREAMED.contains(&s) => true,
-        "fmt" => opts.args.iter().any(|arg| arg == "--check"),
-        _ => false,
-    };
+    // Where both streams reach one reader, as in an agent's capture or after `2>&1`,
+    // one pipe keeps the order cargo wrote them in
+    let merged = STREAMED.contains(&subcmd) && crate::stream::same_destination();
     let mut command = Command::new("cargo");
     command.args(&opts.args);
     let tool = Tool {
@@ -24,18 +34,12 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         opts,
         event: Some(("cargo", format!("cargo:{subcmd}"), "rust")),
     };
-    if opts.raw || !trims {
+    if opts.raw || !filters(&opts.args, merged) {
         return tool.passthrough();
     }
     if subcmd != "fmt" {
         let mut filter = CargoFilter::new(subcmd == "test");
-        // Where both streams reach one reader, as in an agent's capture or after `2>&1`,
-        // one pipe keeps the order cargo wrote them in
-        filter.merged = crate::stream::same_destination();
-        // From one pipe a test's own line cannot be told from Cargo's
-        if filter.merged && subcmd == "test" && shows_test_output(&opts.args) {
-            return tool.passthrough();
-        }
+        filter.merged = merged;
         return tool.stream(&mut filter);
     }
     // Shortening whole diffs needs the complete output

@@ -18,11 +18,18 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         opts,
         event: Some(("swift", format!("{bin}:{subcmd}"), "swift")),
     };
-    // `swiftc` output is its diagnostics or what was asked for: nothing to hide
-    if opts.raw || has_swift_payload_flag(&opts.args) || !matches!(subcmd, "build" | "test") {
+    if opts.raw || !filters(bin, &opts.args) {
         return tool.passthrough();
     }
     tool.stream(&mut SwiftFilter::new(subcmd == "test"))
+}
+
+/// Whether `trm swift` or `trm swiftc` with these arguments filters the output. `swiftc`
+/// output is its diagnostics or what was asked for: nothing to hide.
+pub(crate) fn filters(bin: &str, args: &[String]) -> bool {
+    bin == "swift"
+        && matches!(args.first().map(String::as_str), Some("build" | "test"))
+        && !has_swift_payload_flag(args)
 }
 
 fn has_swift_payload_flag(args: &[String]) -> bool {

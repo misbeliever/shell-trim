@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Preserve shell arguments in hook rewrites**. The hooks check literal shell words, including quoted paths and joined flags. Segments with expansions or flags TRM would consume stay as written.
+
+### Improvements
+
+- **Rewrite eligible builds, tests, and Git commands in Claude Code Auto mode**. A chain qualifies when at least one rewritten segment is an eligible Cargo or Swift build or test, or a supported Git diff, show, or log. Claude Code still reviews the command.
+
 ## v0.3.18 — Preserve Cargo Output Order
 
 ### Fixes
