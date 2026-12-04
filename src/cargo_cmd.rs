@@ -5,10 +5,14 @@ use crate::cli::ExecTrimOptions;
 use crate::stream::{Filter, Keep};
 use crate::wrap::{Mode, Tool, combine_streams};
 
+/// The subcommands filtered as their output arrives, each stream on its own stream, so
+/// with `2>&1` the lines keep the order cargo printed them in.
+pub(crate) const STREAMED: &[&str] = &["test", "build", "check", "clippy", "b", "c"];
+
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
     let trims = match subcmd {
-        "test" | "build" | "check" | "clippy" | "b" | "c" => true,
+        s if STREAMED.contains(&s) => true,
         "fmt" => opts.args.iter().any(|arg| arg == "--check"),
         _ => false,
     };
@@ -24,7 +28,15 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         return tool.passthrough();
     }
     if subcmd != "fmt" {
-        return tool.stream(&mut CargoFilter::new(subcmd == "test"));
+        let mut filter = CargoFilter::new(subcmd == "test");
+        // Where both streams reach one reader, as in an agent's capture or after `2>&1`,
+        // one pipe keeps the order cargo wrote them in
+        filter.merged = crate::stream::same_destination();
+        // From one pipe a test's own line cannot be told from Cargo's
+        if filter.merged && subcmd == "test" && shows_test_output(&opts.args) {
+            return tool.passthrough();
+        }
+        return tool.stream(&mut filter);
     }
     // Shortening whole diffs needs the complete output
     tool.run(Mode::Merged, |output, _| {
@@ -95,11 +107,56 @@ fn is_cargo_progress(trimmed: &str) -> bool {
         || trimmed.starts_with("Doc-tests ")
 }
 
+/// Whether this is one of Cargo's progress lines exactly as Cargo prints them: its verb
+/// right-aligned to 12 columns and followed by what Cargo writes after that verb, as in
+/// `   Compiling demo v0.1.0 (/w)`.
+fn is_status_line(line: &str) -> bool {
+    let text = line.trim_start_matches(' ');
+    let Some((verb, rest)) = text.split_once(' ') else {
+        return false;
+    };
+    // `name v1.2.3`, then nothing or ` (…)`
+    let versioned = || {
+        let mut words = rest.splitn(3, ' ');
+        let name = words.next().unwrap_or_default();
+        let version = words.next().and_then(|v| v.strip_prefix('v'));
+        !name.is_empty()
+            && version.is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+            && words.next().is_none_or(|more| more.starts_with('('))
+    };
+    line.len() - text.len() + verb.len() == 12
+        && match verb {
+            "Compiling" | "Checking" | "Fresh" | "Downloaded" | "Adding" => versioned(),
+            "Finished" => rest.starts_with('`') && rest.contains("` profile ["),
+            "Running" => ["unittests ", "tests/", "benches/", "`"]
+                .iter()
+                .any(|p| rest.starts_with(p)),
+            "Doc-tests" => !rest.is_empty() && !rest.contains(' '),
+            "Updating" => rest.ends_with(" index"),
+            "Locking" => {
+                rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains(" package")
+            }
+            "Downloading" => rest.starts_with("crates"),
+            "Blocking" => rest.starts_with("waiting for file lock"),
+            _ => false,
+        }
+}
+
+/// Whether the tests print their own output as they run, where a line Cargo would
+/// print can come from a test.
+fn shows_test_output(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "--nocapture" | "--no-capture" | "--show-output"))
+        || std::env::var("RUST_TEST_NOCAPTURE").is_ok_and(|v| v != "0")
+}
+
 /// Hides Cargo's progress and, for `cargo test`, the lines of passing tests.
 /// Anything unfamiliar is shown: it may be all a stalled run says.
 #[derive(Default)]
 struct CargoFilter {
     test: bool,
+    /// Both streams come through one pipe
+    merged: bool,
     in_failures: bool,
     saw_result: bool,
     passed: usize,
@@ -119,7 +176,10 @@ impl CargoFilter {
 impl Filter for CargoFilter {
     fn line(&mut self, stderr: bool, line: &str) -> Keep {
         let trimmed = line.trim();
-        if stderr {
+        // From one pipe, only a line laid out as Cargo's status, outside a failure, is
+        // taken for progress
+        let status = self.merged && !self.in_failures && is_status_line(line);
+        if stderr || status {
             // Cargo reports progress on stderr only
             let finished = self.test && trimmed.starts_with("Finished ");
             return if is_cargo_progress(trimmed) || finished {
@@ -131,15 +191,14 @@ impl Filter for CargoFilter {
         if !self.test {
             return Keep::Show;
         }
-        // Aggregate `test result: ok. 15 passed; 0 failed; 0 ignored; ...`
-        if trimmed.starts_with("test result:") {
+        // Aggregate `test result: ok. 15 passed; 0 failed; 0 ignored; ...`. Another line
+        // starting so, such as a failing test's own output, is shown
+        if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
             self.saw_result = true;
             self.in_failures = false;
-            if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
-                self.passed += p;
-                self.failed += f;
-                self.ignored += ig;
-            }
+            self.passed += p;
+            self.failed += f;
+            self.ignored += ig;
             return Keep::Progress;
         }
         self.in_failures |= trimmed == "failures:";
@@ -158,6 +217,10 @@ impl Filter for CargoFilter {
         } else {
             Keep::Show
         }
+    }
+
+    fn merged(&self) -> bool {
+        self.merged
     }
 
     fn summary(&mut self, success: bool, _shown_stdout: bool) -> Option<String> {
@@ -181,24 +244,35 @@ impl Filter for CargoFilter {
     }
 }
 
+/// The counts of a libtest summary: `test result: ok.` or `FAILED.`, then `N passed;
+/// N failed`, then any of `N ignored`, `N measured`, `N filtered out` and
+/// `finished in …s`, in that order. Any other line is not one.
 fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut ignored = 0usize;
-    for part in line.split(';') {
-        let tokens: Vec<&str> = part.split_whitespace().collect();
-        for w in tokens.windows(2) {
-            if let Ok(n) = w[0].parse::<usize>() {
-                match w[1].trim_end_matches('.') {
-                    "passed" => passed = n,
-                    "failed" => failed = n,
-                    "ignored" => ignored = n,
-                    _ => {}
-                }
-            }
-        }
+    let rest = line.strip_prefix("test result: ")?;
+    let rest = rest
+        .strip_prefix("ok. ")
+        .or_else(|| rest.strip_prefix("FAILED. "))?;
+    let mut fields = rest.split("; ").peekable();
+    let mut count = |name: &str| {
+        let n = fields.peek()?.strip_suffix(name)?.parse::<usize>().ok()?;
+        fields.next();
+        Some(n)
+    };
+    let (passed, failed) = (count(" passed")?, count(" failed")?);
+    let ignored = count(" ignored").unwrap_or(0);
+    count(" measured");
+    count(" filtered out");
+    let timed = |field: &str| {
+        field
+            .strip_prefix("finished in ")
+            .and_then(|time| time.strip_suffix('s'))
+            .is_some_and(|time| time.parse::<f64>().is_ok())
+    };
+    match (fields.next(), fields.next()) {
+        (None, _) => Some((passed, failed, ignored)),
+        (Some(field), None) if timed(field) => Some((passed, failed, ignored)),
+        _ => None,
     }
-    Some((passed, failed, ignored))
 }
 
 #[cfg(test)]
@@ -223,6 +297,131 @@ warning: unused variable: `x`
         assert!(!out.contains("Checking trm"));
         assert!(out.contains("warning: unused variable"));
         assert!(out.contains("Finished `dev` profile"));
+    }
+
+    #[test]
+    fn from_one_pipe_only_cargos_own_status_lines_are_progress() {
+        let mut filter = CargoFilter::new(true);
+        filter.merged = true;
+        let pieces = [(
+            false,
+            "   Compiling demo v0.1.0 (/w)
+warning: unused variable: `y`
+Compiling is what this test prints
+   Compiling payment details
+    Finished `test` profile [unoptimized] target(s) in 0.5s
+     Running unittests src/lib.rs (target/debug/deps/demo-1)
+running 2 tests
+test tests::passes ... ok
+test tests::breaks ... FAILED
+
+failures:
+
+---- tests::breaks stdout ----
+   Compiling a line this test prints
+thread 'tests::breaks' panicked at src/lib.rs:4:9:
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+error: test failed, to rerun pass `--lib`
+",
+        )];
+        assert_eq!(
+            crate::stream::filtered(&mut filter, &pieces, false),
+            "warning: unused variable: `y`
+Compiling is what this test prints
+   Compiling payment details
+test tests::breaks ... FAILED
+failures:
+
+---- tests::breaks stdout ----
+   Compiling a line this test prints
+thread 'tests::breaks' panicked at src/lib.rs:4:9:
+
+error: test failed, to rerun pass `--lib`
+test result: FAILED. 1 passed; 1 failed
+"
+        );
+    }
+
+    #[test]
+    fn only_cargos_own_progress_lines_count_as_status() {
+        for line in [
+            "   Compiling demo v0.1.0 (/w)",
+            "   Compiling serde v1.0.219",
+            "    Checking demo v0.1.0 (/w)",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.52s",
+            "     Running unittests src/lib.rs (target/debug/deps/demo-1)",
+            "     Running tests/cli.rs (target/debug/deps/cli-2)",
+            "     Running `target/debug/demo`",
+            "   Doc-tests demo",
+            "    Updating crates.io index",
+            "     Locking 2 packages to latest compatible versions",
+            " Downloading crates ...",
+            "  Downloaded serde v1.0.219",
+            "    Blocking waiting for file lock on build directory",
+        ] {
+            assert!(is_status_line(line), "{line:?}");
+        }
+        for line in [
+            "   Compiling payment details",
+            "   Compiling demo v0.1.0 and then some",
+            "Compiling demo v0.1.0",
+            "     Compiling demo v0.1.0",
+            "    Finished the payment",
+            "     Running the payment job",
+            "   Doc-tests demo and more",
+            "     Warning something",
+            "",
+        ] {
+            assert!(!is_status_line(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn only_libtest_summaries_end_a_failure_and_are_counted() {
+        for (line, counts) in [
+            (
+                "test result: ok. 15 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+                Some((15, 0, 2)),
+            ),
+            ("test result: FAILED. 1 passed; 1 failed", Some((1, 1, 0))),
+            (
+                "test result: ok. 1 passed; 0 failed; 0 ignored",
+                Some((1, 0, 0)),
+            ),
+            ("test result: bogus", None),
+            ("test result: ok. many passed; 0 failed", None),
+            ("test result: ok. 1 passed; 0 failed; and more", None),
+            ("test result: ok. 1 passed", None),
+        ] {
+            assert_eq!(parse_test_result_counts(line), counts, "{line}");
+        }
+        // Inside a failure, a test's own lines stay, Cargo-shaped or not
+        for merged in [false, true] {
+            let mut filter = CargoFilter::new(true);
+            filter.merged = merged;
+            let pieces = [(
+                false,
+                "test tests::breaks ... FAILED
+
+failures:
+
+---- tests::breaks stdout ----
+test result: bogus
+   Compiling demo v0.1.0 (/w)
+thread 'tests::breaks' panicked at src/lib.rs:4:9:
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+",
+            )];
+            let out = crate::stream::filtered(&mut filter, &pieces, false);
+            let kept = "test result: bogus\n   Compiling demo v0.1.0 (/w)\nthread";
+            assert!(out.contains(kept), "merged={merged}:\n{out}");
+            assert!(
+                out.ends_with("test result: FAILED. 0 passed; 1 failed\n"),
+                "{out}"
+            );
+        }
     }
 
     #[test]

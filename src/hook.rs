@@ -96,12 +96,19 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
     }
 
     let parts = split_commands(cmd)?;
+    // `2>&1` stays only where `trm` keeps the order the tool printed its two streams in
+    let merges = |part: &str| matches!(merged_streams(part), (rest, true) if !streams_cargo(rest));
+    if parts.iter().any(|(part, _)| merges(part)) {
+        return None;
+    }
     // A chain, and a full path, are rewritten only on a line of commands known to leave
     // the shell as it was, so a name still runs the tool `trm` runs. Anything else could
     // change that: `PATH`, a function, `eval`, `source` and so on
     let plain = !cmd.contains("${")
         && !cmd.contains("$[")
-        && parts.iter().all(|(part, _)| is_plain_step(part));
+        && parts
+            .iter()
+            .all(|(part, _)| is_plain_step(merged_streams(part).0));
     if !plain && parts.len() > 1 {
         return None;
     }
@@ -109,8 +116,9 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
     let mut rewritten = String::with_capacity(cmd.len());
 
     for (part, separator) in parts {
-        // Only the blanks the shell splits on: another space is part of a word
-        let s = part.trim_matches([' ', '\t']);
+        // Only the blanks the shell splits on: another space is part of a word. A last
+        // `2>&1` stays after the command, as written
+        let s = merged_streams(&part).0.trim_matches([' ', '\t']);
         let direct = plain.then(|| by_name(s)).flatten().unwrap_or(s);
         let wrapped = should_wrap(direct).then(|| format!("trm {direct}"));
         let command = wrapped.as_deref().unwrap_or(s);
@@ -129,6 +137,24 @@ pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
     }
 
     changed.then_some(rewritten)
+}
+
+/// The command before a last `2>&1`, and whether there was one.
+fn merged_streams(part: &str) -> (&str, bool) {
+    let end = part.trim_end_matches([' ', '\t']);
+    match end.strip_suffix("2>&1") {
+        Some(rest) if rest.ends_with([' ', '\t']) => (rest, true),
+        _ => (part, false),
+    }
+}
+
+/// Whether this is a cargo command `trm` filters as its output arrives.
+fn streams_cargo(command: &str) -> bool {
+    let mut words = command.split([' ', '\t']).filter(|w| !w.is_empty());
+    words.next() == Some("cargo")
+        && words
+            .next()
+            .is_some_and(|sub| crate::cargo_cmd::STREAMED.contains(&sub))
 }
 
 /// Commands that cannot give another command's name a new meaning: the wrapped tools,
@@ -243,6 +269,10 @@ fn split_commands(cmd: &str) -> Option<Vec<(String, &'static str)>> {
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
             buf.push(ch);
+        } else if ch == '2' && buf.ends_with([' ', '\t']) && ends_with_merge(chars.clone()) {
+            // A last `2>&1`; the caller decides whether the command may keep it
+            buf.push_str("2>&1");
+            chars.nth(2);
         } else if matches!(ch, '|' | '>' | '<') {
             return None;
         } else if ch == '#'
@@ -270,6 +300,16 @@ fn split_commands(cmd: &str) -> Option<Vec<(String, &'static str)>> {
     }
     parts.push((buf, ""));
     Some(parts)
+}
+
+/// Whether `>&1` comes next, and after it only blanks before the command ends.
+fn ends_with_merge(mut rest: impl Iterator<Item = char>) -> bool {
+    rest.by_ref().take(3).eq(">&1".chars())
+        && match rest.find(|c| !matches!(c, ' ' | '\t')) {
+            None | Some(';') => true,
+            Some('&') => rest.next() == Some('&'),
+            Some(_) => false,
+        }
 }
 
 /// The words the shell passes for this text, or `None` unless that is certain: each is
@@ -498,6 +538,19 @@ mod tests {
                 "echo ====== ; trm sed -n 1,5p f;",
             ),
             ("git status -s; cargo test", "git status -s; trm cargo test"),
+            ("cargo test 2>&1", "trm cargo test 2>&1"),
+            (
+                "cd x && cargo clippy --all-targets -- -D warnings 2>&1",
+                "cd x && trm cargo clippy --all-targets -- -D warnings 2>&1",
+            ),
+            (
+                "cargo build --release\t2>&1 ; echo done",
+                "trm cargo build --release\t2>&1 ; echo done",
+            ),
+            (
+                "cargo check 2>&1&&cargo test 2>&1",
+                "trm cargo check 2>&1&&trm cargo test 2>&1",
+            ),
             ("echo a#b; cat f#1", "echo a#b; trm cat f#1"),
             (
                 "mkdir -p x && npm ci && cargo test",
@@ -539,6 +592,19 @@ mod tests {
             "echo ${v:-a}; cat f",
             "echo $[PATH=1]; cat f",
             "echo hi # note; cat f",
+            "cargo fmt --check 2>&1",
+            "cargo run 2>&1",
+            "cat f 2>&1",
+            "cargo test 2>&1 | tail -30",
+            "cargo test 2>&1 > out",
+            "cargo test 2>&1 &",
+            "cargo test 2>&1 2>&1",
+            "cargo test 2>&1x",
+            "cargo test 2>/dev/null",
+            "cargo test 1>&2",
+            "cargo test >&2",
+            "/usr/bin/cargo test 2>&1",
+            "cat f 2>&1; cargo test 2>&1",
             "cat f # note",
             "true;# cat f",
             "true && export PATH=/x && cat f",

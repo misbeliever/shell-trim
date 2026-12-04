@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Preserve Cargo output order in shared captures**. When stdout and stderr go to the same pipe or a recognized agent capture file, TRM reads both streams through one pipe. Failing test output stays visible, and merged runs that explicitly request test output pass through unfiltered.
+
+### Improvements
+
+- **Rewrite Cargo commands ending in `2>&1`**. The hooks support this redirect for `cargo build`, `test`, `check`, and `clippy`. Pipelines continue to run as written.
+
 ## v0.3.17 — Safer Hook Rewrites and Clearer Attribution
 
 ### Fixes

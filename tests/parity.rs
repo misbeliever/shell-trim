@@ -1642,6 +1642,236 @@ fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
     assert!(text(&out.stderr).contains("newest 21 commits"));
 }
 
+#[test]
+fn merged_cargo_output_keeps_the_order_cargo_printed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = workspace("hook_merged");
+    // Both streams in turn, with no pause, as cargo may write them
+    let script = "#!/bin/sh
+i=0
+while [ $i -lt 30 ]; do
+  echo \"warning: first $i\" >&2
+  echo \"second $i\"
+  i=$((i+1))
+done
+echo '   Compiling demo v0.1.0' >&2
+echo 'test tests::passes ... ok'
+echo 'test tests::breaks ... FAILED'
+echo 'failures:'
+echo \"thread 'tests::breaks' panicked at src/lib.rs:4:9:\"
+echo 'error: test failed, to rerun pass `--lib`' >&2
+exit 101
+";
+    write(&dir, "tools/cargo", script);
+    let cargo = dir.join("tools/cargo");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_trm")).parent().unwrap();
+    let system = "/usr/bin:/bin";
+    let path = format!("{}:{}:{system}", dir.join("tools").display(), bin.display());
+
+    let command = "cargo test 2>&1";
+    let rewritten = hooked(&dir, command, &path).expect(command);
+    assert_eq!(rewritten, "trm cargo test 2>&1");
+    let shell = |line: &str| {
+        Command::new("bash")
+            .args(["-c", line])
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .env("TRM_HOME", dir.join(".trm-home"))
+            .env("TRM_NO_TELEMETRY", "1")
+            .output()
+            .unwrap()
+    };
+    for _ in 0..20 {
+        let (native, ours) = (shell(command), shell(&rewritten));
+        assert_eq!(ours.status.code(), native.status.code());
+        assert!(ours.stderr.is_empty(), "{}", text(&ours.stderr));
+        let (native, ours) = (text(&native.stdout), text(&ours.stdout));
+        // All but cargo's progress and the passing test, in the order cargo wrote them
+        let kept: Vec<&str> = native
+            .lines()
+            .filter(|l| !l.ends_with("... ok") && !l.contains("Compiling"))
+            .collect();
+        assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A stand-in `cargo` in `dir/tools` running `script`, and a `PATH` that finds it first.
+fn fake_cargo(dir: &Path, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    write(dir, "tools/cargo", &format!("#!/bin/sh\n{script}"));
+    let cargo = dir.join("tools/cargo");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:/usr/bin:/bin", dir.join("tools").display())
+}
+
+#[test]
+fn cargo_output_in_a_claude_capture_keeps_order_and_drops_progress() {
+    let dir = workspace("cargo_capture");
+    // Claude Code sends both streams of a command to one file, with no redirect
+    let path = fake_cargo(
+        &dir,
+        "i=0
+while [ $i -lt 30 ]; do
+  echo \"warning: first $i\" >&2
+  echo \"second $i\"
+  i=$((i+1))
+done
+echo '   Compiling demo v0.1.0 (/w)' >&2
+echo 'test tests::passes ... ok'
+echo 'test tests::breaks ... FAILED'
+echo 'error: test failed, to rerun pass `--lib`' >&2
+exit 101
+",
+    );
+    let session = "22222222-3333-4444-5555-666666666666";
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    // Claude's own layout, under the real temporary folder with a test-only project
+    let project = PathBuf::from(format!(
+        "/tmp/claude-{}/trm-parity-{}",
+        uid.trim(),
+        std::process::id()
+    ));
+    let tasks = project.join(session).join("tasks");
+    fs::create_dir_all(&tasks).unwrap();
+    let captured = |program: &str, args: &[&str], name: &str| {
+        let file = fs::File::create(tasks.join(name)).unwrap();
+        let status = Command::new(program)
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .env("CLAUDE_CODE_SESSION_ID", session)
+            .env("TRM_HOME", dir.join(".trm-home"))
+            .env("TRM_NO_TELEMETRY", "1")
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .status()
+            .unwrap();
+        (status.code(), fs::read_to_string(tasks.join(name)).unwrap())
+    };
+    for _ in 0..20 {
+        let (native_code, native) = captured("cargo", &["test"], "native.output");
+        let trm = env!("CARGO_BIN_EXE_trm");
+        let (code, ours) = captured(trm, &["cargo", "test"], "trm.output");
+        assert_eq!((code, native_code), (Some(101), Some(101)));
+        // Cargo's progress and the passing test go; the rest keeps cargo's order
+        let kept: Vec<&str> = native
+            .lines()
+            .filter(|l| !l.contains("Compiling") && !l.ends_with("... ok"))
+            .collect();
+        assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
+    }
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cargo_on_a_terminal_still_reads_each_stream_on_its_own() {
+    let dir = workspace("cargo_terminal");
+    // On stdout this layout is the program's own text; on stderr it is Cargo's progress
+    let path = fake_cargo(
+        &dir,
+        "echo '   Compiling demo v0.1.0 (/w)'
+echo '   Compiling other v0.2.0 (/o)' >&2
+echo 'test tests::passes ... ok'
+",
+    );
+    let env_path = format!("PATH={path}");
+    let trm = env!("CARGO_BIN_EXE_trm");
+    let shown = on_a_terminal(&dir, &["env", &env_path, trm, "cargo", "test"]);
+    assert!(shown.contains("   Compiling demo v0.1.0 (/w)"), "{shown:?}");
+    assert!(!shown.contains("other v0.2.0"), "{shown:?}");
+    assert!(!shown.contains("passes"), "{shown:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failing_tests_own_cargo_shaped_lines_survive_in_order() {
+    let dir = workspace("cargo_lookalike");
+    let path = fake_cargo(
+        &dir,
+        "echo '   Compiling demo v0.1.0 (/w)' >&2
+echo 'running 2 tests'
+echo 'test tests::passes ... ok'
+echo 'test tests::breaks ... FAILED'
+echo
+echo 'failures:'
+echo
+echo '---- tests::breaks stdout ----'
+echo '   Compiling demo v0.1.0 (/w)'
+echo 'test result: bogus'
+echo \"thread 'tests::breaks' panicked at src/lib.rs:4:9:\"
+echo
+echo 'failures:'
+echo '    tests::breaks'
+echo
+echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s'
+echo 'error: test failed, to rerun pass `--lib`' >&2
+exit 101
+",
+    );
+    let shell = |line: &str, nocapture: bool| {
+        let mut command = Command::new("bash");
+        command
+            .args(["-c", line])
+            .current_dir(&dir)
+            .env(
+                "PATH",
+                format!(
+                    "{path}:{}",
+                    Path::new(env!("CARGO_BIN_EXE_trm"))
+                        .parent()
+                        .unwrap()
+                        .display()
+                ),
+            )
+            .env("TRM_HOME", dir.join(".trm-home"))
+            .env("TRM_NO_TELEMETRY", "1");
+        if nocapture {
+            command.env("RUST_TEST_NOCAPTURE", "1");
+        } else {
+            command.env_remove("RUST_TEST_NOCAPTURE");
+        }
+        command.output().unwrap()
+    };
+    let (native, ours) = (
+        shell("cargo test 2>&1", false),
+        shell("trm cargo test 2>&1", false),
+    );
+    assert_eq!(ours.status.code(), Some(101));
+    assert_eq!(native.status.code(), Some(101));
+    let (native, ours) = (text(&native.stdout), text(&ours.stdout));
+    // The test's own lines, in the order cargo printed them around them
+    let block = "---- tests::breaks stdout ----
+   Compiling demo v0.1.0 (/w)
+test result: bogus
+thread 'tests::breaks' panicked at src/lib.rs:4:9:";
+    assert!(native.contains(block) && ours.contains(block), "{ours}");
+    assert!(!ours.starts_with("   Compiling"), "{ours}");
+    assert!(
+        ours.ends_with("test result: FAILED. 1 passed; 1 failed\n"),
+        "{ours}"
+    );
+
+    // Asked to show the tests' output, a run is passed through as it is
+    for (line, nocapture) in [
+        ("cargo test -- --nocapture 2>&1", false),
+        // Newer libtest's spelling of the same flag
+        ("cargo test -- --no-capture 2>&1", false),
+        ("cargo test -- --show-output 2>&1", false),
+        ("cargo test 2>&1", true),
+    ] {
+        let native = shell(line, nocapture);
+        let ours = shell(&format!("trm {line}"), nocapture);
+        assert_eq!(text(&ours.stdout), text(&native.stdout), "{line}");
+        assert_eq!(ours.status.code(), native.status.code(), "{line}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// What the hook makes of a command, with `PATH` as given.
 fn hooked(dir: &Path, command: &str, path: &str) -> Option<String> {
     let input = format!(

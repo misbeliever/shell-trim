@@ -1,5 +1,6 @@
 //! Runs a build tool and prints its output as it arrives, so a stalled or killed run
-//! has already shown what it produced. Each stream stays on its own stream.
+//! has already shown what it produced. Each stream stays on its own stream, unless the
+//! filter reads both from one pipe, in the order the tool wrote them.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -25,6 +26,33 @@ pub(crate) trait Filter {
     fn line(&mut self, stderr: bool, line: &str) -> Keep;
     /// Text for stdout once the tool has exited.
     fn summary(&mut self, success: bool, shown_stdout: bool) -> Option<String>;
+    /// Whether the tool writes both streams into one pipe, read as stdout. Which stream
+    /// a line came from is then unknown.
+    fn merged(&self) -> bool {
+        false
+    }
+}
+
+/// Whether stdout and stderr are the same file or pipe, as in an agent's capture or
+/// after `2>&1`: printing both streams to stdout then changes nothing for the reader.
+/// A terminal is left out, so a person sees what they saw before.
+#[cfg(unix)]
+pub(crate) fn same_destination() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let id = |fd: std::os::fd::BorrowedFd<'_>| {
+        let file = std::fs::File::from(fd.try_clone_to_owned().ok()?);
+        let meta = file.metadata().ok()?;
+        (!meta.file_type().is_char_device()).then(|| (meta.dev(), meta.ino()))
+    };
+    let out = id(io::stdout().as_fd());
+    out.is_some() && out == id(io::stderr().as_fd())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn same_destination() -> bool {
+    false
 }
 
 pub(crate) struct Run {
@@ -83,6 +111,8 @@ struct Lines<'a> {
     /// The start of this line is already printed, so the rest follows it
     open: [bool; 2],
     progress: VecDeque<String>,
+    /// Both streams arrive as stdout
+    merged: bool,
 }
 
 impl Lines<'_> {
@@ -112,7 +142,7 @@ impl Lines<'_> {
     }
 
     fn see(&mut self, stream: usize) {
-        if stream == 1 {
+        if stream == 1 || self.merged {
             (self.on_stderr)(&String::from_utf8_lossy(&self.partial[stream]));
         }
     }
@@ -184,13 +214,27 @@ pub(crate) fn run(
         .ok()
         .and_then(|ms| ms.parse().ok())
         .map_or(QUIET, Duration::from_millis);
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let merged = filter.merged();
+    command.stdin(Stdio::null());
+    let shared = if merged {
+        let (reader, writer) = io::pipe()?;
+        command.stdout(writer.try_clone()?).stderr(writer);
+        Some(reader)
+    } else {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        None
+    };
+    let child = command.spawn();
+    // The command keeps its copies of the pipe's writing end: dropped, so the reader
+    // sees the end once the tool exits
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = child?;
     // Both pipes are read at once: a full one must not stall the tool
     let (tx, rx) = mpsc::sync_channel(64);
+    if let Some(pipe) = shared {
+        let tx = tx.clone();
+        thread::spawn(move || read_into(pipe, 0, tx));
+    }
     if let Some(pipe) = child.stdout.take() {
         let tx = tx.clone();
         thread::spawn(move || read_into(pipe, 0, tx));
@@ -208,6 +252,7 @@ pub(crate) fn run(
         partial: Default::default(),
         open: [false; 2],
         progress: VecDeque::new(),
+        merged,
     };
     let (mut raw_bytes, mut raw_lines) = (0usize, 0usize);
     loop {
