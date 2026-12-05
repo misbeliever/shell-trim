@@ -18,6 +18,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: Test
         run: cargo test
+        env:
+          # Tests must not see an inherited repository: .cargo/config.toml removes these
+          GIT_DIR: /nonexistent
+          GIT_INDEX_FILE: /nonexistent
+          GIT_CONFIG: /nonexistent
       - name: Release build
         run: cargo build --release
 

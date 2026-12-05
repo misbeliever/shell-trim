@@ -1,0 +1,4 @@
+# Git hooks and some shells set these, and the tests' fixture commits would then
+# land in that repository. Covers `cargo test` and `cargo run`.
+[target.'cfg(unix)']
+runner = ["env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_CONFIG"]
