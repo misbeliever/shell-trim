@@ -166,6 +166,7 @@ fn run_single(
             opts.mode.as_str(),
             Some(r.format()),
             total_lines,
+            None,
         );
     }
 
@@ -270,11 +271,28 @@ fn run_single(
                     "trial-raw",
                     None,
                     total_lines,
+                    None,
                 );
             }
             _ => {}
         }
     }
+
+    // Filtered lines, or the file's own when filtering would not make the output smaller
+    let filtered = |strength, eff_mode: &mut ReadMode| {
+        let clean_slice = strip_cr_lines(slice_lines);
+        let items = filter::filter_lines(&clean_slice, slice_start_1based, lang, strength);
+        let formatted = format_filtered(items, opts.line_numbers);
+        let est_bytes: usize = formatted.iter().map(|l| l.len() + 1).sum();
+        if !opts.line_numbers && est_bytes >= baseline_bytes {
+            *eff_mode = ReadMode::Raw;
+            // Free the unused copy before making another
+            drop((formatted, clean_slice));
+            format_raw(slice_lines, slice_start_1based, false)
+        } else {
+            formatted
+        }
+    };
 
     let mut output_lines: Vec<String> = if is_minified_auto {
         let cap = opts.max_chars.unwrap_or(300);
@@ -298,58 +316,15 @@ fn run_single(
     } else {
         match eff_mode {
             ReadMode::Raw => format_raw(slice_lines, slice_start_1based, opts.line_numbers),
-            ReadMode::Minimal => {
-                let clean_slice = strip_cr_lines(slice_lines);
-                let items = filter::filter_lines(
-                    &clean_slice,
-                    slice_start_1based,
-                    lang,
-                    FilterStrength::Minimal,
-                );
-                let formatted = format_filtered(items, opts.line_numbers);
-                let est_bytes: usize = formatted.iter().map(|l| l.len() + 1).sum();
-                if !opts.line_numbers && est_bytes >= baseline_bytes {
-                    eff_mode = ReadMode::Raw;
-                    // Free the unused copy before making another
-                    drop((formatted, clean_slice));
-                    format_raw(slice_lines, slice_start_1based, false)
-                } else {
-                    formatted
-                }
-            }
-            ReadMode::Aggressive => {
-                let clean_slice = strip_cr_lines(slice_lines);
-                let items = filter::filter_lines(
-                    &clean_slice,
-                    slice_start_1based,
-                    lang,
-                    FilterStrength::Aggressive,
-                );
-                let formatted = format_filtered(items, opts.line_numbers);
-                let est_bytes: usize = formatted.iter().map(|l| l.len() + 1).sum();
-                if !opts.line_numbers && est_bytes >= baseline_bytes {
-                    eff_mode = ReadMode::Raw;
-                    // Free the unused copy before making another
-                    drop((formatted, clean_slice));
-                    format_raw(slice_lines, slice_start_1based, false)
-                } else {
-                    formatted
-                }
-            }
+            ReadMode::Minimal => filtered(FilterStrength::Minimal, &mut eff_mode),
+            ReadMode::Aggressive => filtered(FilterStrength::Aggressive, &mut eff_mode),
             ReadMode::Outline => {
                 let outlined = byte_outline.unwrap_or_else(|| {
                     outline::extract_outline(&strip_cr_lines(slice_lines), lang)
                 });
                 if outlined.len() < 3 && mode == ReadMode::Auto {
                     eff_mode = ReadMode::Minimal;
-                    let clean_slice = strip_cr_lines(slice_lines);
-                    let items = filter::filter_lines(
-                        &clean_slice,
-                        slice_start_1based,
-                        lang,
-                        FilterStrength::Minimal,
-                    );
-                    format_filtered(items, opts.line_numbers)
+                    filtered(FilterStrength::Minimal, &mut eff_mode)
                 } else if outlined.is_empty() {
                     vec![format!(
                         "[trm: no outline symbols found in {path} ({total_lines} lines) — use --minimal or --raw]"
@@ -431,20 +406,37 @@ fn run_single(
         }
     }
 
-    apply_limits(&mut output_lines, opts, !skip_max_chars_in_limits);
-    emit_and_log(
-        path,
-        lang,
-        requested_mode,
-        eff_mode_label.unwrap_or_else(|| eff_mode.as_str()),
-        range.map(|r| r.format()),
-        total_lines,
-        baseline_bytes,
-        &output_lines,
-        marker,
-        opts.log_stats,
-        (!opts.delta).then_some(snapshot),
-    )?;
+    if mode == ReadMode::Auto
+        && eff_mode == ReadMode::Raw
+        && eff_mode_label.is_none()
+        && unformatted(opts)
+    {
+        emit_exact(
+            path,
+            lang,
+            opts,
+            &input.bytes,
+            requested_mode,
+            range.map(|r| r.format()),
+            total_lines,
+            (!opts.delta).then_some(snapshot),
+        )?;
+    } else {
+        apply_limits(&mut output_lines, opts, !skip_max_chars_in_limits);
+        emit_and_log(
+            path,
+            lang,
+            requested_mode,
+            eff_mode_label.unwrap_or_else(|| eff_mode.as_str()),
+            range.map(|r| r.format()),
+            total_lines,
+            baseline_bytes,
+            &output_lines,
+            marker,
+            opts.log_stats,
+            (!opts.delta).then_some(snapshot),
+        )?;
+    }
     if let Some((entry, content)) = delta_read {
         entry.remember(content, telemetry::now_secs());
     }
@@ -590,6 +582,7 @@ fn unmark(text: &str, marker: Option<char>) -> String {
 }
 
 /// Print selected bytes as they are in the file.
+#[allow(clippy::too_many_arguments)]
 fn emit_exact(
     path: &str,
     lang: Language,
@@ -598,6 +591,7 @@ fn emit_exact(
     requested_mode: &str,
     range: Option<String>,
     total_lines: usize,
+    config: Option<&ConfigSnapshot>,
 ) -> Result<(), String> {
     crate::output::write_flush(bytes)?;
     if opts.log_stats {
@@ -610,7 +604,7 @@ fn emit_exact(
             total_lines,
             bytes.len(),
             bytes.len(),
-            None,
+            config,
         );
     }
     Ok(())
@@ -807,6 +801,7 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
             opts.mode.as_str(),
             Some(range),
             total_lines,
+            None,
         );
     }
     let (content, marker) = decode_marked(path, &selected)?;

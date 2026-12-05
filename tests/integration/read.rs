@@ -1165,8 +1165,44 @@ fn auto_yaml_with_too_few_outline_entries_does_not_count_as_outline() {
         String::from_utf8_lossy(&read.stderr)
     );
     let events = fs::read_to_string(log).unwrap();
-    assert!(events.contains("\"eff_mode\":\"minimal\""), "{events}");
+    // Minimal keeps every line of the scalar, so the file is printed as it is
+    assert!(events.contains("\"eff_mode\":\"raw\""), "{events}");
     assert!(!events.contains("\"eff_mode\":\"outline\""), "{events}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn auto_read_prints_the_file_when_minimal_would_not_be_smaller() {
+    // Too long for raw and without symbols to outline, so auto mode tries minimal, whose
+    // note for one dropped blank line is longer than the line
+    let dir = temp_dir("minimal_fallback_never_expands");
+    let file = dir.join("consts.py");
+    let mut lines: Vec<String> = (0..300).map(|i| format!("value_{i} = {i}")).collect();
+    lines.splice(150..150, [String::new(), String::new()]);
+    let content = lines.join("\n") + "\n";
+    fs::write(&file, &content).unwrap();
+
+    assert_eq!(String::from_utf8(read_output(&file, &[])).unwrap(), content);
+    // Line numbers were asked for, so they stay
+    let numbered = String::from_utf8(read_output(&file, &["-L"])).unwrap();
+    assert!(numbered.contains("  1| value_0 = 0\n"), "{numbered}");
+    for bytes in [
+        content.trim_end_matches('\n').as_bytes().to_vec(),
+        {
+            let mut bytes = content.into_bytes();
+            bytes[6] = 0xff;
+            bytes
+        },
+        b"x = 1".to_vec(),
+        b"x = \"\xff\"\n".to_vec(),
+    ] {
+        fs::write(&file, &bytes).unwrap();
+        assert!(
+            read_output(&file, &[]) == bytes,
+            "input size: {}",
+            bytes.len()
+        );
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1498,7 +1534,6 @@ fn unformatted_reads_keep_the_selected_bytes_and_text_reads_say_when_they_cannot
         // The bad byte is cut off before it is shown
         (&["-r", "2-2", "-c", "10"], 0),
         (&["--max-lines", "1", "-L"], 0),
-        (&[], 1),
         (&["--minimal"], 1),
         (&["-r", "2-2", "-L"], 1),
         (&["--tail", "1", "-c", "80"], 1),

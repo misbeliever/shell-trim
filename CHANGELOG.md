@@ -5,6 +5,7 @@
 ### Fixes
 
 - **Preserve shell arguments in hook rewrites**. The hooks check literal shell words, including quoted paths and joined flags. Segments with expansions or flags TRM would consume stay as written.
+- **Preserve exact bytes when an automatic read returns raw output**. Small files and long files that fall back to raw keep invalid UTF-8 bytes and a missing final newline. Long files with too few symbols to outline use Minimal only when it saves bytes. Outline trials still count these reads as fallbacks.
 
 ### Improvements
 

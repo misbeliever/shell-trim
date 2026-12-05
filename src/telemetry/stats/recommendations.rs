@@ -285,7 +285,8 @@ pub(in crate::telemetry) fn collect_recommendations(
             if event.ts <= since || event.req_mode.strip_prefix("trial-") != Some(mode) {
                 continue;
             }
-            if mode == "outline" && event.eff_mode == "minimal" {
+            // Too few outline entries: Minimal, or the file itself where Minimal saved nothing
+            if mode == "outline" && matches!(event.eff_mode.as_str(), "minimal" | "raw") {
                 sample.fallbacks += 1;
             } else if event.eff_mode == mode {
                 sample.fresh += 1;

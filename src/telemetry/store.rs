@@ -543,14 +543,6 @@ fn owned_regular_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.file_type().is_file() && meta.uid() == crate::sys::effective_uid())
 }
 
-#[cfg(test)]
-pub(super) fn claim_legacy_fallback(path: &Path, claimed: &Path) -> bool {
-    if !owned_regular_file(path) || fs::rename(path, claimed).is_err() {
-        return false;
-    }
-    owned_regular_file(claimed)
-}
-
 #[cfg(not(unix))]
 fn owned_regular_file(path: &Path) -> bool {
     path.is_file()

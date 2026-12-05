@@ -158,29 +158,6 @@ fn new_fallback_log_rejects_symlink_without_touching_target() {
 
 #[cfg(unix)]
 #[test]
-fn legacy_fallback_symlink_is_not_claimed() {
-    let dir = env::temp_dir().join(format!("trm_legacy_symlink_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let target = dir.join("target");
-    let legacy = dir.join("legacy.jsonl");
-    let claimed = dir.join("legacy.jsonl.claimed");
-    fs::write(&target, "keep me\n").unwrap();
-    std::os::unix::fs::symlink(&target, &legacy).unwrap();
-    assert!(!claim_legacy_fallback(&legacy, &claimed));
-    assert!(
-        fs::symlink_metadata(&legacy)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert!(!claimed.exists());
-    assert_eq!(fs::read_to_string(&target).unwrap(), "keep me\n");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[cfg(unix)]
-#[test]
 fn fallback_migration_is_one_atomic_permanent_file() {
     use std::os::unix::fs::PermissionsExt;
 

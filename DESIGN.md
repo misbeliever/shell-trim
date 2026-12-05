@@ -46,7 +46,7 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 ## 5. Sandbox-Safe Telemetry Bridge (`/tmp` → `~/.local/share/trm`)
 
 - **Finding:** Sandboxed agent shells (Codex and Antigravity) cannot write to `~/.local/share/trm/events.jsonl`. Additionally, on macOS `std::env::temp_dir()` (`$TMPDIR` under `/var/folders/...`) can differ between a sandboxed shell and the user's terminal.
-- **Decision:** Write to `~/.local/share/trm/events.jsonl` when writable; if blocked by sandbox, spill silently to literal `/tmp/trm-events-<user>.jsonl` (writable in both sandboxes and the user's shell). Whenever `trm stats` or `trm ui` runs in the user's terminal, it automatically drains and appends `/tmp/trm-events-<user>.jsonl` into `~/.local/share/trm/events.jsonl`. Telemetry I/O errors never fail a `trm` command.
+- **Decision:** Write to `~/.local/share/trm/events.jsonl` when writable; if blocked by sandbox, spill silently to literal `/tmp/trm-telemetry-<uid>/events.jsonl` (writable in both sandboxes and the user's shell). When `trm stats`, `trm ui` or `trm audit` can write the main log folder, it moves the fallback file there as a separate `events.migrated-*.jsonl` file instead of appending it to `events.jsonl`, and moves an older release's `/tmp/trm-events-<user>.jsonl` the same way. Anyone reading the logs by hand must include those files and any fallback not yet moved. Telemetry I/O errors never fail a `trm` command.
 
 ## 6. Measure What Actually Matters (`net%`, Per-Session Misses, Per-Line Audit, Model Backfill)
 
