@@ -1,5 +1,17 @@
 //! Safe wrappers around the platform calls TRM uses directly.
 
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        meta.is_file()
+    })
+}
+
 #[cfg(unix)]
 use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
 

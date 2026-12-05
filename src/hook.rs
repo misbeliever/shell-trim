@@ -242,17 +242,12 @@ fn by_name(seg: &str) -> Option<&str> {
             return None;
         }
         let found = dir.join(name);
-        if is_program(&found) {
+        if crate::sys::is_executable_file(&found) {
             let same = std::fs::canonicalize(found).ok()? == std::fs::canonicalize(written).ok()?;
             return same.then_some(named);
         }
     }
     None
-}
-
-fn is_program(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// Pipes and redirects never get this far, so this grep output goes straight to the

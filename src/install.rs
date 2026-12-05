@@ -40,7 +40,20 @@ const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 exec trm hook claude
 "#;
 
+pub(crate) const RIPGREP_HINT: &str = "Optional: install ripgrep for smaller multi-file search results with 'trm rg', then rerun 'trm install'.";
+
+pub(crate) fn ripgrep_available() -> bool {
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|dir| crate::sys::is_executable_file(&dir.join("rg")))
+    })
+}
+
 fn rule_block_for(agent: &str) -> String {
+    let core = if ripgrep_available() {
+        std::borrow::Cow::Owned(CORE_RULE_LINES.replacen("`grep`,", "`grep`, `rg`,", 1))
+    } else {
+        std::borrow::Cow::Borrowed(CORE_RULE_LINES)
+    };
     let extra = match agent {
         "agy" => Some(
             "- For code files over 260 lines, prefer `trm read <file>`. Use native `read_file` for images, PDFs, and small slices.",
@@ -60,8 +73,8 @@ fn rule_block_for(agent: &str) -> String {
         _ => None, // codex uses shell + apply_patch directly
     };
     match extra {
-        Some(line) => format!("{MARKER_START}\n{CORE_RULE_LINES}\n{line}\n{MARKER_END}"),
-        None => format!("{MARKER_START}\n{CORE_RULE_LINES}\n{MARKER_END}"),
+        Some(line) => format!("{MARKER_START}\n{core}\n{line}\n{MARKER_END}"),
+        None => format!("{MARKER_START}\n{core}\n{MARKER_END}"),
     }
 }
 
@@ -294,6 +307,9 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
             progress,
             "\ntrm rules installed. Run 'trm uninstall' anytime to cleanly remove them."
         );
+        if !ripgrep_available() {
+            progressln!(progress, "{RIPGREP_HINT}");
+        }
     }
 
     Ok(())

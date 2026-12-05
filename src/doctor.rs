@@ -64,12 +64,19 @@ pub fn run() -> Result<(), String> {
     // 1. Dependencies in PATH
     outln!("\n{}", t.bold("Binaries:"));
     for bin in ["trm", "rg", "git", "swift", "cargo"] {
-        let ok = Command::new("which")
-            .arg(bin)
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let ok = if bin == "rg" {
+            crate::install::ripgrep_available()
+        } else {
+            Command::new("which")
+                .arg(bin)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
         let badge = if ok { t.green("ok ") } else { t.amber("n/a") };
         outln!("  [{badge}] {bin}");
+        if bin == "rg" && !ok {
+            outln!("        {}", crate::install::RIPGREP_HINT);
+        }
     }
 
     // 2. Agent rule files

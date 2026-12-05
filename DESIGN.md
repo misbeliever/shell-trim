@@ -24,6 +24,7 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 - **Finding:** Agent skills (`SKILL.md`) use progressive disclosure—only their 1-line description is in context until the model consciously opens them. Quick muscle-memory shell calls (`head -n 5`, `grep`) bypass skills completely.
 - **Decision:** `trm install` manages a compact `MANDATORY` rule block with **four shared lines, including the heading, plus one agent-specific line where needed**. The count excludes the `<!-- trm:start -->` and `<!-- trm:end -->` markers. The block lives in each agent's global always-on rules file (`~/.codex/AGENTS.md`, `~/.gemini/config/GEMINI.md`, `~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`, `~/.pi/agent/AGENTS.md`, `~/.cursor/rules/trm.mdc`).
 - Recheck this section whenever the installed rule block changes. Update the documented line count and behavior where needed.
+- The shared command list always includes `grep`. Install also includes `rg` on that same line when an executable ripgrep is on `PATH`. Rerun install to refresh the rule after adding or removing ripgrep.
 - **Rule of thumb:** Keep the rule block ultra-short (every extra line costs prompt tokens on every turn across every conversation), and never wrap tiny 1-line commands like `wc` whose rule line would cost more than it saves.
 
 ## 3. Opt-In Line Numbers (`-L`) & Mandatory Never-Expand Guard

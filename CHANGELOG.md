@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- **Add `rg` to managed agent rules when ripgrep is available**. `trm install` adds `rg` alongside `grep` when an executable `rg` is on `PATH`. When ripgrep is missing, `trm install` and `trm doctor` suggest installing it. Rerun `trm install` after adding or removing ripgrep to refresh the rules.
+
 ## v0.3.18 — Ordered Cargo Output, Safer Hooks, and Exact Reads
 
 ### Fixes

@@ -1,5 +1,51 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn install_adds_rg_to_the_shared_rules_only_when_executable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = temp_dir("optional_rg_rule");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let rg = bin.join("rg");
+    let installed_rules = home.join(".codex/AGENTS.md");
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .env("PATH", &bin)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let install = |expect_hint: bool| {
+        let hint = "Optional: install ripgrep";
+        assert_eq!(
+            run(&["install", "--only", "codex"]).contains(hint),
+            expect_hint
+        );
+        assert_eq!(run(&["doctor"]).contains(hint), expect_hint);
+        fs::read_to_string(&installed_rules).unwrap()
+    };
+
+    let without_rg = install(true);
+    assert!(without_rg.contains("`grep`, `ls`"));
+    fs::write(&rg, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&rg, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(install(true), without_rg);
+    fs::set_permissions(&rg, fs::Permissions::from_mode(0o755)).unwrap();
+    let with_rg = install(false);
+    assert_eq!(
+        with_rg,
+        without_rg.replacen("`grep`, `ls`", "`grep`, `rg`, `ls`", 1)
+    );
+    fs::remove_file(rg).unwrap();
+    assert_eq!(install(true), without_rg);
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn delta_commands_update_only_the_active_read_setting() {
     let home = temp_dir("delta_command");

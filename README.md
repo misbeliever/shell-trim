@@ -88,6 +88,8 @@ trm install
 trm doctor
 ```
 
+**Optional ripgrep.** If you often search across files, install ripgrep and rerun `trm install` to add `rg` to the managed agent rules. In the five synthetic searches in the benchmark above, `trm rg --all` returned the same matches as `trm grep` with 42–55% fewer output bytes. `trm grep` works with the system grep on macOS and Linux. The installer and doctor suggest ripgrep when `rg` is missing from `PATH`.
+
 <details>
 <summary>Or build from source (Rust, offline, zero dependencies)</summary>
 
