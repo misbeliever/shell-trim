@@ -381,7 +381,10 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                                         | telemetry::RecommendationAction::Preference(_)
                                 );
                             action_message = match result {
-                                Ok(()) => "Recommendation applied.".into(),
+                                Ok(()) => match action.follow_up() {
+                                    Some(next) => format!("Applied. {next}"),
+                                    None => "Recommendation applied.".into(),
+                                },
                                 Err(error) => error.chars().filter(|c| !c.is_control()).collect(),
                             };
                             if refresh {

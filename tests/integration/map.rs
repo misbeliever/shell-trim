@@ -131,3 +131,91 @@ fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn map_on_asks_the_checkouts_agents_to_run_map_and_off_takes_it_back() {
+    let dir = temp_dir("map_note");
+    fs::create_dir(dir.join(".git")).unwrap();
+    fs::write(dir.join(".git/trm-map"), "on 10\n").unwrap();
+    fs::write(dir.join("CLAUDE.md"), "# Mine\n").unwrap();
+    let log = dir.join("events.jsonl");
+    let root = dir.canonicalize().unwrap();
+    fs::write(
+        &log,
+        format!(
+            "{{\"ts\":20,\"cmd\":\"map\",\"path\":{:?},\"lang\":\"text\",\"req_mode\":\"map\",\"eff_mode\":\"map\",\"raw_bytes\":0,\"out_bytes\":0,\"raw_tokens\":0,\"out_tokens\":0}}\n",
+            root.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", dir.join("home"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let recommend = || run(&["stats", "--since", "all", "--recommend"]).1;
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+
+    // On, but no agent was ever asked: say so and offer the fix
+    let before = recommend();
+    assert!(before.contains("Tell agents to run map in "), "{before}");
+
+    let (ok, out) = run(&["map", "on"]);
+    assert!(ok && out.contains("AGENTS.md: installed"), "{out}");
+    assert!(out.contains("Start a new agent session"), "{out}");
+    for name in ["CLAUDE.md", "AGENTS.md"] {
+        assert_eq!(read(name).matches("run `trm map`").count(), 1, "{name}");
+    }
+    assert!(read("CLAUDE.md").starts_with("# Mine\n\n<!-- trm-map:start -->\n"));
+    assert_eq!(read(".git/trm-map"), "on 10\n", "the trial keeps its start");
+    assert!(run(&["map", "on"]).1.contains("AGENTS.md: unchanged"));
+    let after = recommend();
+    assert!(!after.contains("Tell agents to run map"), "{after}");
+    assert!(after.contains("waiting for first use"), "{after}");
+
+    let (ok, out) = run(&["map", "off"]);
+    assert!(ok && !out.contains("new agent session"), "{out}");
+    assert_eq!(read("CLAUDE.md"), "# Mine\n");
+    assert!(!dir.join("AGENTS.md").exists());
+    let backups = fs::read_dir(&dir)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("AGENTS.md.")
+        })
+        .count();
+    assert_eq!(backups, 0, "a file holding only the note needs no backup");
+
+    // A link out of the checkout may lead to the user's global rules: leave it alone,
+    // but do not let it block the setting
+    let outside = temp_dir("map_note_outside").join("global.md");
+    fs::write(&outside, "global\n").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("AGENTS.md")).unwrap();
+    let (ok, out) = run(&["map", "on"]);
+    assert!(ok && out.contains("AGENTS.md: left unchanged"), "{out}");
+    assert!(read("CLAUDE.md").contains("run `trm map`"));
+    let (ok, out) = run(&["map", "off"]);
+    assert!(ok && out.contains("Map: off"), "{out}");
+    assert_eq!(read("CLAUDE.md"), "# Mine\n");
+
+    // With nowhere to put the note, turning map on would only get stuck again
+    fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("CLAUDE.md")).unwrap();
+    let (ok, out) = run(&["map", "on"]);
+    assert!(!ok && out.contains("outside this checkout"), "{out}");
+    assert!(run(&["map", "status"]).1.contains("Map: off"));
+    assert!(run(&["map", "off"]).0);
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "global\n");
+
+    fs::remove_dir_all(outside.parent().unwrap()).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}

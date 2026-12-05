@@ -28,6 +28,14 @@ use hook_settings::{
 
 const MARKER_START: &str = "<!-- trm:start -->";
 const MARKER_END: &str = "<!-- trm:end -->";
+const RULE_MARKERS: (&str, &str) = (MARKER_START, MARKER_END);
+const MAP_MARKERS: (&str, &str) = ("<!-- trm-map:start -->", "<!-- trm-map:end -->");
+const MAP_NOTE: &str = "<!-- trm-map:start -->
+At the start of a session, run `trm map` from the repository root before reading or searching files. Skip this if `trm` is not installed.
+<!-- trm-map:end -->";
+pub(crate) const MAP_NEW_SESSION: &str =
+    "Start a new agent session: running ones have not read the note.";
+const MAP_NOTE_FILES: [&str; 2] = ["CLAUDE.md", "AGENTS.md"];
 const CURSOR_FRONT_MATTER: &str = "---\ndescription: Always use trm for shell file reads, searches, git, and builds\nalwaysApply: true\n---";
 
 const CORE_RULE_LINES: &str = "\
@@ -532,12 +540,20 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
 /// one start followed by one end, each alone on its line and outside code blocks, is
 /// refused: guessing could delete the user's text.
 fn find_rule_block(content: &str, path: &Path) -> Result<Option<(usize, usize)>, String> {
-    let starts: Vec<usize> = content.match_indices(MARKER_START).map(|m| m.0).collect();
-    let ends: Vec<usize> = content.match_indices(MARKER_END).map(|m| m.0).collect();
+    find_block(content, path, RULE_MARKERS)
+}
+
+fn find_block(
+    content: &str,
+    path: &Path,
+    (marker_start, marker_end): (&str, &str),
+) -> Result<Option<(usize, usize)>, String> {
+    let starts: Vec<usize> = content.match_indices(marker_start).map(|m| m.0).collect();
+    let ends: Vec<usize> = content.match_indices(marker_end).map(|m| m.0).collect();
     // Column 0 only: an indented marker is an example in a code block or list
     let alone = |&at: &usize| {
         let line = content[at..].split('\n').next().unwrap_or("").trim_end();
-        (at == 0 || content[..at].ends_with('\n')) && (line == MARKER_START || line == MARKER_END)
+        (at == 0 || content[..at].ends_with('\n')) && (line == marker_start || line == marker_end)
     };
     let inline = !starts.iter().chain(&ends).all(alone);
     match (&starts[..], &ends[..]) {
@@ -558,9 +574,9 @@ fn find_rule_block(content: &str, path: &Path) -> Result<Option<(usize, usize)>,
              Put each marker of the real block on its own line and remove or reword other mentions, then retry",
             path.display()
         )),
-        (&[s], &[e]) if s < e => Ok(Some((s, e + MARKER_END.len()))),
+        (&[s], &[e]) if s < e => Ok(Some((s, e + marker_end.len()))),
         _ => Err(format!(
-            "{} has damaged trm markers ({} '{MARKER_START}', {} '{MARKER_END}'); file left unchanged. \
+            "{} has damaged trm markers ({} '{marker_start}', {} '{marker_end}'); file left unchanged. \
              Keep exactly one of each, start before end, or remove them all, then retry",
             path.display(),
             starts.len(),
@@ -653,7 +669,14 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
         String::new()
     };
 
-    let (new_content, status) = match find_rule_block(&existing, path)? {
+    let markers = (
+        block
+            .lines()
+            .find(|line| line.starts_with("<!--"))
+            .unwrap_or(MARKER_START),
+        block.lines().last().unwrap_or(MARKER_END),
+    );
+    let (new_content, status) = match find_block(&existing, path, markers)? {
         Some((s, end)) => {
             let updated = format!("{}{}{}", &existing[..s], block, &existing[end..]);
             if updated == existing {
@@ -701,11 +724,20 @@ fn remove_rule_block(
     dry_run: bool,
     generated_header: Option<&str>,
 ) -> Result<&'static str, String> {
+    remove_block(path, dry_run, generated_header, RULE_MARKERS)
+}
+
+fn remove_block(
+    path: &Path,
+    dry_run: bool,
+    generated_header: Option<&str>,
+    markers: (&str, &str),
+) -> Result<&'static str, String> {
     let target = resolve_write_path(path, 0)
         .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
     let existing =
         fs::read_to_string(&target).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let Some((s, end)) = find_rule_block(&existing, path)? else {
+    let Some((s, end)) = find_block(&existing, path, markers)? else {
         return Ok("absent");
     };
 
@@ -726,7 +758,10 @@ fn remove_rule_block(
         return Ok("removed");
     }
 
-    back_up(&target, existing.as_bytes())?;
+    // A file holding only the map note has nothing of the user's to save
+    if !(cleaned.is_empty() && markers == MAP_MARKERS) {
+        back_up(&target, existing.as_bytes())?;
+    }
 
     if cleaned.is_empty() {
         let is_symlink = fs::symlink_metadata(path)
@@ -744,6 +779,53 @@ fn remove_rule_block(
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok("removed")
+}
+
+pub(crate) fn has_map_note(root: &Path) -> bool {
+    MAP_NOTE_FILES.iter().any(|name| {
+        fs::read_to_string(root.join(name)).is_ok_and(|text| text.contains(MAP_MARKERS.0))
+    })
+}
+
+/// Adds or removes the note that makes a checkout's agents run `trm map`.
+/// Returns what happened to each file.
+pub(crate) fn set_map_note(root: &Path, enable: bool) -> Result<Vec<String>, String> {
+    // A link out of the checkout may lead to the user's global rules
+    let usable = |path: &Path| {
+        !path.is_symlink()
+            || fs::canonicalize(path)
+                .and_then(|target| Ok(target.starts_with(fs::canonicalize(root)?)))
+                .unwrap_or(false)
+    };
+    let apply = |name: &str, dry_run: bool| {
+        let path = root.join(name);
+        if !usable(&path) {
+            Ok("left unchanged, it links outside this checkout or nowhere")
+        } else if enable {
+            upsert_rule_block(&path, MAP_NOTE, dry_run)
+        } else if fs::read(&path).is_ok_and(|bytes| {
+            // A file without the note must never keep map from being turned off
+            String::from_utf8_lossy(&bytes).contains(MAP_MARKERS.0)
+        }) {
+            remove_block(&path, dry_run, None, MAP_MARKERS)
+        } else {
+            Ok("absent")
+        }
+    };
+    if enable && !MAP_NOTE_FILES.iter().any(|name| usable(&root.join(name))) {
+        return Err(format!(
+            "{} link outside this checkout or nowhere; map left unchanged",
+            MAP_NOTE_FILES.join(" and ")
+        ));
+    }
+    // Check every file before writing any
+    for name in MAP_NOTE_FILES {
+        apply(name, true)?;
+    }
+    MAP_NOTE_FILES
+        .iter()
+        .map(|name| Ok(format!("{name}: {}", apply(name, false)?)))
+        .collect()
 }
 
 fn display_path(path: &Path, home: &Path) -> String {

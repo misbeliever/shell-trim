@@ -18,11 +18,17 @@ pub(crate) fn run_setting(setting: Option<bool>, dir: &str) -> Result<(), String
     }
     let root = crate::repo_preferences::root(&path).ok_or("map settings require a Git checkout")?;
     if let Some(enabled) = setting {
+        for line in crate::install::set_map_note(root, enabled)? {
+            outln!("  {line}");
+        }
         crate::repo_preferences::set(root, "map", if enabled { "on" } else { "off" })?;
     }
     let (value, _) = crate::repo_preferences::get(root, "map")
         .unwrap_or_else(|| ("available (no preference)".into(), 0));
     outln!("Map: {value} ({})", root.display());
+    if setting == Some(true) {
+        outln!("{}", crate::install::MAP_NEW_SESSION);
+    }
     Ok(())
 }
 

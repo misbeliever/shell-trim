@@ -140,6 +140,13 @@ impl RecommendationAction {
         matches!(self, Self::Preference(action) if action.can_choose_raw())
     }
 
+    pub fn follow_up(&self) -> Option<&'static str> {
+        match self {
+            Self::Preference(action) => action.follow_up(),
+            _ => None,
+        }
+    }
+
     pub fn apply(&self, raw: bool) -> Result<(), String> {
         match self {
             Self::Preference(action) => action.apply(raw),

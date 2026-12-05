@@ -144,6 +144,12 @@ pub(crate) struct PreferenceAction {
 const STALE_PREFERENCE: &str = "Checkout preference changed. Review the refreshed recommendations.";
 
 impl PreferenceAction {
+    /// What the user still has to do once this is applied.
+    pub(crate) fn follow_up(&self) -> Option<&'static str> {
+        (self.expected.key == "map" && self.value == "on")
+            .then_some(crate::install::MAP_NEW_SESSION)
+    }
+
     pub(crate) fn can_choose_raw(&self) -> bool {
         self.value == "outline"
     }
@@ -157,6 +163,13 @@ impl PreferenceAction {
         } else {
             self.value
         };
+        if self.expected.key == "map" {
+            crate::install::set_map_note(&self.expected.root, value == "on")?;
+        }
+        // Writing the same value again would restart its trial
+        if self.expected.value().is_some_and(|(now, _)| now == value) {
+            return Ok(());
+        }
         write_setting(&self.expected.target.path, value, || {
             self.expected.is_current()
         })
@@ -261,10 +274,21 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         fs::create_dir(dir.join(".git")).unwrap();
-        let map = PreferenceSnapshot::load(&dir, "map").unwrap().action("on");
         let python = PreferenceSnapshot::load(&dir, "read-python")
             .unwrap()
             .action("outline");
+
+        PreferenceSnapshot::load(&dir, "map")
+            .unwrap()
+            .action("on")
+            .apply(false)
+            .unwrap();
+        assert!(
+            fs::read_to_string(dir.join("AGENTS.md"))
+                .unwrap()
+                .contains("run `trm map`")
+        );
+        let map = PreferenceSnapshot::load(&dir, "map").unwrap().action("on");
 
         set(&dir, "map", "off").unwrap();
         assert_eq!(map.apply(false).unwrap_err(), STALE_PREFERENCE);
