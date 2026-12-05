@@ -1593,6 +1593,8 @@ fn git_diff_checks_preserve_native_output_and_exit_status() {
         &["diff", "--check"][..],
         &["diff", "--quiet"],
         &["diff", "--exit-code", "-s"],
+        &["diff", "--exit-code", "-s", "-w"],
+        &["diff", "--exit-code", "-s", "--color=never"],
     ] {
         let native = run(&dir, "git", args);
         assert!(!native.status.success(), "{args:?}");

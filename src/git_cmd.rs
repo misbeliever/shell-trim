@@ -149,8 +149,23 @@ pub(crate) fn is_diff_check(args: &[String]) -> bool {
             "--exit-code" => exit_code = true,
             "--no-exit-code" => exit_code = false,
             "-s" | "--no-patch" => no_output = true,
-            "--cached" | "--staged" | "--no-index" => {}
-            arg if arg.starts_with('-') => no_output = false,
+            "-p" | "-u" | "--patch" | "--unified" | "--patch-with-raw" | "--patch-with-stat"
+            | "--binary" | "--raw" | "--stat" | "--numstat" | "--shortstat" | "--summary"
+            | "--compact-summary" | "--dirstat" | "--cumulative" | "--dirstat-by-file" => {
+                no_output = false;
+            }
+            arg if arg.starts_with("-U")
+                || arg.starts_with("--unified=")
+                || arg.starts_with("--stat=")
+                || arg.starts_with("--stat-width=")
+                || arg.starts_with("--stat-count=")
+                || arg.starts_with("--stat-name-width=")
+                || arg.starts_with("--stat-graph-width=")
+                || arg.starts_with("--dirstat=")
+                || arg.starts_with("--dirstat-by-file=") =>
+            {
+                no_output = false;
+            }
             _ => {}
         }
     }
@@ -663,6 +678,31 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
             ("", false),
         ] {
             assert_eq!(shortens(&args(text)), shortened, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn diff_check_only_resets_no_output_for_output_flags() {
+        for (flags, check) in [
+            ("-s -w", true),
+            ("-s --color=never", true),
+            ("-s --patch", false),
+            ("-s --unified", false),
+            ("-s -U3", false),
+            ("-s --summary", false),
+            ("-s --raw", false),
+            ("-s --stat", false),
+            ("-s --stat-width=80", false),
+            ("-s --stat-count=1", false),
+            ("--stat-width=80 -s", true),
+            ("--stat -s", true),
+        ] {
+            let args = ["--exit-code"]
+                .into_iter()
+                .chain(flags.split_whitespace())
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(is_diff_check(&args), check, "{flags}");
         }
     }
 
