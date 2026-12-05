@@ -570,6 +570,10 @@ mod tests {
             ("git status --null", false),
             ("git diff", true),
             ("git diff --cached", true),
+            ("git diff --check", false),
+            ("git diff --quiet", false),
+            ("git diff --exit-code -s", false),
+            ("git diff --exit-code", true),
             // Git's own `--raw`, which trm would read as its flag
             ("git diff --raw", false),
             ("git diff --cached --raw", false),

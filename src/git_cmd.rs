@@ -146,7 +146,6 @@ pub(crate) fn is_diff_check(args: &[String]) -> bool {
             "--quiet" => quiet = true,
             "--no-quiet" => quiet = false,
             "--check" => check = true,
-            "--no-check" => check = false,
             "--exit-code" => exit_code = true,
             "--no-exit-code" => exit_code = false,
             "-s" | "--no-patch" => no_output = true,

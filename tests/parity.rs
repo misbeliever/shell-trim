@@ -1583,6 +1583,28 @@ fn git_commands_trm_does_not_shorten_look_the_same_on_a_terminal() {
 }
 
 #[test]
+fn git_diff_checks_preserve_native_output_and_exit_status() {
+    let dir = repository("git_diff_checks");
+    write(&dir, "sample.txt", "before\n");
+    git(&dir, &["add", "sample.txt"]);
+    write(&dir, "sample.txt", "after \n");
+
+    for args in [
+        &["diff", "--check"][..],
+        &["diff", "--quiet"],
+        &["diff", "--exit-code", "-s"],
+    ] {
+        let native = run(&dir, "git", args);
+        assert!(!native.status.success(), "{args:?}");
+        let wrapped = trm(&dir, &[&["git"][..], args].concat());
+        assert_eq!(wrapped.status, native.status, "{args:?}");
+        assert_eq!(wrapped.stdout, native.stdout, "{args:?}");
+        assert_eq!(wrapped.stderr, native.stderr, "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
     let dir = repository("pretty_formats");
     let lock: String = (0..200).map(|i| format!("dep {i}\n")).collect();
