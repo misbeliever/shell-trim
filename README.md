@@ -50,6 +50,10 @@ python3 scripts/benchmark-listings.py target/release/trm
 
 Run `python3 scripts/benchmark-claude-tools.py target/release/trm` with Cargo and ripgrep installed. It compares five synthetic searches with identical match sets and runs passing and failing Cargo tests. The report counts stdout and stderr together and shows exit status alongside estimated tokens. Use paired Claude sessions to measure adoption and follow-up output.
 
+### Diff benchmark
+
+Run `python3 scripts/benchmark-diffs.py target/release/trm`. It compares native and TRM output for synthetic diffs with many small files and long lines. It also simulates a total line limit and a line width limit, which TRM does not have, and reports whether a changed value stays visible.
+
 ### Read latency benchmark
 
 Build with `cargo build --release --locked` and run `python3 scripts/benchmark-latency.py target/release/trm`. The script reports median and p95 latency, input throughput, stdout size, and peak memory for startup, 10 KiB, 1 MiB and 10 MiB text reads, a 10,000-line Rust outline, 100,000 log lines through `trm pipe --logs`, and `trm map` on 5,000 generated files. Timings include process startup and pipe capture. Use the same machine and sample count when comparing builds.
