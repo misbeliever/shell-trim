@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.20 — A Useful Map Trial, Clearer Recommendations, and Safer Test Runs
+
+### Fixes
+
+- **Make turning `map` on reach the agents**. Turning it on only saved a setting, so the trial could stay at "waiting for first use". `trm map on` and the Recommend tab now add a marked note to `CLAUDE.md` and `AGENTS.md` asking agents to run `trm map` at the start of a session; turning it off removes the note. Start a new agent session afterwards: running ones have not read the note. If `map` is already on but unused, the Recommend tab offers to add the note and keeps the trial's start. Links leading outside the checkout are left unchanged.
+- **Keep benchmarks and tests out of an inherited Git repository**. With `GIT_DIR` or related variables set, as a Git hook can do, the benchmark scripts and the test suite could write fixture commits, staged files or settings into that repository. Both now drop those variables.
+- **Count only changed lines in the diff benchmark**. `scripts/benchmark-diffs.py` no longer counts `/dev/null` headers.
+
+### Improvements
+
+- **Lay out the end of `trm stats --recommend` as tables and lists**. Trim misses, range overlap and repeated operations are now tables, each tip is listed once, and turn savings and recommendations are aligned. A terminal wraps explanations and shortens long labels; piped output keeps them whole.
+
 ## v0.3.19 — Rule Costs, Clearer Adoption Counts, and Git Checks
 
 ### Improvements
