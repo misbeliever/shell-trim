@@ -112,6 +112,7 @@ struct AuditBucket {
     cargo: usize,
     trm_git: usize,
     git: usize,
+    git_checks: usize,
     trm_fs: usize,
     ls: usize,
     find: usize,
@@ -175,6 +176,7 @@ enum ReadCmdKind {
     Cargo,
     TrmGit,
     Git,
+    GitCheck,
     TrmFs,
     Ls,
     Find,
@@ -203,6 +205,8 @@ pub struct AuditSummary {
     pub runner_candidates: BTreeMap<&'static str, usize>,
     /// Not counted in `adopted`, `bypasses` or `adoption_pct`
     pub piped: Piped,
+    /// Git diff checks outside the adoption denominator.
+    pub git_checks: usize,
 }
 
 /// Which calls the report counts: those a recent file holds, whose time (known at last) is

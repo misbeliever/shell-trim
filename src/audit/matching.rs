@@ -223,6 +223,11 @@ pub(super) fn count_calls(
             let mb = by_model
                 .entry(format!("{agent}/{current_model}"))
                 .or_default();
+            if kind == ReadCmdKind::GitCheck {
+                ab.git_checks += 1;
+                mb.git_checks += 1;
+                continue;
+            }
             // A pipeline is reported on its own, not as adoption or a bypass
             if let Some(form) = segment.piped {
                 if let Some(kind) = piped_kind(kind, &sub_cmd) {
@@ -232,7 +237,7 @@ pub(super) fn count_calls(
                 continue;
             }
             match kind {
-                ReadCmdKind::Runner(_) => unreachable!(),
+                ReadCmdKind::Runner(_) | ReadCmdKind::GitCheck => unreachable!(),
                 ReadCmdKind::TrmRead => {
                     ab.trm_read += 1;
                     mb.trm_read += 1;

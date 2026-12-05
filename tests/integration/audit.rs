@@ -569,6 +569,16 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         "trm rg needle src",
         // One pipeline and one direct command in the same call
         "cargo test 2>&1 | tail && trm git status",
+        // Checks and diagnostics have their own count, even when wrapped.
+        "git diff --check",
+        "git diff --quiet",
+        "git diff --exit-code --no-patch --cached",
+        "trm git --raw diff --quiet -p",
+        "git -C 'another checkout' diff --check -p",
+        // These still request a patch or treat the option as a path.
+        "git diff --exit-code",
+        "git diff --exit-code --no-patch -p",
+        "git diff -- --quiet",
     ];
     let rows: String = commands
         .iter()
@@ -591,20 +601,22 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         String::from_utf8(out.stdout).unwrap()
     };
     let json = audit(&["--json"]);
-    // Adoption counts only the 4 calls that were not piped: 2 trm, 2 native
+    // Adoption includes 2 wrapped calls and 5 bypasses. Pipelines and checks stand apart.
     for expected in [
-        "\"adopted\":2,\"bypasses\":2,\"total\":4,\"adoption_pct\":50.0",
+        "\"adopted\":2,\"bypasses\":5,\"total\":7,\"adoption_pct\":28.6",
         "\"piped\":{\"total\":10,\"native\":{\"cargo\":3,\"grep\":1,\"ls\":1},\"trm_first\":{\"cargo\":2},\"into_trm\":{\"cargo\":3}",
         "\"rg\":1,\"grep\":0",
         "\"swift\":0,\"cargo\":1",
+        "\"git_checks\":5",
     ] {
         assert!(json.contains(expected), "{expected}: {json}");
     }
     let text = audit(&[]);
     assert!(
-        text.contains("4 tracked non-piped shell commands"),
+        text.contains("7 tracked non-piped shell commands"),
         "{text}"
     );
+    assert!(text.contains("Git checks (outside adoption): 5"), "{text}");
     assert!(text.contains("Piped (not in adoption)"), "{text}");
     assert!(text.contains("native: cargo 3, grep 1, ls 1"), "{text}");
     assert!(text.contains("trm first: cargo 2"), "{text}");
@@ -612,6 +624,11 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
     // Piped commands are no bypass to act on
     let samples = audit(&["--bypasses"]);
     assert!(!samples.contains("| tail"), "{samples}");
+    assert!(!samples.contains("git diff --check"), "{samples}");
+    assert!(
+        samples.contains("git diff --exit-code --no-patch -p"),
+        "{samples}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

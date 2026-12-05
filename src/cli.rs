@@ -963,6 +963,10 @@ const GIT_GLOBAL_VALUE_OPTIONS: &[&str] = &[
 ];
 
 pub(crate) fn git_subcommand(forwarded: &[String]) -> Option<&str> {
+    git_subcommand_args(forwarded).first().map(String::as_str)
+}
+
+pub(crate) fn git_subcommand_args(forwarded: &[String]) -> &[String] {
     let mut i = 0;
     while i < forwarded.len() {
         let a = forwarded[i].as_str();
@@ -974,9 +978,9 @@ pub(crate) fn git_subcommand(forwarded: &[String]) -> Option<&str> {
             i += 1;
             continue;
         }
-        return Some(a);
+        return &forwarded[i..];
     }
-    None
+    &[]
 }
 
 /// For output saved to a file: the real tool in place of any command that would trim

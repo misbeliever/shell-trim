@@ -38,7 +38,7 @@ pub(crate) fn shortens(args: &[String]) -> bool {
         Some("status") => !has_short_status_flag(rest),
         // Beyond a count, any argument says what the caller wants to see
         Some("log") => rest.is_empty() || is_commit_count(rest),
-        Some("diff") => !is_already_compact_diff(rest),
+        Some("diff") => !is_diff_check(rest) && !is_already_compact_diff(rest),
         Some("show") => !is_already_compact_show(rest),
         _ => false,
     }
@@ -136,6 +136,26 @@ fn has_short_status_flag(args: &[String]) -> bool {
 /// The arguments before `--`: after it they are paths, whatever they look like.
 fn options(args: &[String]) -> impl Iterator<Item = &String> {
     args.iter().take_while(|a| *a != "--")
+}
+
+/// Checks and exit-status queries that do not request a patch or diff summary.
+pub(crate) fn is_diff_check(args: &[String]) -> bool {
+    let (mut quiet, mut check, mut exit_code, mut no_output) = (false, false, false, false);
+    for arg in options(args) {
+        match arg.as_str() {
+            "--quiet" => quiet = true,
+            "--no-quiet" => quiet = false,
+            "--check" => check = true,
+            "--no-check" => check = false,
+            "--exit-code" => exit_code = true,
+            "--no-exit-code" => exit_code = false,
+            "-s" | "--no-patch" => no_output = true,
+            "--cached" | "--staged" | "--no-index" => {}
+            arg if arg.starts_with('-') => no_output = false,
+            _ => {}
+        }
+    }
+    quiet || check || (exit_code && no_output)
 }
 
 /// Summaries, binary patches, and diffs whose lines do not start with what was done to them.

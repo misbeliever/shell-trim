@@ -34,10 +34,12 @@ fn load_summary_inner(
     let mut adopted = 0usize;
     let mut bypasses = 0usize;
     let mut piped = Piped::default();
+    let mut git_checks = 0;
     for b in by_agent.values() {
         adopted += b.adopted();
         bypasses += b.bypasses();
         piped.merge(&b.piped);
+        git_checks += b.git_checks;
     }
     let total = adopted + bypasses;
     let adoption_pct = if total == 0 {
@@ -89,6 +91,7 @@ fn load_summary_inner(
         recent_bypasses,
         runner_candidates,
         piped,
+        git_checks,
     }
 }
 
@@ -260,6 +263,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         total.cargo += b.cargo;
         total.trm_git += b.trm_git;
         total.git += b.git;
+        total.git_checks += b.git_checks;
         total.trm_fs += b.trm_fs;
         total.ls += b.ls;
         total.find += b.find;
@@ -269,7 +273,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
         outln!(
-            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{}}}",
+            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{}}}",
             files_scanned,
             total.trm_read,
             total.cat,
@@ -291,7 +295,8 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.bypasses(),
             total.total(),
             total.adoption_pct(),
-            total.piped.json()
+            total.piped.json(),
+            total.git_checks
         );
         return Ok(());
     }
@@ -352,6 +357,10 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.git, total.swift, total.cargo
         ))
     );
+
+    if total.git_checks > 0 {
+        outln!("  Git checks (outside adoption): {}", total.git_checks);
+    }
 
     if total.piped.total() > 0 {
         outln!(

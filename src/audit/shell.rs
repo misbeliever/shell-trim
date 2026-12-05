@@ -119,6 +119,41 @@ pub(super) fn piped_kind(kind: ReadCmdKind, cmd: &str) -> Option<&'static str> {
     })
 }
 
+fn classify_git(words: &[String], wrapped: bool) -> Option<ReadCmdKind> {
+    let args = crate::cli::git_subcommand_args(words);
+    if let [verb, options @ ..] = args
+        && verb == "diff"
+        && crate::git_cmd::is_diff_check(options)
+    {
+        return Some(ReadCmdKind::GitCheck);
+    }
+    if wrapped {
+        return Some(ReadCmdKind::TrmGit);
+    }
+
+    let (verb, options) = args.split_first()?;
+    let mut options = options
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--");
+    let compact = match verb.as_str() {
+        "status" => {
+            options.any(|arg| matches!(arg, "-s" | "--short") || arg.starts_with("--porcelain"))
+        }
+        "log" => options.any(|arg| {
+            arg == "--oneline" || arg.starts_with("--format") || arg.starts_with("--pretty")
+        }),
+        "diff" => options.any(|arg| {
+            matches!(
+                arg,
+                "--stat" | "--shortstat" | "--numstat" | "--name-only" | "--name-status"
+            )
+        }),
+        _ => return None,
+    };
+    (!compact).then_some(ReadCmdKind::Git)
+}
+
 fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     if tokens.is_empty() {
@@ -145,6 +180,13 @@ fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
         .unwrap_or(tokens[idx]);
     let rest = &tokens[idx + 1..];
 
+    if bin == "git" {
+        return classify_git(shell_words(cmd).get(idx + 1..)?, false);
+    }
+    if matches!(bin, "trm" | "strm") && rest.first() == Some(&"git") {
+        return classify_git(shell_words(cmd).get(idx + 2..)?, true);
+    }
+
     match bin {
         "trm" | "strm" => match rest.first().copied() {
             Some("read") | Some("cat") | Some("head") | Some("tail") | Some("sed") => {
@@ -153,7 +195,6 @@ fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
             Some("rg") | Some("grep") => Some(ReadCmdKind::TrmRg),
             Some("ls") | Some("find") => Some(ReadCmdKind::TrmFs),
             Some("swift") | Some("swiftc") | Some("cargo") => Some(ReadCmdKind::TrmBuild),
-            Some("git") => Some(ReadCmdKind::TrmGit),
             _ => None,
         },
         "pytest" => Some(ReadCmdKind::Runner("pytest")),
@@ -182,42 +223,6 @@ fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
                 Some(ReadCmdKind::Find)
             }
         }
-        "git" => match rest.first().copied() {
-            Some("status") => {
-                let already_compact = rest[1..]
-                    .iter()
-                    .any(|a| *a == "-s" || *a == "--short" || a.starts_with("--porcelain"));
-                if already_compact {
-                    None
-                } else {
-                    Some(ReadCmdKind::Git)
-                }
-            }
-            Some("log") => {
-                let already_compact = rest[1..].iter().any(|a| {
-                    *a == "--oneline" || a.starts_with("--format") || a.starts_with("--pretty")
-                });
-                if already_compact {
-                    None
-                } else {
-                    Some(ReadCmdKind::Git)
-                }
-            }
-            Some("diff") => {
-                let already_compact = rest[1..].iter().any(|a| {
-                    matches!(
-                        *a,
-                        "--stat" | "--shortstat" | "--numstat" | "--name-only" | "--name-status"
-                    )
-                });
-                if already_compact {
-                    None
-                } else {
-                    Some(ReadCmdKind::Git)
-                }
-            }
-            _ => None,
-        },
         "swift" => match rest.first().copied() {
             Some("build") | Some("test") => Some(ReadCmdKind::Swift),
             _ => None,
