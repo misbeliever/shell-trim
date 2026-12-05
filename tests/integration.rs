@@ -22,6 +22,8 @@ mod passthrough;
 mod pipe;
 #[path = "integration/read.rs"]
 mod read;
+#[path = "integration/scripts.rs"]
+mod scripts;
 #[path = "integration/search.rs"]
 mod search;
 #[path = "integration/telemetry.rs"]

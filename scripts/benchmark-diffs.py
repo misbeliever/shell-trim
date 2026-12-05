@@ -26,8 +26,10 @@ def total_limit(text):
             out += section
             continue
         name = section[0].strip("= ")
-        added = sum(line.startswith("+") for line in section)
-        removed = sum(line.startswith("-") for line in section)
+        # TRM keeps the /dev/null header of a new or deleted file; it is not a changed line
+        body = [line for line in section if line not in ("--- /dev/null", "+++ /dev/null")]
+        added = sum(line.startswith("+") for line in body)
+        removed = sum(line.startswith("-") for line in body)
         out.append(f"… {name} +{added}/-{removed}: trm git diff --cached -- {name}")
     return "\n".join(out) + "\n"
 
@@ -69,7 +71,9 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="trm-diffs-") as tmp:
         root = Path(tmp)
-        env = dict(os.environ, LC_ALL="C", TRM_NO_TELEMETRY="1", TRM_HOME=str(root / "trm-home"))
+        # An inherited GIT_DIR would send the fixture commits to a real repository
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(LC_ALL="C", TRM_NO_TELEMETRY="1", TRM_HOME=str(root / "trm-home"))
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
         def capture(repo, *args):

@@ -23,7 +23,9 @@ RSS_PER_MIB = MIB if sys.platform == "darwin" else 1024
 
 
 def benchmark(root, trm, runs):
-    env = dict(os.environ, TRM_HOME=str(root), TRM_NO_TELEMETRY="1", LC_ALL="C", NO_COLOR="1")
+    # An inherited GIT_DIR would make the fixture checkout write to a real repository
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(TRM_HOME=str(root), TRM_NO_TELEMETRY="1", LC_ALL="C", NO_COLOR="1")
     for key in ("TRM_CONFIG", "CLICOLOR_FORCE", "CLICOLOR"):
         env.pop(key, None)
 
