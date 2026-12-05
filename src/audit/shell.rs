@@ -131,7 +131,9 @@ fn classify_git(words: &[String], wrapped: bool) -> Option<ReadCmdKind> {
         return Some(ReadCmdKind::TrmGit);
     }
 
-    let (verb, options) = args.split_first()?;
+    // Keep global Git options out of native adoption tracking. They are only
+    // skipped above to recognize checks.
+    let (verb, options) = words.split_first()?;
     let mut options = options
         .iter()
         .map(String::as_str)

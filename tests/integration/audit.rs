@@ -575,6 +575,10 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         "git diff --exit-code --no-patch --cached",
         "trm git --raw diff --quiet -p",
         "git -C 'another checkout' diff --check -p",
+        // Global Git options do not make a native call an adoption opportunity.
+        "git -C repo status",
+        "git -C repo diff",
+        "git --no-pager log",
         // These still request a patch or treat the option as a path.
         "git diff --exit-code",
         "git diff --exit-code --no-patch -p",
