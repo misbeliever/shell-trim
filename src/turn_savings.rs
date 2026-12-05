@@ -232,12 +232,12 @@ pub(crate) fn render(summary: &crate::json::JsonValue) -> String {
             .map_or_else(|| "n/a".into(), |share| format!("{share:.1}%"))
     };
     format!(
-        "  Turn match coverage: {}/{} events ({} of positive estimated savings)\n  Early-turn savings share (first {} turns): {} of matched positive estimated savings\n  Modeled replay token impact: {} (observed later turns, before caching discounts)\n",
+        "Turn savings:\n  Matched events         {} of {} ({} of positive estimated savings)\n  First {} turns          {} of matched positive estimated savings\n  Modeled replay impact  {} tokens (observed later turns, before caching discounts)\n",
         n("matched_events"),
         n("events"),
         share("savings_coverage_pct"),
         n("early_turns"),
         share("early_savings_share_pct"),
-        n("modeled_replay_tokens")
+        crate::style::fmt_compact_signed(n("modeled_replay_tokens") as isize)
     )
 }

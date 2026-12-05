@@ -857,18 +857,40 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
     };
     let stats = run(&["stats", "--recommend"]);
     let start = stats.find("Repeated operations by output tokens").unwrap();
-    let ranking = &stats[start..];
-    assert!(
-        ranking.contains("1,800 tok over 3 calls  git:diff"),
-        "{ranking}"
+    let ranking = &stats[start..stats.find("Recommendations:").unwrap()];
+    let rows: Vec<Vec<&str>> = ranking
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        rows[1],
+        [
+            "operation",
+            "match",
+            "calls",
+            "out_tok",
+            "raw",
+            "all",
+            "pass"
+        ]
     );
-    assert!(
-        ranking.contains("raw 1, all 1, auto passthrough 1"),
-        "{ranking}"
+    assert_eq!(
+        rows[2],
+        ["git:diff", "invocation", "3", "1,800", "1", "1", "1"]
     );
     assert!(ranking.find("git:diff").unwrap() < ranking.find("AGENTS.md").unwrap());
-    assert!(!ranking.contains("2,000 tok"), "{ranking}");
-    assert!(ranking.contains("trm audit --context"), "{ranking}");
+    assert!(!ranking.contains("2,000"), "{ranking}");
+    // A tip is listed once, however many rows it applies to
+    assert_eq!(
+        ranking.matches("trm audit --context").count(),
+        1,
+        "{ranking}"
+    );
+    assert_eq!(
+        ranking.matches("Use git diff --stat").count(),
+        1,
+        "{ranking}"
+    );
 
     let report = run(&["export", "--since", "all", "--anon"]);
     assert!(!report.contains("private-fixture-query"), "{report}");
@@ -991,14 +1013,27 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
     }
     let recommendations = run(&["stats", "--since", "all", "--recommend"]);
     assert!(
-        recommendations.contains("10 modeled replay tokens (10 wasted × 1 later turns)"),
+        recommendations.lines().any(|line| {
+            line.split_whitespace().collect::<Vec<_>>() == ["a.rs", "10", "10", "1"]
+        }),
         "{recommendations}"
     );
     assert!(
-        recommendations
-            .contains("10 overlapping requested lines across 3 reads (3 in matched early turns)"),
+        recommendations.lines().any(|line| {
+            line.split_whitespace().collect::<Vec<_>>() == ["overlap.rs", "10", "3", "3"]
+        }),
         "{recommendations}"
     );
+    assert!(
+        recommendations.contains("Turn savings:\n  Matched events"),
+        "{recommendations}"
+    );
+    // Titles, text and commands stand apart, and a pipe never gets cut or wrapped text
+    assert!(
+        recommendations.contains("\nRecommendations:\n"),
+        "{recommendations}"
+    );
+    assert!(!recommendations.contains('\u{1b}'), "{recommendations}");
     let path = dir.join("report.json");
     fs::write(&path, export).unwrap();
     let inspect = run(&["inspect", path.to_str().unwrap()]);
@@ -2155,5 +2190,51 @@ fn stats_counts_settled_block_expansions_followed_within_their_session() {
         text.contains("rg block expansions with no follow-up trm read: 2 of 3"),
         "{text}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_tables_keep_each_label_on_one_row_and_cut_it_where_it_matters_least() {
+    let dir = temp_dir("stats_table_labels");
+    let log = dir.join("events.jsonl");
+    let long = "very-long-directory-name/".repeat(4);
+    let mut events = String::new();
+    for (cmd, path) in [
+        ("read", format!("/{long}wanted-file.rs")),
+        ("cargo", format!("cargo:test --package {long}x")),
+        ("read", "/tmp/two\\nlines\\u001b[31m.rs".to_string()),
+    ] {
+        for ts in [100, 101] {
+            events.push_str(&format!(
+                "{{\"ts\":{ts},\"cmd\":\"{cmd}\",\"path\":\"{path}\",\"lang\":\"text\",\"req_mode\":\"auto\",\"eff_mode\":\"auto\",\"raw_bytes\":20000,\"out_bytes\":20000,\"raw_tokens\":5000,\"out_tokens\":5000}}\n"
+            ));
+        }
+    }
+    fs::write(&log, events).unwrap();
+    let run = |color: &str| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_COLOR", color)
+            .env("NO_COLOR", "1")
+            .args(["stats", "--since", "all", "--recommend"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        text[text.find("Repeated operations").unwrap()..].to_string()
+    };
+
+    let piped = run("0");
+    assert!(!piped.contains('\u{1b}'), "{piped}");
+    assert!(piped.contains("/tmp/two\\nlines\\u{1b}[31m.rs "), "{piped}");
+    assert!(piped.contains(&format!("{long}wanted-file.rs")), "{piped}");
+
+    let terminal = run("1");
+    // A path is told apart by its end, a command by its start
+    assert!(terminal.contains("wanted-file.rs"), "{terminal}");
+    assert!(!terminal.contains(&format!("{long}wanted")), "{terminal}");
+    assert!(terminal.contains("cargo:test --package"), "{terminal}");
+    assert!(!terminal.contains("\u{1b}[31m.rs"), "{terminal}");
+
     let _ = fs::remove_dir_all(&dir);
 }

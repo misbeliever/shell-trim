@@ -77,6 +77,7 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
     }
 
     if let Some(turns) = root.get("turn_savings").filter(|v| v.as_object().is_some()) {
+        out.push('\n');
         out.push_str(&crate::turn_savings::render(turns));
     }
 

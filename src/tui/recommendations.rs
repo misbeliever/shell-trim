@@ -2,6 +2,7 @@ use crate::style::Theme;
 use crate::telemetry;
 
 use super::render::{join_columns, truncate};
+use crate::style::wrap_words;
 
 pub(super) struct RecommendationView {
     pub(super) selected: usize,
@@ -173,23 +174,4 @@ fn append_working_well(
                 .map(|line| format!("  {}", t.green(&line))),
         );
     }
-}
-
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
 }

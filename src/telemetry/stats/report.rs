@@ -4,8 +4,8 @@ use crate::cli::StatsOptions;
 use crate::style::{self, Cell, Theme};
 
 use super::{
-    Bucket, StatsLoad, compute_stats, fmt_age, fmt_num, format_repeated_operation, now_secs, pct,
-    primary_log_path, repeated_operations, repeated_read_overlap, reset_logs, short_path,
+    Bucket, StatsLoad, compute_stats, fmt_age, fmt_num, now_secs, pct, primary_log_path,
+    repeated_operations, repeated_read_overlap, reset_logs, short_path,
 };
 
 pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
@@ -258,83 +258,148 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         let summary = crate::json::JsonParser::parse(&turns.json())?;
         crate::output::text(format_args!("\n{}", crate::turn_savings::render(&summary)))?;
         if !turns.leaks.is_empty() {
-            outln!("\nTrim misses by modeled replay impact:");
-            for &(index, remaining, impact) in turns.leaks.iter().take(5) {
-                let miss = &snap.misses[index];
-                outln!(
-                    "  {}: {} modeled replay tokens ({} wasted × {} later turns)",
-                    short_path(&miss.path),
-                    impact,
-                    miss.wasted_tokens,
-                    remaining
-                );
+            print_title(&theme, "Trim misses by modeled replay impact")?;
+            let rows: Vec<Vec<Cell>> = turns
+                .leaks
+                .iter()
+                .take(5)
+                .map(|&(index, remaining, impact)| {
+                    let miss = &snap.misses[index];
+                    vec![
+                        path_cell(&theme, &miss.path),
+                        Cell::right(fmt_num(impact)),
+                        Cell::right(fmt_num(miss.wasted_tokens)),
+                        Cell::right(remaining.to_string()),
+                    ]
+                })
+                .collect();
+            let headers = [
+                ("operation", false),
+                ("replay_tok", true),
+                ("wasted", true),
+                ("later turns", true),
+            ];
+            for line in style::render_table(&theme, &headers, &rows) {
+                outln!("{line}");
             }
         }
         if let Some(overlaps) = overlaps.filter(|rows| !rows.is_empty()) {
+            print_title(&theme, "Requested-range overlap in the same session")?;
             outln!(
-                "\nRequested-range overlap in the same session (before output limits; files may have changed):"
+                "  {}",
+                theme.dim("before output limits; files may have changed; early = lines in matched early turns")
             );
-            for (path, overlap) in overlaps.iter().take(10) {
-                outln!(
-                    "  {}: {} overlapping requested lines across {} reads ({} in matched early turns)",
-                    short_path(path),
-                    overlap.overlapping_lines,
-                    overlap.overlapping_reads,
-                    overlap.early_overlapping_lines
-                );
+            let rows: Vec<Vec<Cell>> = overlaps
+                .iter()
+                .take(10)
+                .map(|(path, overlap)| {
+                    vec![
+                        path_cell(&theme, path),
+                        Cell::right(fmt_num(overlap.overlapping_lines)),
+                        Cell::right(overlap.overlapping_reads.to_string()),
+                        Cell::right(fmt_num(overlap.early_overlapping_lines)),
+                    ]
+                })
+                .collect();
+            let headers = [
+                ("file", false),
+                ("lines", true),
+                ("reads", true),
+                ("early", true),
+            ];
+            for line in style::render_table(&theme, &headers, &rows) {
+                outln!("{line}");
             }
         }
         let repeated = repeated_operations(&events);
         if !repeated.is_empty() {
-            outln!("\nRepeated operations by output tokens:");
-            for op in repeated.iter().take(10) {
-                outln!(
-                    "{}",
-                    format_repeated_operation(
-                        &short_path(op.path),
-                        op.match_kind,
-                        op.calls,
-                        op.out_tokens,
-                        (op.explicit_raw, op.explicit_all, op.automatic_passthroughs),
-                        op.suggestion,
-                    )
-                );
+            print_title(&theme, "Repeated operations by output tokens")?;
+            let top = &repeated[..repeated.len().min(10)];
+            let rows: Vec<Vec<Cell>> = top
+                .iter()
+                .map(|op| {
+                    vec![
+                        path_cell(&theme, op.path),
+                        Cell::left(op.match_kind),
+                        Cell::right(op.calls.to_string()),
+                        Cell::right(fmt_num(op.out_tokens)),
+                        Cell::right(op.explicit_raw.to_string()),
+                        Cell::right(op.explicit_all.to_string()),
+                        Cell::right(op.automatic_passthroughs.to_string()),
+                    ]
+                })
+                .collect();
+            let headers = [
+                ("operation", false),
+                ("match", false),
+                ("calls", true),
+                ("out_tok", true),
+                ("raw", true),
+                ("all", true),
+                ("pass", true),
+            ];
+            for line in style::render_table(&theme, &headers, &rows) {
+                outln!("{line}");
+            }
+            let mut tips: Vec<&str> = Vec::new();
+            for tip in top.iter().filter_map(|op| op.suggestion) {
+                if !tips.contains(&tip) {
+                    tips.push(tip);
+                }
+            }
+            for tip in tips {
+                print_item(&theme, &theme.cyan("→"), tip)?;
             }
         }
-        outln!("\nRecommendations:");
+        let recommendations = &snap.recommendations;
+        print_title(&theme, "Recommendations")?;
         if events.len() < 10 {
             outln!(
                 "  (low sample size: {} commands — collect 20+ commands for reliable tuning)",
                 events.len()
             );
         }
-        if snap.recommendations.actions.is_empty() {
-            outln!("  No changes recommended for this window.");
+        if recommendations.actions.is_empty() {
+            print_item(
+                &theme,
+                &theme.green("✓"),
+                "No changes recommended for this window.",
+            )?;
         } else {
-            for rec in &snap.recommendations.actions {
-                outln!("\n{}", rec.title);
-                outln!("  {}", rec.evidence);
+            for (index, rec) in recommendations.actions.iter().enumerate() {
+                if index > 0 {
+                    outln!();
+                }
+                outln!("  {} {}", theme.amber("●"), theme.bold(&rec.title));
+                for line in prose(&theme, &rec.evidence) {
+                    outln!("    {line}");
+                }
+                // Never wrapped: it is a command to copy
                 if let Some(next_step) = &rec.next_step {
-                    outln!("  {next_step}");
+                    outln!("    {}", theme.cyan(next_step));
                 }
             }
         }
-        if !snap.recommendations.collecting.is_empty() {
-            outln!("\nCollecting data:");
-            for trial in &snap.recommendations.collecting {
-                outln!("  {trial}");
+        for (title, mark, items) in [
+            (
+                "Collecting data",
+                theme.dim("○"),
+                &recommendations.collecting,
+            ),
+            ("Trial results", theme.cyan("•"), &recommendations.completed),
+        ] {
+            if !items.is_empty() {
+                print_title(&theme, title)?;
+                for item in items {
+                    print_item(&theme, &mark, item)?;
+                }
             }
         }
-        if !snap.recommendations.completed.is_empty() {
-            outln!("\nTrial results:");
-            for trial in &snap.recommendations.completed {
-                outln!("  {trial}");
-            }
-        }
-        if !snap.recommendations.working_well.is_empty() {
-            outln!("\nWorking well:");
-            for item in &snap.recommendations.working_well {
-                outln!("  {} — {}", item.title, item.evidence);
+        if !recommendations.working_well.is_empty() {
+            print_title(&theme, "Working well")?;
+            for item in &recommendations.working_well {
+                let text = format!("{} — {}", item.title, item.evidence);
+                print_item(&theme, &theme.green("✓"), &text)?;
             }
         }
     }
@@ -392,6 +457,52 @@ fn print_bucket_table(
         outln!("{line}");
     }
     Ok(())
+}
+
+const PROSE_WIDTH: usize = 76;
+const PATH_WIDTH: usize = 44;
+
+fn print_title(theme: &Theme, title: &str) -> Result<(), String> {
+    outln!("\n{}", theme.bold(&format!("{title}:")));
+    Ok(())
+}
+
+/// Wrapped for a person at a terminal; a pipe gets the sentence whole.
+fn prose(theme: &Theme, text: &str) -> Vec<String> {
+    if theme.color {
+        style::wrap_words(text, PROSE_WIDTH)
+    } else {
+        vec![text.to_string()]
+    }
+}
+
+fn print_item(theme: &Theme, mark: &str, text: &str) -> Result<(), String> {
+    for (index, line) in prose(theme, text).iter().enumerate() {
+        let mark = if index == 0 { mark } else { " " };
+        outln!("  {mark} {line}");
+    }
+    Ok(())
+}
+
+/// A path or command label. Cut only on a terminal: a pipe may need all of it.
+fn path_cell(theme: &Theme, label: &str) -> Cell {
+    let label = short_path(label);
+    // A control character in a logged name must not break the table or drive the terminal
+    let label: String = label.chars().fold(String::new(), |mut out, ch| {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+        out
+    });
+    Cell::left(if !theme.color {
+        label
+    } else if label.starts_with(['/', '~']) {
+        style::keep_end(&label, PATH_WIDTH)
+    } else {
+        style::truncate_ansi(&label, PATH_WIDTH)
+    })
 }
 
 fn fmt_signed(n: isize) -> String {
