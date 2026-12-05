@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.19 — Rule Costs, Clearer Adoption Counts, and Git Checks
 
 ### Improvements
 
