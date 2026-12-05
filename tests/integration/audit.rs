@@ -128,11 +128,15 @@ fn audit_tracks_rg_and_grep_adoption_without_counting_piped_grep() {
 fn audit_filters_commands_by_per_line_timestamp() {
     let dir = temp_dir("audit_ts");
     let log = dir.join("rollout-ts.jsonl");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let lines = [
-        // Very old command (2020) — must be excluded by --since 1h
-        r#"{"timestamp":"2020-01-01T00:00:00Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd:\"cat old.swift\"})"}}"#,
-        // Future/current command (2030) — must be included by --since 1h
-        r#"{"timestamp":"2030-01-01T00:00:00Z","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd:\"trm sed -n '1,20p' new.swift\"})"}}"#,
+        r#"{"timestamp":"OLD","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd:\"cat old.swift\"})"}}"#
+            .replace("OLD", &iso_utc(now - 7200)),
+        r#"{"timestamp":"RECENT","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd:\"trm sed -n '1,20p' new.swift\"})"}}"#
+            .replace("RECENT", &iso_utc(now - 60)),
     ];
     fs::write(&log, lines.join("\n")).unwrap();
 

@@ -353,7 +353,7 @@ fn export_keeps_all_bypasses_past_200_and_anon_hides_operands() {
     let out = trm_command()
         .env("TRM_HOME", &dir)
         .env("TRM_LOG_PATH", dir.join("events.jsonl"))
-        .args(["export", "--anon"])
+        .args(["export", "--anon", "--since", "all"])
         .output()
         .unwrap();
     assert!(out.status.success());

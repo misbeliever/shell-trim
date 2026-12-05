@@ -5,14 +5,12 @@
 ### Fixes
 
 - **Preserve Cargo output order in shared captures**. When stdout and stderr go to the same pipe or a recognized agent capture file, TRM reads both streams through one pipe. Failing test output stays visible, and merged runs that explicitly request test output pass through unfiltered.
-
 - **Preserve shell arguments in hook rewrites**. The hooks check literal shell words, including quoted paths and joined flags. Segments with expansions or flags TRM would consume stay as written.
 - **Preserve exact bytes when an automatic read returns raw output**. Small files and long files that fall back to raw keep invalid UTF-8 bytes and a missing final newline. Long files with too few symbols to outline use Minimal only when it saves bytes. Outline trials still count these reads as fallbacks.
 
 ### Improvements
 
 - **Rewrite Cargo commands ending in `2>&1`**. The hooks support this redirect for `cargo build`, `test`, `check`, and `clippy`. Pipelines continue to run as written.
-
 - **Rewrite eligible builds, tests, and Git commands in Claude Code Auto mode**. A chain qualifies when at least one rewritten segment is an eligible Cargo or Swift build or test, or a supported Git diff, show, or log. Claude Code still reviews the command.
 - **Show matched lines for `rg` searches with 1–3 hits**. Automatic block expansion is now off by default. In a review of past sessions, agents rarely used the added code, and the blocks added more output than the follow-up reads they might have avoided. `--block` still expands matches, and `rg_auto_block = true` restores automatic expansion.
 
@@ -21,13 +19,11 @@
 ### Fixes
 
 - **Show the recorded source when model attribution is missing**. The dashboard and `trm stats --by-model` show sources such as `ghostty` and `agy` when neither the provider nor the model is known.
-
 - **Do not count heredoc lines as commands in `trm audit`**. The input of a `<<EOF` heredoc, such as the text of a script being written, appeared as bypassed commands and lowered adoption. A bypassed command that spans lines is now listed on one.
 
 ### Improvements
 
 - **Rewrite more of what agents run**. The hooks now rewrite commands chained with `;`, and `/bin/…` or `/usr/bin/…` paths when the same program is first on `PATH`.
-
 - **Rewrite only chains that are safe to rewrite**. A line chaining commands with `&&` or `;` is rewritten only when every command on it is a wrapped tool or a listed harmless one. Lines that set variables, source a script or define a function are now left as written; rewriting some of them made the command fail.
 
 ## v0.3.16 — More Complete Git Output and Faster Build Output Trimming
@@ -35,23 +31,18 @@
 ### Fixes
 
 - **Keep every commit in `trm git show`**. A later commit's header and message were lost after a skipped file, or cut after a long one. Skipped files now keep their rename and copy lines, long commit messages are no longer cut, and word diffs (`--word-diff`, `--color-words`), `--binary` and `--output-indicator-*` run as Git. This holds under any `format.pretty`.
-
 - **Respect `format.pretty` and other encodings in `trm git log`**. A counted log runs as Git when `format.pretty` is set to anything but `medium`, `full`, `fuller` or `raw`, and a plain log no longer replaces non-UTF-8 bytes.
 
 ### Improvements
 
 - **Count block expansions honestly**. `trm stats` shows how many `rg` block expansions had no follow-up `trm read`, out of the total. Events without a session id, and expansions too new to have had their follow-up, are not counted, here or in the dashboard's "1-call rg".
-
 - **Say how much changed in files `trm git diff` skips**. Skipped files now show `+N/-M`, or that a binary file changed. Generated `*.pb.go` files are skipped like lockfiles; `--all` or `--raw` shows them.
-
 - **Shorter headers for counted `git log`**. `git log -5`, `-n 5` and `--max-count=5` now show every requested commit with its full message and notes under a one-line header (short hash, date, author), then say so. The full hash, email, time, merge line and ref names are left out; `trm git --raw log …` shows them. Any other argument runs Git as before.
-
 - **Shorter Claude hook notes in `trm doctor`**. One line replaces two, and says what matters for your default mode.
 
 ### Performance
 
 - **Order files faster in `trm map`**. Each file's priority is worked out once while sorting. On a generated 100,000-file Git repository on an Apple Silicon Mac, `trm map` took about 11% less time, with identical output.
-
 - **Spend less on noisy Cargo and Swift builds**. Streamed output is read in 32 KiB chunks and each line reuses the previous line's buffer. On 50 MB of generated compiler-style output on an Apple Silicon Mac, `trm cargo build` took about 8% less time and 19% less CPU, with identical output.
 
 ### Development
@@ -76,15 +67,12 @@
 ### Improvements
 
 - **Manage unchanged-read stubs with `trm delta`**. Use `on`, `off`, or `status` with the active config, including a `TRM_CONFIG` override. Stats and dashboard recommendations now offer commands for trying delta on one file or changing the default.
-
 - **Show what drives estimated tool-output reduction**. Stats and the dashboard show the median reduction across calls with recorded baselines, the share of raw output from `rg --all`, and the net estimate after excluding those calls and their matched retry adjustments. Native ripgrep passthrough counts toward `rg --all` usage, with output size reported as unknown when no baseline is available.
-
 - **Explain Claude Code hook behavior by mode in `trm doctor`**. For a configured Bash hook, doctor describes eligible rewrites in Manual, Accept edits, and Plan, and shows how to use TRM explicitly in Auto.
 
 ### Performance
 
 - **Speed up compact Git status at repository roots**. TRM checks operation markers directly in a standard local `.git` directory and skips a second Git subprocess. It uses Git's directory lookup for other layouts and Git environment overrides.
-
 - **Compact migrated telemetry logs**. When 32 readable fragments accumulate, TRM combines them into one private archive. Interrupted cleanup resumes on the next maintenance pass, and readers use the combined copy while cleanup is pending. This reduces the number of files that stats and audit need to open.
 
 ### Maintenance
@@ -100,7 +88,6 @@
 ### Fixes
 
 - **Reject invalid JSON numbers and strings**. The shared parser rejects leading zeros in numbers and unescaped control characters in strings. Antigravity uninstall preserves malformed hook files while still cleaning up managed rules.
-
 - **Protect Antigravity hook settings during install and uninstall**. TRM checks for lossy JSON rewrites before editing managed rules and checks for concurrent edits before replacing or deleting the hook file. Uninstall still cleans up managed rules when it skips malformed or unrelated hook settings. If TRM detects a concurrent edit at the final check, it preserves the hook file and reports the conflict. Rule edits may already have completed.
 
 ### Maintenance
@@ -125,11 +112,8 @@
 ### Fixes
 
 - **Report piped commands apart from adoption in `trm audit`**. Audit counts each recognized pipeline once by its first command and reports whether TRM ran first, ran later, or was absent. The CLI and JSON export show the breakdown, and the dashboard shows the total and the most common kinds. Adoption and the JSON `total` now cover only non-piped commands, so percentages from earlier reports use a different denominator. Complex shell syntax can be skipped. `trm inspect` preserves the original adoption wording for older exports.
-
 - **Show agents how to run tests directly and explain auto mode in `trm doctor`**. The managed rules now say to run `trm cargo test` or `trm swift test` directly. `trm doctor` explains that the Claude hook does nothing when Claude Code defaults to auto mode, and tells current, out-of-date and damaged rule blocks apart, using the same check as `trm install` (a file with a missing or doubled marker is reported as damaged, not as installed). Run `trm install` to update the rules.
-
 - **Preserve the terminal for Git commands that run natively**. Commands such as `trm git branch`, `trm git commit`, `trm git -C <dir> status`, and `trm git --raw diff` keep Git’s color, pager, prompts, and exit status.
-
 - **Make box-table previews opt-in**. Bare `trm` and `trm pipe` preserve every row of a MySQL-style box table by default. Use `trm pipe --summary` for a labeled preview with an omitted-row count.
 
 ## v0.3.10 — Safer Hook Rewrites and JSON Passthrough
@@ -137,13 +121,9 @@
 ### Fixes
 
 - **Pass JSON through unless a summary is requested**. `trm pipe` and bare `trm` no longer replace large JSON with a sample by default, which could hide the one failing row. Use `trm pipe --summary` for a sample; it is labelled as one and says how to get the full JSON.
-
 - **Report a killed tool the way a shell does**. When a signal ends a wrapped tool, `trm` exits with 128 plus the signal (143 for SIGTERM, 137 for SIGKILL, 130 for SIGINT) instead of 1 or 2, in the buffered, streaming, search and read paths. A tool that exits with its own code keeps it.
-
 - **Share the Git trimming rules between the hook and the wrapper**. The hook adds `trm` to a Git command only when the wrapper would shorten it, and only when it can read the arguments exactly as the shell passes them (plain words and whole quoted words). Only a bare `git log` is rewritten; `git log my-pr` stays native. Arguments after `--` are paths, not options. Git's own `--raw`, and a trailing no-break space, no longer change what a rewritten command means: the hook leaves such commands alone.
-
 - **Leave commands alone in Claude Code auto mode**. The Claude hook no longer rewrites Bash commands when `permission_mode` is `auto`, where a rewrite can cause a refusal. Commands that already start with `trm` are still shortened.
-
 - **Count each Claude tool call once in `trm audit`**. Repeated records with the same call ID count once, including copies in resumed transcripts. The audit applies the time window to the original call and can match hook telemetry from its original session. This corrects inflated command counts and some false bypasses in earlier reports.
 
 ## v0.3.9 — Native Output Parity and Streaming Reads
@@ -155,21 +135,13 @@
 ### Fixes
 
 - **Preserve `rg` output for unfamiliar searches**. Options such as `--stats`, `--json`, and `-c` use native ripgrep, as do searches with `RIPGREP_CONFIG_PATH` set. If TRM cannot parse a captured result, it prints every row from that search and warns about explicit limits or block expansion it could not apply. Explicit limits disable automatic block expansion. Filenames containing newlines no longer cause expansion from another file.
-
 - **Keep `ls` names accurate**. TRM compacts simple single-directory listings, preserves spaces in names, and quotes names that could be misread. Options that change the listing format, such as `-li` and `-lT`, use native output. Long listings with symlinks also keep native output so links and regular files remain distinguishable.
-
 - **Stop cutting `git log` without notice**. Only a plain `trm git log` is shortened, and it says when there are more than 20 commits. Ranges, paths, `--reverse`, `--grep` and every other argument now run as Git itself, keeping color, decorations and the pager; their use is recorded without sizes.
-
 - **Preserve bytes in unformatted reads**. `trm read --raw` and unformatted `-r`, `--head`, and `--tail` selections preserve CRLF, invalid UTF-8, and a missing final newline. Text previews report when they display replacement characters for invalid bytes. The binary guard still applies to `trm read`. Use `trm cat` for exact output from any file.
-
 - **Reduce memory use for large reads**. Full `trm read --raw` reads stream in chunks. Bounded `-r` selections scan the input while keeping only the requested lines. Filtered reads reuse owned lines and write output in chunks to avoid extra copies.
-
 - **Limit JSON nesting to 128 levels**. Deeply nested input no longer overflows the stack and aborts TRM. The Claude Code and Antigravity hooks treat it like invalid JSON and leave the command unchanged.
-
 - **Show build output as it arrives**. Cargo build, check, Clippy and test, and Swift build and test, stream diagnostics on their original output streams. After 30 seconds of silence, TRM flushes unfinished lines and waits for them to end before showing recent hidden progress. Completed test runs still report totals, and `trm swiftc` runs the native compiler directly.
-
 - **Count paths hidden by `trm find`**. Both the grouped and plain list report how many build and Git paths they omit and point to `--all`. When grouping or filtering with a notice would save no space, TRM prints the complete native result.
-
 - **Keep each `find` path whole**. Grouped output keeps the starting path and whitespace in filenames, and quotes names that could be mistaken for separators or omission counts. Searches with non-UTF-8 paths, explicit output and action expressions such as `-print0`, `-exec` and `-ls`, and forms TRM cannot safely group keep native output.
 
 ### Maintenance
@@ -185,33 +157,19 @@
 ### Fixes
 
 - **Document exact output in pipelines**. Installed agent rules tell agents to use the native command or put `--raw` immediately after the TRM subcommand when the next command needs exact data.
-
 - **Make search limits explicit**. Put `--max` and `--max-chars` before native arguments in `trm grep`. Misplaced limits produce a usage error, and native option values and arguments after `--` stay literal. Capped grep output reports how many lines exceeded the total limit, and grouped `trm rg` output identifies per-file and total omissions.
-
 - **Anonymize exports by default**. Reports omit command flags and operands and hash paths, retaining only common file extensions. Use `--with-text` for command text and paths with limited redaction, or `--no-redact` for unmasked details. Both options write regular output files as private (`0600`) atomic replacements on Unix.
-
 - **Keep `trm cat` exact**. Direct calls and hook rewrites use native `cat`, preserving comments and native flags. Use `trm read` for a compact preview. Filtered reads now report short omissions, including a single removed comment line.
-
 - **Require explicit approval for project MCP probes**. `trm audit --context --probe-mcp` starts user-configured stdio servers. Use `--approve-mcp <name>` to start a specific project server for that run. Invalid or ambiguous approvals stop before any server starts. Reports identify unmeasured servers so partial schema totals are clear.
-
 - **Preserve records in piped input**. Ambiguous text, including CSV and TSV, passes through by default. Log trimming is opt-in and collapses only identical neighboring lines. Omission notices count the original lines left out and the diagnostics actually shown. Use `--all` or `--raw` for byte-for-byte output.
-
 - **Use native grep in installed agent rules**. The managed block defaults to `trm grep`, gives concise range and symbol examples, and explains when to use `--all` and `--raw`.
-
 - **Test tagged releases before publishing**. Publishing requires locked Cargo tests on macOS and Linux and successful builds for all release targets. Release builds use the lockfile, and all release workflow actions are pinned to full commit SHAs.
-
 - **Remove guessed Git savings from reports**. Compact `git status` and `git log` still count as usage. New and historical events for those summaries receive zero savings credit. `git diff` savings still use captured native output.
-
 - **Keep search patterns out of telemetry**. `trm rg` and `trm grep` record the search engine and use a locally keyed fingerprint to match retries. TRM scrubs patterns from older logs and prunes the oldest records when log maintenance runs and the combined size exceeds 10 MiB.
-
 - **Preserve search results and diff content**. Grouped `trm rg` keeps paths containing colons and dashes with their match and context rows. Explicitly colored output keeps ripgrep’s native formatting. `trm find -print0` preserves the original bytes, and trimmed Git diffs retain changed lines that resemble file headers.
-
 - **Preserve directory labels in `trm ls`**. Multi-directory and recursive listings retain native output so each entry stays under its directory heading. Single-directory listings can still be trimmed.
-
 - **Keep important Git state in summaries**. Compact status reports in-progress operations such as merges and rebases. Diffs retain file mode changes, including for skipped lockfiles. An explicit `git log` count preserves Git’s full commit messages.
-
 - **Live output for Cargo and Swift passthrough**. Commands such as `cargo run` and `swift run`, as well as raw invocations, run directly with native stdin, stdout, stderr, and exit status. Output is visible as the tool writes it.
-
 - **Preserve literal content when trimming comments**. Minimal and aggressive reads keep comment-like text, blank lines, and whitespace inside multiline strings, shell heredocs, and YAML block scalars. Continued shell command lines are kept verbatim.
 
 ## v0.3.7 — Exact Saved Output and Safer Rule Updates
@@ -219,11 +177,8 @@
 ### Fixes
 
 - **Wrapper flag handling**. Place TRM-only flags first to make their meaning explicit. Common trailing forms still work, and ambiguous arguments are forwarded to the native tool. In trimmed output, TRM adds a placement hint when it recognizes a native error about a forwarded wrapper flag.
-
 - **Complete saved output**. Redirected copies, patches, and command output use the native output when saved to a regular file. Explicit selections still apply. Pipes, terminals, and recognized Claude Code captures retain trimming. Use `trm cat --raw` for byte-exact copies through a pipe.
-
 - **Safer agent rule updates**. `trm install` and `trm uninstall` reject malformed rule markers. Before replacing or removing a managed block, they save a private copy of the original file and print its path. If the backup fails, the rule file is left unchanged.
-
 - **Native line and byte selection**. `trm head`, `trm tail`, and `trm sed` use the platform tools to preserve output bytes, diagnostics, and exit status. This covers byte counts, start-relative line counts such as `tail -n +8`, and multi-command sed scripts. Simple slices retain telemetry and quoted home-path expansion.
 
 ## v0.3.6 — Native Grep Compatibility and Streaming Tail
@@ -238,7 +193,6 @@
 ### Features
 
 - **Codex token usage audit**. `trm audit --cost` reports recorded total input, cached input, uncached input, and output tokens from local Codex transcripts. Supports `--since` and `--json` and reports when usage data is missing.
-
 - **Repository map telemetry**. Record estimated tokens from the overview emitted by `trm map` as orientation cost, separate from net trimming savings. Earlier map events count as usage with unknown cost.
 
 ## v0.3.4 — Claude Hook Setup
