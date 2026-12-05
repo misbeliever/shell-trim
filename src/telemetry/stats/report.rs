@@ -101,7 +101,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     let theme = Theme::detect();
     outln!(
         "{}",
-        theme.header_rule("trm stats", &format!("{} commands", snap.events_count))
+        theme.header_rule("trm stats", &format!("{} TRM events", snap.events_count))
     );
     outln!("  Estimated tool-output reduction (tokens estimated from bytes)");
     outln!(
@@ -195,7 +195,12 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
 
     let has_attribution = snap.by_model.keys().any(|k| k != "unknown");
     if opts.by_model || has_attribution {
-        print_bucket_table(&theme, "By model", "provider/model", &snap.by_model)?;
+        print_bucket_table(
+            &theme,
+            "TRM events by provider/model (includes piped runs)",
+            "provider/model",
+            &snap.by_model,
+        )?;
     }
 
     if opts.by_lang {

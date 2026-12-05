@@ -5,6 +5,7 @@
 ### Improvements
 
 - **Add `rg` to managed agent rules when ripgrep is available**. `trm install` adds `rg` alongside `grep` when an executable `rg` is on `PATH`. When ripgrep is missing, `trm install` and `trm doctor` suggest installing it. Rerun `trm install` after adding or removing ripgrep to refresh the rules.
+- **Clarify adoption and event totals**. The dashboard and `trm audit` label adoption as a count of eligible non-piped shell calls found in transcripts. The dashboard and `trm stats` label provider/model totals as recorded TRM events, including piped runs.
 
 ## v0.3.18 — Ordered Cargo Output, Safer Hooks, and Exact Reads
 

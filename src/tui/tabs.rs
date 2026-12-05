@@ -196,10 +196,10 @@ pub(super) fn render_agents_tab(
     body.extend(style::render_table(t, headers_a, &rows_a));
 
     body.push(String::new());
-    body.push(t.bold("Tool output and savings by provider/model:"));
+    body.push(t.bold("TRM events by provider/model (includes piped runs)"));
     let headers_m: &[(&str, bool)] = &[
         ("provider/model", false),
-        ("calls", true),
+        ("events", true),
         ("saved", true),
         ("output saved %", false),
     ];

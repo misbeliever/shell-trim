@@ -316,7 +316,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     }
     outln!(
         "  {:<21} {:>6}  {}  {}  {}",
-        theme.bold("Adopted (trm):"),
+        theme.bold("Non-piped adoption:"),
         theme.bold(&total.adopted().to_string()),
         theme.pct_color(adopt_pct, &format!("{adopt_pct:>5.1}%")),
         theme.bar(adopt_pct, 12),
@@ -370,7 +370,12 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         .keys()
         .any(|k| !k.ends_with("/unknown") && k != "unknown");
     if opts.by_model || (has_known_model && by_model.len() > 1) {
-        print_audit_table(&theme, "By agent/model", "agent/model", &by_model)?;
+        print_audit_table(
+            &theme,
+            "Transcript adoption by agent/model (non-piped)",
+            "agent/model",
+            &by_model,
+        )?;
     }
 
     if opts.bypasses {

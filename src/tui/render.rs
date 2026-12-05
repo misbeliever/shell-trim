@@ -229,13 +229,13 @@ pub(super) fn render_kpi_header(
                 t.dim("Est. net reduction:"),
                 t.pct_color(stats.net_pct, &net_str),
                 t.bar(stats.net_pct, 10),
-                t.dim("Adoption:"),
+                t.dim("Non-piped adoption:"),
                 t.pct_color(aud.adoption_pct, &adopt_str),
                 t.bar(aud.adoption_pct, 10)
             ),
             format!(
                 "  {} {}   {} {}   {} {}   {} {}   {} {}   {} {}",
-                t.dim("Cmds:"),
+                t.dim("TRM events:"),
                 stats.events_count,
                 t.dim("Possible misses:"),
                 if stats.misses_count > 0 {
@@ -284,7 +284,7 @@ pub(super) fn render_kpi_header(
     let card2 = make_card(
         t,
         card_w,
-        "ADOPTION",
+        "NON-PIPED ADOPTION",
         &t.pct_color(aud.adoption_pct, &truncate(&adopt_val, inner)),
         &format!(
             "{} {}",
@@ -314,7 +314,7 @@ pub(super) fn render_kpi_header(
             ))
         ),
         &format!(
-            "{} cmd · {} rg1",
+            "{} events · {} rg1",
             stats.events_count,
             t.green(&stats.turns_saved.to_string())
         ),
