@@ -1,26 +1,20 @@
 # Changelog
 
-## Unreleased
+## v0.3.18 — Ordered Cargo Output, Safer Hooks, and Exact Reads
 
 ### Fixes
+
+- **Preserve Cargo output order in shared captures**. When stdout and stderr go to the same pipe or a recognized agent capture file, TRM reads both streams through one pipe. Failing test output stays visible, and merged runs that explicitly request test output pass through unfiltered.
 
 - **Preserve shell arguments in hook rewrites**. The hooks check literal shell words, including quoted paths and joined flags. Segments with expansions or flags TRM would consume stay as written.
 - **Preserve exact bytes when an automatic read returns raw output**. Small files and long files that fall back to raw keep invalid UTF-8 bytes and a missing final newline. Long files with too few symbols to outline use Minimal only when it saves bytes. Outline trials still count these reads as fallbacks.
 
 ### Improvements
 
+- **Rewrite Cargo commands ending in `2>&1`**. The hooks support this redirect for `cargo build`, `test`, `check`, and `clippy`. Pipelines continue to run as written.
+
 - **Rewrite eligible builds, tests, and Git commands in Claude Code Auto mode**. A chain qualifies when at least one rewritten segment is an eligible Cargo or Swift build or test, or a supported Git diff, show, or log. Claude Code still reviews the command.
 - **Show matched lines for `rg` searches with 1–3 hits**. Automatic block expansion is now off by default. In a review of past sessions, agents rarely used the added code, and the blocks added more output than the follow-up reads they might have avoided. `--block` still expands matches, and `rg_auto_block = true` restores automatic expansion.
-
-## v0.3.18 — Preserve Cargo Output Order
-
-### Fixes
-
-- **Preserve Cargo output order in shared captures**. When stdout and stderr go to the same pipe or a recognized agent capture file, TRM reads both streams through one pipe. Failing test output stays visible, and merged runs that explicitly request test output pass through unfiltered.
-
-### Improvements
-
-- **Rewrite Cargo commands ending in `2>&1`**. The hooks support this redirect for `cargo build`, `test`, `check`, and `clippy`. Pipelines continue to run as written.
 
 ## v0.3.17 — Safer Hook Rewrites and Clearer Attribution
 
