@@ -4,6 +4,7 @@
 
 ### Improvements
 
+- **Show what the managed rules cost**. `trm doctor` and `trm stats` show the estimated tokens of each installed rule block. A test caps the size of each generated block.
 - **Add `rg` to managed agent rules when ripgrep is available**. `trm install` adds `rg` alongside `grep` when an executable `rg` is on `PATH`. When ripgrep is missing, `trm install` and `trm doctor` suggest installing it. Rerun `trm install` after adding or removing ripgrep to refresh the rules.
 - **Clarify adoption and event totals**. The dashboard and `trm audit` label adoption as a count of eligible non-piped shell calls found in transcripts. The dashboard and `trm stats` label provider/model totals as recorded TRM events, including piped runs.
 - **Show Claude how to read an exact line range**. The managed Claude Code rules now include `trm read <file> -r 20-40` as an example.

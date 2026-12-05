@@ -9,6 +9,7 @@ use crate::cli::InstallOptions;
 use crate::config::Config;
 use crate::output::Progress;
 use crate::style::Theme;
+use crate::telemetry::estimate_tokens_for_lang;
 
 /// Progress lines are best effort: a closed stdout disables them without
 /// aborting the filesystem work.
@@ -97,6 +98,12 @@ pub(crate) fn rule_block_state(agent: &str, content: &str) -> RuleBlock {
         Ok(Some(_)) => RuleBlock::Stale,
         Err(_) => RuleBlock::Damaged,
     }
+}
+
+/// Estimated tokens the installed block adds to the agent's context.
+pub(crate) fn installed_rule_tokens(content: &str) -> Option<usize> {
+    let (start, end) = find_rule_block(content, Path::new("")).ok()??;
+    Some(estimate_tokens_for_lang(end - start, "markdown"))
 }
 
 fn want(only: &Option<String>, target: &str) -> bool {
@@ -901,6 +908,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Every byte of a rule block is paid in each agent's context. Raise a cap only for a
+    /// line that saves more than it costs
+    #[test]
+    fn rule_blocks_do_not_grow_unnoticed() {
+        for (agent, cap) in [
+            ("agy", 717),
+            ("claude", 808),
+            ("codex", 599),
+            ("copilot", 680),
+            ("cursor", 674),
+            ("pi", 680),
+        ] {
+            // The size without ripgrep, so the machine running the test does not matter
+            let size = rule_block_for(agent).replacen("`rg`, ", "", 1).len();
+            assert!(size <= cap, "{agent}: {size} bytes, cap {cap}");
+        }
     }
 
     #[test]

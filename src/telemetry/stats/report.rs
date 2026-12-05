@@ -144,6 +144,15 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         theme.pct_color(snap.net_pct, &format!("{:>5.1}%", snap.net_pct)),
         theme.bar(snap.net_pct, 12)
     );
+    let costs = crate::doctor::rule_block_costs();
+    if !costs.is_empty() {
+        let costs: Vec<String> = costs
+            .iter()
+            .map(|(agent, tokens)| format!("{agent} {tokens}"))
+            .collect();
+        outln!("  Rule blocks, estimated tokens in context (not subtracted above):");
+        outln!("    {}", costs.join(", "));
+    }
     if let Some(median) = snap.median_reduction {
         outln!(
             "  Median gross reduction: {median:.1} estimated tokens across {} calls with recorded baselines",

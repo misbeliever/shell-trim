@@ -52,6 +52,18 @@ pub fn installed_agents() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+/// Each agent with a rule block and the estimated tokens that block holds.
+pub fn rule_block_costs() -> Vec<(&'static str, usize)> {
+    agent_rule_files(&Config::home_dir())
+        .into_iter()
+        .filter_map(|(agent, path)| Some((agent, rule_tokens(&path)?)))
+        .collect()
+}
+
+fn rule_tokens(path: &std::path::Path) -> Option<usize> {
+    crate::install::installed_rule_tokens(&fs::read_to_string(path).ok()?)
+}
+
 pub fn run() -> Result<(), String> {
     let t = Theme::detect();
     let home = Config::home_dir();
@@ -82,15 +94,22 @@ pub fn run() -> Result<(), String> {
     // 2. Agent rule files
     outln!("\n{}", t.bold("Agent Rules:"));
     for (agent, path) in agent_rule_files(&home) {
+        let cost = rule_tokens(&path).map_or_else(String::new, |tokens| {
+            format!(" (about {tokens} tokens in context)")
+        });
         match rule_status(agent, &path) {
             "not_installed" => outln!("  [{}] {:<12} not installed", t.dim("---"), agent),
             "unreadable" => outln!("  [{}] {:<12} unreadable", t.red("err"), agent),
             "stale" => outln!(
-                "  [{}] {:<12} out of date — run 'trm install'",
+                "  [{}] {:<12} out of date — run 'trm install'{cost}",
                 t.amber("fix"),
                 agent
             ),
-            "installed" => outln!("  [{}] {:<12} installed cleanly", t.green("ok "), agent),
+            "installed" => outln!(
+                "  [{}] {:<12} installed cleanly{cost}",
+                t.green("ok "),
+                agent
+            ),
             "needs_fix" => outln!(
                 "  [{}] {:<12} damaged trm markers — 'trm install' will not edit this file; fix them by hand",
                 t.red("err"),

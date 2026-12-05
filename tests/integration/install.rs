@@ -47,6 +47,40 @@ fn install_adds_rg_to_the_shared_rules_only_when_executable() {
 }
 
 #[test]
+fn doctor_and_stats_show_the_installed_rule_block_cost() {
+    let home = temp_dir("rule_cost");
+    let log = home.join("events.jsonl");
+    fs::write(home.join("note.txt"), "x\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &home)
+            .current_dir(&home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["install", "--only", "codex"]);
+    let rules = home.join(".codex/AGENTS.md");
+    // The user's own text is not part of the block's cost
+    let block = fs::read_to_string(&rules).unwrap().trim().to_string();
+    fs::write(&rules, format!("# Mine\n\n{block}\n\nmore of mine\n")).unwrap();
+    let tokens = (block.len() * 10).div_ceil(42);
+
+    let doctor = run(&["doctor"]);
+    let line = format!("installed cleanly (about {tokens} tokens in context)");
+    assert!(doctor.contains(&line), "{doctor}");
+    run(&["read", "note.txt"]);
+    let stats = run(&["stats"]);
+    let line = format!(
+        "  Rule blocks, estimated tokens in context (not subtracted above):\n    codex {tokens}\n"
+    );
+    assert!(stats.contains(&line), "{stats}");
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn delta_commands_update_only_the_active_read_setting() {
     let home = temp_dir("delta_command");
     let default = home.join(".config/trm/config.toml");
