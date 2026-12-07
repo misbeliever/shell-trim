@@ -81,6 +81,22 @@ fn swift_outline_extracts_types_marks_and_line_ranges() {
     assert!(stdout.contains("private func reset()"));
     assert!(!stdout.contains("let x0 = 0"));
 
+    let read = |flag, value| {
+        let out = trm_command()
+            .args(["read", file.to_str().unwrap(), flag, value])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let symbol = read("-s", "reset");
+    assert!(symbol.contains("    private func reset() {\n        print(\"hi\")\n    }"));
+    let range = read("-r", "20-22");
+    assert_eq!(
+        range,
+        "    private func reset() {\n        print(\"hi\")\n    }\n"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

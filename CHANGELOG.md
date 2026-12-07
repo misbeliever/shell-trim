@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Keep exact `trm cat` reads out of large automatic passthrough reports**. The UI and exports classify these reads as raw, including in existing telemetry.
+
+### Testing
+
+- **Benchmark targeted reads against full-file reads**. The benchmark counts the outline and all follow-up reads, checks that they retrieve the requested Swift source, and measures the savings from reusing an unchanged header. An integration test covers Swift symbol and range reads.
+
 ## v0.3.20 — A Useful Map Trial, Clearer Recommendations, and Safer Test Runs
 
 ### Fixes
