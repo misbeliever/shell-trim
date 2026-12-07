@@ -791,6 +791,16 @@ fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
         .output()
         .unwrap();
 
+    let cat_file = dir.join("exact.txt");
+    fs::write(&cat_file, &md).unwrap();
+    let exact = telemetry_command(&log)
+        .args(["cat", cat_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(exact.status.success());
+    assert_eq!(exact.stdout, md.as_bytes());
+    assert!(fs::read_to_string(&log).unwrap().contains("exact.txt"));
+
     let stats_out = telemetry_command(&log)
         .args(["stats", "--since", "all"])
         .output()
@@ -808,6 +818,7 @@ fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
     assert!(exp_out.status.success());
     let e = String::from_utf8_lossy(&exp_out.stdout);
     assert!(e.contains("\"large_passthroughs_count\": 1"), "got: {e}");
+    assert!(!e.contains("exact.txt"), "cat should not be listed: {e}");
     assert!(
         e.contains("notes.md"),
         "expected notes.md in large_passthroughs: {e}"

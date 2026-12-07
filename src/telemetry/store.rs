@@ -76,10 +76,11 @@ impl Event {
     /// Distinguishes explicit `--raw` from ranged slices (`slice`) and auto
     /// small/never-expand passthroughs (`pass`) for display and `by_mode` rollups.
     pub fn display_mode(&self) -> &str {
+        // Exact native reads (including older cat records) have no line count.
         if self.eff_mode == "raw" {
             if self.range.is_some() {
                 "slice"
-            } else if self.req_mode == "raw" {
+            } else if self.req_mode == "raw" || (self.cmd == "read" && self.total_lines == 0) {
                 "raw"
             } else {
                 "pass"
