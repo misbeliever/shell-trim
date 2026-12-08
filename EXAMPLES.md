@@ -187,17 +187,47 @@ test result: ok. 19 passed; 0 failed
 
 ## 8. Net Savings & Real Adoption &nbsp; ![trm stats](https://img.shields.io/badge/cmd-trm%20stats-F97316?style=flat-square) ![trm audit](https://img.shields.io/badge/cmd-trm%20audit-3B82F6?style=flat-square)
 
+Output from five calls on two of this project's source files, with the folder shortened and the empty turn-savings block left out.
+
 ```text
 $ trm stats --by-agent --by-model --recommend
-trm stats (5 commands)
+trm stats (5 TRM events)
 ─────────────────────────────────────────────────────────────────
-  Raw input:         24,389 tokens  (95.3 KB)
-  Trimmed output:     2,905 tokens  (11.3 KB)
-  Gross saved:       21,484 tokens  (88.1%)
-  Re-read waste:          0 tokens  (0 trim misses, 1 outline drill-downs)
-  Net saved:         21,484 tokens  (88.1%)
+  Estimated tool-output reduction (tokens estimated from bytes)
+  Raw tool output:    21,513 tokens  (79.8 KB)
+  Trimmed output:      1,439 tokens  (5.3 KB)
+  Gross saved:        20,074 tokens   93.3%  ███████████░
+  Re-read waste:           0 tokens  (0 possible trim misses, 2 outline drill-downs)
+  Net reduction:      20,074 tokens   93.3%  ███████████░
+  Median gross reduction: 2683.0 estimated tokens across 3 calls with recorded baselines
 
-By model:
-  provider/model              reads   raw_tok   out_tok misses drill    net%
-  google/gemini-4-neon-medium     5    24,389     2,905      0     1   88.1%
+By command:
+  cmd   calls  raw_tok  out_tok  misses  drill  net%           
+  read      4    20.8K     1.2K       0      2   94.3% ████████
+  rg        1      675      251       0      0   62.8% █████░░░
+
+By mode:
+  mode     calls  raw_tok  out_tok  misses  drill  net%           
+  outline      2    11.7K      758       0      2   93.5% ███████░
+  symbol       1     8.8K      104       0      0   98.8% ████████
+  grouped      1      675      251       0      0   62.8% █████░░░
+  slice        1      326      326       0      0    0.0% ░░░░░░░░
+
+By agent:
+  agent  calls  raw_tok  out_tok  misses  drill  net%           
+  agy        5    21.5K     1.4K       0      2   93.3% ███████░
+
+TRM events by provider/model (includes piped runs):
+  provider/model               calls  raw_tok  out_tok  misses  drill  net%           
+  google/gemini-4-neon-medium      5    21.5K     1.4K       0      2   93.3% ███████░
+
+Repeated operations by output tokens:
+  operation                match  calls  out_tok  raw  all  pass
+  ~/project/src/map.rs     file       2      619    0    0     0
+  ~/project/src/search.rs  file       2      569    0    0     0
+  → Use a symbol or line range when you only need part of the file.
+
+Recommendations:
+  (low sample size: 5 commands — collect 20+ commands for reliable tuning)
+  ✓ No changes recommended for this window.
 ```
