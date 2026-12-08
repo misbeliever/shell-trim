@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::path::Path;
 
-use super::shell::{classify_shell_command, explicit_trm_telemetry_cmd, piped_kind, shell_words};
+use super::shell::{
+    classify_shell_command, explicit_trm_telemetry_cmd, piped_kind, runs_exact, shell_words,
+};
 use super::{AuditBucket, BypassSample, Call, ReadCmdKind};
 
 /// The fingerprint `trm` logged if this call ran as a search in `cwd`. The command
@@ -236,31 +238,43 @@ pub(super) fn count_calls(
                 }
                 continue;
             }
+            // The hook may have limited a plain grep, which then did save
+            let exact = match raw_kind {
+                ReadCmdKind::Cat | ReadCmdKind::Head | ReadCmdKind::Tail | ReadCmdKind::SedRead => {
+                    true
+                }
+                ReadCmdKind::Grep => {
+                    !(kind == ReadCmdKind::TrmRg
+                        && crate::hook::rewrite_shell_command(&sub_cmd)
+                            .is_some_and(|cmd| cmd.starts_with("trm grep --max")))
+                }
+                ReadCmdKind::TrmRead | ReadCmdKind::TrmRg => runs_exact(&sub_cmd),
+                _ => false,
+            };
+            if exact {
+                for bucket in [ab, mb] {
+                    match raw_kind {
+                        ReadCmdKind::Cat => bucket.cat += 1,
+                        ReadCmdKind::Head => bucket.head += 1,
+                        ReadCmdKind::Tail => bucket.tail += 1,
+                        ReadCmdKind::SedRead => bucket.sed_read += 1,
+                        ReadCmdKind::Grep => bucket.grep += 1,
+                        _ => bucket.trm_exact += 1,
+                    }
+                }
+                continue;
+            }
             match kind {
-                ReadCmdKind::Runner(_) | ReadCmdKind::GitCheck => unreachable!(),
+                ReadCmdKind::Runner(_)
+                | ReadCmdKind::GitCheck
+                | ReadCmdKind::Cat
+                | ReadCmdKind::Head
+                | ReadCmdKind::Tail
+                | ReadCmdKind::SedRead
+                | ReadCmdKind::Grep => unreachable!(),
                 ReadCmdKind::TrmRead => {
                     ab.trm_read += 1;
                     mb.trm_read += 1;
-                }
-                ReadCmdKind::Cat => {
-                    ab.cat += 1;
-                    mb.cat += 1;
-                    record_sample(samples, current_ts, agent, current_model, "cat", sub_cmd);
-                }
-                ReadCmdKind::Head => {
-                    ab.head += 1;
-                    mb.head += 1;
-                    record_sample(samples, current_ts, agent, current_model, "head", sub_cmd);
-                }
-                ReadCmdKind::Tail => {
-                    ab.tail += 1;
-                    mb.tail += 1;
-                    record_sample(samples, current_ts, agent, current_model, "tail", sub_cmd);
-                }
-                ReadCmdKind::SedRead => {
-                    ab.sed_read += 1;
-                    mb.sed_read += 1;
-                    record_sample(samples, current_ts, agent, current_model, "sed -n", sub_cmd);
                 }
                 ReadCmdKind::TrmRg => {
                     ab.trm_rg += 1;
@@ -270,11 +284,6 @@ pub(super) fn count_calls(
                     ab.rg += 1;
                     mb.rg += 1;
                     record_sample(samples, current_ts, agent, current_model, "rg", sub_cmd);
-                }
-                ReadCmdKind::Grep => {
-                    ab.grep += 1;
-                    mb.grep += 1;
-                    record_sample(samples, current_ts, agent, current_model, "grep", sub_cmd);
                 }
                 ReadCmdKind::TrmBuild => {
                     ab.trm_build += 1;

@@ -31,7 +31,9 @@ fn audit_counts_adoption_and_ignores_pipes_heredocs_and_sed_edits() {
         json.contains("\"piped\":{\"total\":1,\"native\":{\"rg\":1}"),
         "got: {json}"
     );
-    assert!(json.contains("\"bypasses\":2"), "got: {json}");
+    assert!(json.contains("\"bypasses\":0,\"total\":1"), "got: {json}");
+
+    assert!(json.contains("\"exact\":2"), "got: {json}");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -78,16 +80,17 @@ fn audit_credits_a_hook_rewritten_search_only_to_the_matching_call() {
         fs::write(transcripts.join(format!("{session}.jsonl")), lines).unwrap();
         let out = telemetry_command(&log)
             .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
-            .args(["audit", "--since", "all", "--bypasses"])
+            .args(["audit", "--since", "2020-01-01T00:00:02Z", "--json"])
             .output()
             .unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap()
     };
+    // Only the call at second 3 is counted; the earlier one still competes for the event
     let report =
         audit(call(0, "grep alphabet f", Some(&cwd)) + &call(3, "grep alpha f", Some(&cwd)));
-    assert!(report.contains("grep alphabet f"), "{report}");
-    assert!(!report.contains("grep alpha f"), "{report}");
+    assert!(report.contains("\"adopted\":1,"), "{report}");
+    assert!(report.contains("\"exact\":0"), "{report}");
 
     // Without the folder, after `cd`, or with a shell variable, nothing is credited
     for (command, folder) in [
@@ -96,7 +99,9 @@ fn audit_credits_a_hook_rewritten_search_only_to_the_matching_call() {
         ("grep $PATTERN f", Some(cwd.as_path())),
     ] {
         let report = audit(call(3, command, folder));
-        assert!(report.contains(command), "{command} {folder:?}: {report}");
+        for count in ["\"adopted\":0,", "\"exact\":1"] {
+            assert!(report.contains(count), "{command} {folder:?}: {report}");
+        }
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -135,7 +140,7 @@ fn audit_filters_commands_by_per_line_timestamp() {
     let lines = [
         r#"{"timestamp":"OLD","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd:\"cat old.swift\"})"}}"#
             .replace("OLD", &iso_utc(now - 7200)),
-        r#"{"timestamp":"RECENT","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd:\"trm sed -n '1,20p' new.swift\"})"}}"#
+        r#"{"timestamp":"RECENT","type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await tools.exec_command({cmd:\"trm read new.swift -r 1-20\"})"}}"#
             .replace("RECENT", &iso_utc(now - 60)),
     ];
     fs::write(&log, lines.join("\n")).unwrap();
@@ -149,7 +154,7 @@ fn audit_filters_commands_by_per_line_timestamp() {
     let j = String::from_utf8(out.stdout).unwrap();
     assert!(
         j.contains("\"trm_read\":1"),
-        "expected trm sed counted: {j}"
+        "expected trm read counted: {j}"
     );
     assert!(
         j.contains("\"cat\":0"),
@@ -258,13 +263,13 @@ fn audit_counts_each_claude_tool_call_once() {
             content.join(",")
         )
     };
-    let pair = [("a", "cat one.txt"), ("b", "cat two.txt")];
+    let pair = [("a", "ls one.txt"), ("b", "ls two.txt")];
     let first = row("assistant", &pair)
         // The same calls, stored again as the request that was sent
         + &row("api-request-blob", &pair)
         + &row("api-request-blob", &pair[..1])
         // Another call with the same text is its own call
-        + &row("assistant", &[("c", "cat one.txt")])
+        + &row("assistant", &[("c", "ls one.txt")])
         // Without an id, nothing says two rows are one call
         + &row("assistant", &[("", "ls")])
         + &row("assistant", &[("", "ls")]);
@@ -272,7 +277,7 @@ fn audit_counts_each_claude_tool_call_once() {
     // A resumed session repeats earlier calls in a new file
     fs::write(
         transcripts.join("resumed.jsonl"),
-        row("assistant", &[("a", "cat one.txt"), ("d", "cat three.txt")]),
+        row("assistant", &[("a", "ls one.txt"), ("d", "ls three.txt")]),
     )
     .unwrap();
     let out = telemetry_command(&log)
@@ -282,7 +287,7 @@ fn audit_counts_each_claude_tool_call_once() {
         .unwrap();
     assert!(out.status.success());
     let report = String::from_utf8(out.stdout).unwrap();
-    for count in ["\"cat\":4", "\"ls\":2", "\"bypasses\":6", "\"total\":6"] {
+    for count in ["\"ls\":6", "\"bypasses\":6", "\"total\":6"] {
         assert!(report.contains(count), "{count}: {report}");
     }
     let _ = fs::remove_dir_all(&dir);
@@ -385,7 +390,7 @@ fn audit_applies_the_cutoff_to_when_a_repeated_call_first_ran() {
             |t| format!("\"type\":\"assistant\",\"timestamp\":\"{t}\","),
         );
         format!(
-            "{{{time}\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"cat {id}.txt\"}}}}]}}}}\n"
+            "{{{time}\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls {id}.txt\"}}}}]}}}}\n"
         )
     };
     let audit = |since: &str| {
@@ -471,7 +476,7 @@ fn audit_gives_each_hook_event_to_the_command_that_made_it() {
     let status = telemetry_command(&log)
         .env("TRM_AGENT", "claude")
         .env("TRM_SESSION", "template")
-        .args(["read", "f"])
+        .args(["ls", "f"])
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -479,7 +484,7 @@ fn audit_gives_each_hook_event_to_the_command_that_made_it() {
     let template = fs::read_to_string(&log)
         .unwrap()
         .lines()
-        .find(|line| line.contains("\"cmd\":\"read\""))
+        .find(|line| line.contains("\"cmd\":\"fs\""))
         .unwrap()
         .to_string();
     let (_, rest) = template.split_once(",\"cmd\"").unwrap();
@@ -494,7 +499,7 @@ fn audit_gives_each_hook_event_to_the_command_that_made_it() {
     };
     let row = |id: &str, second: u64| {
         format!(
-            "{{\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"cat f\"}}}}]}}}}\n",
+            "{{\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls f\"}}}}]}}}}\n",
             iso_utc(start + second)
         )
     };
@@ -682,5 +687,57 @@ fn audit_counts_a_literal_bar_as_a_direct_command() {
     ] {
         assert!(json.contains(expected), "{expected}: {json}");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_counts_commands_trm_leaves_exact_apart_from_adoption() {
+    let dir = temp_dir("audit_exact");
+    let commands = [
+        "cat a && head -3 a && tail -3 a && sed -n 1,2p a && grep x a",
+        "trm cat a && trm head -3 a && trm tail -3 a && trm sed -n 1,2p a && trm grep x a",
+        // These do shorten output
+        "trm read a && trm grep --max 5 x a && trm grep --max-chars=40 x a",
+        // A real miss, and a pipeline, which stays a pipeline
+        "rg x && cat a | wc -l",
+    ];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(dir.join("s.jsonl"), rows).unwrap();
+    let audit = |args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("claude:{}", dir.display()))
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = audit(&["--json"]);
+    for expected in [
+        "\"adopted\":3,\"bypasses\":1,\"total\":4,\"adoption_pct\":75.0",
+        "\"trm_read\":1,\"cat\":1,\"head\":1,\"tail\":1,\"sed_read\":1,\"trm_rg\":2,\"rg\":1,\"grep\":1",
+        "\"exact\":10",
+        "\"native\":{\"cat\":1}",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let text = audit(&["--bypasses"]);
+    assert!(
+        text.contains(
+            "Exact output (outside adoption): 10 (cat 1, head 1, tail 1, sed -n 1, grep 1, through trm 5)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("(rg) rg x"), "{text}");
+    assert!(!text.contains("(cat)"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }

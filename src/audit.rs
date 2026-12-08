@@ -113,18 +113,18 @@ struct AuditBucket {
     trm_git: usize,
     git: usize,
     git_checks: usize,
+    /// `trm cat`, `head`, `tail`, `sed` and unlimited `trm grep`
+    trm_exact: usize,
     trm_fs: usize,
     ls: usize,
     find: usize,
 }
 
 impl AuditBucket {
-    fn read_bypasses(&self) -> usize {
-        self.cat + self.head + self.tail + self.sed_read
-    }
-
-    fn search_bypasses(&self) -> usize {
-        self.rg + self.grep
+    /// Calls whose output is what the command alone prints, with or without `trm`: nothing
+    /// to save, so they are neither adoption nor bypasses
+    fn exact(&self) -> usize {
+        self.cat + self.head + self.tail + self.sed_read + self.grep + self.trm_exact
     }
 
     fn build_bypasses(&self) -> usize {
@@ -140,11 +140,7 @@ impl AuditBucket {
     }
 
     fn bypasses(&self) -> usize {
-        self.read_bypasses()
-            + self.search_bypasses()
-            + self.build_bypasses()
-            + self.git
-            + self.fs_bypasses()
+        self.rg + self.build_bypasses() + self.git + self.fs_bypasses()
     }
 
     fn total(&self) -> usize {
@@ -207,6 +203,8 @@ pub struct AuditSummary {
     pub piped: Piped,
     /// Git diff checks outside the adoption denominator.
     pub git_checks: usize,
+    /// Exact-output calls, outside the adoption denominator too
+    pub exact: usize,
 }
 
 /// Which calls the report counts: those a recent file holds, whose time (known at last) is

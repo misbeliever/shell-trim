@@ -9,6 +9,7 @@ Why `trm` is built the way it is—based on real benchmarks and live session aud
 - **Finding:** Live `trm audit` runs on Codex showed that polite rules asking the model to translate syntax (`sed -n '880,960p' App.swift` → `trm read App.swift -r 880-960`) drifted back to raw `sed -n` and `rg -n` after 15–20 turns (~30% adoption).
 - **Decision:** Keep `trm read` for power features (`-s <symbol>`, `-c 300`, `--outline`), **and** support drop-in 1-token prefixes with original arguments: `trm cat`, `trm head`, `trm tail`, `trm sed -n 'A,Bp'`, `trm rg`, `trm grep`, `trm ls`, `trm find`, `trm git`, `trm swift`, `trm swiftc`, `trm cargo`.
 - **Result:** Post-install Codex adoption jumped to **100%**.
+- **Revision:** `trm cat`, `head`, `tail` and `sed` still work, but the installed rules no longer ask for them: they print the tool's own bytes, so the prefix saves nothing. Agents' plain reads are then absent from the repeated-read statistics.
 
 ### Native behavior is the reference
 

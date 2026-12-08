@@ -119,6 +119,28 @@ pub(super) fn piped_kind(kind: ReadCmdKind, cmd: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether this `trm` call prints what the tool it names would print on its own.
+pub(super) fn runs_exact(cmd: &str) -> bool {
+    let words = shell_words(cmd);
+    let Some(at) = words.iter().position(|word| {
+        Path::new(word)
+            .file_name()
+            .is_some_and(|name| name == "trm" || name == "strm")
+    }) else {
+        return false;
+    };
+    let args = &words[at + 1..];
+    match args.first().map(String::as_str) {
+        Some("cat" | "head" | "tail" | "sed") => true,
+        Some("grep") => matches!(
+            crate::cli::parse(args),
+            Ok(crate::cli::Command::Search(search))
+                if search.max_total.is_none() && search.max_chars.is_none()
+        ),
+        _ => false,
+    }
+}
+
 fn classify_git(words: &[String], wrapped: bool) -> Option<ReadCmdKind> {
     let args = crate::cli::git_subcommand_args(words);
     if let [verb, options @ ..] = args

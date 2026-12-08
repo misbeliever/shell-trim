@@ -88,6 +88,9 @@ pub(super) fn render_overview_tab(
 
     let mut right_col = Vec::new();
     right_col.push(t.bold("Command adoption by agent/model:"));
+    if aud.exact > 0 {
+        right_col.push(t.dim(&format!("Exact output outside adoption: {}", aud.exact)));
+    }
     if aud.git_checks > 0 {
         right_col.push(t.dim(&format!("Git checks outside adoption: {}", aud.git_checks)));
     }

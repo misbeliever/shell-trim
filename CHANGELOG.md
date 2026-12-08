@@ -6,6 +6,11 @@
 
 - **Keep exact `trm cat` reads out of large automatic passthrough reports**. The UI and exports classify these reads as raw, including in existing telemetry.
 
+### Improvements
+
+- **Stop asking agents to prefix commands that save nothing**. The managed rules no longer list `cat`, `head`, `tail` or `sed -n`; `trm read` is still advised for shorter reads. Rerun `trm install` to update installed rules. Plain reads no longer appear in repeated-read statistics.
+- **Count exact output apart from adoption**. `cat`, `head`, `tail`, `sed -n` and unlimited `grep` print the same with or without `trm`, so `trm audit`, the dashboard and exports no longer count them as adoption or bypasses. They are shown as one "exact output" figure. Adoption percentages are not comparable with earlier versions.
+
 ### Testing
 
 - **Benchmark targeted reads against full-file reads**. The benchmark counts the outline and all follow-up reads, checks that they retrieve the requested Swift source, and measures the savings from reusing an unchanged header. An integration test covers Swift symbol and range reads.

@@ -313,7 +313,7 @@ AUDIT OPTIONS:
   -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: 7d)
       --agent <name>     filter to one agent (codex, agy, claude, copilot, pi, cursor)
   -m, --by-model         show adoption breakdown by agent/model
-  -b, --bypasses         list recent bypassed cat/head/tail/sed/rg/grep commands
+  -b, --bypasses         list recent bypassed rg/ls/find/git/build commands
   -j, --json             output audit as JSON
       --context          audit turn-0 token bloat across rules, skills & MCP configs
       --cost             report recorded Codex transcript token usage

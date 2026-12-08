@@ -35,11 +35,13 @@ fn load_summary_inner(
     let mut bypasses = 0usize;
     let mut piped = Piped::default();
     let mut git_checks = 0;
+    let mut exact = 0;
     for b in by_agent.values() {
         adopted += b.adopted();
         bypasses += b.bypasses();
         piped.merge(&b.piped);
         git_checks += b.git_checks;
+        exact += b.exact();
     }
     let total = adopted + bypasses;
     let adoption_pct = if total == 0 {
@@ -92,6 +94,7 @@ fn load_summary_inner(
         runner_candidates,
         piped,
         git_checks,
+        exact,
     }
 }
 
@@ -264,6 +267,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         total.trm_git += b.trm_git;
         total.git += b.git;
         total.git_checks += b.git_checks;
+        total.trm_exact += b.trm_exact;
         total.trm_fs += b.trm_fs;
         total.ls += b.ls;
         total.find += b.find;
@@ -273,7 +277,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
         outln!(
-            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{}}}",
+            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{}}}",
             files_scanned,
             total.trm_read,
             total.cat,
@@ -296,7 +300,8 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.total(),
             total.adoption_pct(),
             total.piped.json(),
-            total.git_checks
+            total.git_checks,
+            total.exact()
         );
         return Ok(());
     }
@@ -332,20 +337,11 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     );
     outln!(
         "  {:<21} {:>6}  {}",
-        theme.dim("Bypassed (read):"),
-        total.read_bypasses(),
-        theme.dim(&format!(
-            "(cat: {}, head: {}, tail: {}, sed -n: {})",
-            total.cat, total.head, total.tail, total.sed_read
-        ))
-    );
-    outln!(
-        "  {:<21} {:>6}  {}",
         theme.dim("Bypassed (search/fs):"),
-        total.search_bypasses() + total.fs_bypasses(),
+        total.rg + total.fs_bypasses(),
         theme.dim(&format!(
-            "(rg: {}, grep: {}, ls: {}, find: {})",
-            total.rg, total.grep, total.ls, total.find
+            "(rg: {}, ls: {}, find: {})",
+            total.rg, total.ls, total.find
         ))
     );
     outln!(
@@ -357,6 +353,19 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.git, total.swift, total.cargo
         ))
     );
+
+    if total.exact() > 0 {
+        outln!(
+            "  Exact output (outside adoption): {} (cat {}, head {}, tail {}, sed -n {}, grep {}, through trm {})",
+            total.exact(),
+            total.cat,
+            total.head,
+            total.tail,
+            total.sed_read,
+            total.grep,
+            total.trm_exact
+        );
+    }
 
     if total.git_checks > 0 {
         outln!("  Git checks (outside adoption): {}", total.git_checks);
@@ -438,13 +447,8 @@ fn print_audit_table(
     let headers: &[(&str, bool)] = &[
         (col_name, false),
         ("t.rd", true),
-        ("cat", true),
-        ("hd", true),
-        ("tl", true),
-        ("sed", true),
         ("t.rg", true),
         ("rg", true),
-        ("grp", true),
         ("t.fs", true),
         ("ls", true),
         ("fnd", true),
@@ -466,13 +470,8 @@ fn print_audit_table(
         table_rows.push(vec![
             Cell::left(k.clone()),
             Cell::right(b.trm_read.to_string()),
-            Cell::right(b.cat.to_string()),
-            Cell::right(b.head.to_string()),
-            Cell::right(b.tail.to_string()),
-            Cell::right(b.sed_read.to_string()),
             Cell::right(b.trm_rg.to_string()),
             Cell::right(b.rg.to_string()),
-            Cell::right(b.grep.to_string()),
             Cell::right(b.trm_fs.to_string()),
             Cell::right(b.ls.to_string()),
             Cell::right(b.find.to_string()),

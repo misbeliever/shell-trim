@@ -33,7 +33,7 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
     fs::create_dir_all(&fake_home).unwrap();
     let audit_log = audit_dir.join("rollout.jsonl");
     let cmd_str = format!(
-        "OPENAI_API_KEY=sk-1234567890abcdef cat {}/very/long/path/that/should/not/be/truncated/file.swift",
+        "OPENAI_API_KEY=sk-1234567890abcdef ls {}/very/long/path/that/should/not/be/truncated/file.swift",
         fake_home.display()
     );
     fs::write(
@@ -110,13 +110,13 @@ fn export_shares_no_command_text_or_paths_unless_asked() {
             .unwrap();
     }
     let commands = [
-        "AWS_KEY_ID=AKIAIOSFODNN7EXAMPLE cat acme-client-roadmap.md",
-        "cat postgres://admin:dbpass99@db.internal/prod",
-        r#"PASSWORD="open sesame99" cat acme-client-roadmap.md"#,
-        r#"grep "a && quotedsecret99" acme-client-roadmap.md"#,
-        "cat x; ./deploy-acme.sh -pzq9 --acme-flag",
-        "grep -- --private-project-id sample.txt",
-        "grep -Aprivatepattern99 sample.txt",
+        "AWS_KEY_ID=AKIAIOSFODNN7EXAMPLE ls acme-client-roadmap.md",
+        "ls postgres://admin:dbpass99@db.internal/prod",
+        r#"PASSWORD="open sesame99" ls acme-client-roadmap.md"#,
+        r#"rg "a && quotedsecret99" acme-client-roadmap.md"#,
+        "ls x; ./deploy-acme.sh -pzq9 --acme-flag",
+        "rg -- --private-project-id sample.txt",
+        "rg -Aprivatepattern99 sample.txt",
     ];
     let transcript: String = commands
         .iter()
@@ -156,10 +156,7 @@ fn export_shares_no_command_text_or_paths_unless_asked() {
         assert!(report.contains("\"anonymized\": true"), "{report}");
         assert!(report.contains("\"bypasses\": ["), "{report}");
         assert!(report.contains("\"calls\": 2"), "{report}");
-        assert!(
-            report.contains("\"cmd\": \"cat"),
-            "no bypass kept: {report}"
-        );
+        assert!(report.contains("\"cmd\": \"ls"), "no bypass kept: {report}");
         for text in private {
             assert!(!report.contains(text), "{extra:?} leaked {text}: {report}");
         }
@@ -337,7 +334,7 @@ fn export_keeps_all_bypasses_past_200_and_anon_hides_operands() {
     let mut lines = String::new();
     for i in 0..207 {
         let cmd = if i % 2 == 0 {
-            format!("cat roadmap-private-{i}.md")
+            format!("ls roadmap-private-{i}.md")
         } else {
             format!("rg -n internal-client-{i} src/")
         };
@@ -390,7 +387,7 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
         (r#""timestamp":"invalid","#, "invalid"),
     ] {
         transcript.push_str(&format!(
-            r#"{{{timestamp}"message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"cat {name}.txt"}}}}]}}}}"#
+            r#"{{{timestamp}"message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"ls {name}.txt"}}}}]}}}}"#
         ));
         transcript.push('\n');
     }
@@ -451,10 +448,10 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
     assert!(report.contains(r#""events": 2"#), "{report}");
     assert!(report.contains(r#""bypasses": 2"#), "{report}");
     for name in ["at", "after"] {
-        assert!(report.contains(&format!("cat {name}.txt")), "{report}");
+        assert!(report.contains(&format!("ls {name}.txt")), "{report}");
     }
     for name in ["before", "undated", "invalid"] {
-        assert!(!report.contains(&format!("cat {name}.txt")), "{report}");
+        assert!(!report.contains(&format!("ls {name}.txt")), "{report}");
     }
     let anon = run(&["export", "--since=2026-02-28", "--anon"]);
     assert!(

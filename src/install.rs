@@ -40,7 +40,7 @@ const CURSOR_FRONT_MATTER: &str = "---\ndescription: Always use trm for shell fi
 
 const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
-Always prefix these shell commands with `trm`: `cat`, `head`, `tail`, `sed -n`, `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`. Run `trm cargo test` and `trm swift test` directly.
+Always prefix these shell commands with `trm`: `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`. Run `trm cargo test` and `trm swift test` directly.
 - Read a range with `trm read <file> -r A-B` or a symbol with `trm read <file> -s <symbol>`.
 - Use `--all` for more results or `--raw` for exact output. When piping into a command that needs exact data, use the native command or put `--raw` immediately after the TRM subcommand (`trm git --raw log`).";
 
@@ -997,12 +997,12 @@ mod tests {
     #[test]
     fn rule_blocks_do_not_grow_unnoticed() {
         for (agent, cap) in [
-            ("agy", 717),
-            ("claude", 808),
-            ("codex", 599),
-            ("copilot", 680),
-            ("cursor", 674),
-            ("pi", 680),
+            ("agy", 684),
+            ("claude", 775),
+            ("codex", 566),
+            ("copilot", 647),
+            ("cursor", 641),
+            ("pi", 647),
         ] {
             // The size without ripgrep, so the machine running the test does not matter
             let size = rule_block_for(agent).replacen("`rg`, ", "", 1).len();
@@ -1058,6 +1058,22 @@ mod tests {
             );
             // The rules stay short: they are read in every session
             assert!(block.len() < 1_100, "{agent}: {} bytes", block.len());
+        }
+    }
+
+    #[test]
+    fn no_rule_block_asks_to_prefix_a_command_that_saves_nothing() {
+        for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
+            let block = rule_block_for(agent);
+            let required = block
+                .lines()
+                .find(|line| line.starts_with("Always prefix"))
+                .unwrap();
+            for tool in ["`cat`", "`head`", "`tail`", "`sed -n`"] {
+                assert!(!required.contains(tool), "{agent}: {required}");
+            }
+            // Shortening a read is `trm read`'s job, and stays advised
+            assert!(block.contains("`trm read <file>"), "{agent}: {block}");
         }
     }
 

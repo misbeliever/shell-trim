@@ -158,6 +158,7 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     ));
     out.push_str(&format!("    \"piped\": {},\n", audit_sum.piped.json()));
     out.push_str(&format!("    \"git_checks\": {},\n", audit_sum.git_checks));
+    out.push_str(&format!("    \"exact\": {},\n", audit_sum.exact));
     out.push_str("    \"by_agent\": ");
     push_audit_rows_json(&mut out, &audit_sum.by_agent, 4);
     out.push_str(",\n");
