@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.21 — Shorter Agent Rules and Adoption That Counts What Can Be Trimmed
 
 ### Fixes
 
