@@ -469,7 +469,8 @@ fn compute_stats(
             });
         let Some(e) = previous else { continue };
         if e.eff_mode == "delta" {
-            if is_read && next.req_mode == "raw" && next.range.is_none() {
+            if is_read && next.req_mode == "raw" && (next.range.is_none() || next.range == e.range)
+            {
                 snap.delta_raw_followups += 1;
                 snap.delta_retries
                     .push((e.ts, e.config_profile("delta").map(str::to_owned)));

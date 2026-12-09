@@ -275,7 +275,7 @@ READ OPTIONS:
   -c, --max-chars <N>    truncate output lines longer than N chars
   -L, --line-numbers     prefix every output line with its 1-based line number
   -l, --lang <ext>       override language detection (useful for stdin '-')
-      --delta            skip unchanged recent full reads in the same session
+      --delta            skip unchanged full reads and overlapping range lines in the same session
       --no-stats         do not record telemetry for this invocation
 
 SEARCH OPTIONS (trm rg / trm grep; grep ignores --block and --per-file, and

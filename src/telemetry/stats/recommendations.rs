@@ -25,10 +25,16 @@ pub(in crate::telemetry) fn collect_recommendations(
     let misses = &snap.misses;
     let config = &snapshot.settings;
     let action = |change| snapshot.action(change).map(RecommendationAction::Config);
-    let profiles: BTreeMap<_, _> = ["delta", "outline", "search-limits", "auto-block"]
-        .into_iter()
-        .filter_map(|key| Some((key, snapshot.trial_profile(key)?)))
-        .collect();
+    let profiles: BTreeMap<_, _> = [
+        "delta",
+        "delta-ranges",
+        "outline",
+        "search-limits",
+        "auto-block",
+    ]
+    .into_iter()
+    .filter_map(|key| Some((key, snapshot.trial_profile(key)?)))
+    .collect();
     let applies = |key: &str, ts: u64, profile: Option<&str>| {
         profiles
             .get(key)
@@ -77,6 +83,38 @@ pub(in crate::telemetry) fn collect_recommendations(
                 action: action(ConfigChange::Delta(true)),
                 next_step: Some("Try: trm read --delta <file> · Enable by default: trm delta on".into()),
             });
+        }
+    }
+    if !config.delta_ranges {
+        let mut overlaps = 0;
+        let mut overlap_tokens = 0usize;
+        let mut by_path = BTreeMap::new();
+        for event in events.iter().filter(|e| {
+            e.overlap_bytes > 0 && applies("delta-ranges", e.ts, e.config_profile("delta-ranges"))
+        }) {
+            let tokens = crate::telemetry::estimate_tokens_for_lang(
+                event.overlap_bytes.min(event.raw_bytes),
+                &event.lang,
+            );
+            overlap_tokens += tokens;
+            overlaps += 1;
+            *by_path.entry(&event.path).or_insert(0) += tokens;
+        }
+        let overlap_evidence = by_path.into_iter().max_by_key(|(_, tokens)| *tokens).map(|(path, tokens)| {
+            let path: String = super::short_path(path).chars().filter(|c| !c.is_control()).collect();
+            format!("{overlaps} overlapping range reads could save ~{} tokens after marker costs; largest saving at {path} (~{} tokens).", fmt_num(overlap_tokens), fmt_num(tokens))
+        });
+        if let Some(evidence) = overlap_evidence {
+            if overlaps >= 5 && overlap_tokens >= 1_500 {
+                report.actions.push(Recommendation {
+                    title: "Try delta for overlapping range reads".into(),
+                    evidence,
+                    action: action(ConfigChange::EnableDeltaRanges),
+                    next_step: Some("Enable range delta in Recommendations, or set delta_ranges = true under [read].".into()),
+                });
+            } else {
+                report.collecting.push(format!("Range delta · {evidence}"));
+            }
         }
     }
     if config_trials.contains_key("delta")

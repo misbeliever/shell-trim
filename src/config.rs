@@ -12,6 +12,7 @@ pub struct Config {
     pub minified_bytes: usize,
     pub outline_bytes: usize,
     pub delta: bool,
+    pub delta_ranges: bool,
     pub rg_max_total: usize,
     pub rg_per_file: usize,
     pub rg_max_chars: usize,
@@ -100,6 +101,7 @@ impl Default for Config {
             minified_bytes: 12_288,
             outline_bytes: 10_240,
             delta: false,
+            delta_ranges: false,
             rg_max_total: 50,
             rg_per_file: 6,
             rg_max_chars: 180,
@@ -138,6 +140,7 @@ impl Config {
 
     fn trial_profile(&self, key: &str, path: &std::path::Path) -> Option<String> {
         let values = match key {
+            "delta-ranges" => self.delta_ranges.to_string(),
             "delta" => format!(
                 "{}:{}:{}:{}:{}",
                 self.delta,
@@ -219,6 +222,11 @@ impl Config {
                         cfg.outline_bytes = n;
                     }
                 }
+                "delta_ranges" | "read.delta_ranges" => {
+                    if let Ok(enabled) = val.parse() {
+                        cfg.delta_ranges = enabled;
+                    }
+                }
                 "delta" | "read.delta" => {
                     if let Ok(enabled) = val.parse() {
                         cfg.delta = enabled;
@@ -294,6 +302,7 @@ pub(crate) const RECOMMENDED_RG_PER_FILE: usize = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigChange {
     Delta(bool),
+    EnableDeltaRanges,
     OutlineThreshold,
     SearchLimits { total: bool, per_file: bool },
     DisableAutoBlock,
@@ -303,6 +312,7 @@ impl ConfigChange {
     fn key(self) -> &'static str {
         match self {
             Self::Delta(_) => "delta",
+            Self::EnableDeltaRanges => "delta-ranges",
             Self::OutlineThreshold => "outline",
             Self::SearchLimits { .. } => "search-limits",
             Self::DisableAutoBlock => "auto-block",
@@ -312,6 +322,9 @@ impl ConfigChange {
     fn edit(self, content: &str) -> Result<String, &'static str> {
         match self {
             Self::Delta(enabled) => edit_delta(content, enabled),
+            Self::EnableDeltaRanges => {
+                edit_setting(content, "read", "delta_ranges", "delta_ranges", "true")
+            }
             Self::OutlineThreshold => {
                 edit_setting(content, "read", "outline_lines", "outline_lines", "260")
             }
@@ -565,10 +578,10 @@ fn edit_setting(
                     || (root_dotted && normalized == dotted)
                 {
                     let trimmed = value.trim();
-                    if field == "delta"
+                    if matches!(field, "delta" | "delta_ranges")
                         && !matches!(trimmed.trim_matches(['"', '\'']), "true" | "false")
                     {
-                        return Err("delta must be a boolean");
+                        return Err("delta settings must be boolean");
                     }
                     let start = offset + body.len() - value.trim_start().len();
                     value_range = Some(start..start + trimmed.len());

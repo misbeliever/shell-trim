@@ -1620,3 +1620,54 @@ fn a_literal_replacement_character_is_never_reported_as_replaced() {
     assert_eq!(read_output(&file, &["--raw"]), bytes);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn delta_measures_and_applies_overlapping_ranges() {
+    let dir = temp_dir("range_overlap");
+    let file = dir.join("lines.txt");
+    let line = "x".repeat(900) + "\r\n";
+    fs::write(&file, line.repeat(6)).unwrap();
+    let run = |session: &str, args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_SESSION", session)
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(dir.join("config.toml"), "[read]\ndelta = true\n").unwrap();
+    let first = ["read", "lines.txt", "-r", "2-4"];
+    let next = ["read", "lines.txt", "-r", "3-5"];
+    for _ in 0..3 {
+        assert_eq!(run("measure", &first), line.repeat(3));
+        assert_eq!(run("measure", &next), line.repeat(3));
+    }
+    let report = run("measure", &["stats", "--recommend"]);
+    assert!(
+        report.contains("Try delta for overlapping range reads"),
+        "{report}"
+    );
+    assert!(report.contains("5 overlapping range reads"), "{report}");
+    fs::write(dir.join("config.toml"), "[read]\ndelta_ranges = true\n").unwrap();
+    assert_eq!(run("fresh", &first), line.repeat(3));
+    let wide = run("fresh", &["read", "lines.txt", "-r", "1-5"]);
+    assert_eq!(
+        wide,
+        format!("{line}[trm: lines 2-4 unchanged; use --raw to reprint]\n{line}")
+    );
+    assert_eq!(
+        run("fresh", &["read", "lines.txt", "--raw", "-r", "3-5"]),
+        line.repeat(3)
+    );
+    fs::write(&file, line.repeat(5) + &line.replace('x', "y")).unwrap();
+    assert_eq!(run("fresh", &next), line.repeat(3));
+    fs::remove_dir_all(dir).unwrap();
+}

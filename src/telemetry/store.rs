@@ -35,6 +35,7 @@ pub struct Event {
     pub out_bytes: usize,
     pub raw_tokens: usize,
     pub out_tokens: usize,
+    pub overlap_bytes: usize,
     pub map_output_tokens: Option<usize>,
     pub search_tuning: u8,
     pub config_profiles: Option<[String; 2]>,
@@ -47,7 +48,7 @@ pub(super) fn config_profile<'a>(
 ) -> Option<&'a str> {
     let index = match (cmd, key) {
         ("read", "outline") | ("rg", "search-limits") => 0,
-        ("read", "delta") | ("rg", "auto-block") => 1,
+        ("read", "delta" | "delta-ranges") | ("rg", "auto-block") => 1,
         _ => return None,
     };
     Some(&profiles?[index])
@@ -720,12 +721,18 @@ pub fn log_read_event(
     total_lines: usize,
     raw_bytes: usize,
     out_bytes: usize,
+    overlap_bytes: usize,
     config: Option<&ConfigSnapshot>,
 ) {
     if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
         return;
     }
     let (provider, model) = detect_provider_and_model();
+    let delta_key = if range.is_some() {
+        "delta-ranges"
+    } else {
+        "delta"
+    };
     let ev = Event {
         ts: now_secs(),
         cmd: "read".into(),
@@ -744,9 +751,10 @@ pub fn log_read_event(
         out_bytes,
         raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
         out_tokens: estimate_tokens_for_lang(out_bytes, lang),
+        overlap_bytes,
         map_output_tokens: None,
         search_tuning: 0,
-        config_profiles: config.and_then(|cfg| cfg.trial_profiles(["outline", "delta"])),
+        config_profiles: config.and_then(|cfg| cfg.trial_profiles(["outline", delta_key])),
         location: None,
     };
 
@@ -1463,6 +1471,7 @@ fn log_cmd_event_with_tuning(
         out_bytes,
         raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
         out_tokens: estimate_tokens_for_lang(out_bytes, lang),
+        overlap_bytes: 0,
         map_output_tokens,
         search_tuning,
         config_profiles,
@@ -1549,6 +1558,11 @@ pub(super) fn serialize_event(e: &Event) -> String {
         .location
         .as_deref()
         .map_or_else(String::new, |path| format!(",\"location\":{}", jstr(path)));
+    let overlap_json = if e.overlap_bytes > 0 {
+        format!(",\"overlap_bytes\":{}", e.overlap_bytes)
+    } else {
+        String::new()
+    };
     let map_cost_json = e.map_output_tokens.map_or_else(String::new, |tokens| {
         format!(",\"map_output_tokens\":{tokens}")
     });
@@ -1564,7 +1578,7 @@ pub(super) fn serialize_event(e: &Event) -> String {
             format!(",\"config_profiles\":[{},{}]", jstr(first), jstr(second))
         });
     format!(
-        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{map_cost_json}{location_json}{search_tuning_json}{config_profiles_json}}}",
+        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{overlap_json}{map_cost_json}{location_json}{search_tuning_json}{config_profiles_json}}}",
         e.ts,
         jstr(&e.cmd),
         jstr(&e.agent),
@@ -1648,6 +1662,10 @@ pub(super) fn parse_event(line: &str) -> Option<Event> {
             .and_then(JsonValue::as_u64)
             .and_then(|flags| u8::try_from(flags).ok())
             .unwrap_or_default(),
+        overlap_bytes: obj
+            .get("overlap_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
         map_output_tokens: obj
             .get("map_output_tokens")
             .and_then(JsonValue::as_u64)

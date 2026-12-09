@@ -32,12 +32,20 @@ pub(crate) struct DeltaRead {
     slot: PathBuf,
     fallback: Option<PathBuf>,
     key: u64,
-    previous: Option<(u64, u64)>,
+    previous: Option<SlotRecord>,
 }
 
 impl DeltaRead {
     pub(crate) fn load(path: &str, enabled: bool) -> Option<Self> {
-        let dir = Config::home_dir().join(".cache/trm").join(CACHE_NAMESPACE);
+        Self::load_slot(path, enabled, CACHE_NAMESPACE)
+    }
+
+    pub(crate) fn load_range(path: &str) -> Option<Self> {
+        Self::load_slot(path, true, "read-delta-range-v1")
+    }
+
+    fn load_slot(path: &str, enabled: bool, namespace: &str) -> Option<Self> {
+        let dir = Config::home_dir().join(".cache/trm").join(namespace);
         let session = telemetry::detect_session()?;
         let path = fs::canonicalize(path).ok()?;
         if path.to_str().is_some_and(crate::read::is_agent_instruction) {
@@ -46,7 +54,7 @@ impl DeltaRead {
         let key = cache_key(&telemetry::detect_agent(), &session, &path);
         let name = slot_name(key);
         let slot = dir.join(&name);
-        let fallback = fallback_dir().map(|dir| dir.join(&name));
+        let fallback = fallback_dir(namespace).map(|dir| dir.join(&name));
         let previous = read_slot(&slot, key);
         let fallback_record = fallback
             .as_deref()
@@ -55,7 +63,7 @@ impl DeltaRead {
         let previous = [fallback_record, previous]
             .into_iter()
             .flatten()
-            .max_by_key(|&(_, timestamp)| timestamp);
+            .max_by_key(|&(_, timestamp, _)| timestamp);
         if !enabled && previous.is_none() {
             return None;
         }
@@ -68,20 +76,34 @@ impl DeltaRead {
     }
 
     pub(crate) fn unchanged_since(&self, content: u64, now: u64) -> Option<u64> {
-        let (hash, ts) = self.previous?;
+        let (hash, ts, _) = self.previous?;
         let age = now.checked_sub(ts)?;
         (hash == content && age <= TTL_SECS).then_some(ts)
     }
 
     pub(crate) fn remember(&self, content: u64, now: u64) {
-        if !self.write_slot(&self.slot, content, now, false)
+        self.remember_range(content, now, None);
+    }
+
+    pub(crate) fn previous_range(&self, content: u64, now: u64) -> Option<(usize, usize, u64)> {
+        let since = self.unchanged_since(content, now)?;
+        let (start, end) = self.previous?.2?;
+        Some((start, end, since))
+    }
+
+    pub(crate) fn remember_range(&self, content: u64, now: u64, range: Option<(usize, usize)>) {
+        let mut record = format!("{} {content} {now}", self.key);
+        if let Some((start, end)) = range {
+            record.push_str(&format!(" {start} {end}"));
+        }
+        if !self.write_slot(&self.slot, &record, false)
             && let Some(slot) = &self.fallback
         {
-            self.write_slot(slot, content, now, true);
+            self.write_slot(slot, &record, true);
         }
     }
 
-    fn write_slot(&self, slot: &Path, content: u64, now: u64, private: bool) -> bool {
+    fn write_slot(&self, slot: &Path, record: &str, private: bool) -> bool {
         let Some(dir) = slot.parent() else {
             return false;
         };
@@ -92,8 +114,7 @@ impl DeltaRead {
         let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&tmp) else {
             return false;
         };
-        if writeln!(file, "{} {content} {now}", self.key).is_ok() && fs::rename(&tmp, slot).is_ok()
-        {
+        if writeln!(file, "{record}").is_ok() && fs::rename(&tmp, slot).is_ok() {
             return true;
         }
         let _ = fs::remove_file(tmp);
@@ -101,9 +122,11 @@ impl DeltaRead {
     }
 }
 
-fn read_slot(path: &Path, key: u64) -> Option<(u64, u64)> {
-    // A slot contains three decimal u64s, two spaces, and a newline.
-    const MAX_RECORD_BYTES: u64 = 63;
+type SlotRecord = (u64, u64, Option<(usize, usize)>);
+
+fn read_slot(path: &Path, key: u64) -> Option<SlotRecord> {
+    // Three decimal u64s and two optional line numbers.
+    const MAX_RECORD_BYTES: u64 = 105;
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
         return None;
@@ -141,10 +164,16 @@ fn read_slot(path: &Path, key: u64) -> Option<(u64, u64)> {
     if fields.next()?.parse::<u64>().ok()? != key {
         return None;
     }
-    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+    let content = fields.next()?.parse().ok()?;
+    let ts = fields.next()?.parse().ok()?;
+    let range = match fields.next() {
+        Some(start) => Some((start.parse().ok()?, fields.next()?.parse().ok()?)),
+        None => None,
+    };
+    fields.next().is_none().then_some((content, ts, range))
 }
 
-fn fallback_dir() -> Option<PathBuf> {
+fn fallback_dir(namespace: &str) -> Option<PathBuf> {
     let user = env::var("USER").ok()?;
     if user.is_empty()
         || !user
@@ -153,7 +182,7 @@ fn fallback_dir() -> Option<PathBuf> {
     {
         return None;
     }
-    Some(PathBuf::from(format!("/tmp/trm-{CACHE_NAMESPACE}-{user}")))
+    Some(PathBuf::from(format!("/tmp/trm-{namespace}-{user}")))
 }
 
 fn is_private_dir(path: &Path) -> bool {
@@ -229,7 +258,7 @@ mod tests {
         assert_eq!(name.len(), 3);
         let slot = dir.join(name);
         fs::write(&slot, format!("{key} 123 456\n")).unwrap();
-        assert_eq!(read_slot(&slot, key), Some((123, 456)));
+        assert_eq!(read_slot(&slot, key), Some((123, 456, None)));
         assert_eq!(read_slot(&slot, other), None);
         fs::remove_dir_all(dir).unwrap();
     }
