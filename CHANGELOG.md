@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Show the model for Antigravity desktop sessions**. Live events and stats now look up the model in the matching desktop or CLI transcript when an event records only the agent name.
+
+### Improvements
+
+- **Measure savings from overlapping range reads**. `trm stats --recommend` and the UI Recommendations tab show how much output a reminder could save when the same session rereads unchanged lines within 15 minutes. After at least five overlaps and 1,500 estimated tokens of savings, the tab offers to enable `delta_ranges` under `[read]`.
+- **Try range shortening on a single read** with `trm read --delta <file> -r START-END`. TRM replaces the overlap with a reminder only if that saves bytes. Use `--raw` to print the complete range.
+
 ## v0.3.21 — Shorter Agent Rules and Adoption That Counts What Can Be Trimmed
 
 ### Fixes
