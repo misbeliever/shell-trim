@@ -615,17 +615,24 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
 
 #[test]
 fn stats_resolves_unknown_model_from_session_transcript() {
-    let fake_home = temp_dir("model_resolve");
+    assert_antigravity_session_model("antigravity-cli", "gemini-4-neon-medium");
+    assert_antigravity_session_model("antigravity", "gemini-4-neon-high");
+}
+
+fn assert_antigravity_session_model(client: &str, model: &str) {
+    let fake_home = temp_dir(client);
     let log = fake_home.join("events.jsonl");
     let session_id = "test-conv-1234";
     let transcript_dir = fake_home
-        .join(".gemini/antigravity-cli/brain")
+        .join(".gemini")
+        .join(client)
+        .join("brain")
         .join(session_id)
         .join(".system_generated/logs");
     fs::create_dir_all(&transcript_dir).unwrap();
     fs::write(
         transcript_dir.join("transcript.jsonl"),
-        "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-medium\"}\n",
+        format!("{{\"type\":\"PLANNER_RESPONSE\",\"model\":\"{model}\"}}\n"),
     )
     .unwrap();
 
@@ -649,7 +656,7 @@ fn stats_resolves_unknown_model_from_session_transcript() {
     assert!(stats.status.success());
     let out = String::from_utf8(stats.stdout).unwrap();
     assert!(
-        out.contains("google/gemini-4-neon-medium"),
+        out.contains(&format!("google/{model}")),
         "expected resolved model in stats: {out}"
     );
 

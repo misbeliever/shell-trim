@@ -726,17 +726,16 @@ fn resolve_session_model_timeline(
     session_id: &str,
 ) -> Vec<(u64, String, String)> {
     let candidate: Option<PathBuf> = match agent {
-        "agy" | "antigravity" => {
-            let p = home
-                .join(".gemini")
-                .join("antigravity-cli")
-                .join("brain")
-                .join(session_id)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            p.exists().then_some(p)
-        }
+        "agy" | "antigravity" => ["antigravity-cli", "antigravity"]
+            .into_iter()
+            .map(|client| {
+                home.join(".gemini")
+                    .join(client)
+                    .join("brain")
+                    .join(session_id)
+                    .join(".system_generated/logs/transcript.jsonl")
+            })
+            .find(|path| path.is_file()),
         "copilot" => {
             let p = home
                 .join(".copilot")
