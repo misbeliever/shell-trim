@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.22 — Overlapping Range Reads and Antigravity Model Attribution
 
 ### Fixes
 
