@@ -525,34 +525,47 @@ fn trm_rg_searches_piped_stdin_instead_of_directory() {
         "piped rg should omit <stdin> prefix: {s}"
     );
 
-    // Multi-match piped input: must omit `<stdin> (N)` header and still cap matches
-    let mut multi = trm_command()
-        .current_dir(&dir)
-        .args(["rg", "hit", "--no-stats"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let payload: String = (1..=10).map(|i| format!("hit_{i}\n")).collect();
-    multi
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
-    let multi_out = multi.wait_with_output().unwrap();
-    assert!(multi_out.status.success());
-    let ms = String::from_utf8(multi_out.stdout).unwrap();
-    assert!(
-        !ms.contains("<stdin>"),
-        "multi-match piped rg leaked <stdin> header: {ms}"
-    );
-    assert!(ms.contains("1: hit_1"), "got: {ms}");
-    assert!(
-        ms.contains("+4 more matches over the per-file limit"),
-        "expected per-file cap on piped input: {ms}"
-    );
+    for (count, limits, shown, omission) in [
+        (19, &[][..], 19, None),
+        (
+            53,
+            &[][..],
+            50,
+            Some("+3 more matches over the total limit"),
+        ),
+        (
+            19,
+            &["--per-file", "6"][..],
+            6,
+            Some("+13 more matches over the per-file limit"),
+        ),
+    ] {
+        let mut child = trm_command()
+            .current_dir(&dir)
+            .args(["rg", "hit", "--no-stats"])
+            .args(limits)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload: String = (1..=count).map(|i| format!("hit_{i:02}\n")).collect();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains("<stdin>"), "{stdout}");
+        assert_eq!(stdout.matches("hit_").count(), shown, "{stdout}");
+        match omission {
+            Some(message) => assert!(stdout.contains(message), "{stdout}"),
+            None => assert!(!stdout.contains("more matches"), "{stdout}"),
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

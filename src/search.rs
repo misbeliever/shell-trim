@@ -528,13 +528,19 @@ fn format_grouped_or_raw(
         opts.per_file.unwrap_or(cfg.rg_per_file)
     };
     let max_chars = opts.max_chars.unwrap_or(cfg.rg_max_chars);
-    let formatted = format_matches(raw_str, max_total, per_file, max_chars);
+    let formatted = format_matches(
+        raw_str,
+        max_total,
+        per_file,
+        max_chars,
+        opts.per_file.is_some(),
+    );
     // A limit that was asked for holds even where cutting makes the output longer
     let asked = opts.max_total.is_some() || opts.per_file.is_some() || opts.max_chars.is_some();
     let cuts = asked
         && !opts.all
         && formatted.as_ref().map(|(text, _)| text)
-            != format_matches(raw_str, usize::MAX, usize::MAX, usize::MAX)
+            != format_matches(raw_str, usize::MAX, usize::MAX, usize::MAX, false)
                 .as_ref()
                 .map(|(text, _)| text);
     match formatted {
@@ -686,6 +692,7 @@ fn format_matches(
     max_total: usize,
     per_file: usize,
     max_chars: usize,
+    cap_stdin_per_file: bool,
 ) -> Option<(String, u8)> {
     let mut order: Vec<&str> = Vec::new();
     let mut groups: BTreeMap<&str, Vec<MatchLine<'_>>> = BTreeMap::new();
@@ -712,6 +719,11 @@ fn format_matches(
     let mut overflow_matches: usize = 0;
 
     let stdin_only = order.len() == 1 && order[0] == "<stdin>";
+    let per_file = if stdin_only && !cap_stdin_per_file {
+        usize::MAX
+    } else {
+        per_file
+    };
 
     for path in order {
         let items = &groups[path];
@@ -917,7 +929,7 @@ mod tests {
     #[test]
     fn one_unexpected_row_among_matches_stops_grouping() {
         let rows = "a\x001:needle\na\x002-context\n\x00\nb\x009:needle\n";
-        assert!(format_matches(rows, 50, 6, 180).is_some());
+        assert!(format_matches(rows, 50, 6, 180, false).is_some());
         for odd in [
             "a: binary file matches",
             "",
@@ -927,7 +939,10 @@ mod tests {
             "a\x001;x",
         ] {
             let mixed = format!("{rows}{odd}\nc\x003:needle\n");
-            assert!(format_matches(&mixed, 50, 6, 180).is_none(), "{odd:?}");
+            assert!(
+                format_matches(&mixed, 50, 6, 180, false).is_none(),
+                "{odd:?}"
+            );
             assert!(try_expand_blocks(&mixed, true).is_none(), "{odd:?}");
         }
     }
