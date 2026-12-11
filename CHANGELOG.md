@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.23 — Fewer Ripgrep Retries and Complete Piped File Lists
 
 ### Fixes
 
