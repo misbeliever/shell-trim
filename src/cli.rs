@@ -287,7 +287,7 @@ and its flags are among -rRniwxEFHIsv, -A/-B/-C, --include=, --exclude[-dir]=):
       --no-block         skip the automatic expansion that rg_auto_block = true turns on
       --max <N>          cap total shown matches (rg default: 50); for grep, give it
                          before grep's own arguments
-      --per-file <N>     rg only: cap matches per file (default: 6)
+      --per-file <N>     rg only: cap matches per file (default: 6 for multiple files)
       --max-chars <N>    truncate matched lines longer than N chars (default: 180);
                          for grep, give it before grep's own arguments
       --raw              pass through raw rg output unmodified

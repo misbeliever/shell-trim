@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Show more matches from one file or a pipe**. `trm rg` uses the total match budget (50 by default) for stdin and searches with one matching file. An explicit `--per-file` still applies, and file searches honor a nondefault `rg_per_file` setting.
+- **Keep file lists intact in pipelines and redirects**. `trm rg --files`, `-l`, and `--files-without-match` pass through the complete native path list when stdout is not a terminal. Terminal listings still group and cap paths.
+
 ## v0.3.22 — Overlapping Range Reads and Antigravity Model Attribution
 
 ### Fixes

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -36,6 +36,9 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     let files = form == RgForm::Files;
     if files {
         warn_unapplied(opts, "a file list has no such limit", Unapplied::All);
+        if !io::stdout().is_terminal() {
+            return run_native_rg(opts);
+        }
     }
 
     let mut cmd = Command::new("rg");
@@ -692,7 +695,7 @@ fn format_matches(
     max_total: usize,
     per_file: usize,
     max_chars: usize,
-    cap_stdin_per_file: bool,
+    explicit_per_file: bool,
 ) -> Option<(String, u8)> {
     let mut order: Vec<&str> = Vec::new();
     let mut groups: BTreeMap<&str, Vec<MatchLine<'_>>> = BTreeMap::new();
@@ -719,7 +722,10 @@ fn format_matches(
     let mut overflow_matches: usize = 0;
 
     let stdin_only = order.len() == 1 && order[0] == "<stdin>";
-    let per_file = if stdin_only && !cap_stdin_per_file {
+    let per_file = if order.len() == 1
+        && !explicit_per_file
+        && (stdin_only || per_file == Config::default().rg_per_file)
+    {
         usize::MAX
     } else {
         per_file

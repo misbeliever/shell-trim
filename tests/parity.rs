@@ -1359,7 +1359,7 @@ fn rg_says_when_a_trm_option_cannot_apply() {
 fn rg_searches_standard_input_once() {
     use std::io::Write;
     let dir = workspace("rg_stdin");
-    let input: String = (1..=40).map(|i| format!("needle {i}\n")).collect();
+    let input: String = (1..=53).map(|i| format!("needle {i}\n")).collect();
     let mut child = Command::new(env!("CARGO_BIN_EXE_trm"))
         .args(["rg", "needle"])
         .current_dir(&dir)
@@ -1378,7 +1378,7 @@ fn rg_searches_standard_input_once() {
     let out = text(&child.wait_with_output().unwrap().stdout);
     assert!(out.starts_with("1: needle 1\n"), "{out}");
     assert!(
-        out.contains("+34 more matches over the per-file limit"),
+        out.contains("+3 more matches over the total limit"),
         "{out}"
     );
     let _ = fs::remove_dir_all(&dir);

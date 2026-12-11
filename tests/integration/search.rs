@@ -310,6 +310,88 @@ fn grep_limits_are_taken_only_before_greps_own_arguments() {
 }
 
 #[test]
+fn rg_single_matching_file_uses_total_budget_by_default() {
+    let dir = temp_dir("rg_single_file_budget");
+    let file = "single_matching_file.toml";
+    fs::write(
+        dir.join(file),
+        (1..=16)
+            .map(|i| format!("needle_{i:02}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    fs::write(dir.join("other.txt"), "no match\n").unwrap();
+    let config = dir.join(".trm-test.toml");
+    let run = |limits: &[&str], path: &str| {
+        let out = trm_command()
+            .current_dir(&dir)
+            .env("TRM_CONFIG", &config)
+            .args(["rg", "--no-stats", "--no-block"])
+            .args(limits)
+            .args(["needle", path])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for path in [file, "."] {
+        let all = run(&[], path);
+        assert_eq!(all.matches("needle_").count(), 16, "{all}");
+    }
+    let total = run(&["--max", "10"], file);
+    assert!(total.contains("+6 more over the total limit"), "{total}");
+    let explicit = run(&["--per-file", "6"], file);
+    assert!(
+        explicit.contains("+10 more over the per-file limit"),
+        "{explicit}"
+    );
+    fs::write(&config, "[rg]\nper_file = 4\n").unwrap();
+    let configured = run(&[], file);
+    assert!(
+        configured.contains("+12 more over the per-file limit"),
+        "{configured}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rg_file_lists_keep_every_native_path_in_captured_output() {
+    let dir = temp_dir("rg_file_list_capture");
+    let nested = "long_repeated_directory_name_for_test_file_list";
+    fs::create_dir(dir.join(nested)).unwrap();
+    for i in 0..90 {
+        fs::write(
+            dir.join(nested).join(format!("path_{i:02}.txt")),
+            "needle\n",
+        )
+        .unwrap();
+    }
+    for args in [
+        &["--files"][..],
+        &["-l", "needle"],
+        &["--files-without-match", "absent"],
+    ] {
+        let ours = trm_command()
+            .current_dir(&dir)
+            .args(["rg", "--no-stats", "--sort", "path"])
+            .args(args)
+            .output()
+            .unwrap();
+        let native = Command::new("rg")
+            .current_dir(&dir)
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .args(["--sort", "path"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(ours.status.success(), "{args:?}: {:?}", ours.stderr);
+        assert_eq!(ours.stdout, native.stdout, "{args:?}");
+        assert_eq!(String::from_utf8(ours.stdout).unwrap().lines().count(), 90);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rg_limit_notices_name_the_limit_that_dropped_matches() {
     let dir = temp_dir("rg_limit_notice");
     fs::write(dir.join("a.txt"), "needle line\n".repeat(30)).unwrap();

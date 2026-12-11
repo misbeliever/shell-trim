@@ -1462,8 +1462,11 @@ fn ripgrep_tuning_uses_only_searches_affected_by_its_settings() {
         );
         for i in 0..5 {
             let session = format!("ripgrep-{i}");
-            run(&session, &["rg", "needle", "a.txt"]);
-            run(&session, &["rg", "--raw", "needle", "a.txt"]);
+            run(&session, &["rg", "needle", "a.txt", "uncapped.txt"]);
+            run(
+                &session,
+                &["rg", "--raw", "needle", "a.txt", "uncapped.txt"],
+            );
         }
         let mixed = report();
         assert!(
