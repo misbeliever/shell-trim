@@ -4,6 +4,7 @@
 
 ### Fixes
 
+- **Finish formatted range reads on open pipes**. Bounded reads such as `trm read - -r 3-4 -L` return once the last requested line is complete. Outlines and whole-file fingerprints still require the full input.
 - **Verify search matches before expanding blocks**. `trm rg` keeps the captured results for stdin and falls back to them if a matching line has changed since ripgrep read it.
 - **Keep search matches visible when context is trimmed**. `trm rg` reserves space for matching lines across files before adding nearby context from `-A`, `-B`, or `-C`. Omission notices distinguish matches from context.
 

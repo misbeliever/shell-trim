@@ -154,10 +154,10 @@ fn run_single(
         Some(r) => {
             let scan = if range_cache.is_some() {
                 RangeScan::Fingerprint
-            } else if exact {
-                RangeScan::Selected
-            } else {
+            } else if mode == ReadMode::Outline {
                 RangeScan::Count
+            } else {
+                RangeScan::Selected
             };
             read_range(path, r, scan)?
         }
@@ -172,16 +172,18 @@ fn run_single(
         return skip_binary(input.file_bytes);
     }
 
+    // Reaching the requested end already proves the start exists.
+    if let (Some(r), Some(total_lines)) = (range, input.total_lines) {
+        if total_lines == 0 {
+            return Ok(());
+        }
+        check_start(r, total_lines)?;
+    }
+
     // An unformatted range is the file's own bytes
     if let Some(r) = range
         && exact
     {
-        if let Some(total_lines) = input.total_lines {
-            if total_lines == 0 {
-                return Ok(());
-            }
-            check_start(r, total_lines)?;
-        }
         let lang = Language::detect(path, opts.lang_override.as_deref());
         if let (Some(cache), Some(hash)) = (range_cache, input.hash) {
             let total_lines = input.total_lines.expect("fingerprinting scans to EOF");
@@ -241,13 +243,16 @@ fn run_single(
     }
 
     let (content, marker) = decode_marked(path, &input.bytes)?;
-    // With a range, these are the selected lines only
     let all_lines: Vec<&str> = split_lines_preserving_cr(&content);
-    let total_lines = input.total_lines.unwrap_or(all_lines.len());
-
-    if total_lines == 0 {
+    if all_lines.is_empty() {
         return Ok(());
     }
+    // A selected slice cannot supply the file's line count. Zero logs as unknown.
+    let total_lines = if range.is_some() {
+        input.total_lines.unwrap_or(0)
+    } else {
+        all_lines.len()
+    };
 
     let lang = Language::detect(path, opts.lang_override.as_deref());
 
@@ -257,10 +262,6 @@ fn run_single(
             .map_err(|message| unmark(&message, marker));
     }
 
-    // The requested range (1-based inclusive) is what was read
-    if let Some(r) = range {
-        check_start(r, total_lines)?;
-    }
     let slice_start_1based = range.map_or(1, |r| r.start);
     let slice_lines: &[&str] = &all_lines;
 

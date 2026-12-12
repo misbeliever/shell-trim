@@ -1405,6 +1405,32 @@ fn minified_json_triggers_byte_guard_in_auto_and_passes_raw() {
 }
 
 #[test]
+fn numbered_range_finishes_while_stdin_is_still_open() {
+    use std::process::Stdio;
+    let dir = temp_dir("numbered_range");
+    let log = dir.join("events.jsonl");
+    let mut child = telemetry_command(&log)
+        .args(["read", "-", "-r", "3-4", "-L"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    writer.write_all(b"one\ntwo\nthree\nfour\n").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || tx.send(child.wait_with_output().unwrap()).unwrap());
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(writer);
+    waiter.join().unwrap();
+    let output = result.expect("numbered range waited for EOF");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b" 3| three\n 4| four\n");
+    let event = fs::read_to_string(log).unwrap();
+    assert!(event.contains("\"total_lines\":null"), "{event}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_raw_read_prints_as_it_reads() {
     use std::io::{Read, Write};
     use std::process::Stdio;
