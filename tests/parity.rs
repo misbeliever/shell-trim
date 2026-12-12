@@ -164,6 +164,45 @@ fn rg_matches_are_native_and_omissions_are_counted() {
 }
 
 #[test]
+fn rg_reserves_space_for_matches_before_context() {
+    let dir = workspace("rg_context_budget");
+    write(
+        &dir,
+        "a.txt",
+        &format!("{}needle a\nafter\n", "before\n".repeat(60)),
+    );
+    write(&dir, "b.txt", "before\nneedle b\nafter\n");
+    let search = |args: &[&str]| {
+        let out = trm(&dir, &[&["rg"][..], args].concat());
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stdout)
+    };
+    let before = search(&["-B60", "needle", "a.txt"]);
+    let (shown, omitted) = rg_facts(&before);
+    assert_eq!((shown.len(), omitted), (50, 11), "{before}");
+    assert_eq!(shown.first().unwrap().1, 12);
+    assert_eq!(shown.last().unwrap().2, "needle a");
+    assert!(before.contains("11 context"), "{before}");
+
+    for limit in ["--max", "--per-file"] {
+        let one = search(&["-C1", limit, "1", "needle", "b.txt"]);
+        assert!(one.contains("2: needle b"), "{one}");
+        assert!(one.contains("+2 context"), "{one}");
+        assert!(!one.contains("before") && !one.contains("after"), "{one}");
+    }
+
+    let both = search(&["--sort", "path", "-C1", "--max", "2", "needle", "."]);
+    let (shown, omitted) = rg_facts(&both);
+    assert_eq!(
+        shown.iter().map(|h| h.2.as_str()).collect::<Vec<_>>(),
+        ["needle a", "needle b"],
+        "{both}"
+    );
+    assert_eq!(omitted, 4, "{both}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rg_expanded_blocks_are_the_files_own_lines() {
     let dir = rg_fixture("rg_block");
     let out = text(&trm(&dir, &["rg", "--block", "needle 17", "d"]).stdout);

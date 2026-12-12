@@ -165,6 +165,8 @@ trm read src/big.ts --outline
 | `-l`, `--files`, `--files-without-match` | Grouped on a terminal. Pipes and redirects get native output. |
 | Anything else, including `-c`, `-o`, `-r`, `--column`, `--json` and `--stats` | `rg` itself: its own bytes, exit status and terminal |
 
+For `-A`, `-B`, and `-C`, matching lines take priority over context across all files. Remaining space goes to nearby context in file order. Omission notices distinguish skipped matches from context.
+
 When only one file matches, `trm rg` uses the total match budget unless you pass `--per-file` or change the configured per-file limit from its default of six.
 
 **With `RIPGREP_CONFIG_PATH` set, every search is `rg` itself**, because a config can change what any option prints, so there are no `rg` savings. `--max`, `--per-file` and `--max-chars` turn automatic expansion off and apply even when the cut result is longer than native output; an explicit `--block` takes precedence over them. When a run cannot honor `--block` or one of those limits, including when captured output cannot be parsed, one line on stderr says so. If any captured line is not a match or context row (a binary-file message, a name containing a newline, text that is not UTF-8), every captured line is printed. The search runs once. That output, and grouped searches that would not be shorter, still carry the file names and line numbers TRM asked for.

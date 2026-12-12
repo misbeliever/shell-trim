@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Keep search matches visible when context is trimmed**. `trm rg` reserves space for matching lines across files before adding nearby context from `-A`, `-B`, or `-C`. Omission notices distinguish matches from context.
+
 ## v0.3.24 — Reliable Range Reads and Retry Reporting
 
 ### Fixes

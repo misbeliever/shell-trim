@@ -714,6 +714,50 @@ fn parse_rows(raw: &str) -> Option<Vec<Row<'_>>> {
         .collect()
 }
 
+/// Keep the closest context lines, breaking ties in source order. Only needed
+/// when at least one, but not all, context lines fit alongside the matches.
+fn trim_context(items: &mut Vec<MatchLine<'_>>, limit: usize) -> Option<()> {
+    let mut ranks = Vec::with_capacity(items.len());
+    let mut previous = None;
+    for (i, row) in items.iter().enumerate() {
+        let line = row.line_num.parse::<usize>().ok()?;
+        if row.sep == ':' {
+            previous = Some(line);
+        }
+        ranks.push((previous.map_or(usize::MAX, |n| line.abs_diff(n)), i));
+    }
+    let mut next = None;
+    for (row, (distance, _)) in items.iter().zip(&mut ranks).rev() {
+        let line = row.line_num.parse::<usize>().ok()?;
+        if row.sep == ':' {
+            next = Some(line);
+        }
+        if let Some(n) = next {
+            *distance = (*distance).min(line.abs_diff(n));
+        }
+    }
+    let (keep, _, _) = ranks.select_nth_unstable(limit);
+    keep.sort_unstable_by_key(|&(_, i)| i);
+    // Each source index is at least its destination, so later picks stay intact.
+    for (dest, &(_, src)) in keep.iter().enumerate() {
+        items.swap(dest, src);
+    }
+    items.truncate(limit);
+    Some(())
+}
+
+fn omitted_rows(matches: usize, context: usize) -> String {
+    let lines = if context == 1 { "line" } else { "lines" };
+    match (matches, context) {
+        (0, n) => format!("{n} context {lines}"),
+        (n, 0) => format!("{n} more matches"),
+        (m, c) => {
+            let hits = if m == 1 { "match" } else { "matches" };
+            format!("{} rows ({m} {hits}, {c} context {lines})", m + c)
+        }
+    }
+}
+
 /// `None` unless every row is understood and at least one is a row.
 fn format_matches(
     raw: &str,
@@ -723,13 +767,15 @@ fn format_matches(
     explicit_per_file: bool,
 ) -> Option<(String, u8)> {
     let mut order: Vec<&str> = Vec::new();
-    let mut groups: BTreeMap<&str, Vec<MatchLine<'_>>> = BTreeMap::new();
+    let mut groups: BTreeMap<&str, (usize, Vec<MatchLine<'_>>)> = BTreeMap::new();
 
     for (path, num, sep, text) in parse_rows(raw)? {
-        if !groups.contains_key(path) {
+        let (matches, items) = groups.entry(path).or_default();
+        if items.is_empty() {
             order.push(path);
         }
-        groups.entry(path).or_default().push(MatchLine {
+        *matches += usize::from(sep == ':');
+        items.push(MatchLine {
             line_num: num,
             sep,
             text,
@@ -745,6 +791,7 @@ fn format_matches(
     let mut cap_hits = 0;
     let mut overflow_files: Vec<(&str, usize)> = Vec::new();
     let mut overflow_matches: usize = 0;
+    let mut overflow_context = 0;
 
     let stdin_only = order.len() == 1 && order[0] == "<stdin>";
     let per_file = if order.len() == 1
@@ -756,16 +803,25 @@ fn format_matches(
         per_file
     };
 
+    // Context in an early file must not displace a match in a later file.
+    let reserved: usize = groups
+        .values()
+        .map(|&(matches, _)| matches.min(per_file))
+        .sum();
+    let mut context_left = max_total.saturating_sub(reserved);
+
     for path in order {
-        let items = &groups[path];
+        let (matches, mut items) = groups.remove(path)?;
+        let count = items.len();
         if shown_total >= max_total {
             cap_hits |= telemetry::RG_TOTAL_CAP_HIT;
-            overflow_files.push((path, items.len()));
-            overflow_matches += items.len();
+            overflow_files.push((path, count));
+            overflow_matches += matches;
+            overflow_context += count - matches;
             continue;
         }
 
-        let remaining_budget = max_total.saturating_sub(shown_total);
+        let remaining_budget = (max_total - shown_total).min(matches.saturating_add(context_left));
         let limit = per_file.min(remaining_budget);
         let cap = if per_file <= remaining_budget {
             "per-file"
@@ -781,58 +837,53 @@ fn format_matches(
             }
         };
 
-        if stdin_only {
-            let take = items.len().min(limit);
-            for m in &items[..take] {
-                let clean = truncate_clean(m.text, max_chars);
-                out.push_str(m.line_num);
-                out.push(m.sep);
-                out.push(' ');
-                out.push_str(&clean);
-                out.push('\n');
+        let take = count.min(limit);
+        let shown_context = take.saturating_sub(matches);
+        context_left -= shown_context;
+        shown_total += take;
+        if count > take {
+            cap_hits |= binding_caps;
+            if shown_context > 0 {
+                trim_context(&mut items, take)?;
+            } else if count > matches {
+                items.retain(|m| m.sep == ':');
             }
-            if items.len() > take {
-                cap_hits |= binding_caps;
-                let omitted = items.len() - take;
-                out.push_str(&format!(
-                    "… (+{omitted} more matches over the {cap} limit — pass --all)\n"
-                ));
-            }
-            shown_total += take;
-            continue;
         }
 
-        if items.len() == 1 {
+        if !stdin_only && count == 1 && take == 1 {
             let m = &items[0];
-            let clean = truncate_clean(m.text, max_chars);
-            out.push_str(path);
-            out.push(':');
+            out.push_str(&format!(
+                "{path}:{}: {}\n",
+                m.line_num,
+                truncate_clean(m.text, max_chars)
+            ));
+            continue;
+        }
+        let indent = if stdin_only { "" } else { "  " };
+        if !stdin_only {
+            out.push_str(&format!("{path} ({count})\n"));
+        }
+        for m in &items[..take] {
+            out.push_str(indent);
             out.push_str(m.line_num);
-            out.push_str(": ");
-            out.push_str(&clean);
+            out.push(m.sep);
+            out.push(' ');
+            out.push_str(&truncate_clean(m.text, max_chars));
             out.push('\n');
-            shown_total += 1;
-        } else {
-            out.push_str(path);
-            out.push_str(" (");
-            out.push_str(&items.len().to_string());
-            out.push_str(")\n");
-            let take = items.len().min(limit);
-            for m in &items[..take] {
-                let clean = truncate_clean(m.text, max_chars);
-                out.push_str("  ");
-                out.push_str(m.line_num);
-                out.push(m.sep);
-                out.push(' ');
-                out.push_str(&clean);
-                out.push('\n');
-            }
-            shown_total += take;
-            if items.len() > take {
-                cap_hits |= binding_caps;
-                let rem = items.len() - take;
-                out.push_str(&format!("  … (+{rem} more over the {cap} limit)\n"));
-            }
+        }
+        if count > take {
+            let omitted = if !stdin_only && matches == count {
+                format!("{} more", count - take)
+            } else {
+                omitted_rows(
+                    matches.saturating_sub(take),
+                    count - matches - shown_context,
+                )
+            };
+            let hint = if stdin_only { " — pass --all" } else { "" };
+            out.push_str(&format!(
+                "{indent}… (+{omitted} over the {cap} limit{hint})\n"
+            ));
         }
     }
 
@@ -853,8 +904,9 @@ fn format_matches(
         } else {
             String::new()
         };
+        let omitted = omitted_rows(overflow_matches, overflow_context);
         out.push_str(&format!(
-            "[trm: +{overflow_matches} more matches over the total limit in {} files ({}{more_suffix}) — narrow path/pattern or pass --all]\n",
+            "[trm: +{omitted} over the total limit in {} files ({}{more_suffix}) — narrow path/pattern or pass --all]\n",
             overflow_files.len(),
             preview.join(", ")
         ));
@@ -976,6 +1028,30 @@ mod tests {
             );
             assert!(try_expand_blocks(&mixed, true).is_none(), "{odd:?}");
         }
+    }
+
+    #[test]
+    fn context_limits_preserve_order_and_count_omissions_by_kind() {
+        let rows =
+            "<stdin>\x001-before\n<stdin>\x002:first\n<stdin>\x003-after\n<stdin>\x004:second\n";
+        let (out, caps) = format_matches(rows, 1, 6, 180, false).unwrap();
+        assert_eq!(caps, telemetry::RG_TOTAL_CAP_HIT);
+        assert!(
+            out.starts_with("2: first\n… (+3 rows (1 match, 2 context lines)"),
+            "{out}"
+        );
+        let (out, _) = format_matches(rows, 3, 6, 180, false).unwrap();
+        assert!(
+            out.starts_with("1- before\n2: first\n4: second\n… (+1 context line "),
+            "{out}"
+        );
+
+        let files = "a\x001:first\na\x002-after\nb\x001-before\nb\x002:second\n";
+        let (out, _) = format_matches(files, 1, 6, 180, false).unwrap();
+        assert!(
+            out.contains("+2 rows (1 match, 1 context line) over the total limit"),
+            "{out}"
+        );
     }
 
     #[test]
