@@ -784,7 +784,13 @@ pub fn command_fingerprint(program: &str, args: &[String]) -> Option<String> {
     Some(format!("{hash:016x}"))
 }
 
-fn search_fingerprint(key: &[u8; 16], cwd: &Path, engine: &str, args: &[String]) -> String {
+fn search_fingerprint(
+    key: &[u8; 16],
+    cwd: &Path,
+    engine: &str,
+    args: &[String],
+    stdin_rows: Option<&[u8]>,
+) -> String {
     use std::hash::Hasher;
 
     // SipHash is a keyed hash; std offers no other way to choose the key
@@ -801,6 +807,11 @@ fn search_fingerprint(key: &[u8; 16], cwd: &Path, engine: &str, args: &[String])
         hash.write(part);
         hash.write_u8(0);
     }
+    if let Some(rows) = stdin_rows {
+        // A separate domain from ordinary command arguments, which end in NUL.
+        hash.write(rows);
+        hash.write_u8(1);
+    }
     format!("{:016x}", hash.finish())
 }
 
@@ -816,6 +827,7 @@ pub(crate) fn logged_search_fingerprint(
         cwd,
         engine,
         args,
+        None,
     ))
 }
 
@@ -1227,6 +1239,7 @@ fn rg_location(cwd: &Path, args: &[String]) -> Option<(String, bool)> {
 fn grep_location(cwd: &Path, args: &[String]) -> Option<(String, bool)> {
     let mut args = args.iter().map(String::as_str);
     let mut explicit_pattern = false;
+    let mut recursive = false;
     let mut positional = Vec::new();
     while let Some(arg) = args.next() {
         // Native grep can stop interpreting flags at the first operand.
@@ -1251,10 +1264,12 @@ fn grep_location(cwd: &Path, args: &[String]) -> Option<(String, bool)> {
             arg if ["--include=", "--exclude=", "--exclude-dir="]
                 .iter()
                 .any(|prefix| arg.starts_with(prefix)) => {}
-            "--recursive" | "--line-number" | "--ignore-case" | "--fixed-strings"
-            | "--extended-regexp" | "--invert-match" | "--color=never" => {}
+            "--recursive" => recursive = true,
+            "--line-number" | "--ignore-case" | "--fixed-strings" | "--extended-regexp"
+            | "--invert-match" | "--color=never" => {}
             arg if arg.starts_with('-') && arg != "-" => {
                 for (offset, flag) in arg[1..].char_indices() {
+                    recursive |= matches!(flag, 'r' | 'R');
                     if "efABCm".contains(flag) {
                         if offset + 2 == arg.len() {
                             args.next()?;
@@ -1270,7 +1285,11 @@ fn grep_location(cwd: &Path, args: &[String]) -> Option<(String, bool)> {
             _ => positional.push(arg),
         }
     }
-    search_path_label(cwd, positional.get(usize::from(!explicit_pattern)..)?)
+    let paths = positional.get(usize::from(!explicit_pattern)..)?;
+    if (paths.is_empty() && !recursive) || paths.contains(&"-") {
+        return Some(("stdin".into(), false));
+    }
+    search_path_label(cwd, paths)
 }
 
 fn search_path_label(cwd: &Path, paths: &[&str]) -> Option<(String, bool)> {
@@ -1352,6 +1371,7 @@ pub fn log_search_event(
     out_bytes: usize,
     search_tuning: u8,
     config: Option<&ConfigSnapshot>,
+    stdin_rows: Option<&[u8]>,
 ) {
     if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
         return;
@@ -1369,6 +1389,8 @@ pub fn log_search_event(
         search_tuning
     };
     let location = target.map(|(label, _)| label);
+    // grep streams directly to stdout on retries, so we cannot compare piped results.
+    let key = key.filter(|_| engine != "grep" || location.as_deref() != Some("stdin"));
     // Until one cleanup of older search text has fully succeeded, every search retries.
     // The marker is separate from the key: an interrupted cleanup leaves it missing.
     // Named after the log: several custom logs may share one folder
@@ -1384,7 +1406,7 @@ pub fn log_search_event(
         "rg",
         engine,
         key.zip(cwd)
-            .map(|(key, cwd)| search_fingerprint(&key, &cwd, engine, args)),
+            .map(|(key, cwd)| search_fingerprint(&key, &cwd, engine, args, stdin_rows)),
         location,
         "search",
         req_mode,

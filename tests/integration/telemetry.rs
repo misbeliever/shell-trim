@@ -318,6 +318,51 @@ fn telemetry_scopes_misses_per_agent_and_model() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn piped_search_retries_require_matching_results() {
+    use std::process::Stdio;
+
+    let dir = temp_dir("piped_search_retries");
+    let log = dir.join("events.jsonl");
+    let search = |args: &[&str], suffix: &str| {
+        let mut child = telemetry_command(&log)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = format!("hit common\nhit private-{suffix}{}\n", "x".repeat(100));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+    let check = |count: usize| {
+        let out = telemetry_command(&log)
+            .args(["stats", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let json = String::from_utf8(out.stdout).unwrap();
+        assert!(json.contains(&format!("\"trim_misses\":{count}")), "{json}");
+    };
+    search(&["rg", "--max", "1", "hit"], "a");
+    search(&["rg", "--all", "hit"], "b");
+    check(0);
+    search(&["rg", "--all", "hit"], "a");
+    check(1);
+    search(&["rg", "--max", "1", "hit", "-"], "a");
+    search(&["rg", "--raw", "hit", "-"], "b");
+    search(&["grep", "--max", "1", "hit"], "a");
+    search(&["grep", "--raw", "hit"], "b");
+    check(1);
+    assert!(!fs::read_to_string(&log).unwrap().contains("private-"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn search_text_is_never_stored_and_fingerprints_need_the_local_key() {

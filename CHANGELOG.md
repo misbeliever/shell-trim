@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Save complete line ranges**. When redirecting `trm read -r` to a file, repeated reads preserve the requested bytes and leave the delta cache unchanged, even with `--delta`.
+- **Stop reading once a bounded range is complete**. Plain range reads such as `trm read - -r 1-2` can finish while the pipe is still open. Reads that need a full line count or file fingerprint still scan to the end.
+- **Show the actual retry mode**. `trm stats --misses` now labels an `rg --all` retry as `all` and keeps range details for file rereads.
+- **Reduce false retry reports for piped searches**. `trm rg` compares all matching rows before trimming using a keyed hash. Different results no longer count as the same search. Piped `rg --raw` and `grep` retries can go uncounted when their results cannot be verified.
+
 ## v0.3.23 — Fewer Ripgrep Retries and Complete Piped File Lists
 
 ### Fixes

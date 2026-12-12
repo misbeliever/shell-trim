@@ -82,6 +82,14 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     // Decoding would change a name or a line that is not UTF-8
     let text = std::str::from_utf8(&output.stdout).ok();
 
+    // rg reads stdin directly. Compare its complete rows, including any we hid.
+    let rows = text.filter(|_| !files).and_then(parse_rows);
+    let stdin_rows = (opts.log_stats
+        && rows
+            .as_ref()
+            .is_some_and(|rows| rows.iter().any(|row| row.0 == "<stdin>")))
+    .then_some(output.stdout.as_slice());
+
     // `None` returns every captured row
     let mut search_tuning = 0;
     let mut search_config = None;
@@ -103,7 +111,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             }
             None => (None, "raw"),
         },
-        (Some(text), RgForm::Search { .. }) if parse_rows(text).is_none() => {
+        (Some(_), RgForm::Search { .. }) if rows.is_none() => {
             let why = "some lines are not match rows, so all are shown";
             warn_unapplied(opts, why, Unapplied::All);
             (None, "raw")
@@ -119,7 +127,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             if opts.log_stats
                 && automatic_block
                 && text.lines().take(AUTO_BLOCK_MAX_MATCHES + 1).count() <= AUTO_BLOCK_MAX_MATCHES
-                && parse_rows(text).is_some_and(|rows| {
+                && rows.as_ref().is_some_and(|rows| {
                     !rows.is_empty()
                         && rows.iter().all(|(path, line, sep, _)| {
                             *path != "<stdin>"
@@ -130,6 +138,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             {
                 search_tuning |= telemetry::RG_AUTO_BLOCK_ELIGIBLE;
             }
+            drop(rows);
             // Auto-expand to enclosing blocks when eligible, or when explicitly forced.
             let try_block = expand && opts.block.unwrap_or(automatic_block && cfg.rg_auto_block);
             let expanded = try_block
@@ -195,6 +204,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             out_bytes,
             search_tuning,
             search_config.as_ref(),
+            stdin_rows,
         );
     }
 
@@ -328,7 +338,7 @@ fn run_native_rg(opts: &SearchOptions) -> Result<ExitCode, String> {
     if opts.log_stats {
         // Sizes are unknown: rg writes straight to our stdout
         let req_mode = requested_search_mode(opts);
-        telemetry::log_search_event("rg", &opts.rg_args, req_mode, "raw", 0, 0, 0, 0, None);
+        telemetry::log_search_event("rg", &opts.rg_args, req_mode, "raw", 0, 0, 0, 0, None, None);
     }
     let mut cmd = Command::new("rg");
     cmd.args(&opts.rg_args);
@@ -381,6 +391,7 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
                 raw_bytes,
                 out_bytes,
                 0,
+                None,
                 None,
             );
         }
