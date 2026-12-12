@@ -4,6 +4,7 @@
 
 ### Fixes
 
+- **Verify search matches before expanding blocks**. `trm rg` keeps the captured results for stdin and falls back to them if a matching line has changed since ripgrep read it.
 - **Keep search matches visible when context is trimmed**. `trm rg` reserves space for matching lines across files before adding nearby context from `-A`, `-B`, or `-C`. Omission notices distinguish matches from context.
 
 ## v0.3.24 — Reliable Range Reads and Retry Reporting

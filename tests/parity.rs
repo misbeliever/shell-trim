@@ -1561,6 +1561,8 @@ fn rg_limits_stop_automatic_expansion_and_an_explicit_block_says_it_wins() {
 fn rg_says_when_an_explicit_block_cannot_be_shown() {
     use std::io::Write;
     let dir = workspace("rg_block_stdin");
+    // ripgrep's stdin label can also be a real filename in the working directory.
+    write(&dir, "<stdin>", "needle\nunrelated local text\n");
     let mut child = trm_command()
         .args(["rg", "--block", "needle"])
         .current_dir(&dir)
@@ -1571,12 +1573,51 @@ fn rg_says_when_an_explicit_block_cannot_be_shown() {
         .unwrap();
     child.stdin.take().unwrap().write_all(b"needle\n").unwrap();
     let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
     assert!(text(&out.stdout).contains("needle"));
+    assert!(!text(&out.stdout).contains("unrelated"));
     assert_eq!(
         text(&out.stderr),
         "trm rg: --block not applied: these matches have no block to show\n"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rg_block_falls_back_when_a_match_changes_at_the_same_line_number() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = workspace("rg_block_changed");
+    // Simulate rg capturing two hits before the second line is edited.
+    write(
+        &dir,
+        "tools/rg",
+        r"#!/bin/sh
+printf 'f.txt\0001:needle first\nf.txt\0002:needle original\n'
+printf 'needle first\nneedle edited\n' > f.txt
+",
+    );
+    fs::set_permissions(dir.join("tools/rg"), fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        &dir,
+        ".trm-home/.config/trm/config.toml",
+        "[rg]\nauto_block = true\n",
+    );
+    for flags in [&[][..], &["--block"]] {
+        let args = [&["rg"][..], flags, &["needle", "f.txt"]].concat();
+        let out = trm_with_path(&dir, &args, dir.join("tools").display().to_string());
+        assert!(out.status.success());
+        let shown = text(&out.stdout);
+        assert!(
+            shown.contains("needle first") && shown.contains("needle original"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("edited") && !shown.contains("(match L"),
+            "{shown}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]

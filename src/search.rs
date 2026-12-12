@@ -584,10 +584,14 @@ fn format_grouped_or_raw(
 /// When a search is laser-focused (1..=3 hits, or `--block` forced), expand each hit to its
 /// enclosing function/method block (or ±8 raw lines) so the agent can edit in 1 tool call.
 fn try_expand_blocks(raw: &str, forced: bool) -> Option<String> {
-    let mut hits: Vec<(&str, usize)> = Vec::new();
-    for (path, num, separator, _) in parse_rows(raw)? {
+    let mut hits: Vec<(&str, usize, &str)> = Vec::new();
+    for (path, num, separator, text) in parse_rows(raw)? {
+        // Never open ripgrep's stdin label as a local file.
+        if path == "<stdin>" {
+            return None;
+        }
         if separator == ':' {
-            hits.push((path, num.parse().ok()?));
+            hits.push((path, num.parse().ok()?, text));
         }
     }
     if hits.is_empty() {
@@ -601,13 +605,13 @@ fn try_expand_blocks(raw: &str, forced: bool) -> Option<String> {
     let mut emitted_blocks: Vec<(String, usize, usize)> = Vec::new();
     let mut total_lines_emitted = 0usize;
 
-    for (path, line_num) in hits.iter().take(AUTO_BLOCK_MAX_MATCHES) {
+    for (path, line_num, captured) in hits.iter().take(AUTO_BLOCK_MAX_MATCHES) {
         let Ok(content) = fs::read_to_string(path) else {
             return None;
         };
         let raw_lines = crate::read::split_lines_preserving_cr(&content);
-        // The file no longer holds the match: show the captured rows instead
-        if *line_num == 0 || *line_num > raw_lines.len() {
+        // A file can change after rg exits, even without changing its line count.
+        if raw_lines.get(line_num.checked_sub(1)?) != Some(captured) {
             return None;
         }
         let clean_lines: Vec<&str> = raw_lines

@@ -175,6 +175,7 @@ When only one file matches, `trm rg` uses the total match budget unless you pass
 
 - **Broad searches (> 3 hits):** grouped by file, trimmed indentation, capped at 6/file & 50 total (180 chars/line); each omission notice names the limit that applied.
 - **Block expansion (`--block`):** expands up to three matches to their **enclosing function/method bodies** (or `±8` raw lines), so an agent that needs the code gets it in the same call. It is off by default because agents rarely used the added code. Set `rg_auto_block = true` to expand searches with 1–3 hits automatically.
+  Stdin searches keep their captured results. For files, expansion falls back to the captured results if a line being expanded no longer matches the original text at that line number.
 
 ```bash
 # Grouped & capped
