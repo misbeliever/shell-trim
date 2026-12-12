@@ -1,16 +1,7 @@
+mod common;
+use common::trm_command;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn trm_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_trm")
-}
-
-fn trm_command() -> Command {
-    let mut command = Command::new(trm_bin());
-    command.env("TRM_NO_TELEMETRY", "1");
-    command
-}
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -124,9 +115,12 @@ fn crlf_slice_and_symbol_preserve_exact_crlf_bytes() {
         "expected exact CRLF body in symbol output: {sym_str:?}"
     );
 
-    let range_out = run_trm(&["read", p, "-r", "3-6", "--no-stats"]);
-    assert_eq!(
-        String::from_utf8(range_out).unwrap(),
-        "pub fn compute(a: i32, b: i32) -> i32 {\r\n    // inner comment\r\n    a + b\r\n}\r\n"
-    );
+    // A repeat must still return exact bytes even when the developer uses range deltas.
+    for _ in 0..2 {
+        let range_out = run_trm(&["read", p, "-r", "3-6", "--no-stats"]);
+        assert_eq!(
+            String::from_utf8(range_out).unwrap(),
+            "pub fn compute(a: i32, b: i32) -> i32 {\r\n    // inner comment\r\n    a + b\r\n}\r\n"
+        );
+    }
 }

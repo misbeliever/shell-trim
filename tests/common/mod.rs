@@ -1,0 +1,24 @@
+use std::process::Command;
+
+pub fn trm_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_trm")
+}
+
+pub fn trm_command() -> Command {
+    test_command(trm_bin())
+}
+
+/// Also used for shells that launch trm. Tests can set their own overrides afterwards.
+pub fn test_command(program: &str) -> Command {
+    let home = std::env::temp_dir().join(format!("trm_test_{}_home", std::process::id()));
+    let mut command = Command::new(program);
+    command
+        .env("TRM_HOME", home)
+        .env("TRM_NO_TELEMETRY", "1")
+        .env_remove("TRM_CONFIG")
+        .env_remove("TRM_LOG_PATH")
+        .env_remove("TRM_TELEMETRY_DIR")
+        .env_remove("TRM_AUDIT_DIR")
+        .env_remove("RIPGREP_CONFIG_PATH");
+    command
+}

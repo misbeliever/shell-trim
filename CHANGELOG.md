@@ -9,6 +9,10 @@
 - **Show the actual retry mode**. `trm stats --misses` now labels an `rg --all` retry as `all` and keeps range details for file rereads.
 - **Reduce false retry reports for piped searches**. `trm rg` compares all matching rows before trimming using a keyed hash. Different results no longer count as the same search. Piped `rg --raw` and `grep` retries can go uncounted when their results cannot be verified.
 
+### Testing
+
+- Golden, integration, and parity tests now isolate commands from personal TRM and ripgrep settings, including range deltas that could change repeated reads.
+
 ## v0.3.23 — Fewer Ripgrep Retries and Complete Piped File Lists
 
 ### Fixes

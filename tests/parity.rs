@@ -4,6 +4,8 @@
 //! Byte-for-byte passthrough tests live in `integration.rs`.
 #![cfg(unix)]
 
+mod common;
+use common::{test_command, trm_command};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ fn workspace(label: &str) -> PathBuf {
 }
 
 fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
-    Command::new(program)
+    test_command(program)
         .args(args)
         .current_dir(dir)
         .env("LC_ALL", "C")
@@ -30,13 +32,12 @@ fn trm(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn trm_with_path(dir: &Path, args: &[&str], path: String) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_trm"))
+    trm_command()
         .args(args)
         .current_dir(dir)
         .env("LC_ALL", "C")
         .env("PATH", path)
         .env("TRM_HOME", dir.join(".trm-home"))
-        .env("TRM_NO_TELEMETRY", "1")
         .output()
         .unwrap()
 }
@@ -971,7 +972,7 @@ fn build_diagnostics_keep_files_lines_and_status() {
 /// The bytes a command prints when its output is a terminal, which `script` provides.
 #[cfg(unix)]
 fn on_a_terminal(dir: &Path, command: &[&str]) -> String {
-    let mut script = Command::new("script");
+    let mut script = test_command("script");
     if cfg!(target_os = "macos") {
         script.args(["-q", "/dev/null"]).args(command);
     } else {
@@ -986,7 +987,6 @@ fn on_a_terminal(dir: &Path, command: &[&str]) -> String {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("TRM_ABBREV", "12")
         .env("TRM_HOME", dir.join(".trm-home"))
-        .env("TRM_NO_TELEMETRY", "1")
         .output()
         .unwrap();
     assert!(out.status.success(), "{command:?}: {}", text(&out.stderr));
@@ -1187,14 +1187,12 @@ fn rg_forms_trm_does_not_understand_are_ripgrep_itself() {
     write(&dir, "config", "--replace=FROMCONFIG\n");
     let same = |args: &[&str], config: Option<&str>| {
         let go = |program: &str, args: &[&str]| {
-            let mut command = Command::new(program);
+            let mut command = test_command(program);
             command
                 .args(args)
                 .current_dir(&dir)
                 .env("LC_ALL", "C")
-                .env("TRM_HOME", dir.join(".trm-home"))
-                .env("TRM_NO_TELEMETRY", "1")
-                .env_remove("RIPGREP_CONFIG_PATH");
+                .env("TRM_HOME", dir.join(".trm-home"));
             if let Some(config) = config {
                 command.env("RIPGREP_CONFIG_PATH", config);
             }
@@ -1360,11 +1358,9 @@ fn rg_searches_standard_input_once() {
     use std::io::Write;
     let dir = workspace("rg_stdin");
     let input: String = (1..=53).map(|i| format!("needle {i}\n")).collect();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_trm"))
+    let mut child = trm_command()
         .args(["rg", "needle"])
         .current_dir(&dir)
-        .env("TRM_NO_TELEMETRY", "1")
-        .env_remove("RIPGREP_CONFIG_PATH")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -1526,11 +1522,9 @@ fn rg_limits_stop_automatic_expansion_and_an_explicit_block_says_it_wins() {
 fn rg_says_when_an_explicit_block_cannot_be_shown() {
     use std::io::Write;
     let dir = workspace("rg_block_stdin");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_trm"))
+    let mut child = trm_command()
         .args(["rg", "--block", "needle"])
         .current_dir(&dir)
-        .env("TRM_NO_TELEMETRY", "1")
-        .env_remove("RIPGREP_CONFIG_PATH")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1704,12 +1698,11 @@ exit 101
     let rewritten = hooked(&dir, command, &path).expect(command);
     assert_eq!(rewritten, "trm cargo test 2>&1");
     let shell = |line: &str| {
-        Command::new("bash")
+        test_command("bash")
             .args(["-c", line])
             .current_dir(&dir)
             .env("PATH", &path)
             .env("TRM_HOME", dir.join(".trm-home"))
-            .env("TRM_NO_TELEMETRY", "1")
             .output()
             .unwrap()
     };
@@ -1769,13 +1762,12 @@ exit 101
     fs::create_dir_all(&tasks).unwrap();
     let captured = |program: &str, args: &[&str], name: &str| {
         let file = fs::File::create(tasks.join(name)).unwrap();
-        let status = Command::new(program)
+        let status = test_command(program)
             .args(args)
             .current_dir(&dir)
             .env("PATH", &path)
             .env("CLAUDE_CODE_SESSION_ID", session)
             .env("TRM_HOME", dir.join(".trm-home"))
-            .env("TRM_NO_TELEMETRY", "1")
             .stdout(file.try_clone().unwrap())
             .stderr(file)
             .status()
@@ -1844,7 +1836,7 @@ exit 101
 ",
     );
     let shell = |line: &str, nocapture: bool| {
-        let mut command = Command::new("bash");
+        let mut command = test_command("bash");
         command
             .args(["-c", line])
             .current_dir(&dir)
@@ -1858,8 +1850,7 @@ exit 101
                         .display()
                 ),
             )
-            .env("TRM_HOME", dir.join(".trm-home"))
-            .env("TRM_NO_TELEMETRY", "1");
+            .env("TRM_HOME", dir.join(".trm-home"));
         if nocapture {
             command.env("RUST_TEST_NOCAPTURE", "1");
         } else {
@@ -1908,7 +1899,7 @@ fn hooked(dir: &Path, command: &str, path: &str) -> Option<String> {
         "{{\"tool_input\":{{\"command\":\"{}\"}}}}",
         command.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_trm"))
+    let mut child = trm_command()
         .args(["hook", "claude"])
         .env("PATH", path)
         .env("TRM_HOME", dir.join(".trm-home"))
@@ -1946,13 +1937,12 @@ fn a_rewritten_chain_prints_and_exits_like_the_command_as_written() {
         assert!(rewritten.contains("trm "), "{rewritten}");
         assert!(!rewritten.contains("bin/"), "{rewritten}");
         let shell = |program: &str, line: &str| {
-            Command::new(program)
+            test_command(program)
                 .args(["-c", line])
                 .current_dir(&dir)
                 .env("PATH", &path)
                 .env("LC_ALL", "C")
                 .env("TRM_HOME", dir.join(".trm-home"))
-                .env("TRM_NO_TELEMETRY", "1")
                 .output()
                 .unwrap()
         };

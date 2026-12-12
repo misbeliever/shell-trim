@@ -2112,10 +2112,9 @@ fn stats_compacts_eligible_fallback_fragments_without_blocking_search_cleanup() 
     symlink(&sentinel, &skipped).unwrap();
 
     let run = |args: &[&str]| {
-        let output = isolated_command()
+        let output = trm_command()
             .env("TRM_HOME", &home)
             .env("TRM_TELEMETRY_DIR", &store)
-            .env_remove("TRM_LOG_PATH")
             .env_remove("TRM_NO_TELEMETRY")
             .current_dir(&home)
             .args(args)
