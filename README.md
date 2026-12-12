@@ -142,6 +142,8 @@ trm read src/big.ts --outline
 
 **Large files.** Default trimming can buffer the whole file, even when it prints only a short result. For large text files, `--raw`, `-r`, `--head` and `--tail` stream the selected bytes when used without text-formatting options.
 
+**Character limits.** `--max-chars` counts Unicode code points in `read`, `rg`, and `grep`. A single emoji can contain several code points.
+
 **How `auto` mode stays edit-safe:**
 | Condition | Effective Mode | Behavior |
 |---|---|---|

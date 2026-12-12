@@ -1221,14 +1221,9 @@ fn run_symbol_read(
 fn apply_limits(output_lines: &mut Vec<String>, opts: &ReadOptions, apply_char_cap: bool) {
     if apply_char_cap && let Some(limit) = opts.max_chars {
         for line in output_lines.iter_mut() {
-            let content_len = line.strip_suffix('\r').map_or(line.len(), str::len);
-            if content_len > limit {
-                let mut end = limit;
-                while end > 0 && !line.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let omitted = content_len.saturating_sub(end);
-                *line = format!("{}… [+{omitted} chars]", &line[..end]);
+            let content = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(cut) = crate::style::truncate_chars(content, limit) {
+                *line = cut;
             }
         }
     }

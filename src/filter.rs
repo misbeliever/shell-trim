@@ -93,7 +93,7 @@ fn truncate_long_line(s: String) -> String {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    let remaining = s.len().saturating_sub(end);
+    let remaining = s[end..].chars().count();
     format!("{} … [+{remaining} chars]", &s[..end])
 }
 
@@ -1386,7 +1386,7 @@ mod tests {
         let lines = [long.as_str()];
         let items = filter_lines(&lines, 1, Language::Generic, FilterStrength::Minimal);
         let text = kept_lines(&items).join("\n");
-        assert!(text.contains("… [+"));
+        assert!(text.ends_with("… [+180 chars]"), "{text}");
         assert!(text.len() < long.len());
     }
 }

@@ -184,6 +184,35 @@ fn grep_matches_native_stdio_and_status_without_ripgrep_on_path() {
 }
 
 #[test]
+fn unicode_character_limits_keep_matches_and_count_omissions() {
+    let dir = temp_dir("unicode_limits");
+    let run = |args: &[&str]| {
+        let out = trm_command().args(args).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let line = format!("{}needle\n", "é".repeat(100));
+    fs::write(dir.join("f"), &line).unwrap();
+    assert!(run(&["rg", "needle", "f"]).contains(&line));
+
+    let prefix = format!("needle{}", "界😀".repeat(7));
+    let exact = format!("{prefix}\r\n");
+    let long = format!("{prefix}{}\n", "é界😀".repeat(5));
+    fs::write(dir.join("f"), format!("{exact}{long}")).unwrap();
+    let cut = format!("{prefix}… [+15 chars]\n");
+    for engine in ["rg", "grep"] {
+        let out = run(&[engine, "--max-chars", "20", "needle", "f"]);
+        assert!(out.contains(&cut), "{engine}: {out}");
+        assert_eq!(out.matches(&prefix).count(), 2, "{engine}: {out}");
+        if engine == "grep" {
+            assert!(out.starts_with(&exact), "{out}");
+        }
+    }
+    assert_eq!(run(&["read", "-c", "20", "f"]), format!("{exact}{cut}"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn grep_keeps_the_bytes_of_a_line_that_is_not_utf8() {
     let dir = temp_dir("grep_invalid_utf8");
     // The stray byte sits inside the part a cut would show, so a lossy cut would change it

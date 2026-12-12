@@ -485,7 +485,8 @@ fn stream_capped(
         let cut = (text.len() > max_chars && !text.contains(&0))
             .then(|| std::str::from_utf8(text).ok())
             .flatten()
-            .map(|text| truncate_clean(text, max_chars) + "\n")
+            .and_then(|text| crate::style::truncate_chars(text.trim(), max_chars))
+            .map(|cut| cut + "\n")
             .filter(|cut| cut.len() < line.len());
         let shown = cut.as_ref().map_or(&line[..], |cut| cut.as_bytes());
         crate::output::write_flush(shown)?;
@@ -986,15 +987,7 @@ fn format_files_list(raw: &str, show_all: bool) -> String {
 
 fn truncate_clean(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
-    if trimmed.len() <= max_chars {
-        return trimmed.to_string();
-    }
-    let mut end = max_chars;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    let omitted = trimmed.len().saturating_sub(end);
-    format!("{}… [+{omitted} chars]", &trimmed[..end])
+    crate::style::truncate_chars(trimmed, max_chars).unwrap_or_else(|| trimmed.to_string())
 }
 
 #[cfg(test)]

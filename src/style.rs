@@ -190,6 +190,16 @@ pub fn visible_width(s: &str) -> usize {
     width
 }
 
+/// Apply a plain-text character limit, returning None when the original fits.
+pub(crate) fn truncate_chars(text: &str, limit: usize) -> Option<String> {
+    if text.len() <= limit {
+        return None;
+    }
+    let (end, _) = text.char_indices().nth(limit)?;
+    let omitted = text[end..].chars().count();
+    Some(format!("{}… [+{omitted} chars]", &text[..end]))
+}
+
 /// Truncate a possibly ANSI-styled string to at most `max_w` visible characters,
 /// preventing terminal soft-wrapping while resetting any open ANSI sequence.
 pub fn truncate_ansi(s: &str, max_w: usize) -> String {
