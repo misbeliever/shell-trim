@@ -138,13 +138,9 @@ fn run_single(
 
     // A symbol is searched for in the whole file; a range only needs its own lines
     let range = opts.range.filter(|_| opts.symbol.is_none());
+    let exact = matches!(mode, ReadMode::Auto | ReadMode::Raw) && unformatted(opts);
     let range_cache = range.and_then(|_| {
-        if path == "-"
-            || !matches!(mode, ReadMode::Auto | ReadMode::Raw)
-            || !unformatted(opts)
-            || is_agent_instruction(path)
-            || crate::output::stdout_is_saved()
-        {
+        if path == "-" || !exact || is_agent_instruction(path) || crate::output::stdout_is_saved() {
             return None;
         }
         let snapshot = config.get_or_init(|| ConfigSnapshot::load(opts.log_stats));
@@ -154,27 +150,40 @@ fn run_single(
             .flatten()
     });
     let input = match range {
-        Some(r) => read_range(path, r, range_cache.is_some())?,
+        Some(r) => {
+            let scan = if range_cache.is_some() {
+                RangeScan::Fingerprint
+            } else if exact {
+                RangeScan::Selected
+            } else {
+                RangeScan::Count
+            };
+            read_range(path, r, scan)?
+        }
         None => Input::whole(read_input(path)?),
     };
 
     // Binary file guard
     if input.binary {
+        if range.is_some() && input.total_lines.is_none() {
+            return crate::output::write("[trm: binary file — skipped]\n".as_bytes());
+        }
         return skip_binary(input.file_bytes);
     }
 
     // An unformatted range is the file's own bytes
     if let Some(r) = range
-        && let Some(total_lines) = input.total_lines
-        && matches!(opts.mode, ReadMode::Auto | ReadMode::Raw)
-        && unformatted(opts)
+        && exact
     {
-        if total_lines == 0 {
-            return Ok(());
+        if let Some(total_lines) = input.total_lines {
+            if total_lines == 0 {
+                return Ok(());
+            }
+            check_start(r, total_lines)?;
         }
-        check_start(r, total_lines)?;
         let lang = Language::detect(path, opts.lang_override.as_deref());
         if let (Some(cache), Some(hash)) = (range_cache, input.hash) {
+            let total_lines = input.total_lines.expect("fingerprinting scans to EOF");
             let snapshot = config.get().expect("range cache requires configuration");
             let enabled = opts.delta || snapshot.settings.delta_ranges;
             let now = telemetry::now_secs();
@@ -224,7 +233,7 @@ fn run_single(
             &input.bytes,
             opts.mode.as_str(),
             Some(r.format()),
-            total_lines,
+            input.total_lines.unwrap_or(0),
             None,
         );
     }
@@ -548,33 +557,33 @@ fn skip_binary(file_bytes: usize) -> Result<(), String> {
     crate::output::write(msg.as_bytes())
 }
 
+enum RangeScan {
+    Selected,
+    Count,
+    Fingerprint,
+}
+
 /// Scan the file once, keeping only the lines in `range`.
-fn read_range(path: &str, range: LineRange, fingerprint: bool) -> Result<Input, String> {
+fn read_range(path: &str, range: LineRange, scan: RangeScan) -> Result<Input, String> {
     open_input(path)
-        .and_then(|input| {
-            scan_range(
-                BufReader::with_capacity(CHUNK_BYTES, input),
-                range,
-                fingerprint,
-            )
-        })
+        .and_then(|input| scan_range(BufReader::with_capacity(CHUNK_BYTES, input), range, scan))
         .map_err(|e| read_failed(path, e))
 }
 
-fn scan_range(mut reader: impl BufRead, range: LineRange, fingerprint: bool) -> io::Result<Input> {
-    let mut hash = fingerprint.then(Fingerprint::new);
+fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io::Result<Input> {
+    let mut hash = matches!(scan, RangeScan::Fingerprint).then(Fingerprint::new);
     let end = range.end.unwrap_or(usize::MAX);
     let mut bytes = Vec::new();
     let (mut file_bytes, mut newlines) = (0usize, 0usize);
     let (mut binary, mut mid_line) = (false, false);
-    loop {
+    let total_lines = loop {
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
         if chunk.is_empty() {
-            break;
+            break Some(newlines + usize::from(mid_line));
         }
         if let Some(hash) = &mut hash {
             hash.write(chunk);
@@ -590,11 +599,15 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, fingerprint: bool) -> 
         let used = chunk.len();
         file_bytes += used;
         reader.consume(used);
-    }
+        // A producer can keep the pipe open indefinitely after the requested line.
+        if newlines >= end && matches!(scan, RangeScan::Selected) {
+            break None;
+        }
+    };
     Ok(Input {
         hash: hash.map(Fingerprint::finish),
         bytes,
-        total_lines: Some(newlines + usize::from(mid_line)),
+        total_lines,
         file_bytes,
         binary,
     })
@@ -1424,6 +1437,26 @@ fn digit_width(n: usize) -> usize {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn bounded_range_stops_before_the_next_chunk_unless_a_full_scan_is_needed() {
+        let data = b"one\ntwo\r\nlast";
+        let range = LineRange {
+            start: 2,
+            end: Some(2),
+        };
+        let mut reader = BufReader::with_capacity(1, Cursor::new(data));
+        let input = scan_range(&mut reader, range, RangeScan::Selected).unwrap();
+        assert_eq!(input.bytes, b"two\r\n");
+        assert_eq!(input.total_lines, None);
+        assert_eq!(reader.into_inner().position(), 9);
+
+        for scan in [RangeScan::Count, RangeScan::Fingerprint] {
+            let input = scan_range(Cursor::new(data), range, scan).unwrap();
+            assert_eq!(input.total_lines, Some(3));
+            assert_eq!(input.bytes, b"two\r\n");
+        }
+    }
 
     #[test]
     fn head_reader_stops_after_requested_lines_and_keeps_their_bytes() {
