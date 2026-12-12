@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.24 — Reliable Range Reads and Retry Reporting
 
 ### Fixes
 
