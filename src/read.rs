@@ -143,6 +143,7 @@ fn run_single(
             || !matches!(mode, ReadMode::Auto | ReadMode::Raw)
             || !unformatted(opts)
             || is_agent_instruction(path)
+            || crate::output::stdout_is_saved()
         {
             return None;
         }

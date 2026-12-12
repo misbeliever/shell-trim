@@ -1658,6 +1658,19 @@ fn delta_measures_and_applies_overlapping_ranges() {
     assert!(report.contains("5 overlapping range reads"), "{report}");
     fs::write(dir.join("config.toml"), "[read]\ndelta_ranges = true\n").unwrap();
     assert_eq!(run("fresh", &first), line.repeat(3));
+    let copy = dir.join("copy.txt");
+    let saved = telemetry_command(&dir.join("events.jsonl"))
+        .env("TRM_HOME", &dir)
+        .env("TRM_CONFIG", dir.join("config.toml"))
+        .env("TRM_SESSION", "fresh")
+        .current_dir(&dir)
+        .args(next)
+        .stdout(fs::File::create(&copy).unwrap())
+        .status()
+        .unwrap();
+    assert!(saved.success());
+    assert_eq!(fs::read(&copy).unwrap(), line.repeat(3).as_bytes());
+    // Saving 3-5 must not replace the session's last displayed range (2-4).
     let wide = run("fresh", &["read", "lines.txt", "-r", "1-5"]);
     assert_eq!(
         wide,
