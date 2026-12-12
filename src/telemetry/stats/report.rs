@@ -234,19 +234,22 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             outln!("  None detected.");
         } else {
             for m in snap.misses.iter().rev().take(20) {
-                let rng = m.followup_range.as_deref().unwrap_or("full");
+                let mut followup = m.followup_mode.clone();
+                if m.cmd == "read" {
+                    let range = m.followup_range.as_deref().unwrap_or("full");
+                    followup.push_str(&format!("({range})"));
+                }
                 let who = if m.model_key != "unknown" {
                     format!("{} ({})", m.agent, m.model_key)
                 } else {
                     m.agent.clone()
                 };
                 outln!(
-                    "  - {:>7} [{}] {} [{} -> raw({}) after {}s, -{} tok]",
+                    "  - {:>7} [{}] {} [{} -> {followup} after {}s, -{} tok]",
                     fmt_age(m.ts, now),
                     who,
                     short_path(&m.path),
                     m.first_mode,
-                    rng,
                     m.delta_secs,
                     m.wasted_tokens
                 );

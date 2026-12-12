@@ -219,7 +219,8 @@ fn stats_explains_estimated_reduction_and_ripgrep_all_concentration() {
     ] {
         assert!(json.contains(expected), "missing {expected}: {json}");
     }
-    let text = report(&[]);
+    let text = report(&["--misses"]);
+    assert!(text.contains("[grouped -> all after 1s,"), "{text}");
     assert!(text.contains("Estimated tool-output reduction"), "{text}");
     assert!(text.contains("70.0%"), "{text}");
 
