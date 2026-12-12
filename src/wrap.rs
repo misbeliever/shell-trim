@@ -34,18 +34,19 @@ impl Tool<'_> {
         if self.opts.log_stats
             && let Some((cmd, key, lang)) = &self.event
         {
-            telemetry::log_cmd_event(
+            telemetry::CommandEvent {
                 cmd,
-                key,
-                telemetry::command_fingerprint(self.program, &self.opts.args),
-                telemetry::command_location(cmd, &self.opts.args),
+                path: key,
+                fp: telemetry::command_fingerprint(self.program, &self.opts.args),
+                location: telemetry::command_location(cmd, &self.opts.args),
                 lang,
                 req_mode,
                 eff_mode,
-                lines,
-                raw,
-                out,
-            );
+                total_lines: lines,
+                raw_bytes: raw,
+                out_bytes: out,
+            }
+            .log();
         }
     }
 

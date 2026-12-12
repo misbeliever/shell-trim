@@ -25,18 +25,19 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
         if opts.log_stats {
             let total_lines = raw_bytes_vec.iter().filter(|&&b| b == b'\n').count().max(1);
             let kind = if is_binary { "binary" } else { "text" };
-            telemetry::log_cmd_event(
-                "pipe",
-                &format!("pipe:{kind}"),
-                None,
-                None,
-                kind,
-                if opts.raw { "raw" } else { "all" },
-                "raw",
+            telemetry::CommandEvent {
+                cmd: "pipe",
+                path: &format!("pipe:{kind}"),
+                fp: None,
+                location: None,
+                lang: kind,
+                req_mode: if opts.raw { "raw" } else { "all" },
+                eff_mode: "raw",
                 total_lines,
                 raw_bytes,
-                raw_bytes,
-            );
+                out_bytes: raw_bytes,
+            }
+            .log();
         }
         return Ok(());
     }
@@ -60,18 +61,19 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     };
 
     if opts.log_stats {
-        telemetry::log_cmd_event(
-            "pipe",
-            &format!("pipe:{kind}"),
-            None,
-            None,
-            kind,
-            "auto",
-            final_mode,
+        telemetry::CommandEvent {
+            cmd: "pipe",
+            path: &format!("pipe:{kind}"),
+            fp: None,
+            location: None,
+            lang: kind,
+            req_mode: "auto",
+            eff_mode: final_mode,
             total_lines,
             raw_bytes,
             out_bytes,
-        );
+        }
+        .log();
     }
 
     Ok(())

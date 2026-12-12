@@ -194,18 +194,19 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         } else {
             raw_bytes
         };
-        telemetry::log_search_event(
-            "rg",
-            &opts.rg_args,
+        telemetry::SearchEvent {
+            engine: "rg",
+            args: &opts.rg_args,
             req_mode,
             eff_mode,
             total_lines,
-            logged_raw,
+            raw_bytes: logged_raw,
             out_bytes,
             search_tuning,
-            search_config.as_ref(),
+            config: search_config.as_ref(),
             stdin_rows,
-        );
+        }
+        .log();
     }
 
     Ok(ExitCode::from(code as u8))
@@ -338,7 +339,19 @@ fn run_native_rg(opts: &SearchOptions) -> Result<ExitCode, String> {
     if opts.log_stats {
         // Sizes are unknown: rg writes straight to our stdout
         let req_mode = requested_search_mode(opts);
-        telemetry::log_search_event("rg", &opts.rg_args, req_mode, "raw", 0, 0, 0, 0, None, None);
+        telemetry::SearchEvent {
+            engine: "rg",
+            args: &opts.rg_args,
+            req_mode,
+            eff_mode: "raw",
+            total_lines: 0,
+            raw_bytes: 0,
+            out_bytes: 0,
+            search_tuning: 0,
+            config: None,
+            stdin_rows: None,
+        }
+        .log();
     }
     let mut cmd = Command::new("rg");
     cmd.args(&opts.rg_args);
@@ -382,18 +395,19 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
     let req_mode = requested_search_mode(opts);
     let log = |eff_mode: &str, lines: usize, raw_bytes: usize, out_bytes: usize| {
         if opts.log_stats {
-            telemetry::log_search_event(
-                "grep",
-                &opts.rg_args,
+            telemetry::SearchEvent {
+                engine: "grep",
+                args: &opts.rg_args,
                 req_mode,
                 eff_mode,
-                lines,
+                total_lines: lines,
                 raw_bytes,
                 out_bytes,
-                0,
-                None,
-                None,
-            );
+                search_tuning: 0,
+                config: None,
+                stdin_rows: None,
+            }
+            .log();
         }
     };
     let limited = (opts.max_total.is_some() || opts.max_chars.is_some())

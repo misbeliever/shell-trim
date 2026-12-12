@@ -71,18 +71,19 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
 
     if status.success() {
         let (path, lang) = log_identity(path);
-        telemetry::log_read_event(
-            &path,
-            lang.name(),
-            if opts.raw_requested { "raw" } else { "auto" },
-            "raw",
-            range.clone(),
-            0,
-            bytes,
-            bytes,
-            0,
-            None,
-        );
+        telemetry::ReadEvent {
+            path: &path,
+            lang: lang.name(),
+            req_mode: if opts.raw_requested { "raw" } else { "auto" },
+            eff_mode: "raw",
+            range: range.clone(),
+            total_lines: 0,
+            raw_bytes: bytes,
+            out_bytes: bytes,
+            overlap_bytes: 0,
+            config: None,
+        }
+        .log();
     }
     Ok(ExitCode::from(crate::output::exit_status(status)))
 }
@@ -211,18 +212,19 @@ fn run_single(
             }
             cache.remember_range(hash, stamp, Some((r.start, end)));
             if opts.log_stats {
-                telemetry::log_read_event(
-                    &log_identity(path).0,
-                    lang.name(),
-                    mode.as_str(),
-                    if enabled && saved > 0 { "delta" } else { "raw" },
-                    Some(r.format()),
+                telemetry::ReadEvent {
+                    path: &log_identity(path).0,
+                    lang: lang.name(),
+                    req_mode: mode.as_str(),
+                    eff_mode: if enabled && saved > 0 { "delta" } else { "raw" },
+                    range: Some(r.format()),
                     total_lines,
-                    input.bytes.len(),
+                    raw_bytes: input.bytes.len(),
                     out_bytes,
-                    if enabled { 0 } else { saved },
-                    (!opts.delta).then_some(snapshot),
-                );
+                    overlap_bytes: if enabled { 0 } else { saved },
+                    config: (!opts.delta).then_some(snapshot),
+                }
+                .log();
             }
             return Ok(());
         }
@@ -699,18 +701,19 @@ fn emit_exact(
 ) -> Result<(), String> {
     crate::output::write_flush(bytes)?;
     if opts.log_stats {
-        telemetry::log_read_event(
-            &log_identity(path).0,
-            lang.name(),
-            requested_mode,
-            "raw",
+        telemetry::ReadEvent {
+            path: &log_identity(path).0,
+            lang: lang.name(),
+            req_mode: requested_mode,
+            eff_mode: "raw",
             range,
             total_lines,
-            bytes.len(),
-            bytes.len(),
-            0,
+            raw_bytes: bytes.len(),
+            out_bytes: bytes.len(),
+            overlap_bytes: 0,
             config,
-        );
+        }
+        .log();
     }
     Ok(())
 }
@@ -773,18 +776,19 @@ fn run_raw_stream(
 
     if opts.log_stats {
         let lang = Language::detect(path, opts.lang_override.as_deref());
-        telemetry::log_read_event(
-            &log_identity(path).0,
-            lang.name(),
-            opts.mode.as_str(),
-            "raw",
-            None,
-            newlines + usize::from(last != b'\n'),
-            bytes,
-            bytes,
-            0,
-            snapshot.filter(|_| !opts.delta),
-        );
+        telemetry::ReadEvent {
+            path: &log_identity(path).0,
+            lang: lang.name(),
+            req_mode: opts.mode.as_str(),
+            eff_mode: "raw",
+            range: None,
+            total_lines: newlines + usize::from(last != b'\n'),
+            raw_bytes: bytes,
+            out_bytes: bytes,
+            overlap_bytes: 0,
+            config: snapshot.filter(|_| !opts.delta),
+        }
+        .log();
     }
     if let Some((entry, fingerprint)) = delta_read {
         entry.remember(fingerprint.finish(), telemetry::now_secs());
@@ -1315,18 +1319,19 @@ fn emit_and_log(
     crate::output::write_flush(chunk.as_bytes())?;
 
     if log_stats {
-        telemetry::log_read_event(
-            &log_identity(path).0,
-            lang.name(),
+        telemetry::ReadEvent {
+            path: &log_identity(path).0,
+            lang: lang.name(),
             req_mode,
             eff_mode,
             range,
             total_lines,
-            baseline_bytes,
+            raw_bytes: baseline_bytes,
             out_bytes,
-            0,
+            overlap_bytes: 0,
             config,
-        );
+        }
+        .log();
     }
 
     Ok(())

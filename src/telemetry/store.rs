@@ -711,59 +711,58 @@ pub fn estimate_tokens_for_lang(bytes: usize, lang: &str) -> usize {
     (bytes * 10).div_ceil(bytes_per_token_x10(lang))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn log_read_event(
-    path: &str,
-    lang: &str,
-    req_mode: &str,
-    eff_mode: &str,
-    range: Option<String>,
-    total_lines: usize,
-    raw_bytes: usize,
-    out_bytes: usize,
-    overlap_bytes: usize,
-    config: Option<&ConfigSnapshot>,
-) {
-    if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
-        return;
-    }
-    let (provider, model) = detect_provider_and_model();
-    let delta_key = if range.is_some() {
-        "delta-ranges"
-    } else {
-        "delta"
-    };
-    let ev = Event {
-        ts: now_secs(),
-        cmd: "read".into(),
-        agent: detect_agent(),
-        session: detect_session(),
-        provider,
-        model,
-        path: path.into(),
-        fp: None,
-        lang: lang.into(),
-        req_mode: req_mode.into(),
-        eff_mode: eff_mode.into(),
-        range,
-        total_lines,
-        raw_bytes,
-        out_bytes,
-        raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
-        out_tokens: estimate_tokens_for_lang(out_bytes, lang),
-        overlap_bytes,
-        map_output_tokens: None,
-        search_tuning: 0,
-        config_profiles: config.and_then(|cfg| cfg.trial_profiles(["outline", delta_key])),
-        location: None,
-    };
+pub struct ReadEvent<'a> {
+    pub path: &'a str,
+    pub lang: &'a str,
+    pub req_mode: &'a str,
+    pub eff_mode: &'a str,
+    pub range: Option<String>,
+    pub total_lines: usize,
+    pub raw_bytes: usize,
+    pub out_bytes: usize,
+    pub overlap_bytes: usize,
+    pub config: Option<&'a ConfigSnapshot>,
+}
 
-    let line = serialize_event(&ev);
-    let primary = primary_log_path();
-    if !append_line(&primary, &line)
-        && let Some(fb) = fallback_log_path()
-    {
-        let _ = append_line(&fb, &line);
+impl ReadEvent<'_> {
+    pub fn log(self) {
+        if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+            return;
+        }
+        let (provider, model) = detect_provider_and_model();
+        let delta_key = if self.range.is_some() {
+            "delta-ranges"
+        } else {
+            "delta"
+        };
+        let ev = Event {
+            ts: now_secs(),
+            cmd: "read".into(),
+            agent: detect_agent(),
+            session: detect_session(),
+            provider,
+            model,
+            path: self.path.into(),
+            fp: None,
+            lang: self.lang.into(),
+            req_mode: self.req_mode.into(),
+            eff_mode: self.eff_mode.into(),
+            range: self.range,
+            total_lines: self.total_lines,
+            raw_bytes: self.raw_bytes,
+            out_bytes: self.out_bytes,
+            raw_tokens: estimate_tokens_for_lang(self.raw_bytes, self.lang),
+            out_tokens: estimate_tokens_for_lang(self.out_bytes, self.lang),
+            overlap_bytes: self.overlap_bytes,
+            map_output_tokens: None,
+            search_tuning: 0,
+            config_profiles: self
+                .config
+                .and_then(|cfg| cfg.trial_profiles(["outline", delta_key])),
+            location: None,
+        };
+
+        append_event(&ev);
     }
 }
 
@@ -1360,146 +1359,134 @@ pub(crate) fn command_location(cmd: &str, args: &[String]) -> Option<String> {
     Some(path.to_str()?.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn log_search_event(
-    engine: &str,
-    args: &[String],
-    req_mode: &str,
-    eff_mode: &str,
-    total_lines: usize,
-    raw_bytes: usize,
-    out_bytes: usize,
-    search_tuning: u8,
-    config: Option<&ConfigSnapshot>,
-    stdin_rows: Option<&[u8]>,
-) {
-    if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
-        return;
-    }
-    let key = fingerprint_key();
-    let cwd = env::current_dir().ok();
-    let target = cwd.as_deref().and_then(|cwd| match engine {
-        "rg" => rg_location(cwd, args),
-        "grep" => grep_location(cwd, args),
-        _ => None,
-    });
-    let search_tuning = if target.as_ref().is_some_and(|(_, single_file)| *single_file) {
-        search_tuning | SEARCH_SINGLE_FILE
-    } else {
-        search_tuning
-    };
-    let location = target.map(|(label, _)| label);
-    // grep streams directly to stdout on retries, so we cannot compare piped results.
-    let key = key.filter(|_| engine != "grep" || location.as_deref() != Some("stdin"));
-    // Until one cleanup of older search text has fully succeeded, every search retries.
-    // The marker is separate from the key: an interrupted cleanup leaves it missing.
-    // Named after the log: several custom logs may share one folder
-    let mut marker = primary_log_path().into_os_string();
-    marker.push(".search-text-removed");
-    let marker = PathBuf::from(marker);
-    if !marker.exists() && maintain_logs() {
-        let _ = write_private_new(&marker, b"");
-    }
-    // The search text is never written: the engine labels the event, and retries are
-    // matched by a keyed hash that cannot be guessed against without the local key
-    log_cmd_event_with_tuning(
-        "rg",
-        engine,
-        key.zip(cwd)
-            .map(|(key, cwd)| search_fingerprint(&key, &cwd, engine, args, stdin_rows)),
-        location,
-        "search",
-        req_mode,
-        eff_mode,
-        total_lines,
-        raw_bytes,
-        out_bytes,
-        search_tuning,
-        config.and_then(|cfg| cfg.trial_profiles(["search-limits", "auto-block"])),
-    );
+pub struct SearchEvent<'a> {
+    pub engine: &'a str,
+    pub args: &'a [String],
+    pub req_mode: &'a str,
+    pub eff_mode: &'a str,
+    pub total_lines: usize,
+    pub raw_bytes: usize,
+    pub out_bytes: usize,
+    pub search_tuning: u8,
+    pub config: Option<&'a ConfigSnapshot>,
+    pub stdin_rows: Option<&'a [u8]>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn log_cmd_event(
-    cmd: &str,
-    path: &str,
-    fp: Option<String>,
-    location: Option<String>,
-    lang: &str,
-    req_mode: &str,
-    eff_mode: &str,
-    total_lines: usize,
-    raw_bytes: usize,
-    out_bytes: usize,
-) {
-    log_cmd_event_with_tuning(
-        cmd,
-        path,
-        fp,
-        location,
-        lang,
-        req_mode,
-        eff_mode,
-        total_lines,
-        raw_bytes,
-        out_bytes,
-        0,
-        None,
-    );
+impl SearchEvent<'_> {
+    pub fn log(self) {
+        if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+            return;
+        }
+        let key = fingerprint_key();
+        let cwd = env::current_dir().ok();
+        let target = cwd.as_deref().and_then(|cwd| match self.engine {
+            "rg" => rg_location(cwd, self.args),
+            "grep" => grep_location(cwd, self.args),
+            _ => None,
+        });
+        let search_tuning = if target.as_ref().is_some_and(|(_, single_file)| *single_file) {
+            self.search_tuning | SEARCH_SINGLE_FILE
+        } else {
+            self.search_tuning
+        };
+        let location = target.map(|(label, _)| label);
+        // grep streams directly to stdout on retries, so we cannot compare piped results.
+        let key = key.filter(|_| self.engine != "grep" || location.as_deref() != Some("stdin"));
+        // Until one cleanup of older search text has fully succeeded, every search retries.
+        // The marker is separate from the key: an interrupted cleanup leaves it missing.
+        // Named after the log: several custom logs may share one folder
+        let mut marker = primary_log_path().into_os_string();
+        marker.push(".search-text-removed");
+        let marker = PathBuf::from(marker);
+        if !marker.exists() && maintain_logs() {
+            let _ = write_private_new(&marker, b"");
+        }
+        // The search text is never written: the engine labels the event, and retries are
+        // matched by a keyed hash that cannot be guessed against without the local key
+        CommandEvent {
+            cmd: "rg",
+            path: self.engine,
+            fp: key.zip(cwd).map(|(key, cwd)| {
+                search_fingerprint(&key, &cwd, self.engine, self.args, self.stdin_rows)
+            }),
+            location,
+            lang: "search",
+            req_mode: self.req_mode,
+            eff_mode: self.eff_mode,
+            total_lines: self.total_lines,
+            raw_bytes: self.raw_bytes,
+            out_bytes: self.out_bytes,
+        }
+        .log_with_tuning(
+            search_tuning,
+            self.config
+                .and_then(|cfg| cfg.trial_profiles(["search-limits", "auto-block"])),
+        );
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn log_cmd_event_with_tuning(
-    cmd: &str,
-    path: &str,
-    fp: Option<String>,
-    location: Option<String>,
-    lang: &str,
-    req_mode: &str,
-    eff_mode: &str,
-    total_lines: usize,
-    raw_bytes: usize,
-    out_bytes: usize,
-    search_tuning: u8,
-    config_profiles: Option<[String; 2]>,
-) {
-    if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
-        return;
-    }
-    let (provider, model) = detect_provider_and_model();
-    // Map output is orientation overhead and has no untrimmed baseline.
-    let map_output_tokens = (cmd == "map").then(|| estimate_tokens_for_lang(out_bytes, lang));
-    let out_bytes = if map_output_tokens.is_some() {
-        0
-    } else {
-        out_bytes
-    };
-    let ev = Event {
-        ts: now_secs(),
-        cmd: cmd.into(),
-        agent: detect_agent(),
-        session: detect_session(),
-        provider,
-        model,
-        path: path.into(),
-        location,
-        fp,
-        lang: lang.into(),
-        req_mode: req_mode.into(),
-        eff_mode: eff_mode.into(),
-        range: None,
-        total_lines,
-        raw_bytes,
-        out_bytes,
-        raw_tokens: estimate_tokens_for_lang(raw_bytes, lang),
-        out_tokens: estimate_tokens_for_lang(out_bytes, lang),
-        overlap_bytes: 0,
-        map_output_tokens,
-        search_tuning,
-        config_profiles,
-    };
+pub struct CommandEvent<'a> {
+    pub cmd: &'a str,
+    pub path: &'a str,
+    pub fp: Option<String>,
+    pub location: Option<String>,
+    pub lang: &'a str,
+    pub req_mode: &'a str,
+    pub eff_mode: &'a str,
+    pub total_lines: usize,
+    pub raw_bytes: usize,
+    pub out_bytes: usize,
+}
 
-    let line = serialize_event(&ev);
+impl CommandEvent<'_> {
+    pub fn log(self) {
+        self.log_with_tuning(0, None);
+    }
+
+    fn log_with_tuning(self, search_tuning: u8, config_profiles: Option<[String; 2]>) {
+        if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+            return;
+        }
+        let (provider, model) = detect_provider_and_model();
+        // Map output is orientation overhead and has no untrimmed baseline.
+        let map_output_tokens =
+            (self.cmd == "map").then(|| estimate_tokens_for_lang(self.out_bytes, self.lang));
+        let out_bytes = if map_output_tokens.is_some() {
+            0
+        } else {
+            self.out_bytes
+        };
+        let ev = Event {
+            ts: now_secs(),
+            cmd: self.cmd.into(),
+            agent: detect_agent(),
+            session: detect_session(),
+            provider,
+            model,
+            path: self.path.into(),
+            location: self.location,
+            fp: self.fp,
+            lang: self.lang.into(),
+            req_mode: self.req_mode.into(),
+            eff_mode: self.eff_mode.into(),
+            range: None,
+            total_lines: self.total_lines,
+            raw_bytes: self.raw_bytes,
+            out_bytes,
+            raw_tokens: estimate_tokens_for_lang(self.raw_bytes, self.lang),
+            out_tokens: estimate_tokens_for_lang(out_bytes, self.lang),
+            overlap_bytes: 0,
+            map_output_tokens,
+            search_tuning,
+            config_profiles,
+        };
+
+        append_event(&ev);
+    }
+}
+
+fn append_event(ev: &Event) {
+    let line = serialize_event(ev);
     let primary = primary_log_path();
     if !append_line(&primary, &line)
         && let Some(fb) = fallback_log_path()
