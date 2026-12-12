@@ -4,6 +4,7 @@
 
 ### Fixes
 
+- **Keep the only `find` match visible**. `trm find` now prints a single matching path in full, even inside directories such as `node_modules` or `target`.
 - **Count Unicode characters in line limits**. `rg`, `grep`, and `read` now apply `--max-chars` by Unicode code point. Truncation notices report omitted characters instead of UTF-8 bytes.
 - **Finish formatted range reads on open pipes**. Bounded reads such as `trm read - -r 3-4 -L` return once the last requested line is complete. Outlines and whole-file fingerprints still require the full input.
 - **Verify search matches before expanding blocks**. `trm rg` keeps the captured results for stdin and falls back to them if a matching line has changed since ripgrep read it.

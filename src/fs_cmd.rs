@@ -224,6 +224,8 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     tool.run(Mode::Records, |output, _| {
         // Decoding would change a name that is not UTF-8: keep the native bytes
         let records = std::str::from_utf8(&output.stdout).ok()?;
+        // Never replace the sole match with a shorter hidden-path notice.
+        records.split_terminator('\0').nth(1)?;
         let compact = compact_find_output(records, opts.all);
         if compact.len() < output.stdout.len() || opts.all {
             Some(compact)

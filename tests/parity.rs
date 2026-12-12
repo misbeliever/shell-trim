@@ -470,13 +470,18 @@ fn find_announces_hidden_paths_in_every_form() {
 }
 
 #[test]
-fn small_find_of_only_a_noisy_path_is_native() {
-    let dir = find_fixture("find_only_noisy");
-    let args = ["d", "-name", "node_modules"];
-    let real = run(&dir, "find", &args);
-    assert!(!real.stdout.is_empty());
-    let ours = trm(&dir, &["find", "d", "-name", "node_modules"]);
-    assert_eq!(ours.stdout, real.stdout);
+fn find_keeps_a_single_noisy_path_regardless_of_length() {
+    let dir = workspace("find_only_noisy");
+    // The full path is longer than the hidden-path notice.
+    let path =
+        "d/node_modules/codex-runtimes/codex-primary-runtime/dependencies/node/playwright-core";
+    fs::create_dir_all(dir.join(path)).unwrap();
+    for name in ["node_modules", "playwright-core"] {
+        let real = run(&dir, "find", &["d", "-name", name]);
+        assert!(!real.stdout.is_empty());
+        let ours = trm(&dir, &["find", "d", "-name", name]);
+        assert_eq!(ours.stdout, real.stdout);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
