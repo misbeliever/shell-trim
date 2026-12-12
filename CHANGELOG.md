@@ -13,6 +13,7 @@
 
 - Golden, integration, and parity tests now isolate commands from personal TRM and ripgrep settings, including range deltas that could change repeated reads.
 - Telemetry calls now use named fields for read, search, and command events. The log format is unchanged.
+- Split telemetry storage into modules for event records, agent identity, fingerprints, command locations, and log maintenance.
 
 ## v0.3.23 — Fewer Ripgrep Retries and Complete Piped File Lists
 
