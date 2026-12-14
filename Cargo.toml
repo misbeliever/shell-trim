@@ -1,6 +1,6 @@
 [package]
 name = "trm"
-version = "0.3.24"
+version = "0.3.25"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast, language-aware shell output trimmer for AI coding agents"

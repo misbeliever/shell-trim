@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.25 — Search Accuracy and Retry Detection
+
 ### Fixes
 
 - **Show small results inside build directories**. When searching directly under paths like `target/debug` or `node_modules`, `trm find` preserves up to 5 paths totaling at most 100 estimated tokens. Broad searches keep their existing filters.
