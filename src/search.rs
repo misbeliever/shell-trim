@@ -161,10 +161,10 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
                         "-v, context and -m searches are not expanded; results are grouped"
                     };
                     warn_unapplied(opts, why, Unapplied::Block);
-                    let (rendered, mode, cap_hits) =
+                    let (rendered, mode, tuning) =
                         format_grouped_or_raw(text, raw_bytes, opts, cfg);
                     if default_limits {
-                        search_tuning |= telemetry::RG_DEFAULT_LIMITS | cap_hits;
+                        search_tuning |= telemetry::RG_DEFAULT_LIMITS | tuning;
                     }
                     (rendered, mode)
                 }
@@ -573,10 +573,10 @@ fn format_grouped_or_raw(
                 .as_ref()
                 .map(|(text, _)| text);
     match formatted {
-        Some((formatted, cap_hits)) if formatted.len() < raw_bytes || cuts => (
+        Some((formatted, tuning)) if formatted.len() < raw_bytes || cuts => (
             Some(formatted),
             if opts.all { "all" } else { "grouped" },
-            cap_hits,
+            tuning,
         ),
         _ => (None, "raw", 0),
     }
@@ -794,6 +794,16 @@ fn format_matches(
     let mut out = String::with_capacity(raw.len().min(16_384));
     let mut shown_total: usize = 0;
     let mut cap_hits = 0;
+    let mut shortened = false;
+    let mut truncate_clean = |s: &str| {
+        let trimmed = s.trim();
+        if let Some(line) = crate::style::truncate_chars(trimmed, max_chars) {
+            shortened = true;
+            line
+        } else {
+            trimmed.to_string()
+        }
+    };
     let mut overflow_files: Vec<(&str, usize)> = Vec::new();
     let mut overflow_matches: usize = 0;
     let mut overflow_context = 0;
@@ -860,7 +870,7 @@ fn format_matches(
             out.push_str(&format!(
                 "{path}:{}: {}\n",
                 m.line_num,
-                truncate_clean(m.text, max_chars)
+                truncate_clean(m.text)
             ));
             continue;
         }
@@ -873,7 +883,7 @@ fn format_matches(
             out.push_str(m.line_num);
             out.push(m.sep);
             out.push(' ');
-            out.push_str(&truncate_clean(m.text, max_chars));
+            out.push_str(&truncate_clean(m.text));
             out.push('\n');
         }
         if count > take {
@@ -917,7 +927,12 @@ fn format_matches(
         ));
     }
 
-    Some((out, cap_hits))
+    let tuning = if cap_hits == 0 && !shortened {
+        telemetry::RG_COMPLETE_ROWS
+    } else {
+        cap_hits
+    };
+    Some((out, tuning))
 }
 
 fn format_files_list(raw: &str, show_all: bool) -> String {
@@ -983,11 +998,6 @@ fn format_files_list(raw: &str, show_all: bool) -> String {
     }
 
     out
-}
-
-fn truncate_clean(s: &str, max_chars: usize) -> String {
-    let trimmed = s.trim();
-    crate::style::truncate_chars(trimmed, max_chars).unwrap_or_else(|| trimmed.to_string())
 }
 
 #[cfg(test)]

@@ -486,6 +486,44 @@ fn find_keeps_a_single_noisy_path_regardless_of_length() {
 }
 
 #[test]
+fn find_keeps_small_results_only_under_explicit_noisy_roots() {
+    let dir = workspace("find_explicit_noisy");
+    for (count, bytes, keep) in [
+        (2, 150, true),
+        (5, 370, true),
+        (5, 371, false),
+        (6, 300, false),
+    ] {
+        let root = format!("target/debug/{bytes}");
+        for i in 0..count {
+            let prefix = format!("{root}/liblibc{i}");
+            let size = bytes / count + usize::from(i < bytes % count);
+            write(
+                &dir,
+                &format!("{prefix}{}.rlib", "x".repeat(size - prefix.len() - 6)),
+                "",
+            );
+        }
+        let args = ["-P", &root, "-name", "liblibc*.rlib"];
+        let native = run(&dir, "find", &args);
+        assert_eq!(native.stdout.len(), bytes);
+        let ours = trm(&dir, &["find", "-P", &root, "-name", "liblibc*.rlib"]);
+        if keep {
+            assert_eq!(ours.stdout, native.stdout);
+        } else {
+            assert!(text(&ours.stdout).contains("noisy build/git paths hidden"));
+        }
+    }
+    for roots in [vec!["."], vec!["target/.."], vec!["target/debug/150", "."]] {
+        let mut args = vec!["find"];
+        args.extend(roots);
+        args.extend(["-path", "*/150/*.rlib"]);
+        assert!(text(&trm(&dir, &args).stdout).contains("noisy build/git paths hidden"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn find_counts_hidden_paths_when_grouping() {
     let dir = workspace("find_grouped_notice");
     write(&dir, "d/top", "");

@@ -6,6 +6,8 @@ use crate::wrap::{Mode, Tool};
 
 const MAX_LS_ITEMS: usize = 80;
 const MAX_FIND_ITEMS: usize = 80;
+const DIRECT_FIND_PATHS: usize = 5;
+const DIRECT_FIND_TOKENS: usize = 100;
 
 const NOISY_DIRS: &[&str] = &[
     ".git",
@@ -215,7 +217,7 @@ fn format_ls_groups(dirs: &[String], files: &[String], show_all: bool) -> String
 
 pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let mut tool = fs_tool("find", opts);
-    let Some(args) = print0_args(&opts.args).filter(|_| !opts.raw) else {
+    let Some((args, roots)) = print0_args(&opts.args).filter(|_| !opts.raw) else {
         // Output of any other form may not be a list of paths
         return tool.run(Mode::Stdout, |_, _| None);
     };
@@ -226,6 +228,19 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         let records = std::str::from_utf8(&output.stdout).ok()?;
         // Never replace the sole match with a shorter hidden-path notice.
         records.split_terminator('\0').nth(1)?;
+        // A broad root must not bypass filtering just because another root is noisy.
+        if !opts.all
+            && crate::telemetry::estimate_tokens_for_lang(records.len(), "fs") <= DIRECT_FIND_TOKENS
+            && records
+                .split_terminator('\0')
+                .nth(DIRECT_FIND_PATHS)
+                .is_none()
+            && roots
+                .iter()
+                .all(|root| is_noisy_path(root) && !root.split('/').any(|part| part == ".."))
+        {
+            return None;
+        }
         let compact = compact_find_output(records, opts.all);
         if compact.len() < output.stdout.len() || opts.all {
             Some(compact)
@@ -237,7 +252,7 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
 
 /// The same search with NUL-ended paths, so a newline in a name is not a separator.
 /// `None` unless every argument is understood and the only output is the paths.
-fn print0_args(args: &[String]) -> Option<Vec<String>> {
+fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String])> {
     let is_option = |a: &String| {
         matches!(
             a.as_str(),
@@ -325,7 +340,7 @@ fn print0_args(args: &[String]) -> Option<Vec<String>> {
         out.push(")".to_string());
     }
     out.push("-print0".to_string());
-    Some(out)
+    Some((out, &args[paths_start..start]))
 }
 
 pub fn compact_find_output(raw: &str, show_all: bool) -> String {

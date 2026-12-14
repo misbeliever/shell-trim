@@ -483,6 +483,20 @@ fn compute_stats(
             continue;
         }
 
+        // Polling a growing log can look like a retry even when every row was shown.
+        if e.cmd == "rg"
+            && e.eff_mode == "grouped"
+            && next.req_mode == "all"
+            && e.search_tuning & RG_COMPLETE_ROWS != 0
+            && e.search_tuning & SEARCH_SINGLE_FILE != 0
+            && next.search_tuning & SEARCH_SINGLE_FILE != 0
+            && e.total_lines > 0
+            && next.total_lines > e.total_lines
+            && next.raw_bytes > e.raw_bytes
+        {
+            continue;
+        }
+
         let coverage = if is_symbol {
             // Symbol events record the full-file baseline and bytes actually returned.
             Some(next.out_bytes as f64 / next.raw_bytes.max(1) as f64)

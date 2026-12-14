@@ -6,6 +6,8 @@ pub(crate) const RG_DEFAULT_LIMITS: u8 = 1;
 pub(crate) const RG_TOTAL_CAP_HIT: u8 = 8;
 pub(crate) const RG_PER_FILE_CAP_HIT: u8 = 16;
 pub(crate) const SEARCH_SINGLE_FILE: u8 = 32;
+// Older logs cannot distinguish intact rows from lines shortened by --max-chars.
+pub(crate) const RG_COMPLETE_ROWS: u8 = 64;
 pub(crate) const RG_AUTO_BLOCK_ELIGIBLE: u8 = 4;
 
 #[derive(Debug, Clone)]

@@ -26,6 +26,41 @@ fn native_ripgrep_preserves_requested_all_mode_in_stats() {
 }
 
 #[test]
+fn rg_skips_only_complete_rechecks_of_growing_files() {
+    let dir = temp_dir("rg_growing_log");
+    let log = dir.join("events.jsonl");
+    let file = dir.join("browser.log");
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let path = file.to_str().unwrap();
+    for (rows, extra, width, misses) in [
+        (9, 18, 10, 0), // polling a growing log
+        (9, 0, 10, 1),  // unchanged
+        (9, 1, 400, 2), // shortened lines
+        (60, 1, 10, 3), // omitted rows
+    ] {
+        let line = format!("result {}\n", "x".repeat(width));
+        fs::write(&file, line.repeat(rows)).unwrap();
+        assert!(run(&["rg", "result", path]).contains(&format!("({rows})")));
+        fs::write(&file, line.repeat(rows + extra)).unwrap();
+        run(&["rg", "--all", "result", path]);
+        let stats = run(&["stats", "--json"]);
+        assert!(
+            stats.contains(&format!("\"trim_misses\":{misses}")),
+            "{stats}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn rg_groups_caps_truncates_and_tracks_misses() {
     let dir = temp_dir("rg_search");
     let log = dir.join("events.jsonl");

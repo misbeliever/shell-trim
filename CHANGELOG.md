@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Show small results inside build directories**. When searching directly under paths like `target/debug` or `node_modules`, `trm find` preserves up to 5 paths totaling at most 100 estimated tokens. Broad searches keep their existing filters.
+- **Reduce false alarms when polling a growing file**. Stats skip a possible `rg` miss when the first search showed all rows without shortening any lines and a subsequent `--all` search of the same file returned more rows and bytes.
 - **Keep the only `find` match visible**. `trm find` now prints a single matching path in full, even inside directories such as `node_modules` or `target`.
 - **Count Unicode characters in line limits**. `rg`, `grep`, and `read` now apply `--max-chars` by Unicode code point. Truncation notices report omitted characters instead of UTF-8 bytes.
 - **Finish formatted range reads on open pipes**. Bounded reads such as `trm read - -r 3-4 -L` return once the last requested line is complete. Outlines and whole-file fingerprints still require the full input.
