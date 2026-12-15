@@ -269,27 +269,64 @@ fn trim_logs(lines: &[&str], opts: &PipeOptions) -> String {
     let head = cap / 2;
     let tail = cap - head;
     let mid_end = formatted.len() - tail;
-    let middle = &formatted[head..mid_end];
     let mut seen = HashSet::new();
-    let diagnostics: Vec<&String> = middle
+    let mut diagnostics = Vec::new();
+    let mut omitted = 0;
+    // Keep FAIL evidence independently so it cannot displace existing diagnostics.
+    // Start just before the cut in case the header is already in the head.
+    let mut failures = HashSet::new();
+    let mut keep_until = 0;
+    for (i, (line, important, count)) in formatted[..mid_end]
         .iter()
-        .filter(|(l, imp, _)| *imp && seen.insert(l))
-        .map(|(l, _, _)| l)
-        .collect();
-    let shown = diagnostics.len().min(MAX_MIDDLE_DIAGNOSTICS);
-    // Original lines of the middle that are not printed, repeats included
-    let omitted = middle.iter().map(|(_, _, cnt)| cnt).sum::<usize>() - shown;
+        .enumerate()
+        .skip(head.saturating_sub(2))
+    {
+        let text = line.trim_start();
+        if failures.len() < MAX_MIDDLE_DIAGNOSTICS
+            && text
+                .split([' ', '\t', ':'])
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("fail"))
+        {
+            // Compare the entire block, even when its last lines fall in the tail.
+            let context = formatted[i + 1..]
+                .iter()
+                .take(2)
+                .take_while(|(line, _, _)| {
+                    line.trim_start().split_once(':').is_some_and(|(key, _)| {
+                        key.eq_ignore_ascii_case("input") || key.eq_ignore_ascii_case("contract")
+                    })
+                })
+                .count();
+            let end = i + 1 + context;
+            if i < head || failures.insert(&formatted[i..end]) {
+                keep_until = end;
+            }
+        }
+        if i < head {
+            continue;
+        }
+        let diagnostic = *important && seen.insert(line) && seen.len() <= MAX_MIDDLE_DIAGNOSTICS;
+        if diagnostic || i < keep_until {
+            diagnostics.push(line.clone());
+        } else {
+            omitted += count;
+        }
+    }
 
     let mut out: Vec<String> = formatted[..head].iter().map(|f| f.0.clone()).collect();
+    let shown = diagnostics.len();
     out.push(if diagnostics.is_empty() {
         format!("... ({omitted} lines omitted) ...")
+    } else if shown > seen.len().min(MAX_MIDDLE_DIAGNOSTICS) {
+        format!("... ({omitted} lines omitted; showing {shown} diagnostic and context lines — use --raw for all) ...")
     } else {
         format!(
             "... ({omitted} lines omitted; showing {shown} of {} distinct error/warn lines — use --raw for all) ...",
-            diagnostics.len()
+            seen.len()
         )
     });
-    out.extend(diagnostics.into_iter().take(shown).cloned());
+    out.extend(diagnostics);
     out.extend(formatted[mid_end..].iter().map(|f| f.0.clone()));
     out.push(format!(
         "[trm: piped log ({} lines, {omitted} omitted) — use --raw or --all for full]",
@@ -425,6 +462,67 @@ mod tests {
         assert_untouched(&"retrying connection\n".repeat(200));
         let numbers: String = (0..300).map(|i| format!("{i}\n")).collect();
         assert_untouched(&numbers);
+    }
+
+    #[test]
+    fn cut_logs_keep_fail_headers_and_only_adjacent_evidence() {
+        let noise: String = (0..150)
+            .map(|i| format!("INFO {i:03} fixture processed successfully\n"))
+            .collect();
+        let evidence =
+            "FAIL retry-recovery: got 2, expected 0\ninput: a|bad\ncontract: count final states\n";
+        let raw = format!("{noise}{evidence}{noise}");
+        let (out, _, _) = trim_piped(&raw, &logs());
+        assert!(out.contains(evidence), "{out}");
+        assert!(out.contains("303 lines, 180 omitted"), "{out}");
+
+        let errors: String = (0..25).map(|i| format!("ERROR {i}\n")).collect();
+        let raw = format!("{noise}FAILOVER complete\ninput: unrelated\n{errors}{evidence}{noise}");
+        let (out, _, _) = trim_piped(&raw, &logs());
+        assert!(out.contains(&errors) && out.contains(evidence));
+        assert!(!out.contains("FAILOVER") && !out.contains("unrelated"));
+
+        let distinct: String = (0..26)
+            .map(|i| format!("FAIL case {i}\ninput: a\ncontract: b\n"))
+            .collect();
+        let raw = format!("{noise}{distinct}{noise}");
+        let (out, _, _) = trim_piped(&raw, &logs());
+        assert_eq!(out.matches("FAIL case ").count(), 25);
+        assert!(!out.contains("FAIL case 25"));
+        assert!(out.contains("378 lines, 183 omitted"), "{out}");
+    }
+
+    #[test]
+    fn repeated_failures_leave_room_for_distinct_headers_and_evidence() {
+        let noise: String = (0..100).map(|i| format!("INFO record {i}\n")).collect();
+        let repeated = "FAIL retry\ninput: failed\ncontract: expected\n";
+        let distinct = "FAIL unique\ninput: failed\ncontract: expected\n\
+                        FAIL retry\ninput: other\ncontract: expected\n\
+                        FAIL retry\ninput: failed\ncontract: changed\n";
+        let raw = format!("{noise}{}{distinct}{noise}", repeated.repeat(25));
+        let (out, _, _) = trim_piped(&raw, &logs());
+        assert_eq!(out.matches(repeated).count(), 1);
+        assert!(out.contains(distinct), "{out}");
+        assert!(out.contains("284 lines, 152 omitted"), "{out}");
+    }
+
+    #[test]
+    fn fail_context_crosses_the_cut_but_stops_at_unrelated_lines() {
+        let noise: String = (0..100).map(|i| format!("INFO record {i}\n")).collect();
+        let raw = format!(
+            "head\n  Fail: check\nInput: sample\nContract: exact\n{noise}FAIL\nother\ninput: unrelated\n{noise}"
+        );
+        let (out, _, _) = trim_piped(
+            &raw,
+            &PipeOptions {
+                max_lines: Some(4),
+                ..logs()
+            },
+        );
+        assert!(out.contains("  Fail: check\n"));
+        assert!(out.contains("Input: sample\nContract: exact\nFAIL\n"));
+        assert!(!out.contains("unrelated"));
+        assert!(out.contains("207 lines, 200 omitted"), "{out}");
     }
 
     #[test]
