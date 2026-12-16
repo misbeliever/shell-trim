@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.26 — Failure Details in Trimmed Logs
+
 ### Fixes
 
 - **Keep failure details in long logs**. `trm pipe --logs` preserves up to 25 distinct `FAIL` blocks from the omitted middle, including adjacent `input:` and `contract:` lines. Repeated blocks share one slot, leaving room for different failures and the existing error and warning preview.
