@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep Swift warnings, errors, notes and failed test suite names visible even after build progress prefixes. Preserve compiler diagnostics on Cargo progress lines too.
+
 ## v0.3.26 — Failure Details in Trimmed Logs
 
 ### Fixes

@@ -23,6 +23,8 @@ AI coding agents burn massive context on raw `cat`, `head`, `tail`, `sed -n`, `r
 
 `trm` sits directly at the shell layer so it works identically across **Codex**, **Antigravity**, **Claude Code**, **GitHub Copilot CLI**, **Pi**, and **Cursor**—trimming noise *before* bytes enter the context window or session transcript, while staying **edit-safe** so agents don't fail patches and re-read raw files.
 
+**TRM can improve correctness as well as efficiency.** In a FreePaw benchmark, the default 8 KiB preview of a Swift test run omitted the failing assertion. TRM 0.3.26 reduced the same output from 14,943 bytes to 961 bytes and kept the assertion, source location, and compared values visible.
+
 <p align="center">
 <img src="assets/demo.gif" alt="trm demo — auto-block search, test trimming, and 6-tab live TUI dashboard" width="100%" />
 </p>

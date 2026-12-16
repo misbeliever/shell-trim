@@ -291,6 +291,18 @@ pub(crate) fn run(
     })
 }
 
+// A compiler diagnostic may follow a progress prefix on the same line.
+pub(crate) fn diagnostic(line: &str) -> bool {
+    line.contains(':')
+        && line.split_ascii_whitespace().any(|word| {
+            word.split_once(':').is_some_and(|(key, _)| {
+                ["warning", "error", "note", "remark", "fatal", "help"]
+                    .iter()
+                    .any(|label| key.eq_ignore_ascii_case(label))
+            })
+        })
+}
+
 /// What a filter prints for `(stderr, text)` pieces: shown lines, then the summary.
 #[cfg(test)]
 pub(crate) fn filtered(filter: &mut dyn Filter, pieces: &[(bool, &str)], success: bool) -> String {

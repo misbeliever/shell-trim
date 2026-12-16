@@ -184,6 +184,9 @@ impl Filter for CargoFilter {
         // taken for progress
         let status = self.merged && !self.in_failures && is_status_line(line);
         if stderr || status {
+            if crate::stream::diagnostic(line) {
+                return Keep::Show;
+            }
             // Cargo reports progress on stderr only
             let finished = self.test && trimmed.starts_with("Finished ");
             return if is_cargo_progress(trimmed) || finished {

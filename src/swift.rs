@@ -99,6 +99,11 @@ impl SwiftFilter {
 
 impl Filter for SwiftFilter {
     fn line(&mut self, _stderr: bool, line: &str) -> Keep {
+        if crate::stream::diagnostic(line)
+            || (line.starts_with("Test Suite ") && line.contains(" failed"))
+        {
+            return Keep::Show;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Keep::Hide;
@@ -175,6 +180,18 @@ Sources/App.swift:12:9: error: cannot find 'foo' in scope
         assert!(trimmed.contains("foo()"));
         assert!(!trimmed.contains("[1/12] Compiling"));
         assert!(!trimmed.contains("Building for debugging"));
+    }
+
+    #[test]
+    fn diagnostics_take_priority_over_progress() {
+        let warnings = "Compiling warning: preserve this diagnostic\n[1/2] Compiling test.swift:4: error: failed\n[2/2] Linking note: see above\nTest Suite 'Demo' failed at 10:00\n";
+        let input = format!("Compiling Regular.swift\n{warnings}[2/2] Linking Demo\n");
+        for test in [false, true] {
+            assert_eq!(
+                filtered(&mut SwiftFilter::new(test), &[(false, &input)], true),
+                warnings
+            );
+        }
     }
 
     #[test]
