@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.28 — Faster TUI Window Switching and Incremental Log Scans
+
 ### Fixes
 
 - **Speed up `trm ui` window switching and live refreshes**. Cache parsed session transcripts per file and incrementally scan only newly appended bytes instead of re-reading multi-gigabyte agent logs on every `w` press or 2-second refresh. Stream session files with a reused byte buffer instead of loading whole transcripts into memory, and poll terminal input without the 200ms blocking stall so finished refreshes paint immediately.
