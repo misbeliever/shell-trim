@@ -39,7 +39,7 @@ impl RawTermGuard {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
         let _ = Command::new("stty")
-            .args(["-echo", "-icanon", "min", "0", "time", "2"])
+            .args(["-echo", "-icanon", "min", "0", "time", "0"])
             .status();
 
         let mut out = io::stdout();
@@ -264,7 +264,14 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         }
 
         match stdin.read(&mut buf) {
-            Ok(0) => {}
+            Ok(0) => {
+                let wait = if refresh_in_flight {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(50)
+                };
+                std::thread::sleep(wait);
+            }
             Ok(n) => {
                 let slice = &buf[..n];
                 if slice == b"q" || slice == b"Q" || slice == [3] || slice == [27] {
