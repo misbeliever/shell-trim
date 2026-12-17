@@ -176,19 +176,15 @@ fn quote_ls_name(name: &str) -> String {
 
 pub fn compact_ls_plain(raw: &str, show_all: bool) -> String {
     let entries: Vec<&str> = raw.split_terminator('\n').collect();
-    if entries.len() <= 12 {
+    let cap = if show_all { usize::MAX } else { MAX_LS_ITEMS };
+    if entries.len() <= cap {
         return raw.to_string();
     }
-    let cap = if show_all { usize::MAX } else { MAX_LS_ITEMS };
-    let shown: Vec<String> = entries.iter().take(cap).map(|n| quote_ls_name(n)).collect();
-    let mut out = shown.join(", ");
-    if entries.len() > cap {
-        out.push_str(&format!(
-            "\n[trm: +{} more entries — pass --all]",
-            entries.len() - cap
-        ));
-    }
-    out.push('\n');
+    let mut out = entries[..cap].join("\n");
+    out.push_str(&format!(
+        "\n[trm: +{} more entries — pass --all]\n",
+        entries.len() - cap
+    ));
     out
 }
 

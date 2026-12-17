@@ -1181,25 +1181,22 @@ fn compact_ls_keeps_every_name_as_it_is() {
         assert_eq!(shown, files, "{flags:?}:\n{out}");
     }
 
-    // The one-line form is shorter than `ls` only once it cuts a long listing
+    // Plain listings stay one entry per line and cap long directories at 80 entries
     for i in 0..100 {
         write(&dir, &format!("d/z{i:03}"), "");
     }
     for flags in [&[][..], &["-1"], &["-a"]] {
         let args = [flags, &["d"]].concat();
         let native = text(&run(&dir, "ls", &args).stdout);
-        let expected: Vec<String> = native
-            .split_terminator('\n')
-            .take(80)
-            .map(|name| match name {
-                "sub  dir " => "\"sub  dir \"".to_string(),
-                name => spelled(name),
-            })
-            .collect();
+        let expected: Vec<&str> = native.split_terminator('\n').take(80).collect();
         let out = text(&trm(&dir, &[&["ls"][..], &args].concat()).stdout);
-        let (names, notice) = out.split_once('\n').unwrap();
-        assert_eq!(grouped_names(names, ", "), expected, "{flags:?}:\n{out}");
+        let lines: Vec<&str> = out.split_terminator('\n').collect();
+        let (notice, names) = lines.split_last().unwrap();
+        assert_eq!(names, expected.as_slice(), "{flags:?}:\n{out}");
         assert!(notice.contains("pass --all"), "{flags:?}: {notice}");
+
+        let all = text(&trm(&dir, &[&["ls", "--all"][..], &args].concat()).stdout);
+        assert_eq!(all, native, "--all {flags:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }
