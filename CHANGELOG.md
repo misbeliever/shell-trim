@@ -2,8 +2,12 @@
 
 ## Unreleased
 
-- Keep plain `trm ls` listings (`ls`, `ls -a`, `ls -1`) newline-separated when capped at 80 entries instead of joining names onto one comma-separated line, so downstream pipes like `head`, `tail`, and `grep` work consistently.
-- Keep Swift warnings, errors, notes and failed test suite names visible even after build progress prefixes. Preserve compiler diagnostics on Cargo progress lines too.
+## v0.3.27 — Plain ls Listings and Build Diagnostics
+
+### Fixes
+
+- **Keep plain `trm ls` listings newline-separated**. `trm ls`, `trm ls -a`, and `trm ls -1` stay one entry per line when capped at 80 entries instead of joining names onto one comma-separated line, so downstream pipes like `head`, `tail`, and `grep` work consistently.
+- **Keep build diagnostics visible on progress lines**. Swift warnings, errors, notes, and failed test suite names stay visible even after build progress prefixes, and compiler diagnostics on Cargo progress lines are preserved too.
 
 ## v0.3.26 — Failure Details in Trimmed Logs
 
