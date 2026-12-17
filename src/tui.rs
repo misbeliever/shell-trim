@@ -105,8 +105,10 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let _guard = RawTermGuard::enter();
     let theme = Theme { color: true };
 
-    let mut stats = telemetry::load_snapshot(WINDOWS[win_idx].1);
-    let mut aud = audit::load_summary(WINDOWS[win_idx].1);
+    let mut model_cache = telemetry::ModelTimelineCache::default();
+    let mut audit_cache = audit::AuditCache::default();
+    let mut stats = telemetry::load_snapshot_with_cache(WINDOWS[win_idx].1, &mut model_cache);
+    let mut aud = audit::load_summary_with_cache(WINDOWS[win_idx].1, &mut audit_cache);
     let mut ctx = context_audit::load_snapshot();
     let mut data_win_idx = win_idx;
     let mut last_refresh = Instant::now();
@@ -129,8 +131,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 req = newer;
             }
             let secs = WINDOWS[req.0].1;
-            let new_stats = telemetry::load_snapshot(secs);
-            let new_aud = audit::load_summary(secs);
+            let new_stats = telemetry::load_snapshot_with_cache(secs, &mut model_cache);
+            let new_aud = audit::load_summary_with_cache(secs, &mut audit_cache);
             let new_ctx = if include_ctx {
                 Some(context_audit::load_snapshot())
             } else {

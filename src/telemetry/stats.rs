@@ -2,10 +2,12 @@
 
 use super::store::*;
 use crate::cli::LineRange;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 mod recommendations;
 mod report;
@@ -338,6 +340,25 @@ fn compute_stats(
     reread_window_secs: u64,
     recommend: bool,
 ) -> StatsLoad {
+    let mut cache = ModelTimelineCache::default();
+    compute_stats_with_cache(
+        cutoff,
+        agent_filter,
+        model_filter,
+        reread_window_secs,
+        recommend,
+        &mut cache,
+    )
+}
+
+fn compute_stats_with_cache(
+    cutoff: Option<u64>,
+    agent_filter: Option<&str>,
+    model_filter: Option<&str>,
+    reread_window_secs: u64,
+    recommend: bool,
+    model_cache: &mut ModelTimelineCache,
+) -> StatsLoad {
     let raw = read_all_logs();
     if raw.trim().is_empty() {
         return StatsLoad::EmptyLog;
@@ -366,7 +387,7 @@ fn compute_stats(
             }
         })
         .collect();
-    enrich_models_from_sessions(&mut events);
+    enrich_models_from_sessions(&mut events, model_cache);
     events.retain(|e| {
         agent_filter.is_none_or(|af| e.agent.to_lowercase() == af)
             && model_filter.is_none_or(|mf| e.model_key().to_lowercase().contains(mf))
@@ -681,9 +702,17 @@ fn compute_stats(
 }
 
 pub fn load_snapshot(since_secs: Option<u64>) -> StatsSnapshot {
+    let mut cache = ModelTimelineCache::default();
+    load_snapshot_with_cache(since_secs, &mut cache)
+}
+
+pub fn load_snapshot_with_cache(
+    since_secs: Option<u64>,
+    model_cache: &mut ModelTimelineCache,
+) -> StatsSnapshot {
     let cutoff = since_secs.map(|d| now_secs().saturating_sub(d));
     let window = crate::config::Config::load().reread_window_secs;
-    match compute_stats(cutoff, None, None, window, true) {
+    match compute_stats_with_cache(cutoff, None, None, window, true, model_cache) {
         StatsLoad::Ready { snap, .. } => *snap,
         _ => StatsSnapshot::default(),
     }
@@ -697,9 +726,26 @@ pub fn load_report_stats(cutoff: Option<u64>) -> (StatsSnapshot, Vec<Event>) {
     }
 }
 
-fn enrich_models_from_sessions(events: &mut [Event]) {
+#[derive(Default)]
+struct CachedModelTimeline {
+    path: Option<PathBuf>,
+    len: u64,
+    offset: u64,
+    modified: Option<SystemTime>,
+    current_ts: u64,
+    current_provider: Option<String>,
+    timeline: SessionModelTimeline,
+}
+
+#[derive(Default)]
+pub struct ModelTimelineCache {
+    entries: BTreeMap<(String, String), CachedModelTimeline>,
+    buf: Vec<u8>,
+}
+
+fn enrich_models_from_sessions(events: &mut [Event], cache: &mut ModelTimelineCache) {
     let home_path = crate::config::Config::home_dir();
-    let mut cache: BTreeMap<(String, String), SessionModelTimeline> = BTreeMap::new();
+    let mut refreshed: HashSet<(String, String)> = HashSet::new();
 
     for e in events.iter_mut() {
         if e.model != "unknown" {
@@ -709,10 +755,11 @@ fn enrich_models_from_sessions(events: &mut [Event]) {
             continue;
         };
         let key = (e.agent.clone(), sid.clone());
-        let timeline = cache
-            .entry(key)
-            .or_insert_with(|| resolve_session_model_timeline(&home_path, &e.agent, sid));
-        if let Some((prov, model)) = pick_model_at_ts(timeline, e.ts) {
+        let entry = cache.entries.entry(key.clone()).or_default();
+        if refreshed.insert(key) {
+            refresh_model_timeline(&home_path, &e.agent, sid, entry, &mut cache.buf);
+        }
+        if let Some((prov, model)) = pick_model_at_ts(&entry.timeline, e.ts) {
             e.provider = prov.clone();
             e.model = model.clone();
         }
@@ -735,12 +782,12 @@ fn pick_model_at_ts(timeline: &[(u64, String, String)], ts: u64) -> Option<(&Str
     Some((&chosen.1, &chosen.2))
 }
 
-fn resolve_session_model_timeline(
+fn resolve_session_transcript_path(
     home: &std::path::Path,
     agent: &str,
     session_id: &str,
-) -> Vec<(u64, String, String)> {
-    let candidate: Option<PathBuf> = match agent {
+) -> Option<PathBuf> {
+    match agent {
         "agy" | "antigravity" => ["antigravity-cli", "antigravity"]
             .into_iter()
             .map(|client| {
@@ -763,11 +810,168 @@ fn resolve_session_model_timeline(
         "claude" => find_file_containing(&home.join(".claude").join("projects"), session_id),
         "pi" => find_file_containing(&home.join(".pi").join("agent").join("sessions"), session_id),
         _ => None,
-    };
+    }
+}
 
-    match candidate {
-        Some(path) => extract_model_timeline(&path),
-        None => Vec::new(),
+fn refresh_model_timeline(
+    home: &std::path::Path,
+    agent: &str,
+    session_id: &str,
+    entry: &mut CachedModelTimeline,
+    buf: &mut Vec<u8>,
+) {
+    if entry.path.as_ref().is_none_or(|p| !p.is_file()) {
+        entry.path = resolve_session_transcript_path(home, agent, session_id);
+        entry.len = 0;
+        entry.offset = 0;
+        entry.modified = None;
+        entry.current_ts = 0;
+        entry.current_provider = None;
+        entry.timeline.clear();
+    }
+    let Some(path) = entry.path.as_deref() else {
+        return;
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    if len == entry.len && modified == entry.modified {
+        return;
+    }
+    if len < entry.len {
+        entry.offset = 0;
+        entry.current_ts = 0;
+        entry.current_provider = None;
+        entry.timeline.clear();
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return;
+    };
+    if entry.offset > 0 && file.seek(SeekFrom::Start(entry.offset)).is_err() {
+        entry.offset = 0;
+        entry.current_ts = 0;
+        entry.current_provider = None;
+        entry.timeline.clear();
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return;
+        }
+    }
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let complete = buf.ends_with(b"\n");
+        let line_bytes = buf.strip_suffix(b"\n").unwrap_or(buf);
+        let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+        scan_model_timeline_line(line_bytes, entry);
+        if complete {
+            entry.offset += n as u64;
+        }
+    }
+    entry.len = len;
+    entry.modified = modified;
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let mut pos = 0;
+    let limit = haystack.len() - needle.len();
+    while pos <= limit {
+        let rel = haystack[pos..=limit].iter().position(|&b| b == first)?;
+        let at = pos + rel;
+        if haystack[at..at + needle.len()] == *needle {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
+}
+
+fn find_json_str_value_bytes(line: &[u8], key_quoted: &[u8]) -> Option<String> {
+    let idx = find_bytes(line, key_quoted)?;
+    let mut i = idx + key_quoted.len();
+    while i < line.len() && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if line.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < line.len() && line[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if line.get(i) != Some(&b'"') {
+        return None;
+    }
+    // Parse only up to the closing quote so we never UTF-8 validate a multi-MB line.
+    let mut end = i + 1;
+    while end < line.len() {
+        match line[end] {
+            b'\\' => end += 2,
+            b'"' => {
+                end += 1;
+                break;
+            }
+            _ => end += 1,
+        }
+    }
+    let slice = std::str::from_utf8(&line[i..end.min(line.len())]).ok()?;
+    let (val, _) = crate::json::JsonParser::parse_string_at(slice, 0)?;
+    Some(val)
+}
+
+fn scan_model_timeline_line(line: &[u8], entry: &mut CachedModelTimeline) {
+    if let Some(ts_str) = find_json_str_value_bytes(line, b"\"timestamp\"")
+        .or_else(|| find_json_str_value_bytes(line, b"\"created_at\""))
+        && let Some(secs) = crate::audit::parse_iso8601_utc(&ts_str)
+    {
+        entry.current_ts = secs;
+    }
+    // Single pre-check covers both `"model"` and `"model_provider_id"`.
+    if find_bytes(line, b"\"model").is_none() {
+        return;
+    }
+    if let Some(p) = find_json_str_value_bytes(line, b"\"model_provider_id\"")
+        && !p.is_empty()
+    {
+        entry.current_provider = Some(p.to_lowercase());
+    }
+    if let Some(m) = find_json_str_value_bytes(line, b"\"model\"")
+        && !m.is_empty()
+        && m != "unknown"
+    {
+        let (prov, model) = if let Some((p, rest)) = m.split_once('/') {
+            (
+                entry
+                    .current_provider
+                    .clone()
+                    .unwrap_or_else(|| p.to_lowercase()),
+                rest.to_string(),
+            )
+        } else {
+            let prov = entry
+                .current_provider
+                .clone()
+                .unwrap_or_else(|| infer_provider(&m));
+            (prov, m)
+        };
+        let changed = entry
+            .timeline
+            .last()
+            .is_none_or(|(_, lp, lm)| *lp != prov || *lm != model);
+        if changed {
+            entry.timeline.push((entry.current_ts, prov, model));
+        }
     }
 }
 
@@ -788,74 +992,6 @@ fn find_file_containing(dir: &std::path::Path, needle: &str) -> Option<PathBuf> 
         }
     }
     None
-}
-
-fn extract_model_timeline(path: &std::path::Path) -> Vec<(u64, String, String)> {
-    use std::io::{BufRead, BufReader};
-    let Ok(file) = fs::File::open(path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
-
-    let mut timeline: Vec<(u64, String, String)> = Vec::new();
-    let mut current_ts: u64 = 0;
-    let mut current_provider: Option<String> = None;
-
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(ts_str) = find_json_str_value(&line, "\"timestamp\"")
-            .or_else(|| find_json_str_value(&line, "\"created_at\""))
-            && let Some(secs) = crate::audit::parse_iso8601_utc(&ts_str)
-        {
-            current_ts = secs;
-        }
-        if let Some(p) = find_json_str_value(&line, "\"model_provider_id\"")
-            && !p.is_empty()
-        {
-            current_provider = Some(p.to_lowercase());
-        }
-        if let Some(m) = find_json_str_value(&line, "\"model\"")
-            && !m.is_empty()
-            && m != "unknown"
-        {
-            let (prov, model) = if let Some((p, rest)) = m.split_once('/') {
-                (
-                    current_provider.clone().unwrap_or_else(|| p.to_lowercase()),
-                    rest.to_string(),
-                )
-            } else {
-                let prov = current_provider
-                    .clone()
-                    .unwrap_or_else(|| infer_provider(&m));
-                (prov, m)
-            };
-            let changed = timeline
-                .last()
-                .is_none_or(|(_, lp, lm)| *lp != prov || *lm != model);
-            if changed {
-                timeline.push((current_ts, prov, model));
-            }
-        }
-    }
-
-    timeline
-}
-
-fn find_json_str_value(line: &str, key_quoted: &str) -> Option<String> {
-    let idx = line.find(key_quoted)?;
-    let bytes = line.as_bytes();
-    let mut i = idx + key_quoted.len();
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b':') {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let (val, _) = crate::json::JsonParser::parse_string_at(line, i)?;
-    Some(val)
 }
 
 pub(super) fn range_coverage(range: Option<&str>, total_lines: usize) -> Option<f64> {
@@ -934,4 +1070,60 @@ fn fmt_num(n: usize) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn model_timeline_cache_handles_append_partial_line_and_truncation() {
+        let dir = env::temp_dir().join(format!("trm_model_cache_test_{}", std::process::id()));
+        let sessions = dir.join(".codex/sessions/2026/12/18");
+        fs::create_dir_all(&sessions).unwrap();
+        let file = sessions.join("rollout-test-sid.jsonl");
+
+        // Initial complete line + partial line without trailing newline.
+        let line1 = r#"{"timestamp":"2026-12-18T00:00:00Z","model":"gpt-5"}"#;
+        let partial_prefix = r#"{"timestamp":"2026-12-18T00:01:00Z","model":"gpt-5-"#;
+        fs::write(&file, format!("{line1}\n{partial_prefix}")).unwrap();
+
+        let mut cache = ModelTimelineCache::default();
+        let entry = cache
+            .entries
+            .entry(("codex".into(), "test-sid".into()))
+            .or_default();
+        refresh_model_timeline(&dir, "codex", "test-sid", entry, &mut cache.buf);
+        assert_eq!(entry.timeline.len(), 1);
+        assert_eq!(entry.timeline[0].2, "gpt-5");
+        assert_eq!(entry.offset, (line1.len() + 1) as u64);
+
+        // Finish the partial line and append a third line.
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, r#"mini"}}"#).unwrap();
+        writeln!(
+            f,
+            r#"{{"timestamp":"2026-12-18T00:02:00Z","model":"gpt-5-mini"}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        refresh_model_timeline(&dir, "codex", "test-sid", entry, &mut cache.buf);
+        assert_eq!(entry.timeline.len(), 2);
+        assert_eq!(entry.timeline[0].2, "gpt-5");
+        assert_eq!(entry.timeline[1].2, "gpt-5-mini");
+
+        // Truncate/replace the file with a shorter timeline.
+        fs::write(
+            &file,
+            "{\"timestamp\":\"2026-12-18T00:03:00Z\",\"model\":\"o3\"}\n",
+        )
+        .unwrap();
+        refresh_model_timeline(&dir, "codex", "test-sid", entry, &mut cache.buf);
+        assert_eq!(entry.timeline.len(), 1);
+        assert_eq!(entry.timeline[0].2, "o3");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

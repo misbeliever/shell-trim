@@ -8,28 +8,36 @@ use crate::cli::AuditOptions;
 use crate::json::JsonParser;
 use crate::style::{self, Cell, Theme};
 
-use super::scan::scan_sessions;
+use super::scan::{AuditCache, scan_sessions, scan_sessions_with_cache};
 use super::{AuditBucket, AuditSummary, Piped, collect_jsonl_files, parse_iso8601_utc};
 
 pub fn load_summary(since_secs: Option<u64>) -> AuditSummary {
+    let mut cache = AuditCache::default();
+    load_summary_with_cache(since_secs, &mut cache)
+}
+
+pub fn load_summary_with_cache(since_secs: Option<u64>, cache: &mut AuditCache) -> AuditSummary {
     load_summary_inner(
         since_secs.map(|d| crate::telemetry::now_secs().saturating_sub(d)),
         false,
         Some(200),
+        cache,
     )
 }
 
 pub fn load_summary_full(cutoff: Option<u64>, exclude_undated: bool) -> AuditSummary {
-    load_summary_inner(cutoff, exclude_undated, None)
+    let mut cache = AuditCache::default();
+    load_summary_inner(cutoff, exclude_undated, None, &mut cache)
 }
 
 fn load_summary_inner(
     cutoff: Option<u64>,
     exclude_undated: bool,
     sample_limit: Option<usize>,
+    cache: &mut AuditCache,
 ) -> AuditSummary {
     let (by_agent, by_model, mut samples, runner_candidates, files_scanned, now) =
-        scan_sessions(cutoff, exclude_undated, None);
+        scan_sessions_with_cache(cutoff, exclude_undated, None, cache);
 
     let mut adopted = 0usize;
     let mut bypasses = 0usize;

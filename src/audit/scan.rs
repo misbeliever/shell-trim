@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::JsonParser;
 
@@ -18,10 +19,52 @@ pub(super) type ScanSessionsResult = (
     u64,
 );
 
+struct CachedAuditFile {
+    len: u64,
+    modified: Option<SystemTime>,
+    exclude_undated: bool,
+    complete_offset: u64,
+    complete_entries: usize,
+    complete_model: String,
+    complete_ts: Option<u64>,
+    entries: Vec<(Option<String>, Call)>,
+}
+
+impl Default for CachedAuditFile {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            modified: None,
+            exclude_undated: false,
+            complete_offset: 0,
+            complete_entries: 0,
+            complete_model: "unknown".to_string(),
+            complete_ts: None,
+            entries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct AuditCache {
+    files: HashMap<(String, PathBuf), CachedAuditFile>,
+    buf: Vec<u8>,
+}
+
 pub(super) fn scan_sessions(
     cutoff: Option<u64>,
     exclude_undated: bool,
     agent_filter: Option<&str>,
+) -> ScanSessionsResult {
+    let mut cache = AuditCache::default();
+    scan_sessions_with_cache(cutoff, exclude_undated, agent_filter, &mut cache)
+}
+
+pub(super) fn scan_sessions_with_cache(
+    cutoff: Option<u64>,
+    exclude_undated: bool,
+    agent_filter: Option<&str>,
+    cache: &mut AuditCache,
 ) -> ScanSessionsResult {
     let home_path = crate::config::Config::home_dir();
     let now = crate::telemetry::now_secs();
@@ -47,6 +90,7 @@ pub(super) fn scan_sessions(
                 file_cutoff,
                 exclude_undated,
                 &mut calls,
+                cache,
             );
         }
     } else {
@@ -58,7 +102,8 @@ pub(super) fn scan_sessions(
         ];
         for (agent, dir) in dirs {
             if want_agent(agent) && dir.exists() {
-                files_scanned += scan_dir(agent, dir, file_cutoff, exclude_undated, &mut calls);
+                files_scanned +=
+                    scan_dir(agent, dir, file_cutoff, exclude_undated, &mut calls, cache);
             }
         }
         if want_agent("agy") {
@@ -75,7 +120,7 @@ pub(super) fn scan_sessions(
                         .join("transcript.jsonl");
                     if transcript.exists() && file_passes_cutoff(&transcript, file_cutoff) {
                         files_scanned += 1;
-                        scan_file("agy", &transcript, true, exclude_undated, &mut calls);
+                        scan_file("agy", &transcript, true, exclude_undated, &mut calls, cache);
                     }
                 }
             }
@@ -157,6 +202,7 @@ fn scan_dir(
     file_cutoff: Option<u64>,
     exclude_undated: bool,
     calls: &mut Calls,
+    cache: &mut AuditCache,
 ) -> usize {
     // Claude copies calls between files: an older one may hold a call's first record
     let read_cutoff = file_cutoff.filter(|_| agent != "claude");
@@ -166,67 +212,161 @@ fn scan_dir(
     for file in &files {
         let recent = file_passes_cutoff(file, file_cutoff);
         recent_files += usize::from(recent);
-        scan_file(agent, file, recent, exclude_undated, calls);
+        scan_file(agent, file, recent, exclude_undated, calls, cache);
     }
     recent_files
 }
 
-fn scan_file(agent: &str, path: &Path, recent: bool, exclude_undated: bool, calls: &mut Calls) {
-    let Ok(content) = fs::read_to_string(path) else {
+fn scan_file(
+    agent: &str,
+    path: &Path,
+    recent: bool,
+    exclude_undated: bool,
+    calls: &mut Calls,
+    cache: &mut AuditCache,
+) {
+    let Ok(meta) = fs::metadata(path) else {
         return;
     };
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let key = (agent.to_string(), path.to_path_buf());
+    let cached = cache.files.entry(key).or_default();
 
-    let session_id = session_id_for_transcript(agent, path);
-    let mut current_model = "unknown".to_string();
-    let mut current_ts: Option<u64> = None;
-
-    for line in content.lines() {
-        if let Some(m) = extract_json_string_field(line, "\"model\"")
-            && !m.is_empty()
-        {
-            current_model = m;
+    let unchanged = cached.len == len
+        && cached.modified == modified
+        && cached.exclude_undated == exclude_undated;
+    if !unchanged {
+        let reset = len < cached.len || cached.exclude_undated != exclude_undated;
+        if reset {
+            *cached = CachedAuditFile {
+                exclude_undated,
+                ..CachedAuditFile::default()
+            };
+        } else {
+            cached.entries.truncate(cached.complete_entries);
         }
-        let mut timed = false;
-        if let Some(ts_str) = extract_json_string_field(line, "\"timestamp\"")
-            .or_else(|| extract_json_string_field(line, "\"created_at\""))
+
+        let Ok(mut file) = fs::File::open(path) else {
+            return;
+        };
+        if cached.complete_offset > 0 && file.seek(SeekFrom::Start(cached.complete_offset)).is_err()
         {
-            if let Some(secs) = parse_iso8601_utc(&ts_str) {
-                current_ts = Some(secs);
-                timed = true;
-            } else if exclude_undated {
-                current_ts = None;
+            *cached = CachedAuditFile {
+                exclude_undated,
+                ..CachedAuditFile::default()
+            };
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return;
             }
         }
 
-        // Only Claude's calls are read with their IDs
-        let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
-        let cmds: Vec<(Option<String>, String)> = match agent {
-            "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
-            "codex" => anonymous(extract_codex_cmds(line)),
-            "claude" => extract_claude_cmds(line),
-            "copilot" => anonymous(extract_copilot_cmds(line)),
-            "pi" => anonymous(extract_pi_cmds(line)),
-            _ => Vec::new(),
-        };
+        let session_id = session_id_for_transcript(agent, path);
+        let mut current_model = cached.complete_model.clone();
+        let mut current_ts = cached.complete_ts;
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let buf = &mut cache.buf;
 
-        // Claude records the working folder on each line; other agents do not
-        let cwd = (agent == "claude")
-            .then(|| extract_json_string_field(line, "\"cwd\""))
-            .flatten();
-        for (id, cmd) in cmds {
-            let call = Call {
-                agent: agent.to_string(),
-                ts: current_ts,
-                timed,
-                recent,
-                counted: false,
-                model: current_model.clone(),
-                cmd,
-                cwd: cwd.clone(),
-                sessions: session_id.clone().into_iter().collect(),
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', buf) else {
+                break;
             };
-            calls.add(id, call);
+            if n == 0 {
+                break;
+            }
+            let complete = buf.ends_with(b"\n");
+            let line_bytes = buf.strip_suffix(b"\n").unwrap_or(buf);
+            let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+            if let Ok(line) = std::str::from_utf8(line_bytes) {
+                scan_audit_line(
+                    agent,
+                    line,
+                    exclude_undated,
+                    session_id.as_deref(),
+                    &mut current_model,
+                    &mut current_ts,
+                    &mut cached.entries,
+                );
+            }
+            if complete {
+                cached.complete_offset += n as u64;
+                cached.complete_entries = cached.entries.len();
+                cached.complete_model = current_model.clone();
+                cached.complete_ts = current_ts;
+            }
         }
+        cached.len = len;
+        cached.modified = modified;
+        cached.exclude_undated = exclude_undated;
+    }
+
+    for (id, call) in &cached.entries {
+        let mut call = call.clone();
+        call.recent = recent;
+        call.counted = false;
+        calls.add(id.clone(), call);
+    }
+}
+
+fn scan_audit_line(
+    agent: &str,
+    line: &str,
+    exclude_undated: bool,
+    session_id: Option<&str>,
+    current_model: &mut String,
+    current_ts: &mut Option<u64>,
+    entries: &mut Vec<(Option<String>, Call)>,
+) {
+    if let Some(m) = extract_json_string_field(line, "\"model\"")
+        && !m.is_empty()
+    {
+        *current_model = m;
+    }
+    let mut timed = false;
+    if let Some(ts_str) = extract_json_string_field(line, "\"timestamp\"")
+        .or_else(|| extract_json_string_field(line, "\"created_at\""))
+    {
+        if let Some(secs) = parse_iso8601_utc(&ts_str) {
+            *current_ts = Some(secs);
+            timed = true;
+        } else if exclude_undated {
+            *current_ts = None;
+        }
+    }
+
+    // Only Claude's calls are read with their IDs
+    let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
+    let cmds: Vec<(Option<String>, String)> = match agent {
+        "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
+        "codex" => anonymous(extract_codex_cmds(line)),
+        "claude" => extract_claude_cmds(line),
+        "copilot" => anonymous(extract_copilot_cmds(line)),
+        "pi" => anonymous(extract_pi_cmds(line)),
+        _ => Vec::new(),
+    };
+
+    if cmds.is_empty() {
+        return;
+    }
+
+    // Claude records the working folder on each line; other agents do not
+    let cwd = (agent == "claude")
+        .then(|| extract_json_string_field(line, "\"cwd\""))
+        .flatten();
+    for (id, cmd) in cmds {
+        let call = Call {
+            agent: agent.to_string(),
+            ts: *current_ts,
+            timed,
+            recent: false,
+            counted: false,
+            model: current_model.clone(),
+            cmd,
+            cwd: cwd.clone(),
+            sessions: session_id.map(str::to_string).into_iter().collect(),
+        };
+        entries.push((id, call));
     }
 }
 
@@ -534,4 +674,54 @@ pub(crate) fn parse_iso8601_utc(s: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + (doe as i64) - 719_468;
     u64::try_from(days * 86_400 + (hour * 3_600 + min * 60 + sec) as i64 - offset).ok()
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn audit_cache_handles_append_partial_line_window_change_and_truncation() {
+        let dir = env::temp_dir().join(format!("trm_audit_cache_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout-audit-sid.jsonl");
+
+        let line1 = r#"{"timestamp":"2026-12-18T00:00:00Z","model":"gpt-5","type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"trm git status\"}"}"#;
+        let partial = r#"{"timestamp":"2026-12-18T00:01:00Z","type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git "#;
+        fs::write(&file, format!("{line1}\n{partial}")).unwrap();
+
+        let mut cache = AuditCache::default();
+        let mut calls = Calls::default();
+        scan_file("codex", &file, true, false, &mut calls, &mut cache);
+        assert_eq!(calls.all.len(), 1);
+        assert!(calls.all[0].recent);
+        assert_eq!(calls.all[0].cmd, "trm git status");
+
+        // Replaying with `recent = false` reuses cached entries without re-reading.
+        let mut calls2 = Calls::default();
+        scan_file("codex", &file, false, false, &mut calls2, &mut cache);
+        assert_eq!(calls2.all.len(), 1);
+        assert!(!calls2.all[0].recent);
+
+        // Complete the partial line: must resume cleanly without duplicating line1.
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, r#"diff\"}}"}}"#).unwrap();
+        drop(f);
+
+        let mut calls3 = Calls::default();
+        scan_file("codex", &file, true, false, &mut calls3, &mut cache);
+        assert_eq!(calls3.all.len(), 2);
+        assert_eq!(calls3.all[0].cmd, "trm git status");
+        assert_eq!(calls3.all[1].cmd, "git diff");
+        assert_eq!(calls3.all[1].model, "gpt-5");
+
+        // Truncate/replace with a shorter file.
+        fs::write(&file, format!("{line1}\n")).unwrap();
+        let mut calls4 = Calls::default();
+        scan_file("codex", &file, true, false, &mut calls4, &mut cache);
+        assert_eq!(calls4.all.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -7,7 +7,8 @@ mod shell;
 #[cfg(test)]
 mod tests;
 
-pub use report::{load_summary, load_summary_full, run_audit};
+pub use report::{load_summary, load_summary_full, load_summary_with_cache, run_audit};
+pub use scan::AuditCache;
 pub(crate) use scan::{collect_jsonl_files, parse_iso8601_utc};
 
 /// Pipelines, which the hook never rewrites, by form and by the kind of their first
@@ -217,6 +218,7 @@ fn mark_counted(calls: &mut [Call], cutoff: Option<u64>, exclude_undated: bool) 
 }
 
 /// A shell command an agent ran.
+#[derive(Clone)]
 struct Call {
     agent: String,
     ts: Option<u64>,

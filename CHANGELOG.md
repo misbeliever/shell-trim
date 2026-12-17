@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Speed up `trm ui` window switching and live refreshes**. Cache parsed session transcripts per file and incrementally scan only newly appended bytes instead of re-reading multi-gigabyte agent logs on every `w` press or 2-second refresh. Stream session files with a reused byte buffer instead of loading whole transcripts into memory.
+
 ## v0.3.27 — Plain ls Listings and Build Diagnostics
 
 ### Fixes
