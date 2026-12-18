@@ -50,6 +50,13 @@ pub(in crate::telemetry) fn reset_logs() -> Result<PathBuf, String> {
     let Some(_lock) = telemetry_lock(false) else {
         return Err("could not lock telemetry logs for reset".into());
     };
+    // Writers that cannot reach the shared lock hold only the main log's
+    let _primary_lock = match fallback_log_path() {
+        Some(_) => {
+            Some(primary_telemetry_lock(false).ok_or("could not lock telemetry logs for reset")?)
+        }
+        None => None,
+    };
     reset_telemetry_files(&primary, fallback_log_path().as_deref())?;
     Ok(primary)
 }

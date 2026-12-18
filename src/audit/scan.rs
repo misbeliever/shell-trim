@@ -237,7 +237,11 @@ fn scan_file(
         && cached.modified == modified
         && cached.exclude_undated == exclude_undated;
     if !unchanged {
-        let reset = len < cached.len || cached.exclude_undated != exclude_undated;
+        // Shorter than what was read (even bytes appended mid-read), or the same length
+        // yet changed: rewritten, so nothing cached can be trusted
+        let reset = len < cached.complete_offset
+            || len <= cached.len
+            || cached.exclude_undated != exclude_undated;
         if reset {
             *cached = CachedAuditFile {
                 exclude_undated,
@@ -747,6 +751,21 @@ mod cache_tests {
         let mut calls4 = Calls::default();
         scan_file("codex", &file, true, false, &mut calls4, &mut cache);
         assert_eq!(calls4.all.len(), 1);
+
+        // Rewritten in place with the same length and a newer time: read again
+        let same_len = line1.replace("trm git status", "trm git stats!");
+        fs::write(&file, format!("{same_len}\n")).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let mut calls5 = Calls::default();
+        scan_file("codex", &file, true, false, &mut calls5, &mut cache);
+        assert_eq!(calls5.all.len(), 1);
+        assert_eq!(calls5.all[0].cmd, "trm git stats!");
 
         let _ = fs::remove_dir_all(&dir);
     }

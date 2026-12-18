@@ -10,6 +10,39 @@ use super::{atomic_write_with_mode, resolve_write_path};
 pub(super) struct ClaudeSettingsUpdate {
     pub(super) content: Option<Vec<u8>>,
     pub(super) status: &'static str,
+    /// The file as preflight read it; `None` when there was none
+    original: Option<String>,
+}
+
+impl ClaudeSettingsUpdate {
+    fn unchanged() -> Self {
+        Self {
+            content: None,
+            status: "unchanged",
+            original: None,
+        }
+    }
+
+    /// Write the new settings, unless the file changed since preflight read it.
+    pub(super) fn write(&self, path: &Path) -> Result<(), String> {
+        let Some(contents) = &self.content else {
+            return Ok(());
+        };
+        atomic_write_with_mode(
+            path,
+            contents,
+            None,
+            |file, bytes| file.write_all(bytes),
+            |destination| {
+                check_agy_hook_snapshot(path, self.original.as_deref())?;
+                if resolve_write_path(path, 0)? != destination {
+                    return Err(agy_hook_changed());
+                }
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
 }
 
 fn agy_hook_entry() -> JsonValue {
@@ -377,20 +410,14 @@ pub(super) fn prepare_claude_hook_settings(
 
     if remove {
         let Some(hooks_index) = hooks_index else {
-            return Ok(ClaudeSettingsUpdate {
-                content: None,
-                status: "unchanged",
-            });
+            return Ok(ClaudeSettingsUpdate::unchanged());
         };
         let hooks = root_entries[hooks_index]
             .1
             .as_object_mut()
             .expect("Claude hooks shape checked above");
         let Some(pre_index) = hooks.iter().position(|(name, _)| name == "PreToolUse") else {
-            return Ok(ClaudeSettingsUpdate {
-                content: None,
-                status: "unchanged",
-            });
+            return Ok(ClaudeSettingsUpdate::unchanged());
         };
         let entries = hooks[pre_index]
             .1
@@ -434,12 +461,10 @@ pub(super) fn prepare_claude_hook_settings(
     }
 
     if !changed {
-        return Ok(ClaudeSettingsUpdate {
-            content: None,
-            status: "unchanged",
-        });
+        return Ok(ClaudeSettingsUpdate::unchanged());
     }
     Ok(ClaudeSettingsUpdate {
+        original: exists.then_some(original),
         content: Some(root.to_pretty_string(2).into_bytes()),
         status: if remove {
             "removed"

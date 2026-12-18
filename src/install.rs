@@ -268,10 +268,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
                 let update = claude_hook_update
                     .as_ref()
                     .expect("preflighted Claude hook");
-                if let Some(contents) = &update.content {
-                    atomic_write(&settings_path, contents)
-                        .map_err(|e| format!("cannot write {}: {e}", settings_path.display()))?;
-                }
+                update.write(&settings_path)?;
             }
             progressln!(
                 progress,
@@ -484,11 +481,8 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
         let update = claude_hook_update
             .as_ref()
             .expect("preflighted Claude hook");
-        if !opts.dry_run
-            && let Some(contents) = &update.content
-        {
-            atomic_write(&settings_path, contents)
-                .map_err(|e| format!("cannot write {}: {e}", settings_path.display()))?;
+        if !opts.dry_run {
+            update.write(&settings_path)?;
         }
         if update.content.is_some() {
             progressln!(
@@ -1008,6 +1002,35 @@ mod tests {
             let size = rule_block_for(agent).replacen("`rg`, ", "", 1).len();
             assert!(size <= cap, "{agent}: {size} bytes, cap {cap}");
         }
+    }
+
+    #[test]
+    fn prepared_claude_settings_preserve_a_newer_settings_file() {
+        let dir = test_dir("claude_settings_snapshot");
+        let path = dir.join("settings.json");
+        let script = dir.join("trm-rewrite.sh");
+        let newer = br#"{"model":"opus"}"#;
+        for original in [None, Some(r#"{"theme":"dark"}"#)] {
+            let _ = fs::remove_file(&path);
+            if let Some(original) = original {
+                fs::write(&path, original).unwrap();
+            }
+            let update = prepare_claude_hook_settings(&path, &script, false).unwrap();
+            assert!(update.content.is_some());
+            fs::write(&path, newer).unwrap();
+            let err = update.write(&path).unwrap_err();
+            assert!(err.contains("changed since preflight"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), newer);
+        }
+        // Unchanged since preflight: written
+        let update = prepare_claude_hook_settings(&path, &script, false).unwrap();
+        update.write(&path).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("trm-rewrite.sh")
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

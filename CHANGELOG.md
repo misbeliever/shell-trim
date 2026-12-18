@@ -14,6 +14,9 @@
 - **Give nested JSON keys their full range**. In 2-space files like `package.json`, `"scripts": {` now spans its block instead of one line.
 - **Stop crashes on non-ASCII text in transcripts and symbol search**. `trm audit` and `trm ui` no longer panic on commands like `echo \é` or `\u000é` in session logs, and `trm read -s α` no longer panics when an earlier match is rejected.
 - **Show real counts in `trm inspect` breakdown tables**. The By mode, By agent, and By lang rows read the keys `trm export` writes, instead of showing `0 ev` and `0 saved (0.0%)` on every row.
+- **Keep concurrent edits to `~/.claude/settings.json`**. `trm install --hook` and `trm uninstall` now stop with "changed since preflight" if the file changed after they read it, instead of overwriting the newer settings.
+- **Stop sandboxed log pruning from dropping new telemetry records**. Writers of the main log now also hold its own lock, which a sandboxed process prunes under, and `trm stats --reset` takes both locks.
+- **Refresh `trm ui` audit numbers after session files are rewritten**. A transcript rewritten in place with the same length, or truncated after growing during a scan, is read again instead of serving stale entries.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator

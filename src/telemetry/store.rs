@@ -289,14 +289,16 @@ fn owned_regular_file(path: &Path) -> bool {
 }
 
 pub(super) fn append_line(path: &Path, line: &str) -> bool {
-    let lock = if path == primary_log_path() {
-        telemetry_lock(false).or_else(|| primary_telemetry_lock(false))
-    } else {
-        telemetry_lock(false)
-    };
-    let Some(_lock) = lock else {
+    let shared_lock = telemetry_lock(false);
+    // A process that cannot reach the shared lock prunes the main log under the main
+    // log's own lock alone, so every writer of the main log takes that one too
+    let primary_lock = (path == primary_log_path()
+        && (shared_lock.is_none() || fallback_log_path().is_some()))
+    .then(|| primary_telemetry_lock(false))
+    .flatten();
+    if shared_lock.is_none() && primary_lock.is_none() {
         return false;
-    };
+    }
     // Keep the JSON and its delimiter together even when writers use different locks.
     let mut record = String::with_capacity(line.len() + 1);
     record.push_str(line);
@@ -310,7 +312,7 @@ pub(super) fn append_line(path: &Path, line: &str) -> bool {
     let oversized = file
         .metadata()
         .is_ok_and(|meta| meta.len() > MAX_LOG_BYTES as u64);
-    drop(_lock);
+    drop((shared_lock, primary_lock));
     if oversized {
         maintain_logs();
     }
