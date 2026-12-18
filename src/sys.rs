@@ -40,6 +40,19 @@ use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
 unsafe extern "C" {
     fn geteuid() -> u32;
     fn flock(fd: i32, operation: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Kill every process in the group a child led, such as a server an `npx` wrapper started.
+#[cfg(unix)]
+pub(crate) fn kill_process_group(leader: u32) {
+    const SIGKILL: i32 = 9;
+    if let Ok(pid) = i32::try_from(leader)
+        && pid > 0
+    {
+        // SAFETY: kill takes plain integers; a negative pid names the process group.
+        unsafe { kill(-pid, SIGKILL) };
+    }
 }
 
 #[cfg(unix)]

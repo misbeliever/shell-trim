@@ -125,6 +125,54 @@ fn mcp_probe_never_starts_unapproved_project_servers() {
 
 #[cfg(unix)]
 #[test]
+fn mcp_probe_stops_processes_a_wrapper_started() {
+    let dir = temp_dir("mcp_wrapper");
+    let home = dir.join("home");
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    // Like npx or uvx: the real server is a child of the command that was started
+    let pid_file = dir.join("server.pid");
+    fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        format!(
+            r#"{{"mcpServers":{{"wrapped":{{"command":"/bin/sh","args":["-c","sleep 30 & echo $! > {}; wait"]}}}}}}"#,
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    let out = trm_command()
+        .args(["audit", "--context", "--probe-mcp"])
+        .env("TRM_HOME", &home)
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    let alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    // The group is killed before the probe returns; allow the kernel a moment
+    let gone = (0..20).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        !alive()
+    });
+    if !gone {
+        let _ = std::process::Command::new("kill").arg(&pid).status();
+    }
+    assert!(gone, "server process {pid} outlived the probe");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn partial_mcp_figures_say_why_each_server_was_not_measured() {
     let dir = temp_dir("mcp_reasons");
     let home = dir.join("home");

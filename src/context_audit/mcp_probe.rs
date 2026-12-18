@@ -40,6 +40,15 @@ pub(super) fn probe_mcp_server(transport: &McpTransport, folder: &Path) -> McpPr
     for (k, v) in env_pairs {
         cmd.env(k, v);
     }
+    // Its own process group, so stopping it also stops what a wrapper started
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let stop = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        crate::sys::kill_process_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -55,8 +64,7 @@ pub(super) fn probe_mcp_server(transport: &McpTransport, folder: &Path) -> McpPr
 
     let mut stdin = child.stdin.take();
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child);
         return McpProbeResult {
             status: "no stdout".into(),
             tools_count: None,
@@ -130,8 +138,7 @@ pub(super) fn probe_mcp_server(transport: &McpTransport, folder: &Path) -> McpPr
     let started = Instant::now();
     let recv = rx.recv_timeout(Duration::from_secs(3));
     drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
+    stop(&mut child);
 
     match recv {
         Ok(Ok(tools)) => {

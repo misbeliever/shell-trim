@@ -1008,7 +1008,14 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
             ));
         }
     }
-    fs::write(transcripts.join("session.jsonl"), transcript).unwrap();
+    // Binary tool output in one line must not hide the rest of the session
+    let mut bytes = transcript.into_bytes();
+    let first_line = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+    bytes.splice(
+        first_line..first_line,
+        b"{\"output\":\"\xff\xfe\"}\n".iter().copied(),
+    );
+    fs::write(transcripts.join("session.jsonl"), bytes).unwrap();
     let log = dir.join("events.jsonl");
     let mut contents = String::new();
     for (ts, session, saved) in [

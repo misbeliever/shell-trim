@@ -208,6 +208,34 @@ fn binary_file_is_safely_skipped() {
     let s = String::from_utf8(out.stdout).unwrap();
     assert!(s.contains("[trm: binary file"));
 
+    // `--raw` names the size without reading the whole file, and an endless stream ends
+    let raw = trm_command()
+        .args(["read", "--raw", file.to_str().unwrap(), "--no-stats"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&raw.stdout),
+        "[trm: binary file (7 B) — skipped]\n"
+    );
+    #[cfg(unix)]
+    {
+        let mut child = trm_command()
+            .args(["read", "--raw", "/dev/zero", "--no-stats"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let finished = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            child.try_wait().unwrap().is_some()
+        });
+        if !finished {
+            let _ = child.kill();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(finished, "trm read --raw /dev/zero did not finish");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("binary"));
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 

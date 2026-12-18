@@ -17,13 +17,25 @@ struct Turn {
     replayable: bool,
 }
 
-fn read_turns(path: &Path, sessions: &HashSet<&str>) -> Option<(String, Vec<Turn>)> {
+fn read_turns(
+    path: &Path,
+    sessions: &HashSet<&str>,
+    buf: &mut Vec<u8>,
+) -> Option<(String, Vec<Turn>)> {
     let mut id = None;
     let mut turns: Vec<Turn> = Vec::new();
     let mut active = None;
     let mut segment = 0;
-    for line in BufReader::new(File::open(path).ok()?).lines() {
-        let line = line.ok()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(path).ok()?);
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', buf).ok()? == 0 {
+            break;
+        }
+        // Binary tool output in one line says nothing about turns
+        let Ok(line) = std::str::from_utf8(buf) else {
+            continue;
+        };
         if ![
             "session_meta",
             "task_started",
@@ -37,7 +49,7 @@ fn read_turns(path: &Path, sessions: &HashSet<&str>) -> Option<(String, Vec<Turn
         {
             continue;
         }
-        let Ok(row) = JsonParser::parse(&line) else {
+        let Ok(row) = JsonParser::parse(line.trim_end()) else {
             continue;
         };
         let kind = row.get("type").and_then(|v| v.as_str());
@@ -149,8 +161,14 @@ impl TurnSavings {
                     &mut files,
                 ),
             }
+            let mut buf = Vec::new();
             for path in files {
-                if let Some((id, turns)) = read_turns(&path, &sessions) {
+                // Codex names each rollout after its session, so skip others unopened
+                let name = path.file_name().map(|n| n.to_string_lossy());
+                if !name.is_some_and(|name| sessions.iter().any(|s| name.contains(s))) {
+                    continue;
+                }
+                if let Some((id, turns)) = read_turns(&path, &sessions, &mut buf) {
                     // Multiple transcripts for the same session are ambiguous.
                     timelines
                         .entry(id)

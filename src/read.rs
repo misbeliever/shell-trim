@@ -169,7 +169,7 @@ fn run_single(
         if range.is_some() && input.total_lines.is_none() {
             return crate::output::write("[trm: binary file — skipped]\n".as_bytes());
         }
-        return skip_binary(input.file_bytes);
+        return skip_binary(Some(input.file_bytes));
     }
 
     // Reaching the requested end already proves the start exists.
@@ -552,11 +552,15 @@ fn read_failed(path: &str, e: io::Error) -> String {
     }
 }
 
-fn skip_binary(file_bytes: usize) -> Result<(), String> {
-    let msg = format!(
-        "[trm: binary file ({}) — skipped]\n",
-        crate::style::fmt_bytes(file_bytes)
-    );
+/// `None` for a stream, whose size is unknown without reading all of it.
+fn skip_binary(file_bytes: Option<usize>) -> Result<(), String> {
+    let msg = match file_bytes {
+        Some(bytes) => format!(
+            "[trm: binary file ({}) — skipped]\n",
+            crate::style::fmt_bytes(bytes)
+        ),
+        None => "[trm: binary input — skipped]\n".to_string(),
+    };
     crate::output::write(msg.as_bytes())
 }
 
@@ -748,8 +752,12 @@ fn run_raw_stream(
         }
     }
     if prefix_contains_nul(&buf[..count], 0) {
-        let rest = io::copy(&mut input, &mut io::sink()).map_err(failed)?;
-        return skip_binary(count + rest as usize);
+        let size = (path != "-")
+            .then(|| std::fs::metadata(path).ok())
+            .flatten()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len() as usize);
+        return skip_binary(size);
     }
     let snapshot = (path != "-" && !is_agent_instruction(path))
         .then(|| config.get_or_init(|| ConfigSnapshot::load(opts.log_stats)));

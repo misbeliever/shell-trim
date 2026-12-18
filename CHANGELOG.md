@@ -17,6 +17,9 @@
 - **Keep concurrent edits to `~/.claude/settings.json`**. `trm install --hook` and `trm uninstall` now stop with "changed since preflight" if the file changed after they read it, instead of overwriting the newer settings.
 - **Stop sandboxed log pruning from dropping new telemetry records**. Writers of the main log now also hold its own lock, which a sandboxed process prunes under, and `trm stats --reset` takes both locks.
 - **Refresh `trm ui` audit numbers after session files are rewritten**. A transcript rewritten in place with the same length, or truncated after growing during a scan, is read again instead of serving stale entries.
+- **Stop MCP servers that a wrapper started**. `trm audit --context --probe-mcp` now runs each server in its own process group and stops the whole group, so servers launched through `npx`, `uvx`, or `sh -c` no longer keep running in the background.
+- **Keep Codex sessions with binary tool output in turn savings**. `trm stats --recommend` and `trm export` skip a line that is not UTF-8 instead of dropping the whole session, skip transcripts of other sessions by name, and reuse one read buffer.
+- **Stream unchanged `trm pipe` input and stop draining binary `--raw` reads**. `trm pipe`, `trm pipe --raw`, and `--all` copy input through as it arrives instead of holding it all in memory, and `trm read --raw` on a binary file takes its size from the file system, so `/dev/zero` no longer hangs.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator

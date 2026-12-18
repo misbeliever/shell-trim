@@ -6,41 +6,24 @@ use crate::json::{JsonParser, JsonValue};
 use crate::telemetry;
 
 pub fn run(opts: &PipeOptions) -> Result<(), String> {
+    let mut stdin = io::stdin().lock();
+    // Enough to recognize binary input before printing anything
     let mut raw_bytes_vec = Vec::new();
-    io::stdin()
+    (&mut stdin)
+        .take(8192)
         .read_to_end(&mut raw_bytes_vec)
-        .map_err(|e| format!("failed to read stdin: {e}"))?;
-
+        .map_err(read_failed)?;
     if raw_bytes_vec.is_empty() {
         return Ok(());
     }
+    let is_binary = raw_bytes_vec.contains(&0);
 
-    let raw_bytes = raw_bytes_vec.len();
-    let sniff = raw_bytes.min(8192);
-    let is_binary = raw_bytes_vec[..sniff].contains(&0);
-
-    // Full output, whatever the input is
-    if opts.raw || opts.all {
-        crate::output::write(&raw_bytes_vec)?;
-        if opts.log_stats {
-            let total_lines = raw_bytes_vec.iter().filter(|&&b| b == b'\n').count().max(1);
-            let kind = if is_binary { "binary" } else { "text" };
-            telemetry::CommandEvent {
-                cmd: "pipe",
-                path: &format!("pipe:{kind}"),
-                fp: None,
-                location: None,
-                lang: kind,
-                req_mode: if opts.raw { "raw" } else { "all" },
-                eff_mode: "raw",
-                total_lines,
-                raw_bytes,
-                out_bytes: raw_bytes,
-            }
-            .log();
-        }
-        return Ok(());
+    // Nothing to change: copy it through as it arrives, so memory does not grow with it
+    if opts.raw || opts.all || (!opts.summary && !opts.logs) {
+        return pass_through(opts, &raw_bytes_vec, stdin, is_binary);
     }
+    stdin.read_to_end(&mut raw_bytes_vec).map_err(read_failed)?;
+    let raw_bytes = raw_bytes_vec.len();
 
     if is_binary {
         let msg = format!("[trm: binary stdin ({raw_bytes} B) — skipped]\n");
@@ -76,6 +59,81 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
         .log();
     }
 
+    Ok(())
+}
+
+fn read_failed(e: io::Error) -> String {
+    format!("failed to read stdin: {e}")
+}
+
+/// Print stdin unchanged, or only say it is binary when no full output was asked for.
+fn pass_through(
+    opts: &PipeOptions,
+    head: &[u8],
+    mut rest: impl Read,
+    is_binary: bool,
+) -> Result<(), String> {
+    let full = opts.raw || opts.all;
+    let kind = if is_binary {
+        "binary"
+    } else if head.trim_ascii_start().starts_with(b"{") || head.trim_ascii_start().starts_with(b"[")
+    {
+        "json"
+    } else {
+        "text"
+    };
+    let (mut raw_bytes, mut newlines, mut last) = (0usize, 0usize, b'\n');
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut chunk = head;
+    loop {
+        raw_bytes += chunk.len();
+        newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+        last = chunk.last().copied().unwrap_or(last);
+        if full || !is_binary {
+            crate::output::write(chunk)?;
+        }
+        let n = loop {
+            match rest.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                result => break result.map_err(read_failed)?,
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        chunk = &buf[..n];
+    }
+    if !full && is_binary {
+        let msg = format!("[trm: binary stdin ({raw_bytes} B) — skipped]\n");
+        return crate::output::write(msg.as_bytes());
+    }
+    if opts.log_stats {
+        // As `str::lines` counts them for text: a last line without a newline counts too
+        let total_lines = if full {
+            newlines
+        } else {
+            newlines + usize::from(last != b'\n')
+        };
+        telemetry::CommandEvent {
+            cmd: "pipe",
+            path: &format!("pipe:{kind}"),
+            fp: None,
+            location: None,
+            lang: kind,
+            req_mode: if opts.raw {
+                "raw"
+            } else if opts.all {
+                "all"
+            } else {
+                "auto"
+            },
+            eff_mode: "raw",
+            total_lines: total_lines.max(1),
+            raw_bytes,
+            out_bytes: raw_bytes,
+        }
+        .log();
+    }
     Ok(())
 }
 

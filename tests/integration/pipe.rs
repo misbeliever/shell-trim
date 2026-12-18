@@ -189,6 +189,43 @@ fn pipe_raw_preserves_binary_and_non_utf8_bytes() {
 }
 
 #[test]
+fn passthrough_pipes_stream_before_input_ends() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    for args in [
+        &["pipe", "--no-stats"][..],
+        &["pipe", "--raw", "--no-stats"],
+    ] {
+        let mut child = trm_command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let chunk = "streamed line\n".repeat(1024);
+        stdin.write_all(chunk.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        // Read the first output while stdin is still open
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut first = vec![0u8; 14];
+            let got = stdout.read_exact(&mut first).map(|()| first);
+            let _ = tx.send(got);
+        });
+        let first = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(stdin);
+        let _ = child.wait();
+        assert_eq!(
+            first.ok().and_then(Result::ok).as_deref(),
+            Some(&b"streamed line\n"[..]),
+            "{args:?} waited for the end of input"
+        );
+    }
+}
+
+#[test]
 fn json_passes_through_unless_a_summary_is_asked_for() {
     use std::io::Write;
     use std::process::Stdio;
