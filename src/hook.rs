@@ -617,6 +617,8 @@ mod tests {
             ("git show $REV", false),
             ("git branch", false),
             ("git -C dir status", false),
+            ("git -C dir diff", true),
+            ("git -C dir log", false),
             ("git statusx", false),
         ];
         for &(command, wrapped) in cases {

@@ -33,6 +33,12 @@ pub(crate) fn chdir_prefix_len(args: &[String]) -> usize {
 /// `--raw` and `--all` it was given), as opposed to running git as it is. The hook asks
 /// this before it adds `trm`.
 pub(crate) fn shortens(args: &[String]) -> bool {
+    let skip = chdir_prefix_len(args);
+    if skip > 0 {
+        // Only diff and show hand git every argument; status and log run git of their own
+        let verb = args.get(skip).map(String::as_str);
+        return matches!(verb, Some("diff" | "show")) && shortens(&args[skip..]);
+    }
     let rest = args.get(1..).unwrap_or(&[]);
     match args.first().map(String::as_str) {
         Some("status") => !has_short_status_flag(rest),
@@ -59,7 +65,11 @@ fn is_commit_count(args: &[String]) -> bool {
 }
 
 pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    let subcmd = opts.args.first().map(|s| s.as_str()).unwrap_or("");
+    let subcmd = opts
+        .args
+        .get(chdir_prefix_len(&opts.args))
+        .map(|s| s.as_str())
+        .unwrap_or("");
     let shorten = !opts.raw && shortens(&opts.args);
 
     if shorten && subcmd == "status" {
@@ -694,6 +704,14 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
             ("show HEAD:a", false),
             ("branch", false),
             ("", false),
+            // `-C dir` stays on the diff and show path, which hands git every argument
+            ("-C dir diff", true),
+            ("-C dir show", true),
+            ("-C a -C b diff", true),
+            ("-C dir diff --stat", false),
+            ("-C dir status", false),
+            ("-C dir log", false),
+            ("-C diff", false),
         ] {
             assert_eq!(shortens(&args(text)), shortened, "{text:?}");
         }

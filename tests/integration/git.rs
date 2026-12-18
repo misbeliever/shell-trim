@@ -349,6 +349,23 @@ fn git_diff_trailing_all_and_raw_return_full_diff() {
         "git diff --raw missing changes: {raw_s}"
     );
 
+    // From another folder, `-C dir` gets the same trimmed diff, and `--raw` the whole one
+    let outside = dir.parent().unwrap();
+    let repo = dir.to_str().unwrap();
+    let elsewhere = |extra: &[&str]| {
+        let out = trm_command()
+            .current_dir(outside)
+            .args(["git"])
+            .args(extra)
+            .args(["-C", repo, "diff", "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(elsewhere(&[]), capped_s);
+    assert_eq!(elsewhere(&["--raw"]), raw_s);
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -523,7 +540,7 @@ fn git_forms_that_are_not_shortened_become_git_itself() {
         &["git", "stash", "list"],
         &["git", "commit", "--help"],
         &["git", "-C", ".", "status"],
-        &["git", "-C", ".", "diff"],
+        &["git", "-C", ".", "log"],
         &["git", "--raw", "diff"],
         &["git", "--raw", "status"],
         &["git", "--raw", "show"],
@@ -547,7 +564,12 @@ fn git_forms_that_are_not_shortened_become_git_itself() {
         );
     }
     // What is shortened is still captured, and printed through `trm`
-    for args in [&["git", "diff"][..], &["git", "show"], &["git", "status"]] {
+    for args in [
+        &["git", "diff"][..],
+        &["git", "show"],
+        &["git", "status"],
+        &["git", "-C", ".", "diff"],
+    ] {
         let out = trm_command()
             .args(args)
             .current_dir(&dir)
