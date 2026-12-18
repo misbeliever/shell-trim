@@ -2,10 +2,11 @@
 
 ## Unreleased
 
+## v0.3.31 — Repeated Line Measurement and Outline Fixes
+
 ### Fixes
 
 - **Count repeated lines in `--raw` range reads**. `trm stats` shows a new "Repeated lines" row: tokens resent by range reads whose lines the session already saw from the same, unchanged file. `trm read -r … --raw` reads are now measured too (output stays exact), so the total covers explicit raw ranges such as Codex's, not only automatic ones. `trm stats --json` adds `repeated_line_reads` and `repeated_line_tokens`.
-
 - **Show Rust `extern` blocks and `extern "C" fn` in outlines**. `unsafe extern "C" { … }` now appears as a row with its functions under it, and `pub extern "C" fn name()` is listed. Before, the block was missing and its functions looked nested under the declaration above, and `extern "C" fn` declarations were left out.
 - **End JSON key ranges at their own value**. The last key in an object no longer takes in the closing brackets of the objects around it: in `package.json`, `"test": "jest"` reads as `L5` instead of `L5-6`.
 
