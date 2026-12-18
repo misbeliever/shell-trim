@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.29 — Instant TUI Startup with Loading Indicator
+
 ### Fixes
 
 - **Launch `trm ui` immediately with a loading indicator**. Interactive startup now renders the navigation bar and an animated spinner right away while telemetry, session logs, and context snapshots load in the background instead of waiting on a blank terminal.
