@@ -29,6 +29,8 @@
 - **Wait for whole lines before reading models from a live session**. A transcript line still being written no longer adds a wrong provider to the session's model history.
 - **List a Cursor MCP config once when run outside a git repository**. From the home folder, `~/.cursor/mcp.json` is no longer also counted as an unapproved project config.
 - **Leave abbreviated `git status` format flags to git**. `trm git status --porc=v2`, `--sho`, and `--nul` now get git's own output instead of a misread summary.
+- **Find a session's model after earlier mentions of the word**. A transcript line with `"model":null` or `"model"` as a value before the real field no longer leaves the session labeled `unknown`.
+- **Show negative savings in `trm inspect`**. Gross savings and bucket rows for modes that add tokens, like `rg --block`, now show their cost as a negative number instead of 0.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator

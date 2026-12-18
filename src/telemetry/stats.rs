@@ -911,8 +911,19 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn find_json_str_value_bytes(line: &[u8], key_quoted: &[u8]) -> Option<String> {
-    let idx = find_bytes(line, key_quoted)?;
-    let mut i = idx + key_quoted.len();
+    // An earlier mention may be a value, or a key with a non-string value: look on
+    let mut from = 0;
+    while let Some(rel) = find_bytes(&line[from..], key_quoted) {
+        from += rel + key_quoted.len();
+        if let Some(value) = json_str_value_at(line, from) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The string value after a key that ends right before `i`, if `: "…"` follows.
+fn json_str_value_at(line: &[u8], mut i: usize) -> Option<String> {
     while i < line.len() && line[i].is_ascii_whitespace() {
         i += 1;
     }
@@ -1090,6 +1101,24 @@ fn fmt_num(n: usize) -> String {
 mod cache_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn model_fields_after_a_non_string_mention_are_found() {
+        for line in [
+            r#"{"payload":{"model":null},"timestamp":"2026-12-18T00:00:00Z","model":"gpt-5"}"#,
+            r#"{"args":["model"],"timestamp":"2026-12-18T00:00:00Z","model":"gpt-5"}"#,
+        ] {
+            let mut entry = CachedModelTimeline::default();
+            scan_model_timeline_line(line.as_bytes(), &mut entry);
+            assert_eq!(entry.timeline.len(), 1, "{line}");
+            assert_eq!(entry.timeline[0].2, "gpt-5", "{line}");
+            assert!(entry.current_ts > 0, "{line}");
+        }
+        let line = br#"{"note":""timestamp" is below","timestamp":"2026-12-18T00:00:00Z"}"#;
+        let mut entry = CachedModelTimeline::default();
+        scan_model_timeline_line(line, &mut entry);
+        assert!(entry.current_ts > 0);
+    }
 
     #[test]
     fn half_written_lines_add_nothing_to_the_model_timeline() {

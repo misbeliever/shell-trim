@@ -93,8 +93,8 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
             .unwrap_or(0) as usize;
         let gross_saved = stats
             .get("gross_saved_tokens_est")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as isize;
         let gross_pct = stats
             .get("gross_saved_pct")
             .and_then(|v| v.as_f64())
@@ -132,7 +132,7 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
         ));
         out.push_str(&format!(
             "  Gross saved: {} ({})   Net saved: {} ({})\n",
-            fmt_compact(gross_saved),
+            fmt_compact_signed(gross_saved),
             theme.pct_color(gross_pct, &format!("{gross_pct:.1}%")),
             fmt_compact_signed(net_saved),
             theme.pct_color(net_pct, &format!("{net_pct:.1}%")),
@@ -352,15 +352,19 @@ fn render_bucket_section(out: &mut String, title: &str, val: Option<&JsonValue>,
         return;
     }
 
-    let mut rows: Vec<(&str, usize, usize, usize, f64)> = entries
+    let mut rows: Vec<(&str, usize, usize, isize, f64)> = entries
         .iter()
         .map(|(k, b)| {
             let num = |key: &str| b.get(key).and_then(|v| v.as_u64()).map(|n| n as usize);
             // `trm export` writes reads and output tokens; savings follow from them
             let ev = num("reads").or_else(|| num("events")).unwrap_or(0);
             let raw = num("raw_tokens_est").unwrap_or(0);
-            let saved = num("saved_tokens_est")
-                .unwrap_or_else(|| raw.saturating_sub(num("out_tokens_est").unwrap_or(raw)));
+            // Expanding modes such as `--block` cost tokens: the difference can be negative
+            let saved = b
+                .get("saved_tokens_est")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as isize)
+                .unwrap_or_else(|| raw as isize - num("out_tokens_est").unwrap_or(raw) as isize);
             let pct = b
                 .get("saved_pct")
                 .and_then(|v| v.as_f64())
@@ -381,7 +385,7 @@ fn render_bucket_section(out: &mut String, title: &str, val: Option<&JsonValue>,
             truncate_chars(name, 14),
             ev,
             fmt_compact(raw),
-            fmt_compact(saved),
+            fmt_compact_signed(saved),
             theme.pct_color(pct, &format!("{pct:.1}%")),
         ));
     }
@@ -460,6 +464,18 @@ mod tests {
         assert!(out.contains("~/app/foo.rs"));
         assert!(out.contains("Bypasses (1 total) (cat:1)"));
         assert!(out.contains("Top large passthroughs (1 total)"));
+    }
+
+    #[test]
+    fn negative_savings_stay_negative() {
+        let report = r#"{"stats": {"events": 2, "raw_tokens_est": 200, "out_tokens_est": 500,
+            "gross_saved_tokens_est": -300, "gross_saved_pct": -150.0,
+            "net_saved_tokens_est": -300, "net_saved_pct": -150.0,
+            "by_mode": {"block": {"reads": 2, "raw_tokens_est": 200, "out_tokens_est": 500}}}}"#;
+        let out = render_report(report, &Theme { color: false }).unwrap();
+        assert!(out.contains("Gross saved: -300 (-150.0%)"), "{out}");
+        let block = out.lines().find(|l| l.contains("block ")).unwrap();
+        assert!(block.contains("-300 saved (-150.0%)"), "{block}");
     }
 
     #[test]
