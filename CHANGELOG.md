@@ -4,6 +4,8 @@
 
 ### Fixes
 
+- **Show the same `trm rg` result for the same search**. Parallel `rg` prints files in the order they finish, so grouped output listed, and the 50-match limit kept, a different set of files on each run, and `--block` could open different hits. Files and blocks now follow path order. A search that asks `rg` for an order with `--sort` or `--sortr` keeps it. Across five searches in local repositories, repeated runs now print identical output at the same speed.
+
 - **Warn in `trm doctor` when more than one `trm` is on `PATH`**. An old build earlier on `PATH`, such as one in `~/.cargo/bin`, kept agents and the Claude hook on it after `brew upgrade` while `trm doctor` reported `[ok]`. Doctor now lists every copy in lookup order and says which one runs. It only looks at files and never runs them.
 
 ## v0.3.32 — Range Reads Compared with the Whole Session

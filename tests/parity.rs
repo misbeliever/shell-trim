@@ -137,6 +137,35 @@ fn rg_fixture(label: &str) -> PathBuf {
 }
 
 #[test]
+fn rg_keeps_an_order_the_search_asked_rg_for() {
+    let dir = rg_fixture("rg_sortr");
+    let search = ["--sortr", "path", "-i", "needle", "d"];
+    let mut args = vec!["rg"];
+    args.extend_from_slice(&search);
+    let out = text(&trm(&dir, &args).stdout);
+    let (shown, _) = rg_facts(&out);
+    let mut files: Vec<&str> = Vec::new();
+    for (path, _, _) in &shown {
+        if files.last() != Some(&path.as_str()) {
+            files.push(path);
+        }
+    }
+    // Native order for the same files, newest path first
+    let mut full = vec!["--no-heading", "--with-filename", "-n", "--color=never"];
+    full.extend_from_slice(&search);
+    let native = text(&run(&dir, "rg", &full).stdout);
+    let mut native_files: Vec<String> = Vec::new();
+    for line in native.lines().filter_map(flat_row) {
+        if files.contains(&line.0.as_str()) && native_files.last() != Some(&line.0) {
+            native_files.push(line.0);
+        }
+    }
+    assert!(files.len() > 2 && out.contains(" ("), "not grouped: {out}");
+    assert_eq!(files, native_files, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rg_matches_are_native_and_omissions_are_counted() {
     let dir = rg_fixture("rg");
     for (trm_args, search) in [

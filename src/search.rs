@@ -142,7 +142,13 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             // Auto-expand to enclosing blocks when eligible, or when explicitly forced.
             let try_block = expand && opts.block.unwrap_or(automatic_block && cfg.rg_auto_block);
             let expanded = try_block
-                .then(|| try_expand_blocks(text, opts.block == Some(true)))
+                .then(|| {
+                    try_expand_blocks(
+                        text,
+                        opts.block == Some(true),
+                        asks_for_order(&opts.rg_args),
+                    )
+                })
                 .flatten();
             match expanded {
                 Some(expanded) => {
@@ -557,21 +563,30 @@ fn format_grouped_or_raw(
         opts.per_file.unwrap_or(cfg.rg_per_file)
     };
     let max_chars = opts.max_chars.unwrap_or(cfg.rg_max_chars);
+    let keep_order = asks_for_order(&opts.rg_args);
     let formatted = format_matches(
         raw_str,
         max_total,
         per_file,
         max_chars,
         opts.per_file.is_some(),
+        keep_order,
     );
     // A limit that was asked for holds even where cutting makes the output longer
     let asked = opts.max_total.is_some() || opts.per_file.is_some() || opts.max_chars.is_some();
     let cuts = asked
         && !opts.all
         && formatted.as_ref().map(|(text, _)| text)
-            != format_matches(raw_str, usize::MAX, usize::MAX, usize::MAX, false)
-                .as_ref()
-                .map(|(text, _)| text);
+            != format_matches(
+                raw_str,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                false,
+                keep_order,
+            )
+            .as_ref()
+            .map(|(text, _)| text);
     match formatted {
         Some((formatted, tuning)) if formatted.len() < raw_bytes || cuts => (
             Some(formatted),
@@ -584,7 +599,8 @@ fn format_grouped_or_raw(
 
 /// When a search is laser-focused (1..=3 hits, or `--block` forced), expand each hit to its
 /// enclosing function/method block (or ±8 raw lines) so the agent can edit in 1 tool call.
-fn try_expand_blocks(raw: &str, forced: bool) -> Option<String> {
+/// Like grouped output, the hits opened are the first by path unless `keep_order`.
+fn try_expand_blocks(raw: &str, forced: bool, keep_order: bool) -> Option<String> {
     let mut hits: Vec<(&str, usize, &str)> = Vec::new();
     for (path, num, separator, text) in parse_rows(raw)? {
         // Never open ripgrep's stdin label as a local file.
@@ -597,6 +613,10 @@ fn try_expand_blocks(raw: &str, forced: bool) -> Option<String> {
     }
     if hits.is_empty() {
         return None;
+    }
+    if !keep_order {
+        // Stable: hits in one file stay in line order
+        hits.sort_by_key(|hit| hit.0);
     }
     if !forced && hits.len() > AUTO_BLOCK_MAX_MATCHES {
         return None;
@@ -763,13 +783,22 @@ fn omitted_rows(matches: usize, context: usize) -> String {
     }
 }
 
-/// `None` unless every row is understood and at least one is a row.
+/// Whether the search asks rg for a file order (`--sort`, `--sortr`), which trm then keeps.
+/// A pattern that looks like one only keeps rg's order, as before.
+fn asks_for_order(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.starts_with("--sort"))
+}
+
+/// `None` unless every row is understood and at least one is a row. Files are listed by
+/// path, so a repeated search shows, and cuts, the same files; parallel rg prints them in
+/// the order they finish. `keep_order` keeps rg's order when it was asked for one.
 fn format_matches(
     raw: &str,
     max_total: usize,
     per_file: usize,
     max_chars: usize,
     explicit_per_file: bool,
+    keep_order: bool,
 ) -> Option<(String, u8)> {
     let mut order: Vec<&str> = Vec::new();
     let mut groups: BTreeMap<&str, (usize, Vec<MatchLine<'_>>)> = BTreeMap::new();
@@ -789,6 +818,9 @@ fn format_matches(
 
     if order.is_empty() {
         return None;
+    }
+    if !keep_order {
+        order.sort_unstable();
     }
 
     let mut out = String::with_capacity(raw.len().min(16_384));
@@ -1017,9 +1049,56 @@ mod tests {
     }
 
     #[test]
+    fn files_are_listed_by_path_unless_rg_was_asked_for_an_order() {
+        // Parallel rg prints files in whatever order they finish
+        let rows = "src/b.rs\x001:needle\nsrc/a.rs\x007:needle\nlib/c.rs\x002:needle\n";
+        let (text, _) = format_matches(rows, 50, 6, 180, false, false).unwrap();
+        let a = text.find("src/a.rs").unwrap();
+        assert!(
+            text.find("lib/c.rs").unwrap() < a && a < text.find("src/b.rs").unwrap(),
+            "{text}"
+        );
+        // The same files make the cut on every run
+        let (capped, _) = format_matches(rows, 1, 6, 180, false, false).unwrap();
+        assert!(capped.starts_with("lib/c.rs"), "{capped}");
+        let (kept, _) = format_matches(rows, 50, 6, 180, false, true).unwrap();
+        assert!(kept.starts_with("src/b.rs"), "{kept}");
+
+        assert!(asks_for_order(&["--sort".into(), "path".into()]));
+        assert!(asks_for_order(&["--sortr=modified".into()]));
+        assert!(!asks_for_order(&["-n".into(), "needle".into()]));
+    }
+
+    #[test]
+    fn blocks_open_the_same_hits_on_every_run() {
+        let dir = std::env::temp_dir().join(format!("trm_block_order_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut rows = String::new();
+        for name in ["d", "b", "c", "a"] {
+            let path = dir.join(format!("{name}.rs"));
+            fs::write(&path, "fn f() {\n    needle();\n}\n").unwrap();
+            rows.push_str(&format!("{}\x002:    needle();\n", path.display()));
+        }
+        let file = |name: &str| dir.join(format!("{name}.rs")).display().to_string();
+        let heads = |out: &str| -> Vec<String> {
+            out.lines()
+                .filter_map(|l| l.split_once(" [L").map(|(path, _)| path.to_string()))
+                .collect()
+        };
+        // Parallel rg printed d, b, c, a: the first three by path are opened
+        let out = try_expand_blocks(&rows, true, false).unwrap();
+        assert_eq!(heads(&out), [file("a"), file("b"), file("c")], "{out}");
+        assert!(out.contains("+1 more matches"), "{out}");
+        let kept = try_expand_blocks(&rows, true, true).unwrap();
+        assert_eq!(heads(&kept), [file("d"), file("b"), file("c")], "{kept}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn one_unexpected_row_among_matches_stops_grouping() {
         let rows = "a\x001:needle\na\x002-context\n\x00\nb\x009:needle\n";
-        assert!(format_matches(rows, 50, 6, 180, false).is_some());
+        assert!(format_matches(rows, 50, 6, 180, false, false).is_some());
         for odd in [
             "a: binary file matches",
             "",
@@ -1030,10 +1109,10 @@ mod tests {
         ] {
             let mixed = format!("{rows}{odd}\nc\x003:needle\n");
             assert!(
-                format_matches(&mixed, 50, 6, 180, false).is_none(),
+                format_matches(&mixed, 50, 6, 180, false, false).is_none(),
                 "{odd:?}"
             );
-            assert!(try_expand_blocks(&mixed, true).is_none(), "{odd:?}");
+            assert!(try_expand_blocks(&mixed, true, false).is_none(), "{odd:?}");
         }
     }
 
@@ -1041,20 +1120,20 @@ mod tests {
     fn context_limits_preserve_order_and_count_omissions_by_kind() {
         let rows =
             "<stdin>\x001-before\n<stdin>\x002:first\n<stdin>\x003-after\n<stdin>\x004:second\n";
-        let (out, caps) = format_matches(rows, 1, 6, 180, false).unwrap();
+        let (out, caps) = format_matches(rows, 1, 6, 180, false, false).unwrap();
         assert_eq!(caps, telemetry::RG_TOTAL_CAP_HIT);
         assert!(
             out.starts_with("2: first\n… (+3 rows (1 match, 2 context lines)"),
             "{out}"
         );
-        let (out, _) = format_matches(rows, 3, 6, 180, false).unwrap();
+        let (out, _) = format_matches(rows, 3, 6, 180, false, false).unwrap();
         assert!(
             out.starts_with("1- before\n2: first\n4: second\n… (+1 context line "),
             "{out}"
         );
 
         let files = "a\x001:first\na\x002-after\nb\x001-before\nb\x002:second\n";
-        let (out, _) = format_matches(files, 1, 6, 180, false).unwrap();
+        let (out, _) = format_matches(files, 1, 6, 180, false, false).unwrap();
         assert!(
             out.contains("+2 rows (1 match, 1 context line) over the total limit"),
             "{out}"
