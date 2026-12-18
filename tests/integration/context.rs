@@ -123,6 +123,28 @@ fn mcp_probe_never_starts_unapproved_project_servers() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_user_mcp_config_is_not_also_a_project_config_outside_git() {
+    let dir = temp_dir("mcp_home_cwd");
+    fs::create_dir_all(dir.join(".cursor")).unwrap();
+    fs::write(
+        dir.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"solo":{"command":"/bin/true"}}}"#,
+    )
+    .unwrap();
+    // Run from the home folder itself, which is no git repository
+    let out = trm_command()
+        .args(["audit", "--context"])
+        .env("TRM_HOME", &dir)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("MCP servers (1 configured)"), "{report}");
+    assert!(!report.contains("repo         solo"), "{report}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn mcp_probe_stops_processes_a_wrapper_started() {

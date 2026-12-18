@@ -879,13 +879,14 @@ fn refresh_model_timeline(
         if n == 0 {
             break;
         }
-        let complete = buf.ends_with(b"\n");
-        let line_bytes = buf.strip_suffix(b"\n").unwrap_or(buf);
+        // A line still being written may hold the model before its provider
+        if !buf.ends_with(b"\n") {
+            break;
+        }
+        let line_bytes = &buf[..buf.len() - 1];
         let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
         scan_model_timeline_line(line_bytes, entry);
-        if complete {
-            entry.offset += n as u64;
-        }
+        entry.offset += n as u64;
     }
     entry.len = len;
     entry.modified = modified;
@@ -1089,6 +1090,30 @@ fn fmt_num(n: usize) -> String {
 mod cache_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn half_written_lines_add_nothing_to_the_model_timeline() {
+        let dir = env::temp_dir().join(format!("trm_model_partial_{}", std::process::id()));
+        let sessions = dir.join(".codex/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let file = sessions.join("rollout-part-sid.jsonl");
+        fs::write(
+            &file,
+            r#"{"timestamp":"2026-12-18T00:00:00Z","model":"gpt-5""#,
+        )
+        .unwrap();
+        let mut cache = ModelTimelineCache::default();
+        let mut entry = CachedModelTimeline::default();
+        refresh_model_timeline(&dir, "codex", "part-sid", &mut entry, &mut cache.buf);
+        assert!(entry.timeline.is_empty(), "{:?}", entry.timeline);
+        let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+        writeln!(f, r#","model_provider_id":"openrouter"}}"#).unwrap();
+        drop(f);
+        refresh_model_timeline(&dir, "codex", "part-sid", &mut entry, &mut cache.buf);
+        assert_eq!(entry.timeline.len(), 1, "{:?}", entry.timeline);
+        assert_eq!(entry.timeline[0].1, "openrouter");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn missing_session_transcripts_are_not_searched_on_every_refresh() {

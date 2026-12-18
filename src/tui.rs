@@ -308,7 +308,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
             Ok(n) => {
                 let slice = &buf[..n];
-                if slice == b"q" || slice == b"Q" || slice == [3] || slice == [27] {
+                // Ctrl+C may arrive together with other keys; ESC alone, as arrows start with it
+                if slice == b"q" || slice == b"Q" || slice.contains(&3) || slice == [27] {
                     break;
                 }
                 match slice {

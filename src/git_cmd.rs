@@ -118,15 +118,20 @@ fn has_short_status_flag(args: &[String]) -> bool {
         if a == "--" {
             break;
         }
-        if a == "--short" || a == "--null" || a.starts_with("--porcelain") {
-            return true;
-        }
-        // Long output and `!!` entries do not parse as porcelain; git takes unique prefixes
+        // A format of the caller's own, or output that does not parse as porcelain
+        // (long form, `!!` entries). Git takes unique prefixes of long names
         let name = a.split('=').next().unwrap_or(a);
         if name.len() > 2
-            && ["--ignored", "--long", "--no-porcelain"]
-                .iter()
-                .any(|full| full.starts_with(name))
+            && [
+                "--short",
+                "--null",
+                "--porcelain",
+                "--ignored",
+                "--long",
+                "--no-porcelain",
+            ]
+            .iter()
+            .any(|full| full.starts_with(name))
         {
             return true;
         }
@@ -783,6 +788,9 @@ index 333..444 100644
         assert!(has_short_status_flag(&s(&["--igno"])));
         assert!(has_short_status_flag(&s(&["--long"])));
         assert!(has_short_status_flag(&s(&["--no-porcelain"])));
+        assert!(has_short_status_flag(&s(&["--porc=v2"])));
+        assert!(has_short_status_flag(&s(&["--sho"])));
+        assert!(has_short_status_flag(&s(&["--nul"])));
         assert!(!has_short_status_flag(&s(&["--ignore-submodules"])));
         assert!(!has_short_status_flag(&s(&["--untracked-files=no"])));
     }

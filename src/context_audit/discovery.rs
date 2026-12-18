@@ -603,7 +603,8 @@ where
             continue;
         }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !seen_files.insert((agent, canon)) {
+        // One file, one owner: run from home, `~/.cursor/mcp.json` is also a project path
+        if !seen_files.insert(canon) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {

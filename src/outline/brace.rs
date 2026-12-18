@@ -133,6 +133,7 @@ fn scan_braces(lines: &[&str], lang: Language) -> Vec<(i32, bool)> {
 /// Find the 0-based closing line of a block starting at `start_idx` at `base_depth`.
 fn find_block_end(
     lines: &[&str],
+    lang: Language,
     brace_info: &[(i32, bool)],
     start_idx: usize,
     base_depth: i32,
@@ -152,7 +153,7 @@ fn find_block_end(
             return i;
         }
         // A declaration that ends before any `{` (trait method, prototype, unit struct)
-        if !opened && strip_trailing_line_comment(lines[i].trim()).ends_with(';') {
+        if !opened && strip_trailing_line_comment(lines[i].trim(), lang).ends_with(';') {
             return i;
         }
         // If no `{` appeared within 20 lines (e.g. protocol method declaration or typealias), stop.
@@ -654,7 +655,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Container => {
                 let start_idx = find_brace_decorator_start(lines, i, lang);
-                let end_idx = find_block_end(lines, &brace_info, i, depth);
+                let end_idx = find_block_end(lines, lang, &brace_info, i, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
@@ -670,7 +671,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Callable => {
                 let start_idx = find_brace_decorator_start(lines, i, lang);
-                let end_idx = find_block_end(lines, &brace_info, i, depth);
+                let end_idx = find_block_end(lines, lang, &brace_info, i, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
@@ -828,7 +829,7 @@ fn find_brace_decorator_start(lines: &[&str], decl_idx: usize, lang: Language) -
         }
 
         // Multi-line decorator/attribute closing line: `})` / `)` for `@...(...)` or `]` for `#[...]`
-        let code_part = strip_trailing_line_comment(trimmed);
+        let code_part = strip_trailing_line_comment(trimmed, lang);
         let closes_attr = match lang {
             Language::Rust => code_part.ends_with(']'),
             _ => code_part.ends_with(')'),
@@ -864,7 +865,7 @@ fn is_multiline_attr_open(trimmed: &str, lang: Language) -> bool {
 /// Returns true iff `trimmed` consists solely of one or more complete attributes/decorators
 /// (and optional trailing `//` comment), with no trailing code such as `@Input() a = 1;`.
 fn is_standalone_attr_line(trimmed: &str, lang: Language) -> bool {
-    let code = strip_trailing_line_comment(trimmed);
+    let code = strip_trailing_line_comment(trimmed, lang);
     if code.is_empty() {
         return false;
     }
@@ -982,7 +983,7 @@ fn skip_balanced_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Optio
     if depth == 0 { Some(i) } else { None }
 }
 
-fn strip_trailing_line_comment(trimmed: &str) -> &str {
+fn strip_trailing_line_comment(trimmed: &str, lang: Language) -> &str {
     let bytes = trimmed.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -995,7 +996,15 @@ fn strip_trailing_line_comment(trimmed: &str) -> &str {
             continue;
         }
         if !in_double && !in_backtick && bytes[i] == b'\'' {
-            in_single = !in_single;
+            // A Rust lifetime like `'a` opens no character literal, as in scan_braces
+            let is_lifetime = lang == Language::Rust
+                && !in_single
+                && i + 1 < len
+                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+                && !(i + 2 < len && bytes[i + 2] == b'\'');
+            if !is_lifetime {
+                in_single = !in_single;
+            }
             i += 1;
             continue;
         }

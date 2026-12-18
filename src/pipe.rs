@@ -18,18 +18,13 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     }
     let is_binary = raw_bytes_vec.contains(&0);
 
-    // Nothing to change: copy it through as it arrives, so memory does not grow with it
-    if opts.raw || opts.all || (!opts.summary && !opts.logs) {
+    // Nothing to change: copy it through as it arrives, so memory does not grow with it.
+    // Binary input is only counted, whatever trimming was asked for
+    if opts.raw || opts.all || is_binary || (!opts.summary && !opts.logs) {
         return pass_through(opts, &raw_bytes_vec, stdin, is_binary);
     }
     stdin.read_to_end(&mut raw_bytes_vec).map_err(read_failed)?;
     let raw_bytes = raw_bytes_vec.len();
-
-    if is_binary {
-        let msg = format!("[trm: binary stdin ({raw_bytes} B) — skipped]\n");
-        crate::output::write(msg.as_bytes())?;
-        return Ok(());
-    }
 
     let raw_str = String::from_utf8_lossy(&raw_bytes_vec).into_owned();
     let total_lines = raw_str.lines().count().max(1);

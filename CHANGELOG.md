@@ -23,6 +23,12 @@
 - **Keep `trm rg` flag values with their flags**. A value after `-r`, `-g`, `-t`, `-A`, `--glob`, `--replace`, a cluster ending in `e` such as `-ie`, and other rg options that take one, now reaches rg even when it looks like `--max`, `--raw`, or `--all`.
 - **Lighter `trm ui` session scans**. Session folders reached through a directory symlink are no longer walked (a link back up looped), a missing session's transcript is searched for at most every 30 seconds, and the audit read buffer shrinks again after a very long line.
 - **Check binaries in `trm doctor` without `which`**. Tools are found by scanning `PATH`, so minimal containers without `which` no longer show `[n/a]`, and a folder at the hook script path no longer counts as an installed hook.
+- **Keep trait methods after `&'static` declarations with a trailing comment**. A Rust lifetime before `// …` no longer hides the `;`, so the next default method stays in outlines and `-s`.
+- **Count binary `trm pipe --summary` and `--logs` input without holding it**. Binary input is now detected before anything is buffered, so a large binary stream no longer fills memory.
+- **Quit `trm ui` on Ctrl+C pressed with other keys**. Ctrl+C pressed twice, or right after a key, now exits instead of being ignored.
+- **Wait for whole lines before reading models from a live session**. A transcript line still being written no longer adds a wrong provider to the session's model history.
+- **List a Cursor MCP config once when run outside a git repository**. From the home folder, `~/.cursor/mcp.json` is no longer also counted as an unapproved project config.
+- **Leave abbreviated `git status` format flags to git**. `trm git status --porc=v2`, `--sho`, and `--nul` now get git's own output instead of a misread summary.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator

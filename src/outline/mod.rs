@@ -871,6 +871,21 @@ mod tests {
         assert!(out.contains("L2|   fn step(&self);"), "got: {out}");
         assert!(out.contains("L3-5|   fn run(&self)"), "got: {out}");
         assert_eq!(find_symbol_ranges(&rs, Language::Rust, "run"), vec![(3, 5)]);
+
+        // A lifetime before a trailing comment is not a quote
+        let rs = [
+            "pub trait Named {",
+            "    fn name(&self) -> &'static str; // static name",
+            "    fn run(&self) {",
+            "        self.name();",
+            "    }",
+            "}",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&rs, Language::Rust, "name"),
+            vec![(2, 2)]
+        );
+        assert_eq!(find_symbol_ranges(&rs, Language::Rust, "run"), vec![(3, 5)]);
     }
 
     #[test]
