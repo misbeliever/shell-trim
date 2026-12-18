@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.30 — Faster Stats, Safer Installs, and Outline and Parsing Fixes
+
 ### Fixes
 
 - **Restore the terminal when `trm ui` is left with Ctrl+C**. Ctrl+C now reaches the UI as a key instead of killing it, so the screen, cursor, and echo come back as with `q`.
