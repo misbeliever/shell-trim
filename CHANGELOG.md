@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.32 — Range Reads Compared with the Whole Session
+
 ### Fixes
 
 - **Compare range reads with every range the session saw**. Delta and the "Repeated lines" count used to compare a range only with the last range read of that file, so paging back to code read two reads earlier went unnoticed. TRM now remembers up to 32 ranges per file and session, each expiring 15 minutes after it was last shown, and replaces each overlapping run with one reminder. In a 300-read benchmark this cut range output by 20–27% with no measurable change in time or memory. Older range cache entries are ignored.
