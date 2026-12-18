@@ -41,6 +41,11 @@ impl DeltaRead {
     }
 
     pub(crate) fn load_range(path: &str) -> Option<Self> {
+        // v0.3.31's range cache, unread since v0.3.32. A link there is not trm's: left alone
+        let old = Config::home_dir().join(".cache/trm/read-delta-range-v1");
+        if fs::symlink_metadata(&old).is_ok_and(|meta| meta.is_dir()) {
+            let _ = fs::remove_dir_all(old);
+        }
         Self::load_slot(path, true, "read-delta-range-v2")
     }
 

@@ -5,6 +5,7 @@
 ### Fixes
 
 - **Shorten `git -C <dir> diff` and `git -C <dir> show`**. A leading `-C <dir>` made `trm git` and the hook pass these straight to Git, untrimmed. They are now shortened like the same command run inside the folder. `git -C <dir> status` and `log` still run natively.
+- **Remove the unused range cache of v0.3.31**. Since v0.3.32, range reads use `~/.cache/trm/read-delta-range-v2`, and the old `read-delta-range-v1` folder, up to 4,096 small files, was left behind. The next range read now deletes it. A symbolic link in its place is left alone.
 
 ## v0.3.33 — Stable Search Results and a PATH Check in Doctor
 

@@ -1717,6 +1717,52 @@ fn raw_range_rereads_are_measured_without_changing_output() {
 }
 
 #[test]
+fn range_reads_remove_the_unused_range_cache_of_v0_3_31() {
+    let dir = temp_dir("old_range_cache");
+    fs::write(dir.join("lines.txt"), "a\nb\nc\n").unwrap();
+    let cache = dir.join(".cache/trm");
+    let old = cache.join("read-delta-range-v1");
+    let full = cache.join("read-delta-v2");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&full).unwrap();
+    fs::write(old.join("0b4"), "old record\n").unwrap();
+    fs::write(full.join("0b4"), "full read record\n").unwrap();
+    let log = dir.join("events.jsonl");
+    let read = || {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_SESSION", "old")
+            .current_dir(&dir)
+            .args(["read", "lines.txt", "-r", "1-2"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "a\nb\n");
+    };
+    read();
+    assert!(!old.exists());
+    assert!(cache.join("read-delta-range-v2").is_dir());
+    assert_eq!(
+        fs::read_to_string(full.join("0b4")).unwrap(),
+        "full read record\n"
+    );
+
+    // A link in its place is not trm's: it stays, and so does what it points to
+    #[cfg(unix)]
+    {
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep"), "keep\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &old).unwrap();
+        read();
+        assert!(fs::symlink_metadata(&old).unwrap().is_symlink());
+        assert!(elsewhere.join("keep").is_file());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn ranges_are_compared_with_every_range_the_session_saw() {
     let dir = temp_dir("all_ranges");
     let lines: Vec<String> = (1..=500)
