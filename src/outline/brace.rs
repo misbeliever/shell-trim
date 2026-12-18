@@ -407,6 +407,14 @@ fn classify_rust(trimmed: &str, depth: i32) -> DeclKind {
         trimmed,
         &["pub", "async", "unsafe", "const", "extern", "default"],
     );
+    // The ABI string of `extern "C" fn` or `unsafe extern "C" {`
+    let core = match core.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+        Some((_, rest)) => rest.trim_start(),
+        None => core,
+    };
+    if core.starts_with('{') && trimmed.contains("extern") {
+        return DeclKind::Container;
+    }
     if starts_with_kw(core, "struct")
         || starts_with_kw(core, "enum")
         || starts_with_kw(core, "trait")

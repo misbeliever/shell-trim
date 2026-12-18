@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Show Rust `extern` blocks and `extern "C" fn` in outlines**. `unsafe extern "C" { … }` now appears as a row with its functions under it, and `pub extern "C" fn name()` is listed. Before, the block was missing and its functions looked nested under the declaration above, and `extern "C" fn` declarations were left out.
+- **End JSON key ranges at their own value**. The last key in an object no longer takes in the closing brackets of the objects around it: in `package.json`, `"test": "jest"` reads as `L5` instead of `L5-6`.
+
 ## v0.3.30 — Faster Stats, Safer Installs, and Outline and Parsing Fixes
 
 ### Fixes

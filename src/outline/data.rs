@@ -60,6 +60,14 @@ pub(super) fn outline_json(lines: &[&str]) -> Vec<String> {
             .find(|(_, next_indent, _)| next_indent <= indent)
             .map(|(next_i, _, _)| next_i.saturating_sub(1))
             .unwrap_or_else(|| lines.len().saturating_sub(1));
+        // Closing brackets indented less than the key close an outer object
+        let mut end_idx = end_idx;
+        while end_idx > *line_idx && {
+            let line = lines[end_idx];
+            line.trim().is_empty() || line.len() - line.trim_start().len() < *indent
+        } {
+            end_idx -= 1;
+        }
         let range = if end_idx > *line_idx {
             format!("L{}-{}", line_idx + 1, end_idx + 1)
         } else {

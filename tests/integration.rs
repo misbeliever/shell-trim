@@ -12,6 +12,8 @@ mod export;
 mod git;
 #[path = "integration/install.rs"]
 mod install;
+#[path = "integration/invariants.rs"]
+mod invariants;
 #[path = "integration/listing.rs"]
 mod listing;
 #[path = "integration/map.rs"]
