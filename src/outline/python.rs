@@ -44,9 +44,15 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
             || trimmed.starts_with("async def ")
         {
             let start = find_python_decorator_start(lines, i, indent);
-            // Find end of indented block
+            // A signature split over lines ends where its brackets close
             let mut end = i;
-            let mut j = i + 1;
+            let mut open = -python_reverse_paren_delta(trimmed);
+            while open > 0 && end + 1 < lines.len() {
+                end += 1;
+                open -= python_reverse_paren_delta(lines[end].trim());
+            }
+            // Find end of indented block
+            let mut j = end + 1;
             while j < lines.len() {
                 let lt = lines[j].trim();
                 if lt.is_empty() || lt.starts_with('#') {

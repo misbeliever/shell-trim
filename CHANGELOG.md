@@ -8,6 +8,10 @@
 - **Keep `trm pipe --summary` when output is saved to a file**. `… | trm pipe --summary > out.txt` writes the summary instead of the raw input.
 - **Pass `trm find --raw` and unshortened `find` straight through**. Output streams as it arrives instead of being held in memory, and `-ok` prompts can be answered.
 - **Leave `trm git status --ignored`, `--long`, and `--no-porcelain` to git**. These forms printed made-up staged and modified lists; they now show git's own output.
+- **Keep JavaScript and TypeScript single-quoted strings intact**. `'https://…'`, `'src/**/*.ts'`, and `'… } …'` were read as Rust lifetimes, cutting lines at `//` in `trm read` and breaking outline ranges after a quoted `}`.
+- **Show trait methods after `;` declarations in outlines**. A declaration ending in `;` (trait method, prototype, tuple or unit struct) no longer takes over the next `{ … }` block, so default trait methods stay visible in outlines and `-s`.
+- **Cover multi-line Python signatures in outline ranges**. A `def` whose parameters span lines now includes its body in outlines, `-s`, and enclosing blocks.
+- **Give nested JSON keys their full range**. In 2-space files like `package.json`, `"scripts": {` now spans its block instead of one line.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator

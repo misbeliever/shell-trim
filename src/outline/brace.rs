@@ -3,7 +3,8 @@ use crate::lang::Language;
 
 /// Pre-compute brace delta (`{` minus `}`) and whether `{` appeared on each line,
 /// ignoring braces inside strings and comments.
-fn scan_braces(lines: &[&str], nested_block: bool) -> Vec<(i32, bool)> {
+fn scan_braces(lines: &[&str], lang: Language) -> Vec<(i32, bool)> {
+    let nested_block = matches!(lang, Language::Swift | Language::Rust);
     let mut out = Vec::with_capacity(lines.len());
     let mut block_depth: usize = 0;
     let mut in_triple = false;
@@ -91,7 +92,8 @@ fn scan_braces(lines: &[&str], nested_block: bool) -> Vec<(i32, bool)> {
                 continue;
             }
             if b[i] == b'\'' {
-                let is_lifetime = i + 1 < len
+                let is_lifetime = lang == Language::Rust
+                    && i + 1 < len
                     && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_')
                     && !(i + 2 < len && b[i + 2] == b'\'');
                 if !is_lifetime {
@@ -129,7 +131,12 @@ fn scan_braces(lines: &[&str], nested_block: bool) -> Vec<(i32, bool)> {
 }
 
 /// Find the 0-based closing line of a block starting at `start_idx` at `base_depth`.
-fn find_block_end(brace_info: &[(i32, bool)], start_idx: usize, base_depth: i32) -> usize {
+fn find_block_end(
+    lines: &[&str],
+    brace_info: &[(i32, bool)],
+    start_idx: usize,
+    base_depth: i32,
+) -> usize {
     let mut depth = base_depth;
     let mut opened = false;
     for (i, &(delta, saw_open)) in brace_info.iter().enumerate().skip(start_idx) {
@@ -142,6 +149,10 @@ fn find_block_end(brace_info: &[(i32, bool)], start_idx: usize, base_depth: i32)
             return start_idx;
         }
         if opened && depth <= base_depth {
+            return i;
+        }
+        // A declaration that ends before any `{` (trait method, prototype, unit struct)
+        if !opened && strip_trailing_line_comment(lines[i].trim()).ends_with(';') {
             return i;
         }
         // If no `{` appeared within 20 lines (e.g. protocol method declaration or typealias), stop.
@@ -523,8 +534,7 @@ fn classify_c_like(trimmed: &str, depth: i32) -> DeclKind {
 }
 
 pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> {
-    let nested = matches!(lang, Language::Swift | Language::Rust);
-    let brace_info = scan_braces(lines, nested);
+    let brace_info = scan_braces(lines, lang);
     let mut out = Vec::new();
 
     let mut depth: i32 = 0;
@@ -644,7 +654,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Container => {
                 let start_idx = find_brace_decorator_start(lines, i, lang);
-                let end_idx = find_block_end(&brace_info, i, depth);
+                let end_idx = find_block_end(lines, &brace_info, i, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
@@ -660,7 +670,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Callable => {
                 let start_idx = find_brace_decorator_start(lines, i, lang);
-                let end_idx = find_block_end(&brace_info, i, depth);
+                let end_idx = find_block_end(lines, &brace_info, i, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {

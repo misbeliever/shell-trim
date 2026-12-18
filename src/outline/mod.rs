@@ -825,6 +825,92 @@ mod tests {
     }
 
     #[test]
+    fn js_single_quoted_brace_does_not_shift_depth() {
+        let js = [
+            "export function a() {",
+            "  const msg = 'hello } world';",
+            "  return msg;",
+            "}",
+            "export function b() {",
+            "  return 2;",
+            "}",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&js, Language::JavaScript, "a"),
+            vec![(1, 4)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&js, Language::JavaScript, "b"),
+            vec![(5, 7)]
+        );
+    }
+
+    #[test]
+    fn declaration_ending_in_semicolon_keeps_the_next_block() {
+        let rs = [
+            "pub trait Step {",
+            "    fn step(&self);",
+            "    fn run(&self) {",
+            "        self.step();",
+            "    }",
+            "}",
+        ];
+        let out = extract_outline(&rs, Language::Rust).join("\n");
+        assert!(out.contains("L2|   fn step(&self);"), "got: {out}");
+        assert!(out.contains("L3-5|   fn run(&self)"), "got: {out}");
+        assert_eq!(find_symbol_ranges(&rs, Language::Rust, "run"), vec![(3, 5)]);
+    }
+
+    #[test]
+    fn multi_line_python_signature_keeps_its_body() {
+        let py = [
+            "def fetch(",
+            "    url: str,",
+            ") -> bytes:",
+            "    return b\"\"",
+            "",
+            "class Client:",
+            "    def get(",
+            "        self,",
+            "    ) -> None:",
+            "        pass",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&py, Language::Python, "fetch"),
+            vec![(1, 4)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&py, Language::Python, "get"),
+            vec![(7, 10)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&py, Language::Python, "Client"),
+            vec![(6, 10)]
+        );
+    }
+
+    #[test]
+    fn two_space_json_key_covers_its_nested_block() {
+        let json = [
+            "{",
+            "  \"name\": \"pkg\",",
+            "  \"scripts\": {",
+            "    \"build\": \"tsc\",",
+            "    \"test\": \"vitest\"",
+            "  },",
+            "  \"license\": \"MIT\"",
+            "}",
+        ];
+        let out = extract_outline(&json, Language::Json).join("\n");
+        assert!(out.contains("L3-6| \"scripts\""), "got: {out}");
+        assert!(out.contains("L4| \"build\""), "got: {out}");
+        assert!(
+            out.contains("L5-6| \"test\"") || out.contains("L5| \"test\""),
+            "got: {out}"
+        );
+    }
+
+    #[test]
     fn attribute_decorated_previous_member_is_not_pulled_into_next_symbol() {
         let ts = [
             "export class Button {",

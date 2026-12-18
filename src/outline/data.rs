@@ -34,7 +34,7 @@ pub(super) fn outline_markdown(lines: &[&str]) -> Vec<String> {
 
 pub(super) fn outline_json(lines: &[&str]) -> Vec<String> {
     // Emit top-level keys (indentation 1-4 spaces) with approximate ranges
-    let mut keys: Vec<(usize, String)> = Vec::new();
+    let mut keys: Vec<(usize, usize, String)> = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         let indent = raw.len() - raw.trim_start().len();
         let trimmed = raw.trim();
@@ -49,14 +49,16 @@ pub(super) fn outline_json(lines: &[&str]) -> Vec<String> {
             } else {
                 val_hint.to_string()
             };
-            keys.push((i, format!("{key}: {preview}")));
+            keys.push((i, indent, format!("{key}: {preview}")));
         }
     }
     let mut out = Vec::with_capacity(keys.len());
-    for (idx, (line_idx, label)) in keys.iter().enumerate() {
-        let end_idx = keys
-            .get(idx + 1)
-            .map(|(next_i, _)| next_i.saturating_sub(1))
+    for (idx, (line_idx, indent, label)) in keys.iter().enumerate() {
+        // A key's value runs until the next key at its own level or above, not its children
+        let end_idx = keys[idx + 1..]
+            .iter()
+            .find(|(_, next_indent, _)| next_indent <= indent)
+            .map(|(next_i, _, _)| next_i.saturating_sub(1))
             .unwrap_or_else(|| lines.len().saturating_sub(1));
         let range = if end_idx > *line_idx {
             format!("L{}-{}", line_idx + 1, end_idx + 1)

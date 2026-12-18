@@ -462,7 +462,8 @@ fn strip_slash_comments(
             }
             if bytes[i] == b'\'' {
                 // Avoid treating Rust lifetimes like `'a` as char literals
-                let is_lifetime = i + 1 < len
+                let is_lifetime = rust
+                    && i + 1 < len
                     && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
                     && !(i + 2 < len && bytes[i + 2] == b'\'');
                 if !is_lifetime {
@@ -1048,6 +1049,25 @@ mod tests {
                 .iter()
                 .any(|it| matches!(it, FilteredItem::Omitted { start: 4, end: 6 }))
         );
+    }
+
+    #[test]
+    fn js_single_quoted_strings_are_not_rust_lifetimes() {
+        let lines = [
+            "const url = 'https://example.com/api'; // drop me",
+            "const glob = 'src/**/*.ts';",
+            "const open = '/* not a comment';",
+            "const kept = 1;",
+        ];
+        for lang in [Language::JavaScript, Language::TypeScript] {
+            let items = filter_lines(&lines, 1, lang, FilterStrength::Minimal);
+            let text = kept_lines(&items).join("\n");
+            assert!(text.contains("'https://example.com/api';"), "got: {text}");
+            assert!(!text.contains("drop me"), "got: {text}");
+            assert!(text.contains("'src/**/*.ts';"), "got: {text}");
+            assert!(text.contains("'/* not a comment';"), "got: {text}");
+            assert!(text.contains("const kept = 1;"), "got: {text}");
+        }
     }
 
     #[test]
