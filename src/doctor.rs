@@ -75,6 +75,24 @@ pub fn run() -> Result<(), String> {
     // 1. Dependencies in PATH
     outln!("\n{}", t.bold("Binaries:"));
     for bin in ["trm", "rg", "git", "swift", "cargo"] {
+        // An older trm earlier on PATH keeps agents on it after an upgrade
+        let copies = if bin == "trm" {
+            crate::install::path_copies(bin)
+        } else {
+            Vec::new()
+        };
+        if copies.len() > 1 {
+            outln!(
+                "  [{}] trm  {} copies of trm on PATH; agents and the hook run the first:",
+                t.amber("fix"),
+                copies.len()
+            );
+            for copy in &copies {
+                outln!("        {}", copy.display());
+            }
+            outln!("        Remove the ones you do not use, such as an old build in ~/.cargo/bin.");
+            continue;
+        }
         let ok = crate::install::on_path(bin);
         let badge = if ok { t.green("ok ") } else { t.amber("n/a") };
         outln!("  [{badge}] {bin}");

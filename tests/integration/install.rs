@@ -46,6 +46,45 @@ fn install_adds_rg_to_the_shared_rules_only_when_executable() {
     fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_warns_when_another_trm_on_path_hides_the_upgrade() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = temp_dir("doctor_copies");
+    let (old, brew, link) = (home.join("cargo"), home.join("brew"), home.join("link"));
+    for dir in [&old, &brew] {
+        fs::create_dir_all(dir).unwrap();
+        // A shell script that would print a marker if doctor ever ran it
+        fs::write(dir.join("trm"), "#!/bin/sh\ntouch \"$0.ran\"\n").unwrap();
+        fs::set_permissions(dir.join("trm"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Two PATH entries for the same file are one copy
+    symlink(&brew, &link).unwrap();
+    let doctor = |path: String| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .env("PATH", path)
+            .arg("doctor")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let one = doctor(format!("{}:{}", brew.display(), link.display()));
+    assert!(one.contains("[ok ] trm"), "{one}");
+    assert!(!one.contains("copies of trm"), "{one}");
+
+    let two = doctor(format!("{}:{}", old.display(), brew.display()));
+    assert!(two.contains("2 copies of trm on PATH"), "{two}");
+    let first = two.find(&old.join("trm").display().to_string()).unwrap();
+    let second = two.find(&brew.join("trm").display().to_string()).unwrap();
+    assert!(first < second, "{two}");
+    assert!(!old.join("trm.ran").exists() && !brew.join("trm.ran").exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn doctor_and_stats_show_the_installed_rule_block_cost() {
     let home = temp_dir("rule_cost");

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
@@ -53,6 +54,20 @@ pub(crate) const RIPGREP_HINT: &str = "Optional: install ripgrep for smaller mul
 
 pub(crate) fn ripgrep_available() -> bool {
     on_path("rg")
+}
+
+/// Every executable file of this name on `PATH`, in lookup order; entries reaching the
+/// same file (a symlinked directory, a repeated entry) count once. Nothing is run.
+pub(crate) fn path_copies(bin: &str) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    env::var_os("PATH")
+        .map(|path| env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join(bin))
+        .filter(|file| crate::sys::is_executable_file(file))
+        .filter(|file| seen.insert(fs::canonicalize(file).unwrap_or_else(|_| file.clone())))
+        .collect()
 }
 
 /// Whether `PATH` holds an executable file of this name, without running `which`.
