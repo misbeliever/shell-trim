@@ -889,6 +889,38 @@ mod tests {
     }
 
     #[test]
+    fn rust_raw_and_multi_line_strings_keep_brace_depth() {
+        let rs = [
+            r#"fn a() { let _ = r"\"; }"#,
+            "fn tpl() -> &'static str {",
+            r###"    r#""###,
+            "}",
+            r###""#"###,
+            "}",
+            "fn msg() -> &'static str {",
+            "    \"line one",
+            "    } still text\"",
+            "}",
+            r#"fn bytes() { let _ = br"{"; let _ = cr"}"; let var = 1; }"#,
+            "fn after() {",
+            "}",
+        ];
+        for (symbol, range) in [
+            ("a", (1, 1)),
+            ("tpl", (2, 6)),
+            ("msg", (7, 10)),
+            ("bytes", (11, 11)),
+            ("after", (12, 13)),
+        ] {
+            assert_eq!(
+                find_symbol_ranges(&rs, Language::Rust, symbol),
+                vec![range],
+                "{symbol}"
+            );
+        }
+    }
+
+    #[test]
     fn multi_line_python_signature_keeps_its_body() {
         let py = [
             "def fetch(",

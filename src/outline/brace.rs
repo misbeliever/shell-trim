@@ -5,10 +5,14 @@ use crate::lang::Language;
 /// ignoring braces inside strings and comments.
 fn scan_braces(lines: &[&str], lang: Language) -> Vec<(i32, bool)> {
     let nested_block = matches!(lang, Language::Swift | Language::Rust);
+    let rust = lang == Language::Rust;
     let mut out = Vec::with_capacity(lines.len());
     let mut block_depth: usize = 0;
     let mut in_triple = false;
     let mut in_backtick = false;
+    // Rust strings may span lines: plain ones, and raw `r#"…"#` with this many hashes
+    let mut in_double = false;
+    let mut raw_hashes: Option<usize> = None;
 
     for raw in lines {
         let b = raw.as_bytes();
@@ -16,10 +20,22 @@ fn scan_braces(lines: &[&str], lang: Language) -> Vec<(i32, bool)> {
         let mut i = 0;
         let mut delta: i32 = 0;
         let mut saw_open = false;
-        let mut in_double = false;
+        if !rust {
+            in_double = false;
+        }
         let mut in_single = false;
 
         while i < len {
+            if let Some(hashes) = raw_hashes {
+                // No escapes inside: only `"` and the same number of `#` close it
+                if b[i] == b'"' && b[i + 1..].iter().take_while(|&&c| c == b'#').count() >= hashes {
+                    raw_hashes = None;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             if block_depth > 0 {
                 if nested_block && i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
                     block_depth += 1;
@@ -81,6 +97,19 @@ fn scan_braces(lines: &[&str], lang: Language) -> Vec<(i32, bool)> {
                 continue;
             }
 
+            // Rust raw strings `r"…"`, `r#"…"#`, `br"…"` and `cr"…"`, as filter.rs reads them
+            if rust && b[i] == b'r' {
+                let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                let prefixed =
+                    i > 0 && matches!(b[i - 1], b'b' | b'c') && (i < 2 || !ident(b[i - 2]));
+                let after_ident = i > 0 && ident(b[i - 1]) && !prefixed;
+                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                if !after_ident && b.get(i + 1 + hashes) == Some(&b'"') {
+                    raw_hashes = Some(hashes);
+                    i += 2 + hashes;
+                    continue;
+                }
+            }
             if i + 2 < len && &b[i..i + 3] == b"\"\"\"" {
                 in_triple = true;
                 i += 3;

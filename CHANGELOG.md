@@ -32,6 +32,7 @@
 - **Find a session's model after earlier mentions of the word**. A transcript line with `"model":null` or `"model"` as a value before the real field no longer leaves the session labeled `unknown`.
 - **Show negative savings in `trm inspect`**. Gross savings and bucket rows for modes that add tokens, like `rg --block`, now show their cost as a negative number instead of 0.
 - **Stop ranged, head, and tail reads at binary input**. `trm read -r`, `--head`, and `--tail` on a binary stream such as `/dev/zero` or a pipe now report it as binary right away instead of reading without end.
+- **Read Rust raw and multi-line strings in outlines**. Braces and quotes inside `r"…"`, `r#"…"#`, `br"…"`, and strings that span lines no longer shift outline ranges, so functions with string fixtures or regexes get their full range.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator
