@@ -214,8 +214,16 @@ fn format_ls_groups(dirs: &[String], files: &[String], show_all: bool) -> String
 pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let mut tool = fs_tool("find", opts);
     let Some((args, roots)) = print0_args(&opts.args).filter(|_| !opts.raw) else {
-        // Output of any other form may not be a list of paths
-        return tool.run(Mode::Stdout, |_, _| None);
+        // Output of any other form may not be a list of paths. Only a trm flag that
+        // reached find needs its stderr captured, for the hint
+        if opts
+            .args
+            .iter()
+            .any(|a| crate::cli::TRM_FLAGS.contains(&a.as_str()))
+        {
+            return tool.run(Mode::Stdout, |_, _| None);
+        }
+        return tool.passthrough();
     };
     tool.command = Command::new("find");
     tool.command.args(args);

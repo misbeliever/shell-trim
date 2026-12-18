@@ -121,6 +121,15 @@ fn has_short_status_flag(args: &[String]) -> bool {
         if a == "--short" || a == "--null" || a.starts_with("--porcelain") {
             return true;
         }
+        // Long output and `!!` entries do not parse as porcelain; git takes unique prefixes
+        let name = a.split('=').next().unwrap_or(a);
+        if name.len() > 2
+            && ["--ignored", "--long", "--no-porcelain"]
+                .iter()
+                .any(|full| full.starts_with(name))
+        {
+            return true;
+        }
         if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
             let rest = &a[1..];
             if rest.bytes().all(|b| b.is_ascii_alphabetic())
@@ -278,9 +287,13 @@ pub fn format_porcelain_status(porcelain: &str) -> String {
         let bytes = line.as_bytes();
         let x = bytes[0] as char;
         let y = bytes[1] as char;
-        let path = line[3..].trim();
+        let Some(path) = line.get(3..).map(str::trim) else {
+            continue;
+        };
 
-        if x == '?' && y == '?' {
+        if x == '!' && y == '!' {
+            continue;
+        } else if x == '?' && y == '?' {
             untracked.push(path.to_string());
         } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
             conflicts.push(format!("{x}{y} {path}"));
@@ -764,5 +777,19 @@ index 333..444 100644
         assert!(has_short_status_flag(&s(&["-s"])));
         assert!(!has_short_status_flag(&s(&["-b"])));
         assert!(!has_short_status_flag(&s(&["--", "-z"])));
+        // Output that porcelain parsing would misread goes to git as it is
+        assert!(has_short_status_flag(&s(&["--ignored"])));
+        assert!(has_short_status_flag(&s(&["--ignored=matching"])));
+        assert!(has_short_status_flag(&s(&["--igno"])));
+        assert!(has_short_status_flag(&s(&["--long"])));
+        assert!(has_short_status_flag(&s(&["--no-porcelain"])));
+        assert!(!has_short_status_flag(&s(&["--ignore-submodules"])));
+        assert!(!has_short_status_flag(&s(&["--untracked-files=no"])));
+    }
+
+    #[test]
+    fn ignored_entries_are_not_reported_as_changes() {
+        let out = format_porcelain_status("## main\n!! target/\n");
+        assert!(!out.contains("target/"), "{out}");
     }
 }

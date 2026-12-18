@@ -137,17 +137,7 @@ fn read_slot(path: &Path, key: u64) -> Option<SlotRecord> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         // A slot can be replaced after the metadata check.
-        const O_NOFOLLOW: i32 = if cfg!(target_os = "macos") {
-            0x100
-        } else {
-            0x20000
-        };
-        const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
-            0x4
-        } else {
-            0x800
-        };
-        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+        options.custom_flags(crate::sys::O_NOFOLLOW | crate::sys::O_NONBLOCK);
     }
     let file = options.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {

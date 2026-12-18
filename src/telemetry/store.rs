@@ -222,13 +222,7 @@ pub(super) fn open_log(path: &Path) -> Option<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(if cfg!(target_os = "macos") {
-                0x100
-            } else {
-                0x20000
-            });
+        options.mode(0o600).custom_flags(crate::sys::O_NOFOLLOW);
     }
     let file = options.open(path).ok()?;
     #[cfg(unix)]
@@ -257,11 +251,7 @@ fn open_log_readonly(path: &Path) -> Option<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(if cfg!(target_os = "macos") {
-            0x100 | 0x4
-        } else {
-            0x20000 | 0x800
-        });
+        options.custom_flags(crate::sys::O_NOFOLLOW | crate::sys::O_NONBLOCK);
     }
     let file = options.open(path).ok()?;
     #[cfg(unix)]

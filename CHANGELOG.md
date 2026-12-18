@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixes
+
+- **Restore the terminal when `trm ui` is left with Ctrl+C**. Ctrl+C now reaches the UI as a key instead of killing it, so the screen, cursor, and echo come back as with `q`.
+- **Keep `trm pipe --summary` when output is saved to a file**. `… | trm pipe --summary > out.txt` writes the summary instead of the raw input.
+- **Pass `trm find --raw` and unshortened `find` straight through**. Output streams as it arrives instead of being held in memory, and `-ok` prompts can be answered.
+- **Leave `trm git status --ignored`, `--long`, and `--no-porcelain` to git**. These forms printed made-up staged and modified lists; they now show git's own output.
+- **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
+
 ## v0.3.29 — Instant TUI Startup with Loading Indicator
 
 ### Fixes

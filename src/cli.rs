@@ -1024,7 +1024,7 @@ pub fn exact_for_saved_output(command: Command, args: &[String]) -> Command {
         Command::Find(o) => native("find", o.args),
         Command::Cargo(o) => native("cargo", o.args),
         Command::Swift(program, o) => native(program, o.args),
-        Command::Pipe(o) if !o.logs => native("cat", Vec::new()),
+        Command::Pipe(o) if !o.logs && !o.summary => native("cat", Vec::new()),
         other => other,
     }
 }
@@ -1139,6 +1139,14 @@ mod tests {
             assert_eq!(got, slice, "{args:?}");
             assert_eq!(native.args, &args[1..], "{args:?}");
         }
+    }
+
+    #[test]
+    fn saved_pipe_output_keeps_explicit_summary() {
+        let saved = |args: &[&str]| exact_for_saved_output(parse(&s(args)).unwrap(), &s(args));
+        assert!(matches!(saved(&["pipe"]), Command::Native(_)));
+        assert!(matches!(saved(&["pipe", "--summary"]), Command::Pipe(o) if o.summary));
+        assert!(matches!(saved(&["pipe", "--logs"]), Command::Pipe(o) if o.logs));
     }
 
     #[test]

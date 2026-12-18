@@ -12,6 +12,27 @@ pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     })
 }
 
+/// Open flags passed as raw numbers, since the crate has no libc dependency.
+/// The BSDs share Apple's values; Linux on Arm uses its own `O_NOFOLLOW`.
+#[cfg(unix)]
+const BSD_FLAGS: bool = cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+));
+#[cfg(unix)]
+pub(crate) const O_NOFOLLOW: i32 = if BSD_FLAGS {
+    0x100
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0x8000
+} else {
+    0x20000
+};
+#[cfg(unix)]
+pub(crate) const O_NONBLOCK: i32 = if BSD_FLAGS { 0x4 } else { 0x800 };
+
 #[cfg(unix)]
 use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
 
@@ -77,4 +98,27 @@ pub(crate) fn file_path(file: &File) -> Option<PathBuf> {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub(crate) fn file_path(_: &File) -> Option<PathBuf> {
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn nofollow_flag_refuses_symlinks_on_this_platform() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("trm_nofollow_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (target, link) = (dir.join("target"), dir.join("link"));
+        std::fs::write(&target, "x").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let open = |flags| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(&link)
+        };
+        assert!(open(0).is_ok());
+        assert!(open(super::O_NOFOLLOW).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

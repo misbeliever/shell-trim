@@ -41,7 +41,8 @@ impl RawTermGuard {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
 
         let _ = Command::new("stty")
-            .args(["-echo", "-icanon", "min", "0", "time", "0"])
+            // -isig: Ctrl+C arrives as byte 3 so Drop restores the terminal
+            .args(["-echo", "-icanon", "-isig", "min", "0", "time", "0"])
             .status();
 
         let mut out = io::stdout();
