@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.34 — Trimmed git -C Diffs and a Cache Cleanup
+
 ### Fixes
 
 - **Shorten `git -C <dir> diff` and `git -C <dir> show`**. A leading `-C <dir>` made `trm git` and the hook pass these straight to Git, untrimmed. They are now shortened like the same command run inside the folder. `git -C <dir> status` and `log` still run natively.
