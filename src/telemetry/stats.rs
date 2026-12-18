@@ -96,6 +96,9 @@ pub struct StatsSnapshot {
     pub delta_stubs: usize,
     pub stub_tokens_avoided: usize,
     pub delta_raw_followups: usize,
+    /// Range reads that resent lines the session already saw from the same file content
+    pub repeated_line_reads: usize,
+    pub repeated_line_tokens: usize,
     pub delta_retries: Vec<(u64, Option<String>)>,
     /// Of `block_expansions`, those no `trm read` followed within the window
     pub turns_saved: usize,
@@ -439,6 +442,10 @@ fn compute_stats_with_cache(
             b.reads += 1;
             b.raw_tokens += e.raw_tokens;
             b.out_tokens += e.out_tokens;
+        }
+        if e.overlap_bytes > 0 {
+            snap.repeated_line_reads += 1;
+            snap.repeated_line_tokens += estimate_tokens_for_lang(e.overlap_bytes, &e.lang);
         }
         if e.eff_mode == "delta" {
             snap.delta_stubs += 1;

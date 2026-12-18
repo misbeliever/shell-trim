@@ -1676,6 +1676,47 @@ fn a_literal_replacement_character_is_never_reported_as_replaced() {
 }
 
 #[test]
+fn raw_range_rereads_are_measured_without_changing_output() {
+    let dir = temp_dir("raw_range_overlap");
+    let line = "x".repeat(900) + "\n";
+    fs::write(dir.join("lines.txt"), line.repeat(6)).unwrap();
+    let log = dir.join("events.jsonl");
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_SESSION", "raw")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        run(&["read", "lines.txt", "--raw", "-r", "2-4"]),
+        line.repeat(3)
+    );
+    assert_eq!(
+        run(&["read", "lines.txt", "--raw", "-r", "3-5"]),
+        line.repeat(3)
+    );
+
+    // Lines 3-4 were already shown from the same content: measured, still printed
+    let events = fs::read_to_string(&log).unwrap();
+    let last = events.lines().last().unwrap();
+    assert!(last.contains("\"overlap_bytes\":"), "{last}");
+    let report = run(&["stats"]);
+    assert!(report.contains("Repeated lines:"), "{report}");
+    assert!(report.contains("1 range read"), "{report}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn delta_measures_and_applies_overlapping_ranges() {
     let dir = temp_dir("range_overlap");
     let file = dir.join("lines.txt");

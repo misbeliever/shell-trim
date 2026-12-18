@@ -78,7 +78,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             format!(",\"turn_savings\":{},\"repeated_read_overlap_basis\":\"requested_ranges\",\"repeated_read_overlap\":[{overlap_json}]", summary.json())
         });
         outln!(
-            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}}}",
+            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"repeated_line_reads\":{},\"repeated_line_tokens\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}}}",
             snap.events_count,
             total_raw_bytes,
             total_out_bytes,
@@ -92,6 +92,8 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.delta_stubs,
             snap.stub_tokens_avoided,
             snap.delta_raw_followups,
+            snap.repeated_line_reads,
+            snap.repeated_line_tokens,
             snap.net_saved,
             snap.net_pct
         );
@@ -137,6 +139,18 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.misses_count, snap.drilldowns
         ))
     );
+    if snap.repeated_line_reads > 0 {
+        let reads = snap.repeated_line_reads;
+        outln!(
+            "  {:<16} {:>9} tokens  {}",
+            theme.dim("Repeated lines:"),
+            fmt_num(snap.repeated_line_tokens),
+            theme.dim(&format!(
+                "({reads} range read{} resent unchanged lines the session already had)",
+                if reads == 1 { "" } else { "s" }
+            ))
+        );
+    }
     outln!(
         "  {:<16} {:>9} tokens  {}  {}",
         theme.bold("Net reduction:"),

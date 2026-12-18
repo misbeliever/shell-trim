@@ -194,15 +194,16 @@ fn run_single(
             let mut stamp = now;
             let mut out_bytes = input.bytes.len();
             let mut saved = 0;
-            if mode == ReadMode::Auto
-                && let Some((prev_start, prev_end, since)) = cache.previous_range(hash, now)
+            // An explicit --raw range is measured but always printed in full
+            let replace = enabled && mode == ReadMode::Auto;
+            if let Some((prev_start, prev_end, since)) = cache.previous_range(hash, now)
                 && let Some((span, marker)) =
                     overlap_marker(&input.bytes, r.start, end, prev_start, prev_end)
             {
                 saved = span.len() - marker.len();
                 // The omitted lines still expire at their original timestamp.
                 stamp = since;
-                if enabled {
+                if replace {
                     crate::output::write(&input.bytes[..span.start])?;
                     crate::output::write(marker.as_bytes())?;
                     crate::output::write_flush(&input.bytes[span.end..])?;
@@ -218,12 +219,12 @@ fn run_single(
                     path: &log_identity(path).0,
                     lang: lang.name(),
                     req_mode: mode.as_str(),
-                    eff_mode: if enabled && saved > 0 { "delta" } else { "raw" },
+                    eff_mode: if replace && saved > 0 { "delta" } else { "raw" },
                     range: Some(r.format()),
                     total_lines,
                     raw_bytes: input.bytes.len(),
                     out_bytes,
-                    overlap_bytes: if enabled { 0 } else { saved },
+                    overlap_bytes: if replace { 0 } else { saved },
                     config: (!opts.delta).then_some(snapshot),
                 }
                 .log();
