@@ -662,11 +662,15 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
     // Resolve symlinks once: the read, backup and write must use the same file
     let target = resolve_write_path(path, 0)
         .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
-    let existing = if target.exists() {
-        fs::read_to_string(&target).map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    let original = if target.exists() {
+        Some(
+            fs::read_to_string(&target)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+        )
     } else {
-        String::new()
+        None
     };
+    let existing = original.as_deref().unwrap_or_default();
 
     let markers = (
         block
@@ -675,7 +679,7 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
             .unwrap_or(MARKER_START),
         block.lines().last().unwrap_or(MARKER_END),
     );
-    let (new_content, status) = match find_block(&existing, path, markers)? {
+    let (new_content, status) = match find_block(existing, path, markers)? {
         Some((s, end)) => {
             let updated = format!("{}{}{}", &existing[..s], block, &existing[end..]);
             if updated == existing {
@@ -683,14 +687,14 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
             }
             (updated, "updated")
         }
-        None if inside_code_fence(&existing) => {
+        None if inside_code_fence(existing) => {
             return Err(format!(
                 "{} ends inside an unclosed ``` or ~~~ code block; file left unchanged. \
                  Close the block, then retry",
                 path.display()
             ));
         }
-        None => (append_block(&existing, block), "installed"),
+        None => (append_block(existing, block), "installed"),
     };
 
     if dry_run {
@@ -704,7 +708,7 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
     if status == "updated" {
         back_up(&target, existing.as_bytes())?;
     }
-    atomic_write(&target, new_content.as_bytes())
+    write_unless_changed(&target, original.as_deref(), new_content.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(status)
 }
@@ -768,13 +772,16 @@ fn remove_block(
             .file_type()
             .is_symlink();
         if is_symlink {
-            atomic_write(&target, b"")
+            write_unless_changed(&target, Some(&existing), b"")
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         } else {
-            fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+            // A concurrent edit can still land between this check and deletion
+            check_unchanged(path, Some(&existing))
+                .and_then(|()| fs::remove_file(path))
+                .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
         }
     } else {
-        atomic_write(&target, cleaned.as_bytes())
+        write_unless_changed(&target, Some(&existing), cleaned.as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     }
     Ok("removed")
@@ -835,10 +842,6 @@ fn display_path(path: &Path, home: &Path) -> String {
     }
 }
 
-fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
-    atomic_write_with(path, contents, |file, bytes| file.write_all(bytes))
-}
-
 pub(crate) fn atomic_write_mode(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     atomic_write_with_mode(
         path,
@@ -849,12 +852,43 @@ pub(crate) fn atomic_write_mode(path: &Path, contents: &[u8], mode: u32) -> io::
     )
 }
 
-fn atomic_write_with(
-    path: &Path,
-    contents: &[u8],
-    write_contents: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    atomic_write_with_mode(path, contents, None, write_contents, |_| Ok(()))
+/// Write `contents` unless `path` no longer holds `original`, the text read before
+/// (`None`: no file then), so an edit made meanwhile is kept and the command asks to retry.
+fn write_unless_changed(path: &Path, original: Option<&str>, contents: &[u8]) -> io::Result<()> {
+    atomic_write_with_mode(
+        path,
+        contents,
+        None,
+        |file, bytes| file.write_all(bytes),
+        |destination| {
+            check_unchanged(path, original)?;
+            if resolve_write_path(path, 0)? != destination {
+                return Err(changed_since_read());
+            }
+            Ok(())
+        },
+    )
+}
+
+fn changed_since_read() -> io::Error {
+    io::Error::other("file changed since preflight; retry the command")
+}
+
+fn check_unchanged(path: &Path, original: Option<&str>) -> io::Result<()> {
+    if let Some(original) = original {
+        match fs::read(path) {
+            Ok(current) if current == original.as_bytes() => Ok(()),
+            Ok(_) => Err(changed_since_read()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(changed_since_read()),
+            Err(error) => Err(error),
+        }
+    } else {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Err(changed_since_read()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 pub(crate) fn atomic_write_with_mode(
@@ -1010,6 +1044,25 @@ mod tests {
     }
 
     #[test]
+    fn guarded_writes_keep_an_edit_made_since_the_read() {
+        let dir = test_dir("guarded_write");
+        let path = dir.join("CLAUDE.md");
+        fs::write(&path, "mine, edited meanwhile\n").unwrap();
+        let err = write_unless_changed(&path, Some("mine\n"), b"ours").unwrap_err();
+        assert!(err.to_string().contains("changed since preflight"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "mine, edited meanwhile\n"
+        );
+        // A file that appeared since it was found missing is kept too
+        assert!(write_unless_changed(&path, None, b"ours").is_err());
+        write_unless_changed(&path, Some("mine, edited meanwhile\n"), b"ours").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ours");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn prepared_claude_settings_preserve_a_newer_settings_file() {
         let dir = test_dir("claude_settings_snapshot");
         let path = dir.join("settings.json");
@@ -1131,7 +1184,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
         symlink(&target, &link).unwrap();
 
-        atomic_write(&link, b"new rules").unwrap();
+        write_unless_changed(&link, Some("old rules"), b"new rules").unwrap();
 
         assert!(
             fs::symlink_metadata(&link)
@@ -1153,9 +1206,13 @@ mod tests {
         let path = dir.join("rules.md");
         fs::write(&path, "user rules").unwrap();
 
-        let error = atomic_write_with(&path, b"replacement", |_, _| {
-            Err(io::Error::other("simulated full disk"))
-        });
+        let error = atomic_write_with_mode(
+            &path,
+            b"replacement",
+            None,
+            |_, _| Err(io::Error::other("simulated full disk")),
+            |_| Ok(()),
+        );
 
         assert!(error.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "user rules");
@@ -1189,7 +1246,7 @@ mod tests {
         fs::write(&path, "user rules").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let result = atomic_write(&path, b"replacement");
+        let result = write_unless_changed(&path, Some("user rules"), b"replacement");
 
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "user rules");

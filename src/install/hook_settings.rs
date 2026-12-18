@@ -1,11 +1,11 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 use crate::json::{JsonParser, JsonValue};
 
-use super::{atomic_write_with_mode, resolve_write_path};
+use super::{check_unchanged, write_unless_changed};
 
 pub(super) struct ClaudeSettingsUpdate {
     pub(super) content: Option<Vec<u8>>,
@@ -28,20 +28,8 @@ impl ClaudeSettingsUpdate {
         let Some(contents) = &self.content else {
             return Ok(());
         };
-        atomic_write_with_mode(
-            path,
-            contents,
-            None,
-            |file, bytes| file.write_all(bytes),
-            |destination| {
-                check_agy_hook_snapshot(path, self.original.as_deref())?;
-                if resolve_write_path(path, 0)? != destination {
-                    return Err(agy_hook_changed());
-                }
-                Ok(())
-            },
-        )
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+        write_unless_changed(path, self.original.as_deref(), contents)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
 
@@ -87,20 +75,9 @@ impl AgyHookUpdate {
                         fs::create_dir_all(parent)
                             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
                     }
-                    atomic_write_with_mode(
-                        path,
-                        root.to_pretty_string(2).as_bytes(),
-                        None,
-                        |file, bytes| file.write_all(bytes),
-                        |destination| {
-                            check_agy_hook_snapshot(path, original.as_deref())?;
-                            if resolve_write_path(path, 0)? != destination {
-                                return Err(agy_hook_changed());
-                            }
-                            Ok(())
-                        },
-                    )
-                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                    let contents = root.to_pretty_string(2);
+                    write_unless_changed(path, original.as_deref(), contents.as_bytes())
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
                 }
                 Ok(if original.is_some() {
                     "updated"
@@ -111,33 +88,12 @@ impl AgyHookUpdate {
             Self::Remove(original) => {
                 if !dry_run {
                     // A concurrent edit can still land between this check and deletion.
-                    check_agy_hook_snapshot(path, Some(&original))
+                    check_unchanged(path, Some(&original))
                         .and_then(|()| fs::remove_file(path))
                         .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
                 }
                 Ok("removed")
             }
-        }
-    }
-}
-
-fn agy_hook_changed() -> io::Error {
-    io::Error::other("hook settings changed since preflight; retry the command")
-}
-
-fn check_agy_hook_snapshot(path: &Path, original: Option<&str>) -> io::Result<()> {
-    if let Some(original) = original {
-        match fs::read(path) {
-            Ok(current) if current == original.as_bytes() => Ok(()),
-            Ok(_) => Err(agy_hook_changed()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(agy_hook_changed()),
-            Err(error) => Err(error),
-        }
-    } else {
-        match fs::symlink_metadata(path) {
-            Ok(_) => Err(agy_hook_changed()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
         }
     }
 }

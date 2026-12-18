@@ -33,6 +33,8 @@
 - **Show negative savings in `trm inspect`**. Gross savings and bucket rows for modes that add tokens, like `rg --block`, now show their cost as a negative number instead of 0.
 - **Stop ranged, head, and tail reads at binary input**. `trm read -r`, `--head`, and `--tail` on a binary stream such as `/dev/zero` or a pipe now report it as binary right away instead of reading without end.
 - **Read Rust raw and multi-line strings in outlines**. Braces and quotes inside `r"…"`, `r#"…"#`, `br"…"`, and strings that span lines no longer shift outline ranges, so functions with string fixtures or regexes get their full range.
+- **Remember session models between `trm stats` runs**. The models found in agent transcripts are saved in `~/.cache/trm`, so `trm stats`, `trm export`, and `trm ui` read only lines added since the last run instead of every transcript again (1.9 s to 0.15 s for a week of Codex sessions).
+- **Keep edits made to agent rule files during `trm install`**. `trm install`, `trm uninstall`, and `trm map` stop with "changed since preflight" if `CLAUDE.md`, `AGENTS.md`, or another rule file changed after they read it, instead of overwriting it.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator

@@ -746,11 +746,116 @@ const MISSING_SESSION_RETRY: Duration = Duration::from_secs(30);
 pub struct ModelTimelineCache {
     entries: BTreeMap<(String, String), CachedModelTimeline>,
     buf: Vec<u8>,
+    loaded: bool,
+}
+
+/// Saved timelines past this many keep the sessions most recently seen.
+const SAVED_TIMELINES: usize = 2000;
+
+impl ModelTimelineCache {
+    /// What an earlier run read, so only bytes appended since then are read again.
+    /// One line per session: agent, session, path, length, offset, modified, last
+    /// timestamp, provider, then timestamp, provider and model per change; tab-separated.
+    fn load_saved(&mut self, file: &std::path::Path) {
+        let Ok(text) = fs::read_to_string(file) else {
+            return;
+        };
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 8 || !(f.len() - 8).is_multiple_of(3) {
+                continue;
+            }
+            let modified = f[5].split_once('.').and_then(|(secs, nanos)| {
+                let since = Duration::new(secs.parse().ok()?, nanos.parse().ok()?);
+                SystemTime::UNIX_EPOCH.checked_add(since)
+            });
+            let (Ok(len), Ok(offset), Ok(current_ts)) = (f[3].parse(), f[4].parse(), f[6].parse())
+            else {
+                continue;
+            };
+            let Some(timeline) = f[8..]
+                .chunks(3)
+                .map(|c| Some((c[0].parse().ok()?, c[1].to_string(), c[2].to_string())))
+                .collect::<Option<SessionModelTimeline>>()
+            else {
+                continue;
+            };
+            let entry = CachedModelTimeline {
+                path: Some(PathBuf::from(f[2])),
+                len,
+                offset,
+                modified,
+                current_ts,
+                current_provider: (!f[7].is_empty()).then(|| f[7].to_string()),
+                timeline,
+                missing_since: None,
+            };
+            self.entries
+                .insert((f[0].to_string(), f[1].to_string()), entry);
+        }
+    }
+
+    fn save(&self, file: &std::path::Path) {
+        let mut kept: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| Some((key, entry, entry.path.as_ref()?.to_str()?)))
+            .filter(|(_, _, path)| std::path::Path::new(path).is_file())
+            .collect();
+        kept.sort_by_key(|(_, entry, _)| std::cmp::Reverse(entry.current_ts));
+        let mut out = String::new();
+        for ((agent, session), entry, path) in kept.into_iter().take(SAVED_TIMELINES) {
+            let modified = entry
+                .modified
+                .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map_or_else(
+                    || "-".to_string(),
+                    |d| format!("{}.{}", d.as_secs(), d.subsec_nanos()),
+                );
+            let mut fields = vec![
+                agent.clone(),
+                session.clone(),
+                path.to_string(),
+                entry.len.to_string(),
+                entry.offset.to_string(),
+                modified,
+                entry.current_ts.to_string(),
+                entry.current_provider.clone().unwrap_or_default(),
+            ];
+            for (ts, provider, model) in &entry.timeline {
+                fields.extend([ts.to_string(), provider.clone(), model.clone()]);
+            }
+            // A field holding the separators cannot be read back: that session is read again
+            if fields.iter().any(|f| f.contains(['\t', '\n', '\r'])) {
+                continue;
+            }
+            out.push_str(&fields.join("\t"));
+            out.push('\n');
+        }
+        if let Some(dir) = file.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = crate::install::atomic_write_mode(file, out.as_bytes(), 0o600);
+    }
 }
 
 fn enrich_models_from_sessions(events: &mut [Event], cache: &mut ModelTimelineCache) {
-    let home_path = crate::config::Config::home_dir();
+    let home = crate::config::Config::home_dir();
+    let saved = home.join(".cache/trm/model-timelines-v1");
+    enrich_models_with(&home, &saved, events, cache);
+}
+
+fn enrich_models_with(
+    home_path: &std::path::Path,
+    saved: &std::path::Path,
+    events: &mut [Event],
+    cache: &mut ModelTimelineCache,
+) {
+    if !std::mem::replace(&mut cache.loaded, true) {
+        cache.load_saved(saved);
+    }
     let mut refreshed: HashSet<(String, String)> = HashSet::new();
+    let mut changed = false;
 
     for e in events.iter_mut() {
         if e.model != "unknown" {
@@ -762,12 +867,15 @@ fn enrich_models_from_sessions(events: &mut [Event], cache: &mut ModelTimelineCa
         let key = (e.agent.clone(), sid.clone());
         let entry = cache.entries.entry(key.clone()).or_default();
         if refreshed.insert(key) {
-            refresh_model_timeline(&home_path, &e.agent, sid, entry, &mut cache.buf);
+            changed |= refresh_model_timeline(home_path, &e.agent, sid, entry, &mut cache.buf);
         }
         if let Some((prov, model)) = pick_model_at_ts(&entry.timeline, e.ts) {
             e.provider = prov.clone();
             e.model = model.clone();
         }
+    }
+    if changed {
+        cache.save(saved);
     }
 }
 
@@ -824,16 +932,22 @@ fn refresh_model_timeline(
     session_id: &str,
     entry: &mut CachedModelTimeline,
     buf: &mut Vec<u8>,
-) {
+) -> bool {
     if entry.path.as_ref().is_none_or(|p| !p.is_file()) {
         if entry
             .missing_since
             .is_some_and(|since| since.elapsed() < MISSING_SESSION_RETRY)
         {
-            return;
+            return false;
         }
+        let had_path = entry.path.is_some();
         entry.path = resolve_session_transcript_path(home, agent, session_id);
         entry.missing_since = entry.path.is_none().then(Instant::now);
+        // A transcript that went away leaves nothing worth saving
+        if had_path && entry.path.is_none() {
+            entry.timeline.clear();
+            return true;
+        }
         entry.len = 0;
         entry.offset = 0;
         entry.modified = None;
@@ -842,24 +956,25 @@ fn refresh_model_timeline(
         entry.timeline.clear();
     }
     let Some(path) = entry.path.as_deref() else {
-        return;
+        return false;
     };
     let Ok(meta) = fs::metadata(path) else {
-        return;
+        return false;
     };
     let len = meta.len();
     let modified = meta.modified().ok();
     if len == entry.len && modified == entry.modified {
-        return;
+        return false;
     }
-    if len < entry.len {
+    // Shorter than what was read, or the same length yet changed: rewritten
+    if len < entry.offset || len <= entry.len {
         entry.offset = 0;
         entry.current_ts = 0;
         entry.current_provider = None;
         entry.timeline.clear();
     }
     let Ok(mut file) = fs::File::open(path) else {
-        return;
+        return false;
     };
     if entry.offset > 0 && file.seek(SeekFrom::Start(entry.offset)).is_err() {
         entry.offset = 0;
@@ -867,7 +982,7 @@ fn refresh_model_timeline(
         entry.current_provider = None;
         entry.timeline.clear();
         if file.seek(SeekFrom::Start(0)).is_err() {
-            return;
+            return false;
         }
     }
     let mut reader = BufReader::with_capacity(256 * 1024, file);
@@ -890,6 +1005,7 @@ fn refresh_model_timeline(
     }
     entry.len = len;
     entry.modified = modified;
+    true
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1101,6 +1217,49 @@ fn fmt_num(n: usize) -> String {
 mod cache_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn model_timelines_survive_between_runs() {
+        let dir = env::temp_dir().join(format!("trm_model_saved_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sessions = dir.join(".codex/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let file = sessions.join("rollout-saved-sid.jsonl");
+        fs::write(
+            &file,
+            "{\"timestamp\":\"2026-12-18T00:00:00Z\",\"model_provider_id\":\"openrouter\",\"model\":\"gpt-5\"}\n",
+        )
+        .unwrap();
+        let saved = dir.join("cache/model-timelines");
+        let event = || {
+            parse_event(r#"{"ts":1797552100,"agent":"codex","session":"saved-sid","cmd":"read","path":"a","lang":"rust","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}"#).unwrap()
+        };
+        let mut first = vec![event()];
+        enrich_models_with(&dir, &saved, &mut first, &mut ModelTimelineCache::default());
+        assert_eq!(
+            (first[0].provider.as_str(), first[0].model.as_str()),
+            ("openrouter", "gpt-5")
+        );
+
+        // A later run starts from what was saved, not from the start of the transcript
+        let mut later = ModelTimelineCache::default();
+        later.load_saved(&saved);
+        let entry = &later.entries[&("codex".to_string(), "saved-sid".to_string())];
+        assert_eq!(entry.offset, fs::metadata(&file).unwrap().len());
+        assert_eq!(entry.timeline.len(), 1);
+        let mut events = vec![event()];
+        enrich_models_with(&dir, &saved, &mut events, &mut later);
+        assert_eq!(events[0].model, "gpt-5");
+
+        // A transcript that is gone is not kept
+        fs::remove_file(&file).unwrap();
+        let mut gone = ModelTimelineCache::default();
+        enrich_models_with(&dir, &saved, &mut [event()], &mut gone);
+        let mut reloaded = ModelTimelineCache::default();
+        reloaded.load_saved(&saved);
+        assert!(reloaded.entries.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn model_fields_after_a_non_string_mention_are_found() {
