@@ -1142,6 +1142,30 @@ mod tests {
     }
 
     #[test]
+    fn rg_flag_values_stay_with_their_flags() {
+        let search = |args: &[&str]| match parse(&s(args)).unwrap() {
+            Command::Search(o) => o,
+            _ => panic!("expected Search for {args:?}"),
+        };
+        let o = search(&["rg", "-ie", "--max", "file.txt"]);
+        assert_eq!(o.rg_args, ["-ie", "--max", "file.txt"]);
+        assert_eq!(o.max_total, None);
+        let o = search(&["rg", "-r", "--raw", "foo", "file.txt"]);
+        assert!(!o.raw);
+        assert_eq!(o.rg_args, ["-r", "--raw", "foo", "file.txt"]);
+        let o = search(&["rg", "--glob", "--all", "foo"]);
+        assert!(!o.all);
+        // An attached value leaves the next argument alone
+        let o = search(&["rg", "-A3", "--max", "5", "foo"]);
+        assert_eq!(o.max_total, Some(5));
+        let o = search(&["rg", "-g", "*.rs", "--max", "5", "foo"]);
+        assert_eq!(o.max_total, Some(5));
+        assert_eq!(o.rg_args, ["-g", "*.rs", "foo"]);
+        let o = search(&["rg", "-e", "--raw", "x"]);
+        assert_eq!(o.rg_args, ["-e", "--raw", "x"]);
+    }
+
+    #[test]
     fn saved_pipe_output_keeps_explicit_summary() {
         let saved = |args: &[&str]| exact_for_saved_output(parse(&s(args)).unwrap(), &s(args));
         assert!(matches!(saved(&["pipe"]), Command::Native(_)));

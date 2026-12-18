@@ -172,7 +172,8 @@ pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        // The entry's own type: a symlinked folder could loop back
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
             collect_jsonl_files(&p, cutoff, out);
         } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl")
             && file_passes_cutoff(&p, cutoff)
@@ -303,6 +304,10 @@ fn scan_file(
         cached.len = len;
         cached.modified = modified;
         cached.exclude_undated = exclude_undated;
+        // One huge line should not keep its memory for the life of `trm ui`
+        if buf.capacity() > 1 << 20 {
+            *buf = Vec::with_capacity(64 << 10);
+        }
     }
 
     for (id, call) in &cached.entries {
@@ -709,6 +714,20 @@ mod cache_tests {
         let mut out = Vec::new();
         extract_js_cmd_literals("cmd:é cmd:'ls'", &mut out);
         assert_eq!(out, ["ls"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_walk_does_not_follow_directory_symlinks() {
+        let dir = env::temp_dir().join(format!("trm_jsonl_loop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("a/s.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("a/loop")).unwrap();
+        let mut files = Vec::new();
+        collect_jsonl_files(&dir, None, &mut files);
+        assert_eq!(files, [dir.join("a/s.jsonl")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

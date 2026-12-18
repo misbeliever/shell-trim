@@ -26,7 +26,12 @@ pub(super) fn parse_search(args: &[String], grep: bool) -> Result<Command, Strin
             continue;
         }
         let is_value = std::mem::take(&mut grep_value_next);
-        grep_value_next = grep && !is_value && grep_takes_next(a);
+        grep_value_next = !is_value
+            && if grep {
+                grep_takes_next(a)
+            } else {
+                rg_takes_next(a)
+            };
         // After its own arguments grep reads `--max` as `--max-count`, per file and
         // with no notice, so a trm limit there is refused
         if grep && !rg_args.is_empty() && !is_value && is_trm_limit(a) {
@@ -100,14 +105,6 @@ pub(super) fn parse_search(args: &[String], grep: bool) -> Result<Command, Strin
                 }
                 max_chars = Some(n);
             }
-            // The next argument is the pattern, even if it looks like a trm option
-            "-e" | "--regexp" if !grep => {
-                rg_args.push(args[i].clone());
-                if let Some(pattern) = args.get(i + 1) {
-                    rg_args.push(pattern.clone());
-                    i += 1;
-                }
-            }
             _ => {
                 rg_args.push(args[i].clone());
                 after_grep_flag = grep && a.starts_with('-');
@@ -158,6 +155,60 @@ const GREP_VALUE_OPTIONS: &[&str] = &[
 ];
 
 /// Whether grep takes the following argument as this flag's value.
+/// rg options whose value is the next argument; rg does not take shortened names.
+const RG_VALUE_OPTIONS: &[&str] = &[
+    "--after-context",
+    "--before-context",
+    "--color",
+    "--colors",
+    "--context",
+    "--context-separator",
+    "--dfa-size-limit",
+    "--encoding",
+    "--engine",
+    "--field-context-separator",
+    "--field-match-separator",
+    "--file",
+    "--generate",
+    "--glob",
+    "--glob-not",
+    "--hostname-bin",
+    "--hyperlink-format",
+    "--iglob",
+    "--ignore-file",
+    "--in",
+    "--max-bytes",
+    "--max-columns",
+    "--max-count",
+    "--max-depth",
+    "--max-filesize",
+    "--path-separator",
+    "--pre",
+    "--pre-glob",
+    "--regex-size-limit",
+    "--regexp",
+    "--replace",
+    "--sort",
+    "--sortr",
+    "--threads",
+    "--type",
+    "--type-add",
+    "--type-clear",
+    "--type-not",
+];
+
+fn rg_takes_next(flag: &str) -> bool {
+    if flag.starts_with("--") {
+        return RG_VALUE_OPTIONS.contains(&flag);
+    }
+    // In a cluster the rest of the word is the value, if anything follows the letter
+    flag.strip_prefix('-').is_some_and(|letters| {
+        letters
+            .find(|c| "ABCEGMTdefgjmrt".contains(c))
+            .is_some_and(|at| at + 1 == letters.len())
+    })
+}
+
 fn grep_takes_next(flag: &str) -> bool {
     if flag.starts_with("--") {
         // grep accepts shortened long names. BSD grep (macOS) takes a value for

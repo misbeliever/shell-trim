@@ -7,7 +7,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 mod recommendations;
 mod report;
@@ -735,7 +735,12 @@ struct CachedModelTimeline {
     current_ts: u64,
     current_provider: Option<String>,
     timeline: SessionModelTimeline,
+    /// When a search last found no transcript, so a deleted session is not searched
+    /// for on every refresh
+    missing_since: Option<Instant>,
 }
+
+const MISSING_SESSION_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct ModelTimelineCache {
@@ -821,7 +826,14 @@ fn refresh_model_timeline(
     buf: &mut Vec<u8>,
 ) {
     if entry.path.as_ref().is_none_or(|p| !p.is_file()) {
+        if entry
+            .missing_since
+            .is_some_and(|since| since.elapsed() < MISSING_SESSION_RETRY)
+        {
+            return;
+        }
         entry.path = resolve_session_transcript_path(home, agent, session_id);
+        entry.missing_since = entry.path.is_none().then(Instant::now);
         entry.len = 0;
         entry.offset = 0;
         entry.modified = None;
@@ -979,7 +991,8 @@ fn find_file_containing(dir: &std::path::Path, needle: &str) -> Option<PathBuf> 
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        // The entry's own type: a symlinked folder could loop back
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
             if let Some(found) = find_file_containing(&p, needle) {
                 return Some(found);
             }
@@ -1076,6 +1089,29 @@ fn fmt_num(n: usize) -> String {
 mod cache_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn missing_session_transcripts_are_not_searched_on_every_refresh() {
+        let dir = env::temp_dir().join(format!("trm_model_missing_{}", std::process::id()));
+        let sessions = dir.join(".codex/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let mut cache = ModelTimelineCache::default();
+        let mut entry = CachedModelTimeline::default();
+        refresh_model_timeline(&dir, "codex", "late-sid", &mut entry, &mut cache.buf);
+        assert!(entry.path.is_none());
+        // Appearing right after the miss, it is found once the miss has aged
+        fs::write(
+            sessions.join("rollout-late-sid.jsonl"),
+            "{\"timestamp\":\"2026-12-18T00:00:00Z\",\"model\":\"gpt-5\"}\n",
+        )
+        .unwrap();
+        refresh_model_timeline(&dir, "codex", "late-sid", &mut entry, &mut cache.buf);
+        assert!(entry.path.is_none());
+        entry.missing_since = entry.missing_since.map(|t| t - MISSING_SESSION_RETRY);
+        refresh_model_timeline(&dir, "codex", "late-sid", &mut entry, &mut cache.buf);
+        assert_eq!(entry.timeline.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn model_timeline_cache_handles_append_partial_line_and_truncation() {

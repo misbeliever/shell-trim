@@ -20,6 +20,9 @@
 - **Stop MCP servers that a wrapper started**. `trm audit --context --probe-mcp` now runs each server in its own process group and stops the whole group, so servers launched through `npx`, `uvx`, or `sh -c` no longer keep running in the background.
 - **Keep Codex sessions with binary tool output in turn savings**. `trm stats --recommend` and `trm export` skip a line that is not UTF-8 instead of dropping the whole session, skip transcripts of other sessions by name, and reuse one read buffer.
 - **Stream unchanged `trm pipe` input and stop draining binary `--raw` reads**. `trm pipe`, `trm pipe --raw`, and `--all` copy input through as it arrives instead of holding it all in memory, and `trm read --raw` on a binary file takes its size from the file system, so `/dev/zero` no longer hangs.
+- **Keep `trm rg` flag values with their flags**. A value after `-r`, `-g`, `-t`, `-A`, `--glob`, `--replace`, a cluster ending in `e` such as `-ie`, and other rg options that take one, now reaches rg even when it looks like `--max`, `--raw`, or `--all`.
+- **Lighter `trm ui` session scans**. Session folders reached through a directory symlink are no longer walked (a link back up looped), a missing session's transcript is searched for at most every 30 seconds, and the audit read buffer shrinks again after a very long line.
+- **Check binaries in `trm doctor` without `which`**. Tools are found by scanning `PATH`, so minimal containers without `which` no longer show `[n/a]`, and a folder at the hook script path no longer counts as an installed hook.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator

@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 use crate::config::Config;
 use crate::style::Theme;
@@ -76,14 +75,7 @@ pub fn run() -> Result<(), String> {
     // 1. Dependencies in PATH
     outln!("\n{}", t.bold("Binaries:"));
     for bin in ["trm", "rg", "git", "swift", "cargo"] {
-        let ok = if bin == "rg" {
-            crate::install::ripgrep_available()
-        } else {
-            Command::new("which")
-                .arg(bin)
-                .output()
-                .is_ok_and(|o| o.status.success())
-        };
+        let ok = crate::install::on_path(bin);
         let badge = if ok { t.green("ok ") } else { t.amber("n/a") };
         outln!("  [{badge}] {bin}");
         if bin == "rg" && !ok {
@@ -125,7 +117,7 @@ pub fn run() -> Result<(), String> {
 
     let hook_path = home.join(".claude/hooks/trm-rewrite.sh");
     if hook_path.exists() {
-        if is_executable(&hook_path) {
+        if crate::sys::is_executable_file(&hook_path) {
             outln!(
                 "  [{}] {:<22} script installed and executable",
                 t.green("ok "),
@@ -238,18 +230,4 @@ pub fn run() -> Result<(), String> {
     }
 
     Ok(())
-}
-
-fn is_executable(path: &std::path::Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.exists()
-    }
 }

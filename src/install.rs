@@ -52,8 +52,13 @@ exec trm hook claude
 pub(crate) const RIPGREP_HINT: &str = "Optional: install ripgrep for smaller multi-file search results with 'trm rg', then rerun 'trm install'.";
 
 pub(crate) fn ripgrep_available() -> bool {
+    on_path("rg")
+}
+
+/// Whether `PATH` holds an executable file of this name, without running `which`.
+pub(crate) fn on_path(bin: &str) -> bool {
     env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|dir| crate::sys::is_executable_file(&dir.join("rg")))
+        env::split_paths(&path).any(|dir| crate::sys::is_executable_file(&dir.join(bin)))
     })
 }
 
