@@ -355,16 +355,20 @@ fn render_bucket_section(out: &mut String, title: &str, val: Option<&JsonValue>,
     let mut rows: Vec<(&str, usize, usize, usize, f64)> = entries
         .iter()
         .map(|(k, b)| {
-            let ev = b.get("events").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let raw = b
-                .get("raw_tokens_est")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let saved = b
-                .get("saved_tokens_est")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
-            let pct = b.get("saved_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let num = |key: &str| b.get(key).and_then(|v| v.as_u64()).map(|n| n as usize);
+            // `trm export` writes reads and output tokens; savings follow from them
+            let ev = num("reads").or_else(|| num("events")).unwrap_or(0);
+            let raw = num("raw_tokens_est").unwrap_or(0);
+            let saved = num("saved_tokens_est")
+                .unwrap_or_else(|| raw.saturating_sub(num("out_tokens_est").unwrap_or(raw)));
+            let pct = b
+                .get("saved_pct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(if raw == 0 {
+                    0.0
+                } else {
+                    saved as f64 * 100.0 / raw as f64
+                });
             (k.as_str(), ev, raw, saved, pct)
         })
         .collect();
@@ -430,7 +434,7 @@ mod tests {
                 "wasted_tokens_est": 300,
                 "outline_drilldowns": 2,
                 "large_passthroughs_count": 1,
-                "by_mode": {"outline": {"events": 5, "raw_tokens_est": 3000, "out_tokens_est": 500, "saved_tokens_est": 2500, "saved_pct": 83.3}},
+                "by_mode": {"outline": {"reads": 5, "raw_tokens_est": 3000, "out_tokens_est": 500, "misses": 0, "wasted_tokens_est": 0, "drilldowns": 0, "outline_misses": 0, "outline_drilldown_pct": null}},
                 "by_agent": {"antigravity": {"events": 12, "raw_tokens_est": 4000, "out_tokens_est": 1000, "saved_tokens_est": 3000, "saved_pct": 75.0}},
                 "by_lang": {"rust": {"events": 12, "raw_tokens_est": 4000, "out_tokens_est": 1000, "saved_tokens_est": 3000, "saved_pct": 75.0}}
             },
@@ -445,6 +449,10 @@ mod tests {
         assert!(out.contains("Agents: codex"));
         assert!(out.contains("Events: 12"));
         assert!(out.contains("Gross saved: 3.0K (75.0%)"));
+        // Bucket rows in the shape `trm export` writes them
+        let outline = out.lines().find(|l| l.contains("outline ")).unwrap();
+        assert!(outline.contains("5 ev"), "{outline}");
+        assert!(outline.contains("2.5K saved (83.3%)"), "{outline}");
         // A report from before pipelines were left out says what it always said
         assert!(out.contains("90.0% adoption (18 adopted / 2 bypasses"));
         assert!(!out.contains("non-piped"));

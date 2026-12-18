@@ -321,6 +321,13 @@ fn export_then_inspect_round_trips_report_file() {
     assert!(inspect_str.contains("Events: 1"), "got: {inspect_str}");
     assert!(inspect_str.contains("By lang"), "got: {inspect_str}");
     assert!(inspect_str.contains("rust"), "got: {inspect_str}");
+    // Breakdown rows carry the real counts from the export, not zeros
+    let rust_row = inspect_str
+        .lines()
+        .find(|l| l.trim_start().starts_with("rust "))
+        .unwrap_or_else(|| panic!("got: {inspect_str}"));
+    assert!(rust_row.contains(" 1 ev"), "got: {rust_row}");
+    assert!(!rust_row.contains(" 0 saved"), "got: {rust_row}");
 
     let _ = fs::remove_dir_all(&dir);
 }

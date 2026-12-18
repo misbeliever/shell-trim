@@ -13,6 +13,7 @@
 - **Cover multi-line Python signatures in outline ranges**. A `def` whose parameters span lines now includes its body in outlines, `-s`, and enclosing blocks.
 - **Give nested JSON keys their full range**. In 2-space files like `package.json`, `"scripts": {` now spans its block instead of one line.
 - **Stop crashes on non-ASCII text in transcripts and symbol search**. `trm audit` and `trm ui` no longer panic on commands like `echo \é` or `\u000é` in session logs, and `trm read -s α` no longer panics when an earlier match is rejected.
+- **Show real counts in `trm inspect` breakdown tables**. The By mode, By agent, and By lang rows read the keys `trm export` writes, instead of showing `0 ev` and `0 saved (0.0%)` on every row.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator
