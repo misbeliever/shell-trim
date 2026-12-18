@@ -13,7 +13,9 @@ mod render;
 mod tabs;
 
 use recommendations::{page_down_offset, recommendation_detail_lines};
-use render::{render_frame, render_kpi_header};
+use render::{render_frame, render_kpi_header, render_loading_frame};
+
+const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const WINDOWS: &[(&str, Option<u64>)] = &[
     ("1h", Some(3_600)),
@@ -105,12 +107,14 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let _guard = RawTermGuard::enter();
     let theme = Theme { color: true };
 
-    let mut model_cache = telemetry::ModelTimelineCache::default();
-    let mut audit_cache = audit::AuditCache::default();
-    let mut stats = telemetry::load_snapshot_with_cache(WINDOWS[win_idx].1, &mut model_cache);
-    let mut aud = audit::load_summary_with_cache(WINDOWS[win_idx].1, &mut audit_cache);
-    let mut ctx = context_audit::load_snapshot();
+    let mut stats = StatsSnapshot::default();
+    let mut aud = AuditSummary::default();
+    let mut ctx = ContextSnapshot::default();
     let mut data_win_idx = win_idx;
+    let mut initial_loading = true;
+    let mut ctx_loaded = false;
+    let mut spinner_idx = 0usize;
+    let mut last_spinner = Instant::now();
     let mut last_refresh = Instant::now();
     let mut last_size_check = Instant::now();
     let mut last_size = term_size();
@@ -118,11 +122,13 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let mut last_frame = String::new();
 
     // Offload telemetry / session-log / context disk scans to a background worker
-    // so keypresses (tab switching, scrolling, window cycling, quit) stay <1ms instant.
+    // so startup and keypresses (tab switching, scrolling, window cycling, quit) stay <1ms instant.
     let (req_tx, req_rx) = std::sync::mpsc::channel::<(usize, bool)>();
     let (res_tx, res_rx) =
         std::sync::mpsc::channel::<(usize, StatsSnapshot, AuditSummary, Option<ContextSnapshot>)>();
     let _worker = std::thread::spawn(move || {
+        let mut model_cache = telemetry::ModelTimelineCache::default();
+        let mut audit_cache = audit::AuditCache::default();
         while let Ok(mut req) = req_rx.recv() {
             // Coalesce rapid `w` / `r` presses so we only scan the latest requested window.
             let mut include_ctx = req.1;
@@ -143,7 +149,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
         }
     });
-    let mut refresh_in_flight = false;
+    let mut refresh_in_flight = req_tx.send((win_idx, true)).is_ok();
     let mut action_message = String::new();
     let mut discard_refresh = false;
 
@@ -156,6 +162,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             // Context audit has no time window — always apply it even if the user switched windows.
             if let Some(c) = new_ctx {
                 ctx = c;
+                ctx_loaded = true;
                 needs_redraw = true;
             }
             if std::mem::take(&mut discard_refresh) {
@@ -190,11 +197,25 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 }
                 aud = new_aud;
                 data_win_idx = resp_win;
+                if initial_loading {
+                    initial_loading = false;
+                    last_refresh = Instant::now();
+                }
                 needs_redraw = true;
             }
         }
 
-        if !paused && !refresh_in_flight && last_refresh.elapsed() >= Duration::from_secs(2) {
+        if initial_loading && last_spinner.elapsed() >= Duration::from_millis(80) {
+            spinner_idx = (spinner_idx + 1) % SPINNER.len();
+            last_spinner = Instant::now();
+            needs_redraw = true;
+        }
+
+        if !initial_loading
+            && !paused
+            && !refresh_in_flight
+            && last_refresh.elapsed() >= Duration::from_secs(2)
+        {
             if req_tx.send((win_idx, false)).is_ok() {
                 refresh_in_flight = true;
             }
@@ -212,23 +233,35 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
 
         if needs_redraw {
             let (cols, rows) = last_size;
-            let pending_win = (data_win_idx != win_idx).then_some(WINDOWS[win_idx].0);
-            let mut frame = render_frame(
-                &theme,
-                tab,
-                WINDOWS[data_win_idx].0,
-                pending_win,
-                scroll,
-                selected_recommendation,
-                recommendation_detail,
-                paused,
-                cols,
-                rows,
-                &stats,
-                &aud,
-                &ctx,
-            );
-            if tab == 5
+            let mut frame = if initial_loading {
+                render_loading_frame(
+                    &theme,
+                    tab,
+                    WINDOWS[win_idx].0,
+                    SPINNER[spinner_idx],
+                    cols,
+                    rows,
+                )
+            } else {
+                let pending_win = (data_win_idx != win_idx).then_some(WINDOWS[win_idx].0);
+                render_frame(
+                    &theme,
+                    tab,
+                    WINDOWS[data_win_idx].0,
+                    pending_win,
+                    scroll,
+                    selected_recommendation,
+                    recommendation_detail,
+                    paused,
+                    cols,
+                    rows,
+                    &stats,
+                    &aud,
+                    &ctx,
+                )
+            };
+            if !initial_loading
+                && tab == 5
                 && !action_message.is_empty()
                 && let Some((body, _)) = frame.trim_end_matches('\n').rsplit_once('\n')
             {
@@ -265,7 +298,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
 
         match stdin.read(&mut buf) {
             Ok(0) => {
-                let wait = if refresh_in_flight {
+                let wait = if initial_loading || refresh_in_flight {
                     Duration::from_millis(16)
                 } else {
                     Duration::from_millis(50)
@@ -475,7 +508,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                     b"w" | b"W" => {
                         win_idx = (win_idx + 1) % WINDOWS.len();
                         scroll = 0;
-                        if req_tx.send((win_idx, false)).is_ok() {
+                        if req_tx.send((win_idx, !ctx_loaded)).is_ok() {
                             refresh_in_flight = true;
                         }
                         last_refresh = Instant::now();
@@ -871,5 +904,35 @@ mod tests {
         assert_eq!(first_page, 2);
         assert_eq!(page_down_offset(first_page, 6, 4), 2);
         assert_eq!(page_down_offset(0, 3, 4), 0);
+    }
+
+    #[test]
+    fn loading_frame_shows_tab_window_and_spinner_within_terminal_bounds() {
+        let theme = Theme { color: false };
+        for (cols, rows, tab, win) in [(100, 24, 0, "24h"), (60, 20, 2, "7d")] {
+            let frame = render_loading_frame(&theme, tab, win, '⠋', cols, rows);
+            let lines: Vec<&str> = frame.split_terminator('\n').collect();
+            assert_eq!(lines.len(), rows, "{cols}x{rows}:\n{frame}");
+            for line in &lines {
+                assert!(
+                    style::visible_width(line) <= cols.saturating_sub(1),
+                    "overflow ({cols}x{rows}): {line}"
+                );
+            }
+            if cols >= 84 {
+                assert!(lines[0].contains(&format!("[{win}]")), "{frame}");
+            }
+            assert!(frame.contains('⠋'), "{frame}");
+            assert!(
+                frame.contains(&format!("Loading telemetry and session logs ({win})")),
+                "{frame}"
+            );
+            let expected_tab = if cols < 74 {
+                ["1 Over", "2 Agnt", "3 Miss"][tab]
+            } else {
+                ["1 Overview", "2 Agents", "3 Misses"][tab]
+            };
+            assert!(lines[0].contains(expected_tab), "{frame}");
+        }
     }
 }

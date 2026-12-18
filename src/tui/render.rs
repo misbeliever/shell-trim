@@ -9,27 +9,15 @@ use super::tabs::{
     render_agents_tab, render_context_tab, render_live_tab, render_misses_tab, render_overview_tab,
 };
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_frame(
+fn push_top_bar(
     t: &Theme,
     tab: usize,
     win_label: &str,
     pending_win: Option<&str>,
-    scroll: usize,
-    selected_recommendation: usize,
-    recommendation_detail: bool,
     paused: bool,
-    cols: usize,
-    rows: usize,
-    stats: &StatsSnapshot,
-    aud: &AuditSummary,
-    ctx: &ContextSnapshot,
-) -> String {
-    // Always leave 1 trailing column free so no terminal's pending-wrap (`xenl`)
-    // or `\x1b[K` can ever clip the rightmost character (even at <= 60 columns).
-    let w = cols.saturating_sub(1).max(20);
-    let mut lines: Vec<String> = Vec::new();
-
+    w: usize,
+    lines: &mut Vec<String>,
+) {
     // 1. Top navigation bar with highlighted active tab pill + window selector pills
     let tabs: [&str; 6] = if w < 74 {
         ["1 Over", "2 Agnt", "3 Miss", "4 Live", "5 Ctx", "6 Rec"]
@@ -97,6 +85,70 @@ pub fn render_frame(
         lines.push(left_hdr);
     }
     lines.push(t.dim(&"─".repeat(w)));
+}
+
+fn finish_frame(lines: Vec<String>, w: usize, rows: usize) -> String {
+    // Clip every line to terminal width so no line can soft-wrap and scroll the header off-screen.
+    let mut clipped: Vec<String> = lines
+        .into_iter()
+        .map(|l| style::truncate_ansi(&l, w))
+        .collect();
+    clipped.truncate(rows);
+
+    let mut out = clipped.join("\n");
+    out.push('\n');
+    out
+}
+
+pub fn render_loading_frame(
+    t: &Theme,
+    tab: usize,
+    win_label: &str,
+    spinner: char,
+    cols: usize,
+    rows: usize,
+) -> String {
+    let w = cols.saturating_sub(1).max(20);
+    let mut lines: Vec<String> = Vec::new();
+    push_top_bar(t, tab, win_label, None, false, w, &mut lines);
+    lines.push(String::new());
+    lines.push(format!(
+        "  {} {}",
+        t.brand(&spinner.to_string()),
+        t.dim(&format!(
+            "Loading telemetry and session logs ({win_label})…"
+        ))
+    ));
+    while lines.len() < rows.saturating_sub(2) {
+        lines.push(String::new());
+    }
+    lines.push(t.dim(&"─".repeat(w)));
+    lines.push(t.dim("  [1-6/←→] view  [w] time  [q] quit"));
+    finish_frame(lines, w, rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_frame(
+    t: &Theme,
+    tab: usize,
+    win_label: &str,
+    pending_win: Option<&str>,
+    scroll: usize,
+    selected_recommendation: usize,
+    recommendation_detail: bool,
+    paused: bool,
+    cols: usize,
+    rows: usize,
+    stats: &StatsSnapshot,
+    aud: &AuditSummary,
+    ctx: &ContextSnapshot,
+) -> String {
+    // Always leave 1 trailing column free so no terminal's pending-wrap (`xenl`)
+    // or `\x1b[K` can ever clip the rightmost character (even at <= 60 columns).
+    let w = cols.saturating_sub(1).max(20);
+    let mut lines: Vec<String> = Vec::new();
+
+    push_top_bar(t, tab, win_label, pending_win, paused, w, &mut lines);
 
     // 2. KPI Header Cards (4 side-by-side cards on wide terminals, compact 2-line fallback on narrow)
     let kpi_lines = render_kpi_header(t, w, stats, aud, ctx);
@@ -186,16 +238,7 @@ pub fn render_frame(
         lines.push(t.dim(footer_left));
     }
 
-    // Clip every line to terminal width so no line can soft-wrap and scroll the header off-screen.
-    let mut clipped: Vec<String> = lines
-        .into_iter()
-        .map(|l| style::truncate_ansi(&l, w))
-        .collect();
-    clipped.truncate(rows);
-
-    let mut out = clipped.join("\n");
-    out.push('\n');
-    out
+    finish_frame(lines, w, rows)
 }
 
 pub(super) fn render_kpi_header(
