@@ -436,7 +436,7 @@ fn extract_js_cmd_literals(js: &str, out: &mut Vec<String>) {
             pos = next_i;
             continue;
         }
-        pos = i + 1;
+        pos = i + js[i..].chars().next().map_or(1, char::len_utf8);
     }
 }
 
@@ -570,6 +570,16 @@ fn parse_quoted_str(s: &str, start: usize, quote: u8) -> Option<(String, usize)>
             if i >= bytes.len() {
                 return None;
             }
+            if bytes[i] == b'u'
+                && let Some(ch) = s
+                    .get(i + 1..i + 5)
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .and_then(char::from_u32)
+            {
+                out.push(ch);
+                i += 5;
+                continue;
+            }
             match bytes[i] {
                 b'"' => out.push('"'),
                 b'\'' => out.push('\''),
@@ -578,16 +588,13 @@ fn parse_quoted_str(s: &str, start: usize, quote: u8) -> Option<(String, usize)>
                 b'n' => out.push('\n'),
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
-                b'u' if i + 4 < bytes.len() => {
-                    let hex = &s[i + 1..i + 5];
-                    if let Ok(code) = u32::from_str_radix(hex, 16)
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        out.push(ch);
-                    }
-                    i += 4;
+                // Any other escaped character stands for itself, whatever its width
+                _ => {
+                    let ch = s[i..].chars().next()?;
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    continue;
                 }
-                other => out.push(other as char),
             }
             i += 1;
             continue;
@@ -680,6 +687,25 @@ pub(crate) fn parse_iso8601_utc(s: &str) -> Option<u64> {
 mod cache_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn quoted_strings_with_non_ascii_after_escapes_do_not_panic() {
+        assert_eq!(
+            parse_quoted_str(r#""echo \u000é""#, 0, b'"'),
+            Some((r"echo u000é".to_string(), 14))
+        );
+        assert_eq!(
+            parse_quoted_str(r#""echo \é""#, 0, b'"'),
+            Some(("echo é".to_string(), 10))
+        );
+        assert_eq!(
+            parse_quoted_str(r#""a \u00e9 b""#, 0, b'"'),
+            Some(("a é b".to_string(), 12))
+        );
+        let mut out = Vec::new();
+        extract_js_cmd_literals("cmd:é cmd:'ls'", &mut out);
+        assert_eq!(out, ["ls"]);
+    }
 
     #[test]
     fn audit_cache_handles_append_partial_line_window_change_and_truncation() {

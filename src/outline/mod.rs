@@ -313,7 +313,7 @@ fn has_word_match(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        pos = start + 1;
+        pos = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -822,6 +822,18 @@ mod tests {
         ];
         let rs_out = extract_outline(&rs, Language::Rust).join("\n");
         assert!(rs_out.contains("L1-7| pub struct Item"), "got: {rs_out}");
+    }
+
+    #[test]
+    fn symbol_search_steps_over_non_ascii_after_a_rejected_match() {
+        assert!(!has_word_match("fn foo_α() {}", "α"));
+        assert!(has_word_match("fn foo_α() {} fn α() {}", "α"));
+        assert!(!has_word_match("# aé", "é"));
+        // Falls back to a substring match; what matters is that it returns
+        assert_eq!(
+            find_symbol_ranges(&["fn foo_α() {}"], Language::Rust, "α"),
+            vec![(1, 1)]
+        );
     }
 
     #[test]

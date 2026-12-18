@@ -12,6 +12,7 @@
 - **Show trait methods after `;` declarations in outlines**. A declaration ending in `;` (trait method, prototype, tuple or unit struct) no longer takes over the next `{ … }` block, so default trait methods stay visible in outlines and `-s`.
 - **Cover multi-line Python signatures in outline ranges**. A `def` whose parameters span lines now includes its body in outlines, `-s`, and enclosing blocks.
 - **Give nested JSON keys their full range**. In 2-space files like `package.json`, `"scripts": {` now spans its block instead of one line.
+- **Stop crashes on non-ASCII text in transcripts and symbol search**. `trm audit` and `trm ui` no longer panic on commands like `echo \é` or `\u000é` in session logs, and `trm read -s α` no longer panics when an earlier match is rejected.
 - **Refuse symlinked log and cache files on Linux Arm**. The no-follow open flag used the x86 value on aarch64 and arm, where it meant something else.
 
 ## v0.3.29 — Instant TUI Startup with Loading Indicator
