@@ -747,10 +747,13 @@ pub struct ModelTimelineCache {
     entries: BTreeMap<(String, String), CachedModelTimeline>,
     buf: Vec<u8>,
     loaded: bool,
+    saved_at: Option<Instant>,
 }
 
 /// Saved timelines past this many keep the sessions most recently seen.
 const SAVED_TIMELINES: usize = 2000;
+/// `trm ui` refreshes every 2 s; saving that often would rewrite the file all day.
+const SAVE_EVERY: Duration = Duration::from_secs(60);
 
 impl ModelTimelineCache {
     /// What an earlier run read, so only bytes appended since then are read again.
@@ -874,8 +877,9 @@ fn enrich_models_with(
             e.model = model.clone();
         }
     }
-    if changed {
+    if changed && cache.saved_at.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
         cache.save(saved);
+        cache.saved_at = Some(Instant::now());
     }
 }
 
@@ -1250,6 +1254,23 @@ mod cache_tests {
         let mut events = vec![event()];
         enrich_models_with(&dir, &saved, &mut events, &mut later);
         assert_eq!(events[0].model, "gpt-5");
+
+        // A long-running process such as `trm ui` saves at most once a minute
+        let append = |model: &str| {
+            let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                "{{\"model_provider_id\":\"openai\",\"model\":\"{model}\"}}"
+            )
+            .unwrap();
+        };
+        append("gpt-6");
+        enrich_models_with(&dir, &saved, &mut [event()], &mut later);
+        let before = fs::read_to_string(&saved).unwrap();
+        assert!(before.contains("gpt-6"));
+        append("gpt-7");
+        enrich_models_with(&dir, &saved, &mut [event()], &mut later);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), before);
 
         // A transcript that is gone is not kept
         fs::remove_file(&file).unwrap();
