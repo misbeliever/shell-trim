@@ -596,6 +596,10 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
             hash.write(chunk);
         }
         binary |= prefix_contains_nul(chunk, file_bytes);
+        // Binary input is skipped whatever was asked: reading on could hold it all
+        if binary {
+            break None;
+        }
         for piece in chunk.split_inclusive(|&b| b == b'\n') {
             if (range.start..=end).contains(&(newlines + 1)) {
                 bytes.extend_from_slice(piece);
@@ -841,8 +845,9 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
             let binary =
                 read_binary_prefix(&mut file).map_err(|e| format!("cannot read '{path}': {e}"))?;
             let mut input = BufReader::new(file);
-            let mut slice =
-                read_head(&mut input, n).map_err(|e| format!("cannot read '{path}': {e}"))?;
+            // Known binary: reading lines could hold a file with no newline in memory
+            let mut slice = read_head(&mut input, if binary { 0 } else { n })
+                .map_err(|e| format!("cannot read '{path}': {e}"))?;
             slice.binary |= binary;
             slice.bytes_read = metadata.len() as usize;
             slice
@@ -949,11 +954,12 @@ fn read_head<R: BufRead>(reader: &mut R, n: usize) -> io::Result<StreamSlice> {
     let mut binary = false;
     for _ in 0..n {
         let mut bytes = Vec::new();
-        if reader.read_until(b'\n', &mut bytes)? == 0 {
+        let (count, is_binary) = read_line_unless_binary(reader, &mut bytes, bytes_read)?;
+        binary |= is_binary;
+        if binary || count == 0 {
             break;
         }
-        binary |= prefix_contains_nul(&bytes, bytes_read);
-        bytes_read += bytes.len();
+        bytes_read += count;
         lines.push(bytes);
     }
     Ok(StreamSlice {
@@ -972,11 +978,11 @@ fn read_tail_stream<R: BufRead>(reader: &mut R, n: usize) -> io::Result<StreamSl
     let mut binary = false;
     loop {
         let mut bytes = Vec::new();
-        let count = reader.read_until(b'\n', &mut bytes)?;
-        if count == 0 {
+        let (count, is_binary) = read_line_unless_binary(reader, &mut bytes, bytes_read)?;
+        binary |= is_binary;
+        if binary || count == 0 {
             break;
         }
-        binary |= prefix_contains_nul(&bytes, bytes_read);
         bytes_read += count;
         total_lines += 1;
         if n > 0 {
@@ -1004,6 +1010,16 @@ fn read_tail_file<R: Read + Seek>(
 ) -> io::Result<StreamSlice> {
     let binary = read_binary_prefix(reader)?;
     let length = reader.seek(SeekFrom::End(0))?;
+    // Skipped anyway, and a binary tail may have no newline for gigabytes
+    if binary {
+        return Ok(StreamSlice {
+            lines: Vec::new(),
+            start_line: 1,
+            total_lines: None,
+            bytes_read: length as usize,
+            binary,
+        });
+    }
     if n == 0 {
         let (total_lines, bytes_read) = count_file_lines(reader, length)?;
         return Ok(StreamSlice {
@@ -1116,6 +1132,39 @@ fn read_binary_prefix<R: Read + Seek>(reader: &mut R) -> io::Result<bool> {
         .read_to_end(&mut prefix)?;
     reader.seek(SeekFrom::Start(position))?;
     Ok(prefix.contains(&0))
+}
+
+/// Read one line into `line`, unless the sampled prefix shows a NUL first: binary
+/// input may have no newline for gigabytes. Returns the bytes read and whether binary.
+fn read_line_unless_binary<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    previous_bytes: usize,
+) -> io::Result<(usize, bool)> {
+    let mut read = 0;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok((read, false));
+        }
+        if prefix_contains_nul(chunk, previous_bytes + read) {
+            return Ok((read, true));
+        }
+        let (used, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (chunk.len(), false),
+        };
+        line.extend_from_slice(&chunk[..used]);
+        reader.consume(used);
+        read += used;
+        if done {
+            return Ok((read, false));
+        }
+    }
 }
 
 fn prefix_contains_nul(bytes: &[u8], previous_bytes: usize) -> bool {
@@ -1465,6 +1514,37 @@ mod tests {
             assert_eq!(input.total_lines, Some(3));
             assert_eq!(input.bytes, b"two\r\n");
         }
+    }
+
+    #[test]
+    fn binary_input_stops_range_head_and_tail_reads_early() {
+        let zeros = vec![0u8; 100_000];
+        let range = LineRange {
+            start: 1,
+            end: Some(5),
+        };
+        for scan in [
+            RangeScan::Selected,
+            RangeScan::Count,
+            RangeScan::Fingerprint,
+        ] {
+            let input = scan_range(Cursor::new(&zeros), range, scan).unwrap();
+            assert!(input.binary);
+            assert_eq!(input.total_lines, None);
+            assert!(
+                input.bytes.len() < BINARY_SNIFF_BYTES,
+                "{}",
+                input.bytes.len()
+            );
+        }
+        let head = read_head(&mut Cursor::new(&zeros), 5).unwrap();
+        assert!(head.binary && head.lines.is_empty());
+        let tail = read_tail_stream(&mut Cursor::new(&zeros), 5).unwrap();
+        assert!(tail.binary && tail.lines.is_empty());
+        // A NUL past the sampled prefix is not binary
+        let mut late = b"a\n".repeat(5000);
+        late.push(0);
+        assert!(!read_head(&mut Cursor::new(&late), 2).unwrap().binary);
     }
 
     #[test]
