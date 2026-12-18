@@ -41,7 +41,7 @@ impl DeltaRead {
     }
 
     pub(crate) fn load_range(path: &str) -> Option<Self> {
-        Self::load_slot(path, true, "read-delta-range-v1")
+        Self::load_slot(path, true, "read-delta-range-v2")
     }
 
     fn load_slot(path: &str, enabled: bool, namespace: &str) -> Option<Self> {
@@ -63,7 +63,7 @@ impl DeltaRead {
         let previous = [fallback_record, previous]
             .into_iter()
             .flatten()
-            .max_by_key(|&(_, timestamp, _)| timestamp);
+            .max_by_key(|record| record.ts);
         if !enabled && previous.is_none() {
             return None;
         }
@@ -76,25 +76,40 @@ impl DeltaRead {
     }
 
     pub(crate) fn unchanged_since(&self, content: u64, now: u64) -> Option<u64> {
-        let (hash, ts, _) = self.previous?;
-        let age = now.checked_sub(ts)?;
-        (hash == content && age <= TTL_SECS).then_some(ts)
+        let record = self.previous.as_ref()?;
+        let age = now.checked_sub(record.ts)?;
+        (record.content == content && age <= TTL_SECS).then_some(record.ts)
     }
 
     pub(crate) fn remember(&self, content: u64, now: u64) {
-        self.remember_range(content, now, None);
+        self.remember_ranges(content, now, &[]);
     }
 
-    pub(crate) fn previous_range(&self, content: u64, now: u64) -> Option<(usize, usize, u64)> {
-        let since = self.unchanged_since(content, now)?;
-        let (start, end) = self.previous?.2?;
-        Some((start, end, since))
+    /// Line ranges of this same content the session saw within the TTL, in line order.
+    pub(crate) fn seen_ranges(&self, content: u64, now: u64) -> Vec<SeenRange> {
+        let Some(record) = self.previous.as_ref().filter(|r| r.content == content) else {
+            return Vec::new();
+        };
+        record
+            .ranges
+            .iter()
+            .copied()
+            .filter(|&(_, _, seen)| now.checked_sub(seen).is_some_and(|age| age <= TTL_SECS))
+            .collect()
     }
 
-    pub(crate) fn remember_range(&self, content: u64, now: u64, range: Option<(usize, usize)>) {
+    /// Keep `ranges` (sorted, disjoint) for `content`, the most recently seen first
+    /// when there are more than a record holds.
+    pub(crate) fn remember_ranges(&self, content: u64, now: u64, ranges: &[SeenRange]) {
+        let mut kept = ranges.to_vec();
+        if kept.len() > MAX_RANGES {
+            kept.sort_by_key(|&(start, _, seen)| (std::cmp::Reverse(seen), start));
+            kept.truncate(MAX_RANGES);
+            kept.sort_unstable();
+        }
         let mut record = format!("{} {content} {now}", self.key);
-        if let Some((start, end)) = range {
-            record.push_str(&format!(" {start} {end}"));
+        for (start, end, seen) in kept {
+            record.push_str(&format!(" {start} {end} {seen}"));
         }
         if !self.write_slot(&self.slot, &record, false)
             && let Some(slot) = &self.fallback
@@ -122,11 +137,43 @@ impl DeltaRead {
     }
 }
 
-type SlotRecord = (u64, u64, Option<(usize, usize)>);
+/// Lines `start..=end` and when the session last saw them (Unix seconds)
+pub(crate) type SeenRange = (usize, usize, u64);
+
+/// Ranges kept per file and session: a few hundred bytes, read and written once per read
+pub(crate) const MAX_RANGES: usize = 32;
+
+#[derive(Debug, PartialEq)]
+struct SlotRecord {
+    content: u64,
+    ts: u64,
+    ranges: Vec<SeenRange>,
+}
+
+/// Record `start..=end` as seen at `at`, splitting the ranges it overlaps.
+pub(crate) fn mark_seen(ranges: &mut Vec<SeenRange>, start: usize, end: usize, at: u64) {
+    let mut out = Vec::with_capacity(ranges.len() + 2);
+    for &(s, e, t) in ranges.iter() {
+        if e < start || s > end {
+            out.push((s, e, t));
+            continue;
+        }
+        if s < start {
+            out.push((s, start - 1, t));
+        }
+        if e > end {
+            out.push((end + 1, e, t));
+        }
+    }
+    out.push((start, end, at));
+    out.sort_unstable();
+    *ranges = out;
+}
 
 fn read_slot(path: &Path, key: u64) -> Option<SlotRecord> {
-    // Three decimal u64s and two optional line numbers.
-    const MAX_RECORD_BYTES: u64 = 105;
+    // A key, content hash and time, then a line range and its time per seen range:
+    // decimal u64s of up to 20 digits, each after a space.
+    const MAX_RECORD_BYTES: u64 = 21 * (3 + 3 * MAX_RANGES as u64) + 1;
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
         return None;
@@ -156,11 +203,29 @@ fn read_slot(path: &Path, key: u64) -> Option<SlotRecord> {
     }
     let content = fields.next()?.parse().ok()?;
     let ts = fields.next()?.parse().ok()?;
-    let range = match fields.next() {
-        Some(start) => Some((start.parse().ok()?, fields.next()?.parse().ok()?)),
-        None => None,
-    };
-    fields.next().is_none().then_some((content, ts, range))
+    let rest: Vec<&str> = fields.collect();
+    if !rest.len().is_multiple_of(3) || rest.len() > 3 * MAX_RANGES {
+        return None;
+    }
+    let mut ranges: Vec<SeenRange> = Vec::with_capacity(rest.len() / 3);
+    for triple in rest.chunks(3) {
+        let range = (
+            triple[0].parse().ok()?,
+            triple[1].parse().ok()?,
+            triple[2].parse().ok()?,
+        );
+        // Sorted, disjoint ranges of 1-based lines; anything else is not a record we wrote
+        if range.0 == 0 || range.0 > range.1 || ranges.last().is_some_and(|last| last.1 >= range.0)
+        {
+            return None;
+        }
+        ranges.push(range);
+    }
+    Some(SlotRecord {
+        content,
+        ts,
+        ranges,
+    })
 }
 
 fn fallback_dir(namespace: &str) -> Option<PathBuf> {
@@ -248,8 +313,76 @@ mod tests {
         assert_eq!(name.len(), 3);
         let slot = dir.join(name);
         fs::write(&slot, format!("{key} 123 456\n")).unwrap();
-        assert_eq!(read_slot(&slot, key), Some((123, 456, None)));
+        assert_eq!(
+            read_slot(&slot, key),
+            Some(SlotRecord {
+                content: 123,
+                ts: 456,
+                ranges: Vec::new()
+            })
+        );
         assert_eq!(read_slot(&slot, other), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seen_lines_take_the_time_they_were_last_shown() {
+        let mut seen = vec![(1, 100, 10), (300, 400, 20)];
+        mark_seen(&mut seen, 50, 150, 30);
+        assert_eq!(seen, [(1, 49, 10), (50, 150, 30), (300, 400, 20)]);
+        mark_seen(&mut seen, 20, 30, 5);
+        assert_eq!(
+            seen,
+            [
+                (1, 19, 10),
+                (20, 30, 5),
+                (31, 49, 10),
+                (50, 150, 30),
+                (300, 400, 20)
+            ]
+        );
+        mark_seen(&mut seen, 1, 500, 40);
+        assert_eq!(seen, [(1, 500, 40)]);
+    }
+
+    #[test]
+    fn range_records_keep_every_recent_range_of_the_same_content() {
+        let dir = env::temp_dir().join(format!("trm_delta_ranges_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let slot = dir.join("abc");
+        let cache = DeltaRead {
+            slot: slot.clone(),
+            fallback: None,
+            key: 7,
+            previous: None,
+        };
+        let now = 10_000;
+        // More ranges than a record keeps: the most recently seen stay
+        let ranges: Vec<SeenRange> = (0..40)
+            .map(|i| (i * 10 + 1, i * 10 + 5, now - 40 + i as u64))
+            .collect();
+        cache.remember_ranges(99, now, &ranges);
+        let record = read_slot(&slot, 7).unwrap();
+        assert_eq!(record.ranges.len(), MAX_RANGES);
+        assert_eq!(record.ranges.first(), Some(&(81, 85, now - 32)));
+        assert_eq!(record.ranges.last(), Some(&(391, 395, now - 1)));
+
+        let loaded = DeltaRead {
+            previous: Some(record),
+            ..cache
+        };
+        assert_eq!(loaded.seen_ranges(99, now).len(), MAX_RANGES);
+        // Other content, or ranges past their time, are not seen
+        assert!(loaded.seen_ranges(98, now).is_empty());
+        let later = now - 33 + TTL_SECS + 5;
+        assert_eq!(loaded.seen_ranges(99, later).len(), MAX_RANGES - 4);
+
+        // A record from the one-range format, or a broken one, is ignored
+        fs::write(&slot, "7 99 10000 1 5\n").unwrap();
+        assert_eq!(read_slot(&slot, 7), None);
+        fs::write(&slot, "7 99 10000 5 1 9999\n").unwrap();
+        assert_eq!(read_slot(&slot, 7), None);
         fs::remove_dir_all(dir).unwrap();
     }
 }

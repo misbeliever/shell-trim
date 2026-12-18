@@ -1717,6 +1717,64 @@ fn raw_range_rereads_are_measured_without_changing_output() {
 }
 
 #[test]
+fn ranges_are_compared_with_every_range_the_session_saw() {
+    let dir = temp_dir("all_ranges");
+    let lines: Vec<String> = (1..=500)
+        .map(|i| format!("line {i:04} of the sample file\n"))
+        .collect();
+    let file = dir.join("f.txt");
+    fs::write(&file, lines.concat()).unwrap();
+    fs::write(dir.join("config.toml"), "[read]\ndelta_ranges = true\n").unwrap();
+    let log = dir.join("events.jsonl");
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_SESSION", "pages")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let span = |a: usize, b: usize| lines[a - 1..b].concat();
+    let marker =
+        |a: usize, b: usize| format!("[trm: lines {a}-{b} unchanged; use --raw to reprint]\n");
+
+    assert_eq!(run(&["read", "f.txt", "-r", "1-100"]), span(1, 100));
+    assert_eq!(run(&["read", "f.txt", "-r", "300-400"]), span(300, 400));
+    // 50-100 was seen two reads ago, not in the last read
+    assert_eq!(
+        run(&["read", "f.txt", "-r", "50-150"]),
+        marker(50, 100) + &span(101, 150)
+    );
+    // Touching seen ranges give one marker; two separate ones give two
+    assert_eq!(
+        run(&["read", "f.txt", "-r", "1-450"]),
+        marker(1, 150) + &span(151, 299) + &marker(300, 400) + &span(401, 450)
+    );
+    // An explicit --raw range stays exact
+    assert_eq!(
+        run(&["read", "f.txt", "--raw", "-r", "1-450"]),
+        span(1, 450)
+    );
+    // Changed content forgets what was seen
+    fs::write(&file, lines.concat().replace("line 0001", "LINE 0001")).unwrap();
+    let changed = fs::read_to_string(&file).unwrap();
+    let changed: Vec<&str> = changed.split_inclusive('\n').collect();
+    assert_eq!(
+        run(&["read", "f.txt", "-r", "1-100"]),
+        changed[..100].concat()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn delta_measures_and_applies_overlapping_ranges() {
     let dir = temp_dir("range_overlap");
     let file = dir.join("lines.txt");

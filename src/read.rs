@@ -191,29 +191,52 @@ fn run_single(
             let enabled = opts.delta || snapshot.settings.delta_ranges;
             let now = telemetry::now_secs();
             let end = r.end.unwrap_or(total_lines).min(total_lines);
-            let mut stamp = now;
             let mut out_bytes = input.bytes.len();
             let mut saved = 0;
             // An explicit --raw range is measured but always printed in full
             let replace = enabled && mode == ReadMode::Auto;
-            if let Some((prev_start, prev_end, since)) = cache.previous_range(hash, now)
-                && let Some((span, marker)) =
-                    overlap_marker(&input.bytes, r.start, end, prev_start, prev_end)
-            {
-                saved = span.len() - marker.len();
-                // The omitted lines still expire at their original timestamp.
-                stamp = since;
-                if replace {
-                    crate::output::write(&input.bytes[..span.start])?;
-                    crate::output::write(marker.as_bytes())?;
-                    crate::output::write_flush(&input.bytes[span.end..])?;
-                    out_bytes -= saved;
+            let seen = cache.seen_ranges(hash, now);
+            let mut remembered = seen.clone();
+            crate::read_delta::mark_seen(&mut remembered, r.start, end, now);
+            // Seen lines inside the request, with touching ranges joined so one marker
+            // covers them; each part keeps its own time
+            let mut runs: Vec<Vec<crate::read_delta::SeenRange>> = Vec::new();
+            for &(seen_start, seen_end, since) in &seen {
+                let (first, last) = (seen_start.max(r.start), seen_end.min(end));
+                if first > last {
+                    continue;
+                }
+                match runs.last_mut() {
+                    Some(run) if run.last().is_some_and(|part| part.1 + 1 == first) => {
+                        run.push((first, last, since));
+                    }
+                    _ => runs.push(vec![(first, last, since)]),
                 }
             }
-            if out_bytes == input.bytes.len() {
-                crate::output::write_flush(&input.bytes)?;
+            // Seen ranges are sorted and disjoint, so their spans come in byte order
+            let mut printed = 0;
+            for run in &runs {
+                let (first, last) = (run[0].0, run[run.len() - 1].1);
+                let Some((span, marker)) = overlap_marker(&input.bytes, r.start, end, first, last)
+                else {
+                    continue;
+                };
+                saved += span.len() - marker.len();
+                if replace {
+                    crate::output::write(&input.bytes[printed..span.start])?;
+                    crate::output::write(marker.as_bytes())?;
+                    printed = span.end;
+                    // Omitted lines still expire at the time they were last shown
+                    for &(part_start, part_end, since) in run {
+                        crate::read_delta::mark_seen(&mut remembered, part_start, part_end, since);
+                    }
+                }
             }
-            cache.remember_range(hash, stamp, Some((r.start, end)));
+            crate::output::write_flush(&input.bytes[printed..])?;
+            if replace {
+                out_bytes -= saved;
+            }
+            cache.remember_ranges(hash, now, &remembered);
             if opts.log_stats {
                 telemetry::ReadEvent {
                     path: &log_identity(path).0,
