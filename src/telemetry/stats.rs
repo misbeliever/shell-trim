@@ -568,13 +568,15 @@ fn compute_stats_with_cache(
         if is_rg_all(e) || is_rg_all(next) {
             rg_all_retry_waste += e.out_tokens;
         }
+        let model_key = e.model_key();
+        let who = format_agent_model(&e.agent, &model_key);
         snap.misses.push(TrimMiss {
             session: e.session.clone(),
             ts: e.ts,
             cmd: e.cmd.clone(),
             path: e.path.clone(),
             agent: e.agent.clone(),
-            model_key: e.model_key(),
+            model_key,
             first_mode: e.eff_mode.clone(),
             first_requested_mode: e.req_mode.clone(),
             first_search_tuning: e.search_tuning,
@@ -586,9 +588,8 @@ fn compute_stats_with_cache(
             wasted_tokens: e.out_tokens,
         });
         snap.recent_misses.push(format!(
-            "{:>7} [{}] {} ({} -> {followup_mode} in {delta}s, -{} tok)",
+            "{:>7} [{who}] {} ({} -> {followup_mode} in {delta}s, -{} tok)",
             fmt_age(e.ts, now),
-            e.agent,
             short_path(&e.path),
             e.eff_mode,
             e.out_tokens
@@ -1167,6 +1168,14 @@ fn pct(saved: isize, total: usize) -> f64 {
     }
 }
 
+pub(crate) fn format_agent_model(agent: &str, model_key: &str) -> String {
+    if model_key.is_empty() || model_key == "unknown" || model_key == agent {
+        agent.to_string()
+    } else {
+        format!("{agent} ({model_key})")
+    }
+}
+
 fn short_path(p: &str) -> String {
     env::var("HOME")
         .ok()
@@ -1181,6 +1190,17 @@ fn home_relative(path: &str, home: &str) -> Option<String> {
     let home = home.trim_end_matches('/');
     let rest = path.strip_prefix(home)?;
     (rest.is_empty() || rest.starts_with('/')).then(|| format!("~{rest}"))
+}
+
+#[test]
+fn format_agent_model_includes_resolved_model_only() {
+    assert_eq!(
+        format_agent_model("codex", "openai/gpt-6.3-astra"),
+        "codex (openai/gpt-6.3-astra)"
+    );
+    assert_eq!(format_agent_model("codex", "codex"), "codex");
+    assert_eq!(format_agent_model("codex", "unknown"), "codex");
+    assert_eq!(format_agent_model("codex", ""), "codex");
 }
 
 #[test]

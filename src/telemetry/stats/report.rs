@@ -253,11 +253,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                     let range = m.followup_range.as_deref().unwrap_or("full");
                     followup.push_str(&format!("({range})"));
                 }
-                let who = if m.model_key != "unknown" {
-                    format!("{} ({})", m.agent, m.model_key)
-                } else {
-                    m.agent.clone()
-                };
+                let who = super::format_agent_model(&m.agent, &m.model_key);
                 outln!(
                     "  - {:>7} [{}] {} [{} -> {followup} after {}s, -{} tok]",
                     fmt_age(m.ts, now),

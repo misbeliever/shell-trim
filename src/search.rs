@@ -84,11 +84,10 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
 
     // rg reads stdin directly. Compare its complete rows, including any we hid.
     let rows = text.filter(|_| !files).and_then(parse_rows);
-    let stdin_rows = (opts.log_stats
-        && rows
-            .as_ref()
-            .is_some_and(|rows| rows.iter().any(|row| row.0 == "<stdin>")))
-    .then_some(output.stdout.as_slice());
+    let has_stdin_rows = rows
+        .as_ref()
+        .is_some_and(|rows| rows.iter().any(|row| row.0 == "<stdin>"));
+    let stdin_rows = (opts.log_stats && has_stdin_rows).then_some(output.stdout.as_slice());
 
     // `None` returns every captured row
     let mut search_tuning = 0;
@@ -168,7 +167,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
                     };
                     warn_unapplied(opts, why, Unapplied::Block);
                     let (rendered, mode, tuning) =
-                        format_grouped_or_raw(text, raw_bytes, opts, cfg);
+                        format_grouped_or_raw(text, raw_bytes, has_stdin_rows, opts, cfg);
                     if default_limits {
                         search_tuning |= telemetry::RG_DEFAULT_LIMITS | tuning;
                     }
@@ -546,9 +545,14 @@ fn raw_str_line_count(bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&b| b == b'\n').count().max(1)
 }
 
+/// Minimum byte reduction required to reformat intact (uncapped, unshortened)
+/// `rg` output into grouped layout instead of passing raw rows through.
+const MIN_INTACT_GROUP_SAVINGS: usize = 32;
+
 fn format_grouped_or_raw(
     raw_str: &str,
     raw_bytes: usize,
+    has_stdin_rows: bool,
     opts: &SearchOptions,
     cfg: &Config,
 ) -> (Option<String>, &'static str, u8) {
@@ -588,11 +592,20 @@ fn format_grouped_or_raw(
             .as_ref()
             .map(|(text, _)| text);
     match formatted {
-        Some((formatted, tuning)) if formatted.len() < raw_bytes || cuts => (
-            Some(formatted),
-            if opts.all { "all" } else { "grouped" },
-            tuning,
-        ),
+        Some((formatted, tuning))
+            if cuts
+                || if !has_stdin_rows && tuning & telemetry::RG_COMPLETE_ROWS != 0 {
+                    raw_bytes.saturating_sub(formatted.len()) >= MIN_INTACT_GROUP_SAVINGS
+                } else {
+                    formatted.len() < raw_bytes
+                } =>
+        {
+            (
+                Some(formatted),
+                if opts.all { "all" } else { "grouped" },
+                tuning,
+            )
+        }
         _ => (None, "raw", 0),
     }
 }

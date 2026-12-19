@@ -240,6 +240,8 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
             let agent = m.get("agent").and_then(|v| v.as_str()).unwrap_or("?");
+            let model = m.get("model").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let who = crate::telemetry::format_agent_model(agent, model);
             let first = m.get("first_mode").and_then(|v| v.as_str()).unwrap_or("?");
             let follow = m
                 .get("followup_mode")
@@ -251,7 +253,7 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
             let path = m.get("path").and_then(|v| v.as_str()).unwrap_or("?");
             let range_str = range.map(|r| format!(" ({r})")).unwrap_or_default();
             out.push_str(&format!(
-                "  -{:<6} [{agent}] {first} -> {follow}{range_str}, {lines}L in {delta}s  {path}\n",
+                "  -{:<6} [{who}] {first} -> {follow}{range_str}, {lines}L in {delta}s  {path}\n",
                 fmt_compact(wasted),
             ));
         }

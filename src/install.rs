@@ -43,7 +43,7 @@ const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
 Always prefix these shell commands with `trm`: `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`. Run `trm cargo test` and `trm swift test` directly.
 - Read a range with `trm read <file> -r A-B` or a symbol with `trm read <file> -s <symbol>`.
-- Use `--all` for more results or `--raw` for exact output. When piping into a command that needs exact data, use the native command or put `--raw` immediately after the TRM subcommand (`trm git --raw log`).";
+- Use `--all` for more results or `--raw` for exact output. Do not wrap piped commands (`| tail`, `| head`, `| grep`, `| cut`): run them natively or pass `--raw` after the subcommand (`trm git --raw log`).";
 
 const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 # Optional Claude Code PreToolUse hook installed by `trm install --hook`.
@@ -1174,13 +1174,11 @@ mod tests {
     }
 
     #[test]
-    fn every_rule_block_excepts_pipes_that_need_exact_output() {
+    fn every_rule_block_excepts_piped_commands() {
         for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
             let block = rule_block_for(agent);
             assert!(
-                block.contains(
-                    "When piping into a command that needs exact data, use the native command"
-                ),
+                block.contains("Do not wrap piped commands (`| tail`, `| head`, `| grep`, `| cut`)"),
                 "{agent}: {block}"
             );
             assert!(block.contains("`trm git --raw log`"), "{agent}: {block}");

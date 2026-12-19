@@ -715,3 +715,49 @@ fn trm_rg_searches_piped_stdin_instead_of_directory() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trm_rg_passes_through_tiny_intact_results_without_false_miss() {
+    let dir = temp_dir("rg_tiny_intact_pass");
+    let log = dir.join("events.jsonl");
+    fs::write(
+        dir.join("visual.log"),
+        "  1) ✘ first check failed\n  2) ✘ second check failed\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("nested/subdir")).unwrap();
+    fs::write(
+        dir.join("nested/subdir/browser.log"),
+        (1..=6)
+            .map(|i| format!("  {i}) ✘ check {i} failed\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .current_dir(&dir)
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Tiny intact single-file output saves < 32 bytes: pass through raw instead of grouping.
+    let tiny = run(&["rg", "✘", "visual.log"]);
+    assert!(!tiny.contains("visual.log (2)"), "{tiny}");
+    assert!(tiny.contains("first check failed"), "{tiny}");
+
+    // Polling the same file with --raw should not register a false grouped -> raw miss.
+    let _ = run(&["rg", "--raw", "✘", "visual.log"]);
+    let stats = run(&["stats", "--since", "all", "--json"]);
+    assert!(stats.contains("\"trim_misses\":0"), "{stats}");
+
+    // Larger intact output that saves >= 32 bytes still uses grouped layout.
+    let grouped = run(&["rg", "✘", "nested/subdir/browser.log"]);
+    assert!(grouped.contains("nested/subdir/browser.log (6)"), "{grouped}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
