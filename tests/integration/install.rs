@@ -31,7 +31,7 @@ fn install_adds_rg_to_the_shared_rules_only_when_executable() {
     };
 
     let without_rg = install(true);
-    assert!(without_rg.contains("`grep`, `ls`"));
+    assert!(without_rg.contains("Prefix grep, ls"));
     fs::write(&rg, "#!/bin/sh\n").unwrap();
     fs::set_permissions(&rg, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(install(true), without_rg);
@@ -39,7 +39,7 @@ fn install_adds_rg_to_the_shared_rules_only_when_executable() {
     let with_rg = install(false);
     assert_eq!(
         with_rg,
-        without_rg.replacen("`grep`, `ls`", "`grep`, `rg`, `ls`", 1)
+        without_rg.replacen("Prefix grep, ls", "Prefix grep, rg, ls", 1)
     );
     fs::remove_file(rg).unwrap();
     assert_eq!(install(true), without_rg);

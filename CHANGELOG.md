@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changes
+
+- **Shorter Codex rules.** `trm install --only codex` now tells Codex to start with trimmed output and use `--all` or `--raw` only to recover missing information. Other agents keep their existing rules.
+
 ### Fixes
 
 - **Pass tiny intact `trm rg` results through raw**. Uncapped, unshortened `rg` matches that saved fewer than 32 bytes by grouping (such as 1–2 hits in a single log file) were still reformatted into grouped headers, which broke exact-format pipes and logged false `grouped -> raw` trim misses when polled with `--raw`. They now pass straight through as `pass`; piped `<stdin>` searches still omit the synthetic `<stdin>:` prefix.

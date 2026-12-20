@@ -78,6 +78,17 @@ pub(crate) fn on_path(bin: &str) -> bool {
 }
 
 fn rule_block_for(agent: &str) -> String {
+    if agent == "codex" {
+        let rg = if ripgrep_available() { " rg," } else { "" };
+        return format!(
+            "{MARKER_START}
+## trm — MANDATORY
+Prefix grep,{rg} ls, find, git status/diff/log, swift, swiftc, cargo with `trm`. Run `trm cargo test` and `trm swift test` directly.
+Use `trm read FILE -r A-B` or `-s SYMBOL`. Run exact pipelines natively.
+Trim first. Use `--all` or `--raw` only to recover missing output.
+{MARKER_END}"
+        );
+    }
     let core = if ripgrep_available() {
         std::borrow::Cow::Owned(CORE_RULE_LINES.replacen("`grep`,", "`grep`, `rg`,", 1))
     } else {
@@ -99,7 +110,7 @@ fn rule_block_for(agent: &str) -> String {
         "cursor" => {
             Some("- For code files over 260 lines, prefer `trm read <file>` in the terminal.")
         }
-        _ => None, // codex uses shell + apply_patch directly
+        _ => None,
     };
     match extra {
         Some(line) => format!("{MARKER_START}\n{core}\n{line}\n{MARKER_END}"),
@@ -1047,13 +1058,14 @@ mod tests {
         for (agent, cap) in [
             ("agy", 684),
             ("claude", 775),
-            ("codex", 566),
+            ("codex", 325),
             ("copilot", 647),
             ("cursor", 641),
             ("pi", 647),
         ] {
             // The size without ripgrep, so the machine running the test does not matter
-            let size = rule_block_for(agent).replacen("`rg`, ", "", 1).len();
+            let rg = if agent == "codex" { " rg," } else { "`rg`, " };
+            let size = rule_block_for(agent).replacen(rg, "", 1).len();
             assert!(size <= cap, "{agent}: {size} bytes, cap {cap}");
         }
     }
@@ -1161,15 +1173,12 @@ mod tests {
     fn no_rule_block_asks_to_prefix_a_command_that_saves_nothing() {
         for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
             let block = rule_block_for(agent);
-            let required = block
-                .lines()
-                .find(|line| line.starts_with("Always prefix"))
-                .unwrap();
-            for tool in ["`cat`", "`head`", "`tail`", "`sed -n`"] {
+            let required = block.lines().nth(2).unwrap().replace('`', "");
+            for tool in ["cat", "head", "tail", "sed -n"] {
                 assert!(!required.contains(tool), "{agent}: {required}");
             }
             // Shortening a read is `trm read`'s job, and stays advised
-            assert!(block.contains("`trm read <file>"), "{agent}: {block}");
+            assert!(block.contains("`trm read "), "{agent}: {block}");
         }
     }
 
@@ -1177,8 +1186,16 @@ mod tests {
     fn every_rule_block_excepts_piped_commands() {
         for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
             let block = rule_block_for(agent);
+            if agent == "codex" {
+                assert!(block.contains("Run exact pipelines natively."));
+                assert!(block.contains(
+                    "Trim first. Use `--all` or `--raw` only to recover missing output."
+                ));
+                continue;
+            }
             assert!(
-                block.contains("Do not wrap piped commands (`| tail`, `| head`, `| grep`, `| cut`)"),
+                block
+                    .contains("Do not wrap piped commands (`| tail`, `| head`, `| grep`, `| cut`)"),
                 "{agent}: {block}"
             );
             assert!(block.contains("`trm git --raw log`"), "{agent}: {block}");
