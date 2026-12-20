@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="244" viewBox="0 0 1200 244" role="img" aria-labelledby="title desc">
+  <title id="title">trm</title>
+  <desc id="desc">Three highlighted lines pass through a filter while the surrounding log lines fade away.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#263643"/>
+    </pattern>
+    <linearGradient id="fade" gradientUnits="userSpaceOnUse" x1="430" x2="825">
+      <stop stop-color="#14212c"/>
+      <stop offset=".35" stop-color="#536575"/>
+      <stop offset="1" stop-color="#182731"/>
+    </linearGradient>
+    <path id="noise" d="M470 0h75m14 0h150m14 0h75"/>
+    <g id="rows">
+      <use href="#noise"/>
+      <use href="#noise" x="-29" y="12"/>
+      <use href="#noise" x="48" y="24"/>
+      <use href="#noise" x="6" y="36"/>
+    </g>
+  </defs>
+  <rect width="1200" height="244" rx="18" fill="#0b141e"/>
+  <rect width="1200" height="244" rx="18" fill="url(#grid)"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- The prompt and wordmark are paths so they render without a web font. -->
+    <path d="M69 94l30 28-30 28" stroke="#52efbe" stroke-width="15"/>
+    <path d="M157 66v76q0 21 22 21h10m-54-67h51m34 0v67m0-31q0-36 35-36h6m29 0v67m0-42a23 25 0 0 1 46 0v42m0-42a23 25 0 0 1 46 0v42" stroke="#f4f8fa" stroke-width="17"/>
+    <g stroke="url(#fade)" stroke-width="3">
+      <use href="#rows" y="26"/>
+      <use href="#rows" y="74"/>
+      <use href="#rows" y="134"/>
+      <use href="#rows" y="182"/>
+    </g>
+    <g stroke-width="6">
+      <path d="M502 50h85m18 0h64c142 0 129 48 259 48h82m18 0h66" stroke="#55e8b8"/>
+      <path d="M458 122h50m18 0h152m18 0h145m20 0h100m18 0h154" stroke="#ffac68"/>
+      <path d="M537 194h63m18 0h51c142 0 129-48 259-48h38m18 0h74" stroke="#72b4ff"/>
+    </g>
+  </g>
+</svg>
