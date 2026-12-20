@@ -757,7 +757,10 @@ fn trm_rg_passes_through_tiny_intact_results_without_false_miss() {
 
     // Larger intact output that saves >= 32 bytes still uses grouped layout.
     let grouped = run(&["rg", "✘", "nested/subdir/browser.log"]);
-    assert!(grouped.contains("nested/subdir/browser.log (6)"), "{grouped}");
+    assert!(
+        grouped.contains("nested/subdir/browser.log (6)"),
+        "{grouped}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

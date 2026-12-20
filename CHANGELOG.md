@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.35 — Shorter Codex Rules and Clearer Trim Misses
+
 ### Changes
 
 - **Shorter Codex rules.** `trm install --only codex` now tells Codex to start with trimmed output and use `--all` or `--raw` only to recover missing information. Other agents keep their existing rules.
@@ -10,7 +12,7 @@
 
 - **Pass tiny intact `trm rg` results through raw**. Uncapped, unshortened `rg` matches that saved fewer than 32 bytes by grouping (such as 1–2 hits in a single log file) were still reformatted into grouped headers, which broke exact-format pipes and logged false `grouped -> raw` trim misses when polled with `--raw`. They now pass straight through as `pass`; piped `<stdin>` searches still omit the synthetic `<stdin>:` prefix.
 - **Show the model alongside the agent in trim miss lists**. `trm ui` ("Possible trim misses (recent retries)") and `trm inspect` now include the resolved `provider/model` next to the agent (for example `[codex (openai/gpt-6.3-astra)]`), matching `trm stats --misses`, and omit the model when it is unknown or duplicates the agent name.
-- **Tell agents not to wrap piped commands in `trm install` rules**. The installed rule block now explicitly tells agents not to wrap piped commands (`| tail`, `| head`, `| grep`, `| cut`), matching what `trm hook` already does and avoiding cap/truncation retries when downstream pipes already filter output. Rerun `trm install` to refresh installed rule files.
+- **Keep exact pipelines intact.** The updated rules tell Codex to run exact pipelines natively. Other agents get explicit guidance for pipes such as `| head` and `| tail`. Rerun `trm install` to refresh installed rule files.
 
 ## v0.3.34 — Trimmed git -C Diffs and a Cache Cleanup
 
