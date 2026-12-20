@@ -88,6 +88,10 @@ fn rule_block_for(agent: &str) -> String {
             "Use `trm read FILE -r A-B` or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `Read` for images and PDFs.",
             "Never pipe `trm` output (`| head`, `| tail`, `| grep`): run piped commands natively. Use `--all` or `--raw` only to recover missing output.",
         )),
+        "agy" => Some((
+            "Use `trm read FILE -r A-B` or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `read_file` for images, PDFs, and small slices.",
+            "Never pipe `trm` output (`| head`, `| tail`, `| grep`): run piped commands natively. Use `--all` or `--raw` only to recover missing output.",
+        )),
         _ => None,
     };
     if let Some((read, output)) = short {
@@ -107,9 +111,6 @@ Prefix grep,{rg} ls, find, git status/diff/log, swift, swiftc, cargo with `trm`.
         std::borrow::Cow::Borrowed(CORE_RULE_LINES)
     };
     let extra = match agent {
-        "agy" => Some(
-            "- For code files over 260 lines, prefer `trm read <file>`. Use native `read_file` for images, PDFs, and small slices.",
-        ),
         "copilot" => {
             Some("- For code files over 260 lines, prefer `trm read <file>` over full-file `view`.")
         }
@@ -1065,15 +1066,19 @@ mod tests {
     #[test]
     fn rule_blocks_do_not_grow_unnoticed() {
         for (agent, cap) in [
-            ("agy", 684),
-            ("claude", 775),
+            ("agy", 490),
+            ("claude", 470),
             ("codex", 325),
             ("copilot", 647),
             ("cursor", 641),
             ("pi", 647),
         ] {
             // The size without ripgrep, so the machine running the test does not matter
-            let rg = if agent == "codex" { " rg," } else { "`rg`, " };
+            let rg = if matches!(agent, "codex" | "claude" | "agy") {
+                " rg,"
+            } else {
+                "`rg`, "
+            };
             let size = rule_block_for(agent).replacen(rg, "", 1).len();
             assert!(size <= cap, "{agent}: {size} bytes, cap {cap}");
         }
@@ -1202,8 +1207,9 @@ mod tests {
                 ));
                 continue;
             }
-            if agent == "claude" {
+            if matches!(agent, "claude" | "agy") {
                 assert!(block.contains("Never pipe `trm` output (`| head`, `| tail`, `| grep`)"));
+                assert!(block.contains("Use `--all` or `--raw` only to recover missing output."));
                 continue;
             }
             assert!(

@@ -5,6 +5,11 @@
 ### Changes
 
 - **Shorter Claude rules.** `trm install --only claude` now writes a four-line block, about 45% shorter, in the Codex style. It drops the advice to run `trm grep <pattern> <path>`, which fails on a folder without `-r`, and says plainly not to pipe `trm` output. In A/B runs it answered as correctly as the old block and piped `trm` less often.
+- **Shorter Antigravity rules.** `trm install --only agy` now writes a four-line block, about 30% shorter (686 → 480 bytes with `rg`), matching the Codex/Claude style and forbidding piped `trm` output. In a 5-task live A/B benchmark on `gemini-4-neon-medium`, it kept 5/5 correctness with 0 native bypasses and 0 piped `trm` calls (both with and without the hook), cut premature `--raw`/`--all` calls from 3 to 1, and lowered total tokens by ~4.2%.
+
+### Fixes
+
+- **Skip zero-savings passthrough commands in `trm hook agy`.** Antigravity prepends a notice to tool output whenever a `PreToolUse` hook rewrites `CommandLine`. Because `cat`, `head`, `tail`, and `sed -n` pass output through unchanged, `trm hook agy` now leaves them alone (still rewriting trimming commands in mixed chains such as `cat Cargo.toml && cargo test`).
 
 ## v0.3.35 — Shorter Codex Rules and Clearer Trim Misses
 

@@ -731,20 +731,28 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
         "removed trm-rewrite: {after}"
     );
 
-    // Direct `trm hook agy` execution
-    let mut agy = trm_command()
-        .args(["hook", "agy"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    agy.stdin
-        .as_mut()
-        .unwrap()
-        .write_all(br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"cat README.md"}}}"#)
-        .unwrap();
-    let agy_out = String::from_utf8(agy.wait_with_output().unwrap().stdout).unwrap();
-    assert!(agy_out.contains("trm cat README.md"), "got: {agy_out}");
+    // Direct `trm hook agy` execution: skips passthrough `cat`, rewrites `rg`
+    let run_agy_hook = |payload: &[u8]| {
+        let mut agy = trm_command()
+            .args(["hook", "agy"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        agy.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        String::from_utf8(agy.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let agy_cat = run_agy_hook(
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"cat README.md"}}}"#,
+    );
+    assert_eq!(agy_cat.trim(), r#"{"decision":"allow"}"#, "got: {agy_cat}");
+    let agy_rg = run_agy_hook(
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"rg foo src/"}}}"#,
+    );
+    assert!(
+        agy_rg.contains(r#""overwrite":{"CommandLine":"trm rg foo src/"}"#),
+        "got: {agy_rg}"
+    );
 
     // Direct `trm hook claude` execution
     let mut claude = trm_command()

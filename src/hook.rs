@@ -82,7 +82,12 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
                 .and_then(|v| v.get("args"))
                 .and_then(|v| v.get("CommandLine"))
                 .and_then(JsonValue::as_str);
-            match cmd.and_then(rewrite_shell_command) {
+            // Agy prepends a notice whenever a hook overwrites arguments, so leave
+            // zero-savings passthrough commands alone.
+            match cmd
+                .and_then(|c| rewrite_parts_with(c, false))
+                .map(|(r, _)| r)
+            {
                 Some(rewritten) => format!(
                     "{{\"decision\":\"allow\",\"overwrite\":{{\"CommandLine\":{}}}}}",
                     json_string(&rewritten)
@@ -124,6 +129,10 @@ fn shortens_a_lot(command: &str) -> bool {
 
 /// The rewritten command, and each command in it that was changed.
 fn rewrite_parts(cmd: &str) -> Option<(String, Vec<String>)> {
+    rewrite_parts_with(cmd, true)
+}
+
+fn rewrite_parts_with(cmd: &str, wrap_passthrough: bool) -> Option<(String, Vec<String>)> {
     if cmd.is_empty() || cmd.contains('\n') || cmd.contains('`') || cmd.contains("$(") {
         return None;
     }
@@ -153,7 +162,7 @@ fn rewrite_parts(cmd: &str) -> Option<(String, Vec<String>)> {
         // `2>&1` stays after the command, as written
         let s = merged_streams(&part).0.trim_matches([' ', '\t']);
         let direct = plain.then(|| by_name(s)).flatten().unwrap_or(s);
-        let wrapped = should_wrap(direct).then(|| format!("trm {direct}"));
+        let wrapped = should_wrap(direct, wrap_passthrough).then(|| format!("trm {direct}"));
         let command = wrapped.as_deref().unwrap_or(s);
         match limit_grep(command).or(wrapped) {
             // The blanks around the command stay as written
@@ -395,8 +404,15 @@ fn shell_words(text: &str) -> Option<Vec<String>> {
     }
 }
 
-fn should_wrap(seg: &str) -> bool {
+fn should_wrap(seg: &str, wrap_passthrough: bool) -> bool {
     if seg.is_empty() || seg.starts_with("trm ") {
+        return false;
+    }
+    if !wrap_passthrough
+        && ["cat ", "head ", "tail ", "sed -n "]
+            .iter()
+            .any(|p| seg.starts_with(p))
+    {
         return false;
     }
     if seg == "ls" || seg == "find" {
@@ -1038,6 +1054,45 @@ mod tests {
         assert_eq!(
             render_hook_output(HookTarget::Agy, unchanged),
             "{\"decision\":\"allow\"}"
+        );
+    }
+
+    #[test]
+    fn agy_hook_skips_zero_savings_passthroughs() {
+        let agy = |cmd: &str| {
+            let input = format!(
+                "{{\"toolCall\":{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":{}}}}}}}",
+                json_string(cmd)
+            );
+            render_hook_output(HookTarget::Agy, &input)
+        };
+        for passthrough in [
+            "cat Cargo.toml",
+            "head -20 src/main.rs",
+            "tail -20 src/main.rs",
+            "sed -n '1,20p' src/main.rs",
+        ] {
+            assert_eq!(
+                agy(passthrough),
+                "{\"decision\":\"allow\"}",
+                "{passthrough}"
+            );
+        }
+        assert_eq!(
+            agy("rg foo src/"),
+            r#"{"decision":"allow","overwrite":{"CommandLine":"trm rg foo src/"}}"#
+        );
+        assert_eq!(
+            agy("git diff"),
+            r#"{"decision":"allow","overwrite":{"CommandLine":"trm git diff"}}"#
+        );
+        assert_eq!(
+            agy("cargo test"),
+            r#"{"decision":"allow","overwrite":{"CommandLine":"trm cargo test"}}"#
+        );
+        assert_eq!(
+            agy("cat Cargo.toml && cargo test"),
+            r#"{"decision":"allow","overwrite":{"CommandLine":"cat Cargo.toml && trm cargo test"}}"#
         );
     }
 
