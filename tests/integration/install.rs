@@ -1425,10 +1425,11 @@ fn doctor_explains_the_hook_in_auto_mode_and_stale_rules() {
     let installed = fs::read_to_string(&rules).unwrap();
     let range_rule = installed
         .lines()
-        .find(|line| line.contains("For code files over 260 lines"))
+        .find(|line| line.contains("for code files over 260 lines"))
         .unwrap();
-    assert!(range_rule.contains("`trm read <file> -r 20-40`"));
-    assert!(range_rule.contains("`trm grep <pattern> <path>`"));
+    assert!(range_rule.contains("`trm read FILE -r A-B`"));
+    assert!(installed.contains("Never pipe `trm` output"));
+    assert!(!installed.contains("`trm grep <pattern> <path>`"));
     fs::write(
         &rules,
         format!("my own rules\n\n{installed}\nmore of mine\n"),

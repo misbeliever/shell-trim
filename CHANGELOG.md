@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changes
+
+- **Shorter Claude rules.** `trm install --only claude` now writes a four-line block, about 45% shorter, in the Codex style. It drops the advice to run `trm grep <pattern> <path>`, which fails on a folder without `-r`, and says plainly not to pipe `trm` output. In A/B runs it answered as correctly as the old block and piped `trm` less often.
+
 ## v0.3.35 — Shorter Codex Rules and Clearer Trim Misses
 
 ### Changes

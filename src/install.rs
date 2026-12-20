@@ -78,14 +78,26 @@ pub(crate) fn on_path(bin: &str) -> bool {
 }
 
 fn rule_block_for(agent: &str) -> String {
-    if agent == "codex" {
+    let short = match agent {
+        "codex" => Some((
+            "Use `trm read FILE -r A-B` or `-s SYMBOL`. Run exact pipelines natively.",
+            "Trim first. Use `--all` or `--raw` only to recover missing output.",
+        )),
+        // Claude piped `trm` into `head` when told only to run pipelines natively
+        "claude" => Some((
+            "Use `trm read FILE -r A-B` or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `Read` for images and PDFs.",
+            "Never pipe `trm` output (`| head`, `| tail`, `| grep`): run piped commands natively. Use `--all` or `--raw` only to recover missing output.",
+        )),
+        _ => None,
+    };
+    if let Some((read, output)) = short {
         let rg = if ripgrep_available() { " rg," } else { "" };
         return format!(
             "{MARKER_START}
 ## trm — MANDATORY
 Prefix grep,{rg} ls, find, git status/diff/log, swift, swiftc, cargo with `trm`. Run `trm cargo test` and `trm swift test` directly.
-Use `trm read FILE -r A-B` or `-s SYMBOL`. Run exact pipelines natively.
-Trim first. Use `--all` or `--raw` only to recover missing output.
+{read}
+{output}
 {MARKER_END}"
         );
     }
@@ -97,9 +109,6 @@ Trim first. Use `--all` or `--raw` only to recover missing output.
     let extra = match agent {
         "agy" => Some(
             "- For code files over 260 lines, prefer `trm read <file>`. Use native `read_file` for images, PDFs, and small slices.",
-        ),
-        "claude" => Some(
-            "- For code files over 260 lines, prefer `trm read <file>`. For exact line ranges, use `trm read <file> -r 20-40`. For broad searches, prefer `trm grep <pattern> <path>`. Use native `Read` for images and PDFs.",
         ),
         "copilot" => {
             Some("- For code files over 260 lines, prefer `trm read <file>` over full-file `view`.")
@@ -1191,6 +1200,10 @@ mod tests {
                 assert!(block.contains(
                     "Trim first. Use `--all` or `--raw` only to recover missing output."
                 ));
+                continue;
+            }
+            if agent == "claude" {
+                assert!(block.contains("Never pipe `trm` output (`| head`, `| tail`, `| grep`)"));
                 continue;
             }
             assert!(
