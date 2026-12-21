@@ -103,10 +103,11 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         return git_tool(command, opts, event).passthrough();
     }
     git_tool(command, opts, event).run(Mode::Stdout, |output, _| {
-        let raw = String::from_utf8_lossy(&output.stdout);
+        // Decoding would change a line that is not UTF-8
+        let raw = std::str::from_utf8(&output.stdout).ok()?;
         let has_diff =
             subcmd == "diff" || raw.starts_with("diff --git ") || raw.contains("\ndiff --git ");
-        has_diff.then(|| trim_git_diff(&raw, opts.all))
+        has_diff.then(|| trim_git_diff(raw, opts.all))
     })
 }
 
@@ -538,7 +539,8 @@ pub fn trim_git_diff(raw: &str, show_all: bool) -> String {
         }
     };
 
-    for line in raw.lines() {
+    // Only the newline is git's: a carriage return belongs to the file's line
+    for line in raw.split_terminator('\n') {
         let in_body = hunk != (0, 0);
         let (mut added, mut removed) = (false, false);
         if in_body {

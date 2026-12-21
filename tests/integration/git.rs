@@ -441,6 +441,43 @@ fn git_show_trims_commit_diff_and_passes_blob_raw() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn git_diffs_keep_line_endings_and_bytes_that_are_not_utf8() {
+    let dir = temp_dir("git_diff_bytes");
+    let git = |args: &[&str]| native(&dir, "git", args);
+    let trm = |args: &[&str]| native(&dir, trm_bin(), &[&["git"], args].concat());
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    // Git must not convert, or refuse, the line endings this test is about
+    git(&["config", "core.autocrlf", "false"]);
+    git(&["config", "core.safecrlf", "false"]);
+    fs::write(dir.join("crlf.txt"), "one\ntwo\n").unwrap();
+    fs::write(dir.join("latin1.txt"), b"caf\xe9 1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Without its `\r`, a changed line reads the same as the line it replaces
+    fs::write(dir.join("crlf.txt"), "one\r\ntwo\r\n").unwrap();
+    let crlf = b"=== crlf.txt ===\n@@ -1,2 +1,2 @@\n-one\n-two\n+one\r\n+two\r\n";
+    for args in [&["diff"][..], &["diff", "--all"]] {
+        assert_eq!(trm(args), crlf, "{args:?}");
+    }
+    git(&["commit", "-q", "-a", "-m", "crlf"]);
+    assert!(trm(&["show"]).ends_with(crlf));
+
+    // Decoding would replace the byte: the diff is git's own
+    fs::write(dir.join("latin1.txt"), b"caf\xe9 2\n").unwrap();
+    let diff = trm(&["diff"]);
+    assert!(diff.ends_with(b"-caf\xe9 1\n+caf\xe9 2\n"));
+    assert_eq!(diff, git(&["diff"]));
+    git(&["commit", "-q", "-a", "-m", "latin1"]);
+    assert_eq!(trm(&["show"]), git(&["show"]));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn git_status_z_passes_through_nul_delimited_bytes() {
     let dir = temp_dir("git_status_z");

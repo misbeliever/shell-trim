@@ -10,6 +10,8 @@
 ### Fixes
 
 - **Skip zero-savings passthrough commands in `trm hook agy`.** Antigravity prepends a notice to tool output whenever a `PreToolUse` hook rewrites `CommandLine`. Because `cat`, `head`, `tail`, and `sed -n` pass output through unchanged, `trm hook agy` now leaves them alone (still rewriting trimming commands in mixed chains such as `cat Cargo.toml && cargo test`).
+- **Show line-ending changes in `trm git diff` and `trm git show`**. Trimming dropped the carriage return of CRLF lines, so a file converted between LF and CRLF showed removed and added lines that looked the same. The lines now keep it.
+- **Keep text that is not UTF-8 in `trm git diff` and `trm git show`**. Bytes such as a Latin-1 `é` were replaced by `�`, so an edit copied from the diff did not match the file. A diff with such bytes is now printed whole, as Git wrote it.
 
 ## v0.3.35 — Shorter Codex Rules and Clearer Trim Misses
 
