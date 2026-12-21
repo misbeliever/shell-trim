@@ -82,6 +82,38 @@ fn ls_find_and_ui_once_work() {
 }
 
 #[test]
+fn ui_without_a_terminal_prints_one_frame_and_exits() {
+    let dir = temp_dir("ui_no_terminal");
+    let frame = dir.join("frame.txt");
+    let mut ui = trm_command()
+        .env("HOME", &dir)
+        .env("TRM_LOG_PATH", dir.join("events.jsonl"))
+        .arg("ui")
+        .stdin(std::process::Stdio::null())
+        .stdout(fs::File::create(&frame).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = ui.try_wait().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed().as_secs() >= 10 {
+            let _ = ui.kill();
+            let _ = ui.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.is_some_and(|s| s.success()), "got: {status:?}");
+    let shown = fs::read_to_string(&frame).unwrap();
+    assert_eq!(shown.matches("1 Overview").count(), 1, "got: {shown}");
+    assert!(!shown.contains("\x1b[?1049h"), "got: {shown}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn small_find_shows_every_path() {
     let dir = temp_dir("small_find_git");
     fs::create_dir_all(dir.join(".git")).unwrap();

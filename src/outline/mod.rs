@@ -22,7 +22,8 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
 }
 
 /// Find 1-based inclusive `(start, end)` line ranges for declarations matching `symbol`.
-/// Prefers exact identifier matches; falls back to case-insensitive substring matches.
+/// Prefers declarations that define the name, then ones that mention it as a whole word;
+/// falls back to case-insensitive substring matches.
 pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(usize, usize)> {
     if lang == Language::Yaml {
         let entries = data::yaml_entries(lines);
@@ -46,6 +47,7 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
         return fuzzy;
     }
     let entries = extract_outline(lines, lang);
+    let mut defines = Vec::new();
     let mut exact = Vec::new();
     let mut fuzzy = Vec::new();
     let sym_lower = symbol.to_lowercase();
@@ -56,7 +58,7 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
         };
         let decl_trimmed = decl.trim();
         if decl_trimmed.starts_with("//")
-            || decl_trimmed.starts_with('#') && lang != Language::Markdown
+            || decl_trimmed.starts_with("# ") && lang != Language::Markdown
         {
             continue;
         }
@@ -73,6 +75,12 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
         };
         if key.map_or_else(|| has_word_match(decl_trimmed, symbol), |key| key == symbol) {
             exact.push((start, end));
+            if lang == Language::Markdown
+                || key.is_some()
+                || has_word_match(before_params(decl_trimmed), symbol)
+            {
+                defines.push((start, end));
+            }
         } else if key
             .unwrap_or(decl_trimmed)
             .to_lowercase()
@@ -82,7 +90,26 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
         }
     }
 
-    if !exact.is_empty() { exact } else { fuzzy }
+    [defines, exact, fuzzy]
+        .into_iter()
+        .find(|ranges| !ranges.is_empty())
+        .unwrap_or_default()
+}
+
+/// The part of a declaration that names it, before its parameters and return type. A Go
+/// receiver stays: its methods belong to that type.
+fn before_params(decl: &str) -> &str {
+    // Parentheses that come before the name
+    let from = if ["pub(", "private(", "func (", "- (", "+ ("]
+        .iter()
+        .any(|prefix| decl.starts_with(prefix))
+    {
+        decl.find(')').map_or(0, |at| at + 1)
+    } else {
+        0
+    };
+    let end = decl[from..].find('(').map_or(decl.len(), |at| from + at);
+    &decl[..end]
 }
 
 /// Find exact YAML paths without fuzzy matching or comma splitting.
@@ -139,7 +166,7 @@ pub fn suggest_symbols(
         };
         let decl_trimmed = decl.trim();
         if decl_trimmed.starts_with("//")
-            || (decl_trimmed.starts_with('#') && lang != Language::Markdown)
+            || (decl_trimmed.starts_with("# ") && lang != Language::Markdown)
         {
             continue;
         }
@@ -854,6 +881,454 @@ mod tests {
         assert_eq!(
             find_symbol_ranges(&js, Language::JavaScript, "b"),
             vec![(5, 7)]
+        );
+    }
+
+    fn assert_symbols(lines: &[&str], lang: Language, expected: &[(&str, (usize, usize))]) {
+        for &(symbol, range) in expected {
+            assert_eq!(
+                find_symbol_ranges(lines, lang, symbol),
+                vec![range],
+                "{symbol} in {:#?}",
+                extract_outline(lines, lang)
+            );
+        }
+    }
+
+    #[test]
+    fn js_regexes_and_nested_templates_do_not_shift_depth() {
+        let js = [
+            "export function isUrl(s) {",
+            r"  if (/^https?:\/\//.test(s)) {",
+            "    return true;",
+            "  }",
+            "  return false;",
+            "}",
+            "export function esc(s) {",
+            r#"  return s.replace(/`/g, "x").split(/[/{]/);"#,
+            "}",
+            "export function quoted(s) {",
+            r#"  return /["'{]/.test(s) && s.length / 2 > 1; // half / of it {"#,
+            "}",
+            "export function help(bin) {",
+            "  return `${render({",
+            r"    a: `Run \`${bin} {\``,",
+            "    b: [`${bin} x`, `}`],",
+            r"  })}\n`;",
+            "}",
+            "export function View({ a }) {",
+            "  return a ? <b>{a}</b> : <i>{a / 2}</i>;",
+            "}",
+            "export function Wrap() {",
+            "  return <p>{x => {",
+            "    return <Row a={x} />; }}</p>;",
+            "}",
+            "export function after() {",
+            "  return 1;",
+            "}",
+        ];
+        for lang in [Language::JavaScript, Language::TypeScript] {
+            assert_symbols(
+                &js,
+                lang,
+                &[
+                    ("isUrl", (1, 6)),
+                    ("esc", (7, 9)),
+                    ("quoted", (10, 12)),
+                    ("help", (13, 18)),
+                    ("View", (19, 21)),
+                    ("Wrap", (22, 25)),
+                    ("after", (26, 28)),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn js_template_text_does_not_end_a_declaration() {
+        let js = [
+            "export const findUser = (id) => sql`",
+            "select *",
+            "from users",
+            "where id = ${id};",
+            "`;",
+            "export const box = (color) => css`",
+            "  color: ${color};",
+            "  .x { top: 0 }",
+            "`",
+            "export const rows = (items) => `",
+            "${items.map((item) => {",
+            "  return item.name;",
+            "})}",
+            "total",
+            "`;",
+            "export const after = () => 1;",
+        ];
+        assert_symbols(
+            &js,
+            Language::TypeScript,
+            &[
+                ("findUser", (1, 5)),
+                ("box", (6, 9)),
+                ("rows", (10, 15)),
+                ("after", (16, 16)),
+            ],
+        );
+    }
+
+    #[test]
+    fn js_arrow_bodies_on_the_next_line_are_kept_whole() {
+        let js = [
+            "export const Card = ({ title }) =>",
+            "  title ? render(title) : null;",
+            "export const total = (items, { tax = 0 } = {}) => // with tax",
+            "  items.reduce((sum, item) => sum + item.price, 0) * tax",
+            "const Panel = ({",
+            "  title,",
+            "  body,",
+            "}) =>",
+            "  title.map((t) => ({ t }))",
+            "    .concat({ body });",
+            "const file = (mixes, extra = {}) =>",
+            "  new Blob([",
+            "    pack({",
+            "      mixes,",
+            "    }),",
+            "  ]);",
+            "const clips = sets.flatMap((songs) =>",
+            "  songs.map((song) => {",
+            "    const a = song.a;",
+            "    return a;",
+            "  })",
+            ")",
+            "const own = ({ a }) =>",
+            "{",
+            "  return a;",
+            "}",
+            "const inline = ({ a }) => { return a.map((b) =>",
+            "  b.c);",
+            "}",
+            "const last = ({ a }) =>",
+            "  a.b({})",
+        ];
+        assert_symbols(
+            &js,
+            Language::TypeScript,
+            &[
+                ("Card", (1, 2)),
+                ("total", (3, 4)),
+                ("Panel", (5, 10)),
+                ("file", (11, 16)),
+                ("clips", (17, 22)),
+                ("own", (23, 26)),
+                ("inline", (27, 29)),
+                ("last", (30, 31)),
+            ],
+        );
+    }
+
+    #[test]
+    fn js_statements_are_not_listed_as_methods() {
+        let js = [
+            "test(\"x\", () => {",
+            "  for(const job of jobs) {",
+            "    work(job);",
+            "  }",
+            "  if(jobs.length) {",
+            "    done();",
+            "  }",
+            "  else if (other) {",
+            "    done();",
+            "  }",
+            "  while(true) {",
+            "    break;",
+            "  }",
+            "});",
+            "class Store {",
+            "  returnAll(a) {",
+            "    return a;",
+            "  }",
+            "  with(a) {",
+            "    return a;",
+            "  }",
+            "}",
+        ];
+        let outline = extract_outline(&js, Language::JavaScript);
+        assert_eq!(
+            outline.iter().map(|l| l.trim_start()).collect::<Vec<_>>(),
+            [
+                "L15-22| class Store",
+                "L16-18|   returnAll(a)",
+                "L19-21|   with(a)",
+            ]
+        );
+    }
+
+    #[test]
+    fn js_without_semicolons_ends_a_declaration_at_the_next_statement() {
+        let js = [
+            "const isCmd = shell => /cmd$/i.test(shell)",
+            "const names = (list) =>",
+            "  list.map(",
+            "    x => x.name",
+            "  )",
+            "",
+            "// Runs it",
+            "const run = async ({ a }) => {",
+            "  return a",
+            "}",
+            "class Last {",
+            "  go()",
+            "  {",
+            "    return 1",
+            "  }",
+            "}",
+        ];
+        assert_symbols(
+            &js,
+            Language::JavaScript,
+            &[
+                ("isCmd", (1, 1)),
+                ("names", (2, 5)),
+                ("run", (8, 10)),
+                ("Last", (11, 16)),
+                ("go", (12, 15)),
+            ],
+        );
+    }
+
+    #[test]
+    fn ts_methods_of_every_form_are_listed() {
+        let ts = [
+            "export class Api {",
+            "  async load(",
+            "    id: string,",
+            "    { force }: { force: boolean },",
+            "  ): Promise<void> {",
+            "    return;",
+            "  }",
+            "  map<T>(x: T): T {",
+            "    return x;",
+            "  }",
+            "  #secret(a) {",
+            "    return a;",
+            "  }",
+            "  async *pages() {",
+            "    yield 1;",
+            "  }",
+            "  get(key) {",
+            "    return key;",
+            "  }",
+            "  static async [Symbol.iterator]() {",
+            "    return 1;",
+            "  }",
+            "  get size() {",
+            "    return 2;",
+            "  }",
+            "}",
+            "export const useThing = (",
+            "  a: string,",
+            "): string => {",
+            "  return a;",
+            "};",
+            "suite(() => {",
+            "  it('renders', () => {",
+            r#"    expect(html).toMatch(/<p class="[^"]*">\(/);"#,
+            "  });",
+            "  call(",
+            "    first,",
+            "  );",
+            "  if (",
+            "    first",
+            "  ) {",
+            "    second();",
+            "  }",
+            "});",
+        ];
+        assert_symbols(
+            &ts,
+            Language::TypeScript,
+            &[
+                ("load", (2, 7)),
+                ("map", (8, 10)),
+                ("secret", (11, 13)),
+                ("pages", (14, 16)),
+                ("iterator", (20, 22)),
+                ("size", (23, 25)),
+                ("useThing", (27, 31)),
+            ],
+        );
+        let out = extract_outline(&ts, Language::TypeScript).join("\n");
+        assert!(out.contains("L17-19|   get(key)"), "got: {out}");
+        assert!(out.contains("L33-35|   it('renders'"), "got: {out}");
+        // A call or a condition split over lines is not a method
+        for text in ["call(", "if ("] {
+            assert!(!out.contains(text), "{text}: {out}");
+        }
+    }
+
+    #[test]
+    fn c_like_functions_with_the_brace_on_its_own_line_are_listed() {
+        let c = [
+            "#include <stdio.h>",
+            "static int add(int a, int b)",
+            "{",
+            "    if (a)",
+            "    {",
+            "        return a;",
+            "    }",
+            "    return b;",
+            "}",
+            "static int split(int first,",
+            "                 int second)",
+            "{",
+            "    return first;",
+            "}",
+            "int declared(int a);",
+            "int same(int first,",
+            "         int second) {",
+            "    return second;",
+            "}",
+            "int main(void)",
+            "{",
+            "    return add(1, 2);",
+            "}",
+        ];
+        assert_symbols(
+            &c,
+            Language::CLike,
+            &[
+                ("add", (2, 9)),
+                ("split", (10, 14)),
+                ("same", (16, 19)),
+                ("main", (20, 23)),
+            ],
+        );
+        let out = extract_outline(&c, Language::CLike);
+        assert_eq!(out.len(), 5, "got: {out:#?}");
+
+        let cs = [
+            "namespace Shop",
+            "{",
+            "    public class Cart",
+            "    {",
+            "        public Cart(int a) : base(a)",
+            "        {",
+            "        }",
+            "        public int Total(int a)",
+            "        {",
+            "            return a;",
+            "        }",
+            "    }",
+            "}",
+        ];
+        assert_symbols(&cs, Language::CLike, &[("Total", (8, 11))]);
+        let out = extract_outline(&cs, Language::CLike).join("\n");
+        assert!(out.contains("L5-7|     public Cart(int a)"), "got: {out}");
+    }
+
+    #[test]
+    fn c_like_constructor_initializers_do_not_reach_the_next_function() {
+        let kt = [
+            "class JSObject : JSONObject {",
+            "  constructor() : super()",
+            "  constructor(json: String) : super(json) {}",
+            "",
+            "  override fun getString(key: String): String {",
+            "    return key",
+            "  }",
+            "}",
+        ];
+        assert_symbols(&kt, Language::CLike, &[("getString", (5, 7))]);
+        let out = extract_outline(&kt, Language::CLike).join("\n");
+        assert!(!out.contains("constructor() :"), "got: {out}");
+
+        let cpp = [
+            "Foo::Foo(int a, int b)",
+            "    : first(a),",
+            "      second{b}",
+            "{",
+            "    run();",
+            "}",
+            "Foo::~Foo()",
+            "{",
+            "}",
+        ];
+        assert_eq!(
+            extract_outline(&cpp, Language::CLike)
+                .iter()
+                .map(|entry| entry.trim())
+                .collect::<Vec<_>>(),
+            ["L1-6| Foo::Foo(int a, int b)", "L7-9| Foo::~Foo()"]
+        );
+    }
+
+    #[test]
+    fn python_text_in_triple_quotes_neither_ends_nor_starts_a_block() {
+        let py = [
+            "def query():",
+            "    sql = \"\"\"",
+            "SELECT 1",
+            "def fake():",
+            "from t",
+            "\"\"\"",
+            "    note = '#' + '''it's",
+            "text'''  # \"\"\" only a comment",
+            "    return sql",
+            "",
+            "def other():",
+            "    return 3",
+        ];
+        assert_symbols(
+            &py,
+            Language::Python,
+            &[("query", (1, 9)), ("other", (11, 12))],
+        );
+        assert_eq!(extract_outline(&py, Language::Python).len(), 2);
+    }
+
+    #[test]
+    fn symbol_lookup_leaves_out_functions_that_only_use_the_name() {
+        let rs = [
+            "pub(crate) struct Kind;",
+            "impl Kind {",
+            "    fn new() -> Kind {",
+            "        Kind",
+            "    }",
+            "}",
+            "pub(crate) fn show(kind: Kind) {",
+            "}",
+            "pub(crate) fn only(user: Elsewhere) {",
+            "}",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&rs, Language::Rust, "Kind"),
+            vec![(1, 1), (2, 6)]
+        );
+        // Nothing here defines `Elsewhere`, so its uses are still the best answer
+        assert_symbols(
+            &rs,
+            Language::Rust,
+            &[("show", (7, 8)), ("Elsewhere", (9, 10))],
+        );
+
+        let go = [
+            "type T struct {",
+            "}",
+            "func (t *T) M() int {",
+            "}",
+            "func Use(t T) {",
+            "}",
+        ];
+        assert_eq!(
+            find_symbol_ranges(&go, Language::Go, "T"),
+            vec![(1, 2), (3, 4)]
+        );
+
+        let md = ["# Setup", "text", "# Install (Setup)", "text"];
+        assert_eq!(
+            find_symbol_ranges(&md, Language::Markdown, "Setup"),
+            vec![(1, 2), (3, 4)]
         );
     }
 

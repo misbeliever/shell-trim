@@ -80,7 +80,7 @@ trm read src/big.ts --outline
 **How `auto` mode stays edit-safe:**
 | Condition | Effective Mode | Behavior |
 |---|---|---|
-| `-r`, `--head`, `--tail`, `-s` | `raw` / `symbol` | Exact unmodified lines—never breaks exact-match edits (`-s` matches declarations containing the symbol name, e.g. Go `-s T` returns `type T` and its receiver methods) |
+| `-r`, `--head`, `--tail`, `-s` | `raw` / `symbol` | Exact unmodified lines—never breaks exact-match edits (`-s` returns the declarations that define the name, e.g. Go `-s T` returns `type T` and its receiver methods; if none does, those that mention it) |
 | `≤ 80` lines | `raw` | Zero overhead on small files |
 | `≤ 80` lines & `≥ 12 KB` | `minified` | Truncates wide minified blobs safely in `auto` mode (`--raw` for full) |
 | `81–260` lines | `minimal` | Strips non-doc comments & blank runs; **never-expand guard** falls back to `raw` if trimming wouldn't shrink output |
@@ -199,7 +199,7 @@ trm find . -name "*.swift"
 
 ### Terminal dashboard
 
-Run `trm ui` or `trm top` for a dashboard that refreshes every two seconds.
+Run `trm ui` or `trm top` for a dashboard that refreshes every two seconds. Without a terminal it prints one frame and exits.
 
 - **KPI Header Cards**: Net saved + 7d sparkline, Adoption %, Health (misses/waste/1-call `rg`), and Turn-0 Tax
 - **`[1] Overview`**: 2-column wide layout with Command breakdown & Agent/Model adoption

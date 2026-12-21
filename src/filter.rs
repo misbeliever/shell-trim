@@ -198,7 +198,7 @@ fn is_kept_slash_line_comment(comment: &str) -> bool {
         || body.starts_with("SAFETY:")
 }
 
-fn is_regex_preceding_char(ch: Option<char>) -> bool {
+pub(crate) fn is_regex_preceding_char(ch: Option<char>) -> bool {
     match ch {
         None => true,
         Some(c) => matches!(

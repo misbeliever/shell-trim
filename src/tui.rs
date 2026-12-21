@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -79,7 +79,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let mut recommendation_detail = false;
     let mut paused = false;
 
-    if opts.once {
+    // Without a terminal no key can arrive to quit it
+    if opts.once || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let theme = Theme::detect();
         let (label, secs) = WINDOWS[win_idx];
         let stats = telemetry::load_snapshot(secs);

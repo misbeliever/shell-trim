@@ -22,7 +22,12 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
         }
     };
 
+    let in_text = starts_in_triple_quotes(lines);
     while i < lines.len() {
+        if in_text[i] {
+            i += 1;
+            continue;
+        }
         let raw = lines[i];
         let trimmed = raw.trim();
         let indent = raw.len() - raw.trim_start().len();
@@ -54,6 +59,11 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
             // Find end of indented block
             let mut j = end + 1;
             while j < lines.len() {
+                if in_text[j] {
+                    end = j;
+                    j += 1;
+                    continue;
+                }
                 let lt = lines[j].trim();
                 if lt.is_empty() || lt.starts_with('#') {
                     j += 1;
@@ -79,6 +89,47 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
     }
 
     flush_imports(&mut out, &mut import_start, import_end, &mut import_count);
+    out
+}
+
+/// Whether each line starts inside a triple-quoted string, where indentation and
+/// keywords are text.
+fn starts_in_triple_quotes(lines: &[&str]) -> Vec<bool> {
+    let mut open: Option<&[u8]> = None;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        out.push(open.is_some());
+        let b = line.as_bytes();
+        let mut quote = None;
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i += 2;
+            } else if let Some(mark) = open {
+                if b[i..].starts_with(mark) {
+                    open = None;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else {
+                if quote.is_some() {
+                    quote = quote.filter(|&q| q != b[i]);
+                } else if b[i] == b'#' {
+                    break;
+                } else if matches!(b[i], b'"' | b'\'') {
+                    let mark: &[u8] = if b[i] == b'"' { b"\"\"\"" } else { b"'''" };
+                    if b[i..].starts_with(mark) {
+                        open = Some(mark);
+                        i += 3;
+                        continue;
+                    }
+                    quote = Some(b[i]);
+                }
+                i += 1;
+            }
+        }
+    }
     out
 }
 
