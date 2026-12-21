@@ -431,7 +431,8 @@ fn a_tool_killed_by_a_signal_gives_the_exit_status_a_shell_would() {
         for (body, expected) in [
             ("kill -TERM $$", 143),
             ("kill -KILL $$", 137),
-            ("kill -INT $$", 130),
+            // Not SIGINT: a shell makes its background jobs ignore it, this test included
+            ("kill -ALRM $$", 142),
             ("exit 3", 3),
             ("exit 0", 0),
         ] {
