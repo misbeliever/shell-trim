@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.36 — Months of Statistics and Whole Functions in Outlines
 
 ### Changes
 
