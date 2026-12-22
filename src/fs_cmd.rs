@@ -42,9 +42,26 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     })
 }
 
+/// Whether `trm ls` shortens this listing, as far as its arguments tell. Without `-l` it
+/// only shortens a folder of more than `MAX_LS_ITEMS` names, which they do not.
+pub(crate) fn shortens_ls(args: &[String]) -> bool {
+    ls_form(args).is_some_and(|(long, _)| long)
+}
+
+fn compact_ls_form(args: &[String]) -> Option<(bool, &str)> {
+    let (long, dir) = ls_form(args)?;
+    // A file, or a link to a directory, lists differently
+    if let Some(dir) = dir
+        && !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+    {
+        return None;
+    }
+    Some((long, dir.unwrap_or(".")))
+}
+
 /// `(long listing, directory)` for the forms that are shortened: one directory at
 /// most, with `-l`, `-a`, `-h` and their clusters, or without `-l`, `-a` and `-1`.
-fn compact_ls_form(args: &[String]) -> Option<(bool, &str)> {
+fn ls_form(args: &[String]) -> Option<(bool, Option<&str>)> {
     let mut flags = String::new();
     let mut dir = None;
     for arg in args {
@@ -64,13 +81,7 @@ fn compact_ls_form(args: &[String]) -> Option<(bool, &str)> {
     if flags.contains(if long { '1' } else { 'h' }) {
         return None;
     }
-    // A file, or a link to a directory, lists differently
-    if let Some(dir) = dir
-        && !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
-    {
-        return None;
-    }
-    Some((long, dir.unwrap_or(".")))
+    Some((long, dir))
 }
 
 fn holds_newline_name(dir: &str) -> bool {

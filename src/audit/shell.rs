@@ -141,6 +141,38 @@ pub(super) fn runs_exact(cmd: &str) -> bool {
     }
 }
 
+/// Whether this `ls` or `trm ls` prints what plain `ls` would: `trm` shortens long listings
+/// of one folder, and nothing that goes into a file.
+pub(super) fn ls_prints_the_same(cmd: &str) -> bool {
+    let words = shell_words(cmd);
+    let Some(at) = words.iter().position(|word| {
+        Path::new(word)
+            .file_name()
+            .is_some_and(|name| name == "ls" || name == "find")
+    }) else {
+        return false;
+    };
+    if words[at].ends_with("find") {
+        return false;
+    }
+    let mut args = Vec::new();
+    let mut rest = words[at + 1..].iter();
+    while let Some(word) = rest.next() {
+        if word.starts_with("2>") {
+            // Where errors go changes nothing; the file may be the next word
+            if word.ends_with('>') {
+                rest.next();
+            }
+        } else if word.contains(['>', '*', '?', '[', '{']) {
+            // Into a file, or a pattern that stands for several paths
+            return true;
+        } else if !crate::cli::has_trm_flag(std::slice::from_ref(word)) {
+            args.push(word.clone());
+        }
+    }
+    !crate::fs_cmd::shortens_ls(&args)
+}
+
 fn classify_git(words: &[String], wrapped: bool) -> Option<ReadCmdKind> {
     let args = crate::cli::git_subcommand_args(words);
     if let [verb, options @ ..] = args

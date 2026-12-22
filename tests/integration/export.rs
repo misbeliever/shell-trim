@@ -33,7 +33,7 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
     fs::create_dir_all(&fake_home).unwrap();
     let audit_log = audit_dir.join("rollout.jsonl");
     let cmd_str = format!(
-        "OPENAI_API_KEY=sk-1234567890abcdef ls {}/very/long/path/that/should/not/be/truncated/file.swift",
+        "OPENAI_API_KEY=sk-1234567890abcdef ls -l {}/very/long/path/that/should/not/be/truncated/file.swift",
         fake_home.display()
     );
     fs::write(
@@ -110,11 +110,11 @@ fn export_shares_no_command_text_or_paths_unless_asked() {
             .unwrap();
     }
     let commands = [
-        "AWS_KEY_ID=AKIAIOSFODNN7EXAMPLE ls acme-client-roadmap.md",
-        "ls postgres://admin:dbpass99@db.internal/prod",
-        r#"PASSWORD="open sesame99" ls acme-client-roadmap.md"#,
+        "AWS_KEY_ID=AKIAIOSFODNN7EXAMPLE ls -l acme-client-roadmap.md",
+        "ls -l postgres://admin:dbpass99@db.internal/prod",
+        r#"PASSWORD="open sesame99" ls -l acme-client-roadmap.md"#,
         r#"rg "a && quotedsecret99" acme-client-roadmap.md"#,
-        "ls x; ./deploy-acme.sh -pzq9 --acme-flag",
+        "ls -l x; ./deploy-acme.sh -pzq9 --acme-flag",
         "rg -- --private-project-id sample.txt",
         "rg -Aprivatepattern99 sample.txt",
     ];
@@ -341,7 +341,7 @@ fn export_keeps_all_bypasses_past_200_and_anon_hides_operands() {
     let mut lines = String::new();
     for i in 0..207 {
         let cmd = if i % 2 == 0 {
-            format!("ls roadmap-private-{i}.md")
+            format!("ls -l roadmap-private-{i}.md")
         } else {
             format!("rg -n internal-client-{i} src/")
         };
@@ -394,7 +394,7 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
         (r#""timestamp":"invalid","#, "invalid"),
     ] {
         transcript.push_str(&format!(
-            r#"{{{timestamp}"message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"ls {name}.txt"}}}}]}}}}"#
+            r#"{{{timestamp}"message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"ls -l {name}.txt"}}}}]}}}}"#
         ));
         transcript.push('\n');
     }
@@ -455,10 +455,10 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
     assert!(report.contains(r#""events": 2"#), "{report}");
     assert!(report.contains(r#""bypasses": 2"#), "{report}");
     for name in ["at", "after"] {
-        assert!(report.contains(&format!("ls {name}.txt")), "{report}");
+        assert!(report.contains(&format!("ls -l {name}.txt")), "{report}");
     }
     for name in ["before", "undated", "invalid"] {
-        assert!(!report.contains(&format!("ls {name}.txt")), "{report}");
+        assert!(!report.contains(&format!("ls -l {name}.txt")), "{report}");
     }
     let anon = run(&["export", "--since=2026-02-28", "--anon"]);
     assert!(

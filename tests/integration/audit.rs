@@ -263,21 +263,21 @@ fn audit_counts_each_claude_tool_call_once() {
             content.join(",")
         )
     };
-    let pair = [("a", "ls one.txt"), ("b", "ls two.txt")];
+    let pair = [("a", "ls -l one"), ("b", "ls -l two")];
     let first = row("assistant", &pair)
         // The same calls, stored again as the request that was sent
         + &row("api-request-blob", &pair)
         + &row("api-request-blob", &pair[..1])
         // Another call with the same text is its own call
-        + &row("assistant", &[("c", "ls one.txt")])
+        + &row("assistant", &[("c", "ls -l one")])
         // Without an id, nothing says two rows are one call
-        + &row("assistant", &[("", "ls")])
-        + &row("assistant", &[("", "ls")]);
+        + &row("assistant", &[("", "ls -l")])
+        + &row("assistant", &[("", "ls -l")]);
     fs::write(transcripts.join(format!("{session}.jsonl")), first).unwrap();
     // A resumed session repeats earlier calls in a new file
     fs::write(
         transcripts.join("resumed.jsonl"),
-        row("assistant", &[("a", "ls one.txt"), ("d", "ls three.txt")]),
+        row("assistant", &[("a", "ls -l one"), ("d", "ls -l three")]),
     )
     .unwrap();
     let out = telemetry_command(&log)
@@ -390,7 +390,7 @@ fn audit_applies_the_cutoff_to_when_a_repeated_call_first_ran() {
             |t| format!("\"type\":\"assistant\",\"timestamp\":\"{t}\","),
         );
         format!(
-            "{{{time}\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls {id}.txt\"}}}}]}}}}\n"
+            "{{{time}\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls -l {id}\"}}}}]}}}}\n"
         )
     };
     let audit = |since: &str| {
@@ -476,7 +476,7 @@ fn audit_gives_each_hook_event_to_the_command_that_made_it() {
     let status = telemetry_command(&log)
         .env("TRM_AGENT", "claude")
         .env("TRM_SESSION", "template")
-        .args(["ls", "f"])
+        .args(["ls", "-l", "f"])
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -499,7 +499,7 @@ fn audit_gives_each_hook_event_to_the_command_that_made_it() {
     };
     let row = |id: &str, second: u64| {
         format!(
-            "{{\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls f\"}}}}]}}}}\n",
+            "{{\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls -l f\"}}}}]}}}}\n",
             iso_utc(start + second)
         )
     };
@@ -733,11 +733,201 @@ fn audit_counts_commands_trm_leaves_exact_apart_from_adoption() {
     let text = audit(&["--bypasses"]);
     assert!(
         text.contains(
-            "Exact output (outside adoption): 10 (cat 1, head 1, tail 1, sed -n 1, grep 1, through trm 5)"
+            "Exact output (outside adoption): 10 (cat 1, head 1, tail 1, sed -n 1, grep 1, ls 0, through trm 5)"
         ),
         "{text}"
     );
     assert!(text.contains("(rg) rg x"), "{text}");
     assert!(!text.contains("(cat)"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_reads_commands_codex_runs_through_saved_helpers() {
+    let dir = temp_dir("audit_helpers");
+    let scripts = [
+        // Saved and used at once, then again in later calls
+        r#"store('r',`async(cmd,p={})=>{let r=await tools.exec_command({cmd,...p});text(r.output)}`);await eval(load('r'))('trm git status; cargo test')"#,
+        r#"await eval(load("r"))(`trm rg "a b" ${load("dir")}; sed -n '1,5p' f`,{max_output_tokens:900}); await eval( load('r') )(String.raw`rg 'x\.y' src`)"#,
+        // The other way to pass the command on, and a command that was saved too
+        r#"store("c","async c => text(await tools.exec_command({ cmd: c }))"); store("job",`trm cargo test`)"#,
+        r#"await eval(load("c"))(load("job"))"#,
+        // These run no command of their own: another tool, a script and a saved command
+        r#"store('poll',`async(id,cmd)=>text(await tools.write_stdin({session_id:id}))`);await eval(load('poll'))('rg no')"#,
+        r#"store('py',`async(code)=>text(await tools.exec_command({cmd:"python3 - <<'E'\n"+code+"\nE"}))`);await eval(load('py'))('rg no')"#,
+        r#"text(load("job")); eval(load("unknown"))("rg no"); eval(load("job"))("rg no")"#,
+        // The name now holds something else
+        r#"store("c",notes); await eval(load("c"))("rg no")"#,
+        // A call without a helper still counts
+        r#"await tools.exec_command({cmd:"rg y"})"#,
+    ];
+    let row = |script: &str| {
+        format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":{}}}}}\n",
+            json_quote(script)
+        )
+    };
+    fs::write(
+        dir.join("a.jsonl"),
+        scripts.iter().map(|script| row(script)).collect::<String>(),
+    )
+    .unwrap();
+    // Another session did not save that helper
+    fs::write(dir.join("b.jsonl"), row(r#"eval(load("r"))("rg no")"#)).unwrap();
+
+    let audit = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = audit(&["--json"]);
+    for expected in [
+        "\"sed_read\":1,\"trm_rg\":1,\"rg\":2,",
+        "\"trm_build\":1,\"swift\":0,\"cargo\":1,\"trm_git\":1,",
+        "\"adopted\":3,\"bypasses\":3,\"total\":6",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let text = audit(&["--bypasses"]);
+    assert!(text.contains(r"(rg) rg 'x\.y' src"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_counts_only_listings_trm_shortens_as_bypasses() {
+    let dir = temp_dir("audit_ls");
+    let commands = [
+        // `trm ls` prints these as `ls` does
+        "ls",
+        "ls -a src",
+        "ls -d /Applications/*Free* 2>/dev/null",
+        "ls src docs",
+        "ls -la src docs",
+        "ls -lt src",
+        "ls -la src > list.txt",
+        "ls -l src/*.rs",
+        "ls -l {src,docs}",
+        "trm ls src",
+        // These it shortens
+        "ls -la",
+        "/bin/ls -lah ~/.cache 2>/dev/null",
+        "command ls -l src 2>&1",
+        "trm ls -la src",
+        "trm find src -name x",
+    ];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(dir.join("s.jsonl"), rows).unwrap();
+    let audit = |args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("claude:{}", dir.display()))
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = audit(&["--json"]);
+    for expected in [
+        "\"trm_fs\":2,\"ls\":3,",
+        "\"adopted\":2,\"bypasses\":3,\"total\":5",
+        "\"exact\":10,\"ls_exact\":9",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let text = audit(&["--bypasses"]);
+    assert!(
+        text.contains("10 (cat 0, head 0, tail 0, sed -n 0, grep 0, ls 9, through trm 1)"),
+        "{text}"
+    );
+    assert!(text.contains("(ls) ls -la\n"), "{text}");
+    assert!(!text.contains("(ls) ls src"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_reports_what_codex_read_and_what_it_cut() {
+    let dir = temp_dir("audit_output");
+    let row = |time: &str, id: &str, output: &str| {
+        format!(
+            "{{\"timestamp\":\"2020-01-0{time}T00:00:00Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"custom_tool_call_output\",\"call_id\":\"{id}\",\"output\":{output}}}}}\n"
+        )
+    };
+    let text = |text: &str| format!("{{\"type\":\"input_text\",\"text\":{}}}", json_quote(text));
+    // 400 bytes, ~100 tokens, are what is left of 1000 tokens
+    let warning = "Warning: truncated output (original token count: 1000)\n";
+    let cut = format!("{warning}{}", "x".repeat(400 - warning.len()));
+    let image = r#"{"type":"input_image","image_url":"data:image/png;base64,AAAAAAAA"}"#;
+    let rows = [
+        // Before the window
+        row("1", "old", &json_quote(&cut)),
+        row("3", "a", &format!("[{},{}]", text("four"), text(&cut))),
+        // A forked session holds the call again
+        row("3", "a", &format!("[{},{}]", text("four"), text(&cut))),
+        row("3", "b", &format!("[{image},{}]", text(&"y".repeat(396)))),
+        // A file that quotes the warning was not cut
+        row(
+            "4",
+            "c",
+            &json_quote(&format!(
+                "log: {warning}{}",
+                "z".repeat(395 - warning.len())
+            )),
+        ),
+        // Two cuts in one call, and an old row that holds plain text
+        row("4", "d", &format!("[{},{}]", text(&cut), text(&cut))),
+        row("4", "e", "null"),
+    ];
+    let fields = |report: &str| {
+        let (_, rest) = report.split_once("\"codex_output\":").expect(report);
+        rest[..=rest.find('}').unwrap()].to_string()
+    };
+    fs::write(dir.join("s.jsonl"), rows.concat()).unwrap();
+    let audit = |agent: &str, since: &str, args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("{agent}:{}", dir.display()))
+            .args(["audit", "--since", since])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        fields(&audit("codex", "2020-01-02", &["--json"])),
+        "{\"calls\":5,\"tokens\":500,\"cut_calls\":2,\"hidden_tokens\":2700}"
+    );
+    assert_eq!(
+        fields(&audit("codex", "2020-01-04", &["--json"])),
+        "{\"calls\":3,\"tokens\":300,\"cut_calls\":1,\"hidden_tokens\":1800}"
+    );
+    let shown = audit("codex", "2020-01-02", &[]);
+    assert!(
+        shown.contains(
+            "Codex tool output: ~500 tokens in 5 calls; Codex cut 2 of them (40.0%) and hid ~2.7K tokens"
+        ),
+        "{shown}"
+    );
+    // Other agents do not record it, and nothing is said when there is none
+    for (agent, since) in [("claude", "2020-01-02"), ("codex", "2020-01-05")] {
+        assert_eq!(
+            fields(&audit(agent, since, &["--json"])),
+            "{\"calls\":0,\"tokens\":0,\"cut_calls\":0,\"hidden_tokens\":0}"
+        );
+        assert!(!audit(agent, since, &[]).contains("Codex tool output"));
+    }
     let _ = fs::remove_dir_all(&dir);
 }

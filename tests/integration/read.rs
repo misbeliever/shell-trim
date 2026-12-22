@@ -1790,7 +1790,7 @@ fn ranges_are_compared_with_every_range_the_session_saw() {
     };
     let span = |a: usize, b: usize| lines[a - 1..b].concat();
     let marker =
-        |a: usize, b: usize| format!("[trm: lines {a}-{b} unchanged; use --raw to reprint]\n");
+        |a: usize, b: usize| format!("[trm: lines {a}-{b} unchanged; use -r {a}-{b} to reprint]\n");
 
     assert_eq!(run(&["read", "f.txt", "-r", "1-100"]), span(1, 100));
     assert_eq!(run(&["read", "f.txt", "-r", "300-400"]), span(300, 400));
@@ -1809,6 +1809,27 @@ fn ranges_are_compared_with_every_range_the_session_saw() {
         run(&["read", "f.txt", "--raw", "-r", "1-450"]),
         span(1, 450)
     );
+    // Asking only for lines already printed means they did not arrive, or were lost since:
+    // an agent may cut long output. They are printed, every time
+    for range in ["1-450", "20-30", "20-30", "150-151"] {
+        let (a, b) = range.split_once('-').unwrap();
+        assert_eq!(
+            run(&["read", "f.txt", "-r", range]),
+            span(a.parse().unwrap(), b.parse().unwrap()),
+            "{range}"
+        );
+    }
+    // One new line is enough for the rest to be known
+    assert_eq!(
+        run(&["read", "f.txt", "-r", "400-451"]),
+        marker(400, 450) + &span(451, 451)
+    );
+    // The lines a marker stands for need no flag to be printed
+    assert_eq!(run(&["read", "f.txt", "-r", "400-450"]), span(400, 450));
+    // Past the end of the file there is nothing new either
+    assert_eq!(run(&["read", "f.txt", "-r", "440-500"]).lines().count(), 50);
+    assert_eq!(run(&["read", "f.txt", "-r", "490-900"]), span(490, 500));
+    assert_eq!(run(&["read", "f.txt", "-r", "490-"]), span(490, 500));
     // Changed content forgets what was seen
     fs::write(&file, lines.concat().replace("line 0001", "LINE 0001")).unwrap();
     let changed = fs::read_to_string(&file).unwrap();
@@ -1845,10 +1866,18 @@ fn delta_measures_and_applies_overlapping_ranges() {
     fs::write(dir.join("config.toml"), "[read]\ndelta = true\n").unwrap();
     let first = ["read", "lines.txt", "-r", "2-4"];
     let next = ["read", "lines.txt", "-r", "3-5"];
-    for _ in 0..3 {
-        assert_eq!(run("measure", &first), line.repeat(3));
-        assert_eq!(run("measure", &next), line.repeat(3));
+    fs::write(dir.join("long.txt"), line.repeat(9)).unwrap();
+    for range in ["1-3", "2-4", "3-5", "4-6", "5-7", "6-8"] {
+        assert_eq!(
+            run("measure", &["read", "long.txt", "-r", range]),
+            line.repeat(3)
+        );
     }
+    // Nothing new in these, so range delta would print them too
+    assert_eq!(
+        run("measure", &["read", "long.txt", "-r", "2-7"]),
+        line.repeat(6)
+    );
     let report = run("measure", &["stats", "--recommend"]);
     assert!(
         report.contains("Try delta for overlapping range reads"),
@@ -1873,7 +1902,7 @@ fn delta_measures_and_applies_overlapping_ranges() {
     let wide = run("fresh", &["read", "lines.txt", "-r", "1-5"]);
     assert_eq!(
         wide,
-        format!("{line}[trm: lines 2-4 unchanged; use --raw to reprint]\n{line}")
+        format!("{line}[trm: lines 2-4 unchanged; use -r 2-4 to reprint]\n{line}")
     );
     assert_eq!(
         run("fresh", &["read", "lines.txt", "--raw", "-r", "3-5"]),
@@ -1881,5 +1910,112 @@ fn delta_measures_and_applies_overlapping_ranges() {
     );
     fs::write(&file, line.repeat(5) + &line.replace('x', "y")).unwrap();
     assert_eq!(run("fresh", &next), line.repeat(3));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A line left out is a note to the agent. Another command would take the note for data.
+#[cfg(unix)]
+#[test]
+fn lines_already_shown_are_never_left_out_of_a_pipe() {
+    let dir = temp_dir("piped_ranges");
+    let lines: Vec<String> = (1..=300)
+        .map(|i| format!("line {i:04} of the sample file\n"))
+        .collect();
+    fs::write(dir.join("f.txt"), lines.concat()).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        "[read]\ndelta = true\ndelta_ranges = true\n",
+    )
+    .unwrap();
+    let trm = env!("CARGO_BIN_EXE_trm");
+    fs::write(
+        dir.join("script.sh"),
+        format!("'{trm}' read f.txt -r 41-60\n"),
+    )
+    .unwrap();
+    let run = |shell: &str, session: &str, script: &str| {
+        let out = Command::new(shell)
+            .env("TRM_NO_TELEMETRY", "1")
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env("TRM_SESSION", session)
+            .env("T", trm)
+            .current_dir(&dir)
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{shell}: {script}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let span = |a: usize, b: usize| lines[a - 1..b].concat();
+    let noted = format!(
+        "[trm: lines 41-50 unchanged; use -r 41-50 to reprint]\n{}",
+        span(51, 60)
+    );
+    let shells: Vec<&str> = ["sh", "bash", "zsh"]
+        .into_iter()
+        .filter(|shell| Command::new(shell).args(["-c", ":"]).output().is_ok())
+        .collect();
+    let mut session = 0;
+    for shell in shells {
+        for (script, piped) in [
+            (r#""$T" read f.txt -r 41-60 | cat"#, true),
+            (r#"("$T" read f.txt -r 41-60) | cat"#, true),
+            (r#"{ :; "$T" read f.txt -r 41-60; } | cat"#, true),
+            (r#"(cd . && "$T" read f.txt -r 41-60; :) | cat"#, true),
+            (
+                r#"for i in 1; do "$T" read f.txt -r 41-60; done | cat"#,
+                true,
+            ),
+            (r#"env A=1 "$T" read f.txt -r 41-60 | cat"#, true),
+            (r#"sh script.sh | cat"#, true),
+            (r#"x=$("$T" read f.txt -r 41-60); printf '%s\n' "$x""#, true),
+            (r#""$T" read f.txt -r 41-60 | cat; :"#, true),
+            // The agent reads these itself
+            (r#""$T" read f.txt -r 41-60"#, false),
+            (r#"cd . && "$T" read f.txt -r 41-60 && :"#, false),
+            (r#"("$T" read f.txt -r 41-60); :"#, false),
+            (r#"env A=1 "$T" read f.txt -r 41-60; :"#, false),
+            (r#"sh script.sh; :"#, false),
+            (r#"echo f.txt | xargs -I F "$T" read F -r 41-60"#, false),
+        ] {
+            session += 1;
+            let session = session.to_string();
+            assert_eq!(
+                run(shell, &session, r#""$T" read f.txt -r 1-50"#),
+                span(1, 50)
+            );
+            let expected = if piped { &span(41, 60) } else { &noted };
+            assert_eq!(&run(shell, &session, script), expected, "{shell}: {script}");
+        }
+        // What went to another command was not shown: it is not left out later
+        assert_eq!(
+            run(
+                shell,
+                &format!("{shell} head"),
+                r#""$T" read f.txt -r 1-100 | head -1"#
+            ),
+            span(1, 1)
+        );
+        assert_eq!(
+            run(
+                shell,
+                &format!("{shell} head"),
+                r#""$T" read f.txt -r 50-120"#
+            ),
+            span(50, 120)
+        );
+        // The same for a whole file
+        let whole = format!("{shell} whole");
+        run(shell, &whole, r#""$T" read f.txt --raw | head -1"#);
+        run(shell, &whole, r#""$T" read f.txt --raw"#);
+        let piped = run(shell, &whole, r#""$T" read f.txt | cat"#);
+        assert!(piped.contains(&lines[299]), "{piped}");
+        let note = "[trm: unchanged since full read";
+        assert!(run(shell, &whole, r#""$T" read f.txt"#).starts_with(note));
+        let other = format!("{shell} other");
+        run(shell, &other, r#""$T" read f.txt --raw | cat"#);
+        assert!(!run(shell, &other, r#""$T" read f.txt"#).starts_with(note));
+    }
     fs::remove_dir_all(dir).unwrap();
 }

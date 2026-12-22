@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **Tell agents that `trm read -r` is already exact.** Codex added `--raw` or used `sed -n` for most ranges, so `trm` could not leave out lines the session already had. The installed rules now say neither is needed. Run `trm install` to update them; it adds about 11 tokens to each rule block. The note for left-out lines said `use --raw to reprint`, which taught the same habit; it now says `use -r 41-50 to reprint`, and that prints them. In 16 test runs with Codex, reads after such a note used `--raw` 14 times out of 30 before and 0 out of 31 now.
+- **Show how much tool output Codex reads, and how much it cuts.** `trm audit` has a new line with the size of all Codex tool output, how many calls Codex cut to stay under its own limit, and how many tokens that hid. `trm audit --json` has the same as `codex_output`.
+
+### Fixes
+
+- **Print a range again when an agent asks only for lines it was already sent.** With `delta_ranges` on, such a request returned one "unchanged" line. In real Codex sessions 63% of those were asked for again within five minutes, against 28% when the lines were printed: often Codex had cut the first output, so the agent never saw them. Lines already shown are now left out only when the request also holds new ones.
+- **Never leave out lines that another command reads.** In `trm read f -r 1-60 | grep x`, or `x=$(trm read …)`, lines the session had already seen were replaced by a note, so `grep` searched the note and could miss a match. Those lines were also remembered as shown when only `grep` had read them. Both are fixed for ranges and for whole files (`delta`, `delta_ranges`). Reads the agent sees itself are shortened as before.
+- **Count the commands Codex runs through its saved helpers.** Codex often saves a small function once and then runs its commands with it, as in `eval(load("r"))("trm git status")`. `trm audit`, `trm export` and the dashboard saw only commands written directly in a call, so most of a Codex session was missing and its adoption looked better than it was. A helper that does more than run its argument, for example one that takes Python code, is still left out.
+- **Stop calling a harmless `ls` a bypass.** `trm ls` prints a short listing just as `ls` does, so nothing is lost without it. Only long listings of one folder (`ls -l`, `ls -la`) now count, as adoption or as a bypass. The rest is counted as exact output, with `cat` and `grep`. `trm audit --json` adds `ls_exact`.
+
 ## v0.3.37 — One Scanner for Strings and Comments
 
 ### Fixes

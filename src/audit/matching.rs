@@ -3,7 +3,8 @@ use std::hash::Hash;
 use std::path::Path;
 
 use super::shell::{
-    classify_shell_command, explicit_trm_telemetry_cmd, piped_kind, runs_exact, shell_words,
+    classify_shell_command, explicit_trm_telemetry_cmd, ls_prints_the_same, piped_kind, runs_exact,
+    shell_words,
 };
 use super::{AuditBucket, BypassSample, Call, ReadCmdKind};
 
@@ -251,6 +252,7 @@ pub(super) fn count_calls(
                             .is_some_and(|cmd| cmd.starts_with("trm grep --max")))
                 }
                 ReadCmdKind::TrmRead | ReadCmdKind::TrmRg => runs_exact(&sub_cmd),
+                ReadCmdKind::Ls | ReadCmdKind::TrmFs => ls_prints_the_same(&sub_cmd),
                 _ => false,
             };
             if exact {
@@ -261,6 +263,7 @@ pub(super) fn count_calls(
                         ReadCmdKind::Tail => bucket.tail += 1,
                         ReadCmdKind::SedRead => bucket.sed_read += 1,
                         ReadCmdKind::Grep => bucket.grep += 1,
+                        ReadCmdKind::Ls => bucket.ls_exact += 1,
                         _ => bucket.trm_exact += 1,
                     }
                 }

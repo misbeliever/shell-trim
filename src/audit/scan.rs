@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::JsonParser;
 
+use super::codex::{Output, Saved, extract_codex_cmds, extract_codex_output};
 use super::matching::{count_calls, has_hook};
-use super::{AuditBucket, BypassSample, Call, Calls, mark_counted};
+use super::{AuditBucket, BypassSample, Call, Calls, OutputTotals, mark_counted};
 
 pub(super) type ScanSessionsResult = (
     BTreeMap<String, AuditBucket>,
@@ -19,15 +20,24 @@ pub(super) type ScanSessionsResult = (
     u64,
 );
 
+/// What earlier lines of a transcript say about the next ones. An unfinished last line is
+/// read again later, which only sets the same values again.
+struct Context {
+    model: String,
+    ts: Option<u64>,
+    saved: Saved,
+}
+
 struct CachedAuditFile {
     len: u64,
     modified: Option<SystemTime>,
     exclude_undated: bool,
     complete_offset: u64,
     complete_entries: usize,
-    complete_model: String,
-    complete_ts: Option<u64>,
+    context: Context,
     entries: Vec<(Option<String>, Call)>,
+    outputs: Vec<Output>,
+    complete_outputs: usize,
 }
 
 impl Default for CachedAuditFile {
@@ -38,9 +48,14 @@ impl Default for CachedAuditFile {
             exclude_undated: false,
             complete_offset: 0,
             complete_entries: 0,
-            complete_model: "unknown".to_string(),
-            complete_ts: None,
+            context: Context {
+                model: "unknown".to_string(),
+                ts: None,
+                saved: Saved::new(),
+            },
             entries: Vec::new(),
+            outputs: Vec::new(),
+            complete_outputs: 0,
         }
     }
 }
@@ -127,6 +142,10 @@ pub(super) fn scan_sessions_with_cache(
     // Only now is it known when each call first ran. A call that only old files hold
     // stays out, as those files do
     mark_counted(&mut calls.all, cutoff, exclude_undated);
+    let read = OutputTotals::of(&calls.outputs, cutoff, exclude_undated);
+    if read.calls > 0 {
+        by_agent.entry("codex".to_string()).or_default().output = read;
+    }
     // The calls of the day before still claim their own events, though they do not count
     let hook_events = calls
         .all
@@ -256,6 +275,7 @@ fn scan_file(
             };
         } else {
             cached.entries.truncate(cached.complete_entries);
+            cached.outputs.truncate(cached.complete_outputs);
         }
 
         let Ok(mut file) = fs::File::open(path) else {
@@ -273,8 +293,6 @@ fn scan_file(
         }
 
         let session_id = session_id_for_transcript(agent, path);
-        let mut current_model = cached.complete_model.clone();
-        let mut current_ts = cached.complete_ts;
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let buf = &mut cache.buf;
 
@@ -295,16 +313,18 @@ fn scan_file(
                     line,
                     exclude_undated,
                     session_id.as_deref(),
-                    &mut current_model,
-                    &mut current_ts,
+                    &mut cached.context,
                     &mut cached.entries,
                 );
+                if agent == "codex" {
+                    let output = extract_codex_output(line, cached.context.ts);
+                    cached.outputs.extend(output);
+                }
             }
             if complete {
                 cached.complete_offset += n as u64;
                 cached.complete_entries = cached.entries.len();
-                cached.complete_model = current_model.clone();
-                cached.complete_ts = current_ts;
+                cached.complete_outputs = cached.outputs.len();
             }
         }
         cached.len = len;
@@ -322,6 +342,7 @@ fn scan_file(
         call.counted = false;
         calls.add(id.clone(), call);
     }
+    calls.outputs.extend_from_slice(&cached.outputs);
 }
 
 fn scan_audit_line(
@@ -329,24 +350,23 @@ fn scan_audit_line(
     line: &str,
     exclude_undated: bool,
     session_id: Option<&str>,
-    current_model: &mut String,
-    current_ts: &mut Option<u64>,
+    context: &mut Context,
     entries: &mut Vec<(Option<String>, Call)>,
 ) {
     if let Some(m) = extract_json_string_field(line, "\"model\"")
         && !m.is_empty()
     {
-        *current_model = m;
+        context.model = m;
     }
     let mut timed = false;
     if let Some(ts_str) = extract_json_string_field(line, "\"timestamp\"")
         .or_else(|| extract_json_string_field(line, "\"created_at\""))
     {
         if let Some(secs) = parse_iso8601_utc(&ts_str) {
-            *current_ts = Some(secs);
+            context.ts = Some(secs);
             timed = true;
         } else if exclude_undated {
-            *current_ts = None;
+            context.ts = None;
         }
     }
 
@@ -354,7 +374,7 @@ fn scan_audit_line(
     let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
     let cmds: Vec<(Option<String>, String)> = match agent {
         "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
-        "codex" => anonymous(extract_codex_cmds(line)),
+        "codex" => anonymous(extract_codex_cmds(line, &mut context.saved)),
         "claude" => extract_claude_cmds(line),
         "copilot" => anonymous(extract_copilot_cmds(line)),
         "pi" => anonymous(extract_pi_cmds(line)),
@@ -372,11 +392,11 @@ fn scan_audit_line(
     for (id, cmd) in cmds {
         let call = Call {
             agent: agent.to_string(),
-            ts: *current_ts,
+            ts: context.ts,
             timed,
             recent: false,
             counted: false,
-            model: current_model.clone(),
+            model: context.model.clone(),
             cmd,
             cwd: cwd.clone(),
             sessions: session_id.map(str::to_string).into_iter().collect(),
@@ -407,52 +427,6 @@ fn extract_antigravity_cmds(line: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn extract_codex_cmds(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    // 1. custom_tool_call with JS exec wrapper: tools.exec_command({cmd:"..."})
-    if line.contains("\"custom_tool_call\"") && line.contains("exec_command") {
-        if let Some(input) = extract_json_string_field(line, "\"input\"") {
-            extract_js_cmd_literals(&input, &mut out);
-        }
-        return out;
-    }
-    // 2. function_call with exec_command / shell_command / shell
-    if line.contains("\"function_call\"")
-        && (line.contains("\"exec_command\"")
-            || line.contains("\"shell_command\"")
-            || line.contains("\"shell\""))
-        && let Some(args_str) = extract_json_string_field(line, "\"arguments\"")
-        && let Some(cmd) = extract_json_string_field(&args_str, "\"cmd\"")
-            .or_else(|| extract_json_string_field(&args_str, "\"command\""))
-    {
-        out.push(cmd);
-    }
-    out
-}
-
-fn extract_js_cmd_literals(js: &str, out: &mut Vec<String>) {
-    let mut pos = 0;
-    while let Some(idx) = js[pos..].find("cmd:") {
-        let mut i = pos + idx + 4;
-        let bytes = js.as_bytes();
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let quote = bytes[i];
-        if (quote == b'"' || quote == b'\'' || quote == b'`')
-            && let Some((s, next_i)) = parse_quoted_str(js, i, quote)
-        {
-            out.push(s);
-            pos = next_i;
-            continue;
-        }
-        pos = i + js[i..].chars().next().map_or(1, char::len_utf8);
-    }
 }
 
 /// The Bash commands on one transcript row with their call IDs. Claude stores a call
@@ -544,7 +518,7 @@ fn extract_all_command_fields(line: &str) -> Vec<String> {
     out
 }
 
-fn extract_json_string_field(line: &str, key_quoted: &str) -> Option<String> {
+pub(super) fn extract_json_string_field(line: &str, key_quoted: &str) -> Option<String> {
     let idx = line.find(key_quoted)?;
     let (val, _) = parse_json_value_after_colon(line, idx + key_quoted.len())?;
     Some(val)
@@ -568,7 +542,7 @@ fn parse_json_value_after_colon(s: &str, mut i: usize) -> Option<(String, usize)
     parse_quoted_str(s, i, b'"')
 }
 
-fn parse_quoted_str(s: &str, start: usize, quote: u8) -> Option<(String, usize)> {
+pub(super) fn parse_quoted_str(s: &str, start: usize, quote: u8) -> Option<(String, usize)> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&quote) {
         return None;
@@ -717,9 +691,6 @@ mod cache_tests {
             parse_quoted_str(r#""a \u00e9 b""#, 0, b'"'),
             Some(("a é b".to_string(), 12))
         );
-        let mut out = Vec::new();
-        extract_js_cmd_literals("cmd:é cmd:'ls'", &mut out);
-        assert_eq!(out, ["ls"]);
     }
 
     #[cfg(unix)]
@@ -792,6 +763,39 @@ mod cache_tests {
         assert_eq!(calls5.all.len(), 1);
         assert_eq!(calls5.all[0].cmd, "trm git stats!");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_growing_codex_session_keeps_its_saved_helpers_until_it_is_rewritten() {
+        let dir = env::temp_dir().join(format!("trm_audit_saved_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout.jsonl");
+        let row = |script: &str| {
+            format!("{{\"type\":\"custom_tool_call\",\"name\":\"exec\",\"input\":\"{script}\"}}\n")
+        };
+        let save = row("store('r',`async(cmd)=>tools.exec_command({cmd})`)");
+        let call = row("eval(load('r'))('trm git status')");
+        let mut cache = AuditCache::default();
+        let mut scan = |text: &str| {
+            fs::write(&file, text).unwrap();
+            let mut calls = Calls::default();
+            scan_file("codex", &file, true, false, &mut calls, &mut cache);
+            assert_eq!(calls.outputs.len(), text.matches("_output\"").count());
+            calls.all.len()
+        };
+        let output = "{\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"a\",\"output\":\"x\"}}";
+        let call = format!("{call}{output}\n");
+        assert_eq!(scan(&save), 0);
+        assert_eq!(scan(&format!("{save}{call}")), 1);
+        // The last line is not finished yet, then it is
+        let half = &call[..call.len() / 4];
+        // Whole but for its line end, a row counts, and once
+        assert_eq!(scan(&format!("{save}{call}{}", call.trim_end())), 2);
+        assert_eq!(scan(&format!("{save}{call}{half}")), 1);
+        assert_eq!(scan(&format!("{save}{call}{call}")), 2);
+        // A shorter file is another session, which saved nothing
+        assert_eq!(scan(&call), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod codex;
 mod matching;
 mod report;
 mod scan;
@@ -97,9 +98,43 @@ impl Piped {
     }
 }
 
+/// How much tool output an agent read, and how much its own limit hid from it.
+#[derive(Debug, Default, Clone)]
+struct OutputTotals {
+    calls: usize,
+    bytes: usize,
+    cut_calls: usize,
+    hidden_tokens: usize,
+}
+
+impl OutputTotals {
+    fn of(outputs: &[codex::Output], cutoff: Option<u64>, exclude_undated: bool) -> Self {
+        let mut totals = Self::default();
+        // A forked session repeats the calls before it
+        let mut seen = HashSet::new();
+        for output in outputs {
+            if is_early(output.ts, cutoff, exclude_undated) || !seen.insert(&output.call) {
+                continue;
+            }
+            totals.calls += 1;
+            totals.bytes += output.bytes;
+            totals.cut_calls += usize::from(output.hidden.is_some());
+            totals.hidden_tokens += output.hidden.unwrap_or(0);
+        }
+        totals
+    }
+
+    /// As Codex counts them
+    fn tokens(&self) -> usize {
+        self.bytes / 4
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct AuditBucket {
     piped: Piped,
+    /// Known for Codex only
+    output: OutputTotals,
     trm_read: usize,
     cat: usize,
     head: usize,
@@ -114,10 +149,13 @@ struct AuditBucket {
     trm_git: usize,
     git: usize,
     git_checks: usize,
-    /// `trm cat`, `head`, `tail`, `sed` and unlimited `trm grep`
+    /// `trm cat`, `head`, `tail`, `sed`, unlimited `trm grep` and short `trm ls`
     trm_exact: usize,
     trm_fs: usize,
+    /// Listings `trm ls` shortens
     ls: usize,
+    /// Those it prints as they are
+    ls_exact: usize,
     find: usize,
 }
 
@@ -125,7 +163,13 @@ impl AuditBucket {
     /// Calls whose output is what the command alone prints, with or without `trm`: nothing
     /// to save, so they are neither adoption nor bypasses
     fn exact(&self) -> usize {
-        self.cat + self.head + self.tail + self.sed_read + self.grep + self.trm_exact
+        self.cat
+            + self.head
+            + self.tail
+            + self.sed_read
+            + self.grep
+            + self.ls_exact
+            + self.trm_exact
     }
 
     fn build_bypasses(&self) -> usize {
@@ -212,9 +256,12 @@ pub struct AuditSummary {
 /// not before the cutoff. An undated one follows `exclude_undated`.
 fn mark_counted(calls: &mut [Call], cutoff: Option<u64>, exclude_undated: bool) {
     for call in calls {
-        let early = cutoff.is_some_and(|c| call.ts.map_or(exclude_undated, |ts| ts < c));
-        call.counted = call.recent && !early;
+        call.counted = call.recent && !is_early(call.ts, cutoff, exclude_undated);
     }
+}
+
+fn is_early(ts: Option<u64>, cutoff: Option<u64>, exclude_undated: bool) -> bool {
+    cutoff.is_some_and(|c| ts.map_or(exclude_undated, |ts| ts < c))
 }
 
 /// A shell command an agent ran.
@@ -238,6 +285,7 @@ struct Call {
 #[derive(Default)]
 struct Calls {
     all: Vec<Call>,
+    outputs: Vec<codex::Output>,
     /// Where each call with an ID sits in `all`
     by_id: HashMap<String, usize>,
 }

@@ -52,6 +52,11 @@ impl DeltaRead {
     fn load_slot(path: &str, enabled: bool, namespace: &str) -> Option<Self> {
         let dir = Config::home_dir().join(".cache/trm").join(namespace);
         let session = telemetry::detect_session()?;
+        // Another command would take the note about left-out lines for data, and what it
+        // reads was not shown to the agent
+        if crate::output::stdout_feeds_a_command() {
+            return None;
+        }
         let path = fs::canonicalize(path).ok()?;
         if path.to_str().is_some_and(crate::read::is_agent_instruction) {
             return None;

@@ -150,6 +150,49 @@ pub(crate) fn stdout_is_saved() -> bool {
     file.metadata().is_ok_and(|meta| meta.is_file()) && !is_agent_capture(&file)
 }
 
+/// Whether stdout is a pipe that the agent is not known to read itself: `trm … | grep`,
+/// `x=$(trm …)`. A shell gives such a command another output than its own, while a command
+/// the agent reads shares it with every shell above. In doubt, another command reads it.
+#[cfg(unix)]
+pub(crate) fn stdout_feeds_a_command() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    let stdout = io::stdout();
+    let Ok(file) = stdout.as_fd().try_clone_to_owned().map(std::fs::File::from) else {
+        return true;
+    };
+    if !file.metadata().is_ok_and(|meta| meta.file_type().is_fifo()) {
+        return false;
+    }
+    let Some(ours) = crate::sys::pipe_at(std::process::id(), 1) else {
+        return true;
+    };
+    let mut pid = std::os::unix::process::parent_id();
+    // More than any real chain of shells and wrappers
+    for _ in 0..32 {
+        let Some((parent, name)) = crate::sys::process(pid).filter(|_| pid > 1) else {
+            return true;
+        };
+        let shares = crate::sys::pipe_at(pid, 1).is_some_and(|pipe| pipe.0 == ours.0);
+        let is_shell = matches!(
+            name.trim_start_matches('-'),
+            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "busybox"
+        );
+        if !shares {
+            // Some shells become the last command of a pipeline, which then reads from us
+            return is_shell || crate::sys::pipe_at(pid, 0).is_some_and(|pipe| pipe.0 == ours.1);
+        }
+        pid = parent;
+    }
+    true
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stdout_feeds_a_command() -> bool {
+    true
+}
+
 /// Claude Code captures each command in
 /// `/tmp/claude-<uid>/<project>/<session>/tasks/<name>.output`. The whole path must
 /// match: the same names elsewhere are the user's files.

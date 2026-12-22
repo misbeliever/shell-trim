@@ -213,6 +213,11 @@ fn run_single(
                     _ => runs.push(vec![(first, last, since)]),
                 }
             }
+            // Nothing new in the request: the agent lost those lines, or its own limit on
+            // output hid them, so they are printed again
+            if matches!(&runs[..], [run] if run[0].0 == r.start && run[run.len() - 1].1 == end) {
+                runs.clear();
+            }
             // Seen ranges are sorted and disjoint, so their spans come in byte order
             let mut printed = 0;
             for run in &runs {
@@ -663,7 +668,8 @@ fn overlap_marker(
     let mut lines = bytes.split_inclusive(|&byte| byte == b'\n');
     let offset: usize = lines.by_ref().take(first - start).map(<[u8]>::len).sum();
     let length: usize = lines.take(last - first + 1).map(<[u8]>::len).sum();
-    let marker = format!("[trm: lines {first}-{last} unchanged; use --raw to reprint]\n");
+    let marker =
+        format!("[trm: lines {first}-{last} unchanged; use -r {first}-{last} to reprint]\n");
     (marker.len() < length).then_some((offset..offset + length, marker))
 }
 

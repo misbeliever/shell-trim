@@ -113,6 +113,91 @@ pub(crate) fn file_path(_: &File) -> Option<PathBuf> {
     None
 }
 
+/// The two ends of a pipe: the one looked at, then the other. Linux has one name for both.
+pub(crate) type Pipe = (u64, u64);
+
+/// The pipe a process of this user has open as `fd`, if it is one.
+#[cfg(target_os = "linux")]
+pub(crate) fn pipe_at(pid: u32, fd: u32) -> Option<Pipe> {
+    let link = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    let pipe = link.to_str()?.strip_prefix("pipe:[")?.strip_suffix(']')?;
+    let pipe = pipe.parse().ok()?;
+    Some((pipe, pipe))
+}
+
+/// A process's parent and the name of its program.
+#[cfg(target_os = "linux")]
+pub(crate) fn process(pid: u32) -> Option<(u32, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (name) state parent …`; a name may hold spaces and brackets
+    let (start, rest) = stat.rsplit_once(") ")?;
+    let (_, name) = start.split_once(" (")?;
+    Some((rest.split(' ').nth(1)?.parse().ok()?, name.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;
+    fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buffer: *mut u8, size: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pipe_at(pid: u32, fd: u32) -> Option<Pipe> {
+    const PROC_PIDFDPIPEINFO: i32 = 6;
+    // struct pipe_fdinfo: two u64 handles at byte 160
+    let mut info = [0u64; 23];
+    let size = size_of_val(&info) as i32;
+    // SAFETY: the buffer is writable, aligned for the struct, and its size is passed.
+    let read = unsafe {
+        proc_pidfdinfo(
+            pid.try_into().ok()?,
+            fd.try_into().ok()?,
+            PROC_PIDFDPIPEINFO,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    (read == size && info[20] != 0).then_some((info[20], info[21]))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process(pid: u32) -> Option<(u32, String)> {
+    const PROC_PIDTBSDINFO: i32 = 3;
+    // struct proc_bsdinfo: a u32 parent at byte 16, 16 bytes of name at byte 48
+    let mut info = [0u64; 17];
+    let size = size_of_val(&info) as i32;
+    // SAFETY: the buffer is writable, aligned for the struct, and its size is passed.
+    let read = unsafe {
+        proc_pidinfo(
+            pid.try_into().ok()?,
+            PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    let name: Vec<u8> = info[6..8]
+        .iter()
+        .flat_map(|word| word.to_ne_bytes())
+        .take_while(|&byte| byte != 0)
+        .collect();
+    let parent = u32::from_ne_bytes(info[2].to_ne_bytes()[..4].try_into().ok()?);
+    Some((parent, String::from_utf8_lossy(&name).into_owned()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn pipe_at(_: u32, _: u32) -> Option<Pipe> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn process(_: u32) -> Option<(u32, String)> {
+    None
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[test]

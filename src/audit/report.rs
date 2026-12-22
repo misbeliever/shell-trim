@@ -278,14 +278,19 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         total.trm_exact += b.trm_exact;
         total.trm_fs += b.trm_fs;
         total.ls += b.ls;
+        total.ls_exact += b.ls_exact;
         total.find += b.find;
         total.piped.merge(&b.piped);
     }
+    let output = by_agent
+        .get("codex")
+        .map(|b| b.output.clone())
+        .unwrap_or_default();
 
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
         outln!(
-            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{}}}",
+            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{},\"ls_exact\":{},\"codex_output\":{{\"calls\":{},\"tokens\":{},\"cut_calls\":{},\"hidden_tokens\":{}}}}}",
             files_scanned,
             total.trm_read,
             total.cat,
@@ -309,7 +314,12 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.adoption_pct(),
             total.piped.json(),
             total.git_checks,
-            total.exact()
+            total.exact(),
+            total.ls_exact,
+            output.calls,
+            output.tokens(),
+            output.cut_calls,
+            output.hidden_tokens
         );
         return Ok(());
     }
@@ -364,13 +374,14 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
 
     if total.exact() > 0 {
         outln!(
-            "  Exact output (outside adoption): {} (cat {}, head {}, tail {}, sed -n {}, grep {}, through trm {})",
+            "  Exact output (outside adoption): {} (cat {}, head {}, tail {}, sed -n {}, grep {}, ls {}, through trm {})",
             total.exact(),
             total.cat,
             total.head,
             total.tail,
             total.sed_read,
             total.grep,
+            total.ls_exact,
             total.trm_exact
         );
     }
@@ -385,6 +396,24 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             theme.dim("Piped (not in adoption):"),
             total.piped.total(),
             theme.dim(&format!("({})", total.piped.text()))
+        );
+    }
+
+    if output.calls > 0 {
+        let cut = if output.cut_calls == 0 {
+            String::new()
+        } else {
+            format!(
+                "; Codex cut {} of them ({:.1}%) and hid ~{} tokens",
+                output.cut_calls,
+                output.cut_calls as f64 * 100.0 / output.calls as f64,
+                style::fmt_compact(output.hidden_tokens)
+            )
+        };
+        outln!(
+            "  Codex tool output: ~{} tokens in {} calls{cut}",
+            style::fmt_compact(output.tokens()),
+            output.calls
         );
     }
 

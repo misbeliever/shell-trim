@@ -42,7 +42,7 @@ const CURSOR_FRONT_MATTER: &str = "---\ndescription: Always use trm for shell fi
 const CORE_RULE_LINES: &str = "\
 ## Shell Trimming (`trm`) — MANDATORY
 Always prefix these shell commands with `trm`: `grep`, `ls`, `find`, `git status`, `git diff`, `git log`, `swift`, `swiftc`, and `cargo`. Run `trm cargo test` and `trm swift test` directly.
-- Read a range with `trm read <file> -r A-B` or a symbol with `trm read <file> -s <symbol>`.
+- Read a range with `trm read <file> -r A-B` (exact lines, so no `--raw` or `sed -n`) or a symbol with `trm read <file> -s <symbol>`.
 - Use `--all` for more results or `--raw` for exact output. Do not wrap piped commands (`| tail`, `| head`, `| grep`, `| cut`): run them natively or pass `--raw` after the subcommand (`trm git --raw log`).";
 
 const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
@@ -80,16 +80,16 @@ pub(crate) fn on_path(bin: &str) -> bool {
 fn rule_block_for(agent: &str) -> String {
     let short = match agent {
         "codex" => Some((
-            "Use `trm read FILE -r A-B` or `-s SYMBOL`. Run exact pipelines natively.",
+            "Use `trm read FILE -r A-B` (exact lines, so no `--raw` or `sed -n`) or `-s SYMBOL`. Run exact pipelines natively.",
             "Trim first. Use `--all` or `--raw` only to recover missing output.",
         )),
         // Claude piped `trm` into `head` when told only to run pipelines natively
         "claude" => Some((
-            "Use `trm read FILE -r A-B` or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `Read` for images and PDFs.",
+            "Use `trm read FILE -r A-B` (exact lines, so no `--raw` or `sed -n`) or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `Read` for images and PDFs.",
             "Never pipe `trm` output (`| head`, `| tail`, `| grep`): run piped commands natively. Use `--all` or `--raw` only to recover missing output.",
         )),
         "agy" => Some((
-            "Use `trm read FILE -r A-B` or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `read_file` for images, PDFs, and small slices.",
+            "Use `trm read FILE -r A-B` (exact lines, so no `--raw` or `sed -n`) or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `read_file` for images, PDFs, and small slices.",
             "Never pipe `trm` output (`| head`, `| tail`, `| grep`): run piped commands natively. Use `--all` or `--raw` only to recover missing output.",
         )),
         _ => None,
@@ -1066,12 +1066,12 @@ mod tests {
     #[test]
     fn rule_blocks_do_not_grow_unnoticed() {
         for (agent, cap) in [
-            ("agy", 490),
-            ("claude", 470),
-            ("codex", 325),
-            ("copilot", 647),
-            ("cursor", 641),
-            ("pi", 647),
+            ("agy", 535),
+            ("claude", 515),
+            ("codex", 370),
+            ("copilot", 692),
+            ("cursor", 686),
+            ("pi", 692),
         ] {
             // The size without ripgrep, so the machine running the test does not matter
             let rg = if matches!(agent, "codex" | "claude" | "agy") {
@@ -1193,6 +1193,18 @@ mod tests {
             }
             // Shortening a read is `trm read`'s job, and stays advised
             assert!(block.contains("`trm read "), "{agent}: {block}");
+        }
+    }
+
+    #[test]
+    fn every_rule_block_says_a_range_needs_no_raw_or_sed() {
+        for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
+            let block = rule_block_for(agent);
+            let range = block.lines().find(|line| line.contains(" -r A-B`"));
+            assert!(
+                range.is_some_and(|line| line.contains("exact lines, so no `--raw` or `sed -n`")),
+                "{agent}: {block}"
+            );
         }
     }
 
