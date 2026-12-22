@@ -22,6 +22,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         opts.model_filter.as_deref(),
         opts.reread_window_secs,
         opts.recommend,
+        opts.recommend || opts.misses,
     ) {
         StatsLoad::EmptyLog => {
             if opts.json {
@@ -244,7 +245,8 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             "\nPossible trim misses (raw or full follow-up within {}s):",
             opts.reread_window_secs
         );
-        if snap.misses.is_empty() {
+        let unlisted = snap.unlisted_misses();
+        if snap.misses.is_empty() && unlisted.is_none() {
             outln!("  None detected.");
         } else {
             for m in snap.misses.iter().rev().take(20) {
@@ -263,6 +265,9 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                     m.delta_secs,
                     m.wasted_tokens
                 );
+            }
+            if let Some(note) = unlisted {
+                outln!("  {note}");
             }
         }
     }

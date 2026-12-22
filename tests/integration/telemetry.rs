@@ -2096,34 +2096,27 @@ fn only_automatic_rg_block_retries_can_recommend_disabling_auto_block() {
 }
 
 #[cfg(unix)]
-#[test]
-fn stats_compacts_eligible_fallback_fragments_without_blocking_search_cleanup() {
-    use std::os::unix::fs::symlink;
+struct Store {
+    home: PathBuf,
+    logs: PathBuf,
+}
 
-    let home = temp_dir("telemetry_compaction_cli");
-    let store = home.join("telemetry");
-    let logs = store.join("primary");
-    fs::create_dir_all(&logs).unwrap();
-    for ts in 1..=32 {
-        fs::write(
-            logs.join(format!("events.migrated-{ts}.jsonl")),
-            format!(
-                "{{\"ts\":{ts},\"cmd\":\"read\",\"path\":\"sample\",\"lang\":\"text\",\"req_mode\":\"raw\",\"eff_mode\":\"raw\",\"raw_bytes\":{ts},\"out_bytes\":{ts},\"raw_tokens\":1,\"out_tokens\":1}}\n"
-            ),
-        )
-        .unwrap();
+/// The default log layout, main and fallback, inside a folder of its own.
+#[cfg(unix)]
+impl Store {
+    fn new(name: &str) -> Self {
+        let home = temp_dir(name);
+        let logs = home.join("telemetry/primary");
+        fs::create_dir_all(&logs).unwrap();
+        Self { home, logs }
     }
-    let sentinel = home.join("unrelated");
-    fs::write(&sentinel, "keep me").unwrap();
-    let skipped = logs.join("events.migrated-compact.jsonl");
-    symlink(&sentinel, &skipped).unwrap();
 
-    let run = |args: &[&str]| {
+    fn run(&self, args: &[&str]) -> String {
         let output = trm_command()
-            .env("TRM_HOME", &home)
-            .env("TRM_TELEMETRY_DIR", &store)
+            .env("TRM_HOME", &self.home)
+            .env("TRM_TELEMETRY_DIR", self.home.join("telemetry"))
             .env_remove("TRM_NO_TELEMETRY")
-            .current_dir(&home)
+            .current_dir(&self.home)
             .args(args)
             .output()
             .unwrap();
@@ -2133,41 +2126,457 @@ fn stats_compacts_eligible_fallback_fragments_without_blocking_search_cleanup() 
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
-    };
-
-    // Block publication without interfering with the privacy cleanup.
-    let stage = logs.join(".events-compaction.tmp");
-    fs::create_dir(&stage).unwrap();
-    fs::write(home.join("sample"), "needle\n").unwrap();
-    run(&["grep", "needle", "sample"]);
-    assert!(logs.join("events.jsonl.search-text-removed").is_file());
-    assert!(logs.join(".events.lock").is_file());
-    assert!(store.join("fallback/.telemetry.lock").is_file());
-    assert!(!home.join(".local/share/trm").exists());
-    assert!(logs.join("events.migrated-1.jsonl").is_file());
-    fs::remove_dir(&stage).unwrap();
-
-    for _ in 0..2 {
-        let stats = run(&["stats", "--since", "all", "--json"]);
-        assert!(stats.starts_with("{\"events\":33,"), "{stats}");
-        assert!(stats.contains("\"raw_bytes\":528,"), "{stats}");
-        assert_eq!(
-            fs::read_dir(&logs)
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|entry| entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("events.migrated-compact-"))
-                .count(),
-            1
-        );
-        assert!(!(1..=32).any(|ts| logs.join(format!("events.migrated-{ts}.jsonl")).exists()));
-        assert_eq!(fs::read_link(&skipped).unwrap(), sentinel);
-        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep me");
     }
 
-    fs::remove_dir_all(&home).unwrap();
+    /// The files under `history/`, by date alone for records and `date.totals` for totals.
+    fn days(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.logs.join("history"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .map(|name| name.trim_end_matches(".jsonl").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn config(&self, text: &str) -> PathBuf {
+        let path = self.home.join(".config/trm/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+#[cfg(unix)]
+fn days_ago(days: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    (now / 86_400 - days) * 86_400
+}
+
+/// A busy day: an outline read again in full, a targeted read, `rg` retried with
+/// `--all`, a delta and a block, by two agents, and a retry that crosses midnight.
+#[cfg(unix)]
+fn busy_day(days: u64) -> String {
+    let start = days_ago(days);
+    let mut out = String::new();
+    let mut add = |ts: u64, agent: &str, cmd: &str, path: &str, modes: [&str; 2], extra: &str| {
+        out.push_str(&format!(
+            "{{\"ts\":{},\"cmd\":\"{cmd}\",\"agent\":\"{agent}\",\"session\":\"{agent}-{days}\",\"provider\":\"p\",\"model\":\"m\",\"path\":\"{path}\",\"lang\":\"rust\",\"req_mode\":\"{}\",\"eff_mode\":\"{}\",\"raw_bytes\":4000,\"out_bytes\":900,\"raw_tokens\":1053,\"out_tokens\":237,\"total_lines\":300{extra}}}\n",
+            start + ts, modes[0], modes[1]
+        ));
+    };
+    for agent in ["codex", "claude"] {
+        add(100, agent, "read", "/a.rs", ["auto", "outline"], "");
+        add(110, agent, "read", "/a.rs", ["raw", "raw"], "");
+        add(400, agent, "read", "/b.rs", ["auto", "outline"], "");
+        add(
+            410,
+            agent,
+            "read",
+            "/b.rs",
+            ["auto", "raw"],
+            ",\"range\":\"1-20\",\"overlap_bytes\":380",
+        );
+        add(
+            900,
+            agent,
+            "rg",
+            "rg",
+            ["auto", "grouped"],
+            ",\"fp\":\"f1\"",
+        );
+        add(905, agent, "rg", "rg", ["all", "all"], ",\"fp\":\"f1\"");
+        add(1500, agent, "read", "/c.rs", ["auto", "delta"], "");
+        add(1505, agent, "read", "/c.rs", ["raw", "raw"], "");
+        add(2500, agent, "rg", "rg", ["auto", "block"], ",\"fp\":\"f2\"");
+        add(86_390, agent, "read", "/night.rs", ["auto", "outline"], "");
+        // The next day
+        add(86_405, agent, "read", "/night.rs", ["raw", "raw"], "");
+    }
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn old_logs_of_every_kind_are_filed_by_day() {
+    use std::os::unix::fs::symlink;
+
+    let store = Store::new("telemetry_filing_cli");
+    let logs = &store.logs;
+    let record = |ts: u64| {
+        format!(
+            "{{\"ts\":{ts},\"cmd\":\"read\",\"path\":\"sample\",\"lang\":\"text\",\"req_mode\":\"raw\",\"eff_mode\":\"raw\",\"raw_bytes\":1,\"out_bytes\":1,\"raw_tokens\":1,\"out_tokens\":1}}\n"
+        )
+    };
+    let today = days_ago(0);
+    fs::write(
+        logs.join("events.jsonl"),
+        record(today) + &record(today - 5),
+    )
+    .unwrap();
+    fs::write(logs.join("events.migrated-1.jsonl"), record(today - 86_401)).unwrap();
+    // 0.3.35 was stopped while merging: the result counts, what it was made from does not
+    fs::write(logs.join("events.migrated-2.jsonl"), record(today + 1)).unwrap();
+    fs::write(
+        logs.join(".events-compaction.pending"),
+        format!(
+            "# trm compacted sources:events.migrated-2.jsonl events.migrated-3.jsonl\n{}{}",
+            record(today + 1),
+            record(today + 2)
+        ),
+    )
+    .unwrap();
+    let sentinel = store.home.join("unrelated");
+    fs::write(&sentinel, "keep me").unwrap();
+    let skipped = logs.join("events.migrated-compact.jsonl");
+    symlink(&sentinel, &skipped).unwrap();
+
+    fs::write(store.home.join("sample"), "needle\n").unwrap();
+    store.run(&["grep", "needle", "sample"]);
+    assert!(logs.join("events.jsonl.search-text-removed").is_file());
+    assert!(logs.join(".events.lock").is_file());
+    assert!(
+        store
+            .home
+            .join("telemetry/fallback/.telemetry.lock")
+            .is_file()
+    );
+    assert!(!store.home.join(".local/share/trm").exists());
+
+    for _ in 0..2 {
+        let stats = store.run(&["stats", "--json"]);
+        assert!(stats.starts_with("{\"events\":6,"), "{stats}");
+    }
+    assert_eq!(store.days().len(), 3, "{:?}", store.days());
+    assert!(!logs.join(".events-compaction.pending").exists());
+    assert!(!logs.join("events.migrated-1.jsonl").exists());
+    assert_eq!(fs::read_link(&skipped).unwrap(), sentinel);
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep me");
+
+    store.run(&["stats", "--reset"]);
+    assert!(!logs.join("history").exists());
+    let stats = store.run(&["stats", "--json"]);
+    assert!(stats.starts_with("{\"events\":0,"), "{stats}");
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "keep me");
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn size_no_longer_deletes_history() {
+    let store = Store::new("telemetry_large_history");
+    let padding = "x".repeat(20_000);
+    let records: String = (0..600)
+        .map(|n| {
+            format!(
+                "{{\"ts\":{},\"cmd\":\"read\",\"path\":\"/{padding}\",\"lang\":\"text\",\"req_mode\":\"auto\",\"eff_mode\":\"raw\",\"raw_bytes\":1,\"out_bytes\":1,\"raw_tokens\":1,\"out_tokens\":1}}\n",
+                days_ago(n % 20)
+            )
+        })
+        .collect();
+    assert!(records.len() > 11 * 1024 * 1024);
+    fs::write(store.logs.join("events.jsonl"), &records).unwrap();
+    for _ in 0..2 {
+        let stats = store.run(&["stats", "--json"]);
+        assert!(stats.starts_with("{\"events\":600,"), "{stats}");
+    }
+    let week = store.run(&["stats", "--since", "7d", "--json"]);
+    assert!(!week.starts_with("{\"events\":600,"), "{week}");
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn totals_give_the_same_figures_as_the_records_they_replace() {
+    let store = Store::new("telemetry_totals");
+    let records = [100, 99, 45, 44, 20, 2, 1].map(busy_day).concat();
+    fs::write(store.logs.join("events.jsonl"), &records).unwrap();
+    // The same records in one named log are always read in full
+    let named = store.home.join("named.jsonl");
+    fs::write(&named, &records).unwrap();
+    let in_full = |args: &[&str]| {
+        let out = telemetry_command(&named)
+            .env("TRM_HOME", &store.home)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Medians need single calls, so they cover the recent ones only
+    let sums = |report: String| {
+        report
+            .lines()
+            .filter(|line| !line.contains("Median"))
+            .map(|line| {
+                let (head, tail) = line
+                    .split_once("\"sized_calls\":")
+                    .unwrap_or((line, "\"rg_all_calls\""));
+                format!(
+                    "{head}{}\n",
+                    &tail[tail.find("\"rg_all_calls\"").unwrap()..]
+                )
+            })
+            .collect::<String>()
+    };
+    let reports: &[&[&str]] = &[
+        &["stats", "--json"],
+        &["stats", "--by-agent", "--by-model", "--by-lang"],
+        &["stats", "--agent", "codex", "--json"],
+        &["stats", "--since", "120d", "--json"],
+        &["stats", "--since", "30d", "--json"],
+        &["stats", "--since", "7d", "--json"],
+    ];
+    for round in 0..2 {
+        for args in reports {
+            let expected = sums(in_full(args));
+            assert_eq!(sums(store.run(args)), expected, "round {round}: {args:?}");
+        }
+    }
+    let json = in_full(&["stats", "--json"]);
+    for part in [
+        "\"events\":154,",
+        "\"trim_misses\":42,",
+        "\"outline_drilldowns\":14,",
+        "\"delta_raw_followups\":14,",
+        "\"repeated_line_reads\":14,",
+    ] {
+        assert!(json.contains(part), "{part} {json}");
+    }
+
+    // Past 90 days only the totals are left; younger days keep their records
+    let day = |days| {
+        let secs = days_ago(days);
+        let out = Command::new("date")
+            .args(["-u", "-r", &secs.to_string(), "+%F"])
+            .output();
+        let out = out.unwrap();
+        if out.status.success() {
+            return String::from_utf8(out.stdout).unwrap().trim().to_string();
+        }
+        let at = format!("@{secs}");
+        let out = Command::new("date")
+            .args(["-u", "-d", &at, "+%F"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let stored = store.days();
+    for days in [100, 99, 98] {
+        assert!(!stored.contains(&day(days)), "{stored:?}");
+        assert!(
+            stored.contains(&format!("{}.totals", day(days))),
+            "{stored:?}"
+        );
+    }
+    for days in [45, 44, 43] {
+        assert!(stored.contains(&day(days)), "{stored:?}");
+        assert!(
+            stored.contains(&format!("{}.totals", day(days))),
+            "{stored:?}"
+        );
+    }
+    assert!(
+        !stored.contains(&format!("{}.totals", day(2))),
+        "{stored:?}"
+    );
+
+    // Reports about single calls use every record that is left
+    let misses = store.run(&["stats", "--misses", "--since", "60d"]);
+    assert!(misses.contains("/night.rs"), "{misses}");
+
+    // Late records: a day with its records takes them, a closed day does not count twice
+    let events = |json: &str| -> usize {
+        let from = &json["{\"events\":".len()..];
+        from[..from.find(',').unwrap()].parse().unwrap()
+    };
+    fs::write(store.logs.join("events.migrated-late.jsonl"), busy_day(45)).unwrap();
+    let before = events(&store.run(&["stats", "--json"]));
+    assert_eq!(before, 154 + 22);
+    fs::write(store.logs.join("events.migrated-gone.jsonl"), busy_day(100)).unwrap();
+    for n in 0..32 {
+        fs::write(store.logs.join(format!("events.migrated-n{n}.jsonl")), "").unwrap();
+    }
+    assert_eq!(events(&store.run(&["stats", "--json"])), before);
+    assert!(!store.days().contains(&day(100)));
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn commands_recorded_while_logs_are_filed_all_count() {
+    let store = Store::new("telemetry_filing_race");
+    fs::write(store.home.join("sample"), "text\n").unwrap();
+    let writing = std::sync::atomic::AtomicBool::new(true);
+    let events = |json: String| -> usize {
+        let from = &json["{\"events\":".len()..];
+        from[..from.find(',').unwrap()].parse().unwrap()
+    };
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let (mut round, mut seen) = (0, 0);
+            while writing.load(std::sync::atomic::Ordering::Relaxed) {
+                round += 1;
+                // Enough old logs to make each report file everything
+                for n in 0..32 {
+                    let name = format!("events.migrated-{round}-{n}.jsonl");
+                    fs::write(store.logs.join(name), "").unwrap();
+                }
+                let now = events(store.run(&["stats", "--json"]));
+                assert!(now >= seen, "{now} after {seen}");
+                seen = now;
+            }
+        });
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        store.run(&["read", "sample"]);
+                    }
+                })
+            })
+            .collect();
+        let written: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+        writing.store(false, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert!(written.iter().all(Result::is_ok));
+    });
+    assert_eq!(events(store.run(&["stats", "--json"])), 100);
+    assert_eq!(store.days().len(), 1, "{:?}", store.days());
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_window_given_once_does_not_change_saved_totals() {
+    let start = days_ago(20);
+    let record = |ts: u64, mode: &str, shown: &str| {
+        format!(
+            "{{\"ts\":{},\"cmd\":\"read\",\"agent\":\"codex\",\"session\":\"s\",\"path\":\"/a.rs\",\"lang\":\"rust\",\"req_mode\":\"{mode}\",\"eff_mode\":\"{shown}\",\"total_lines\":300,\"raw_bytes\":4000,\"out_bytes\":900,\"raw_tokens\":1053,\"out_tokens\":237}}\n",
+            start + ts
+        )
+    };
+    // Read again in full after 400 s: a miss only for a window longer than the usual 180 s
+    let records = record(100, "auto", "outline") + &record(500, "raw", "raw");
+    let usual: (&[&str], &str) = (&["stats", "--json"], "\"trim_misses\":0,");
+    let longer: (&[&str], &str) = (
+        &["stats", "--window", "600", "--json"],
+        "\"trim_misses\":1,",
+    );
+    for (name, order) in [
+        ("telemetry_window_first", [longer, usual, longer]),
+        ("telemetry_window_later", [usual, longer, usual]),
+    ] {
+        let store = Store::new(name);
+        fs::write(store.logs.join("events.jsonl"), &records).unwrap();
+        for (args, expected) in order {
+            let stats = store.run(args);
+            assert!(stats.contains(expected), "{name} {args:?}: {stats}");
+        }
+        fs::remove_dir_all(&store.home).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn misses_known_only_from_totals_are_not_reported_as_none() {
+    let store = Store::new("telemetry_unlisted_misses");
+    fs::write(store.logs.join("events.jsonl"), busy_day(120)).unwrap();
+    let old = store.run(&["stats", "--misses"]);
+    assert!(old.contains("(6 possible trim misses"), "{old}");
+    assert!(!old.contains("None detected"), "{old}");
+    assert!(
+        old.contains("6 older misses are counted above but no longer listed."),
+        "{old}"
+    );
+
+    let recent = Store::new("telemetry_listed_misses");
+    fs::write(recent.logs.join("events.jsonl"), busy_day(3)).unwrap();
+    let listed = recent.run(&["stats", "--misses"]);
+    assert!(listed.contains("/night.rs"), "{listed}");
+    assert!(!listed.contains("no longer listed"), "{listed}");
+    for store in [store, recent] {
+        fs::remove_dir_all(&store.home).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn records_without_saved_totals_never_expire() {
+    let store = Store::new("telemetry_unsaved_totals");
+    fs::write(store.logs.join("events.jsonl"), busy_day(200)).unwrap();
+    store.config("[stats]\nhistory_days = 0\n");
+    store.run(&["stats"]);
+    let history = store.logs.join("history");
+    let days = store.days();
+    let totals: Vec<&String> = days.iter().filter(|d| d.ends_with(".totals")).collect();
+    assert_eq!(totals.len(), 2, "{days:?}");
+    // One day's totals are damaged and cannot be replaced; the other day's cannot be read
+    let (blocked, damaged) = (
+        history.join(format!("{}.jsonl", totals[0])),
+        history.join(format!("{}.jsonl", totals[1])),
+    );
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    fs::write(&damaged, "{\"records_bytes\":1").unwrap();
+    store.config("");
+    let stats = store.run(&["stats", "--json"]);
+    assert!(stats.starts_with("{\"events\":22,"), "{stats}");
+    assert_eq!(store.days(), days);
+
+    fs::remove_dir(&blocked).unwrap();
+    let stats = store.run(&["stats", "--json"]);
+    assert!(stats.starts_with("{\"events\":22,"), "{stats}");
+    assert_eq!(store.days().len(), 2, "only totals: {:?}", store.days());
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn records_expire_only_by_a_setting_that_could_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let store = Store::new("telemetry_expiry");
+    fs::write(
+        store.logs.join("events.jsonl"),
+        [400, 200, 10].map(busy_day).concat(),
+    )
+    .unwrap();
+    let with_records = |store: &Store| {
+        let days = store.days();
+        days.iter()
+            .filter(|name| !name.ends_with(".totals"))
+            .count()
+    };
+    let config = store.config("[stats]\nhistory_days = 0\n");
+    store.run(&["stats"]);
+    assert_eq!(with_records(&store), 6);
+    store.config("[stats]\nhistory_days = ninety\n");
+    store.run(&["stats"]);
+    assert_eq!(with_records(&store), 6);
+
+    // As in a sandbox that hides the home folder. Root reads everything
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&config).is_err() {
+        store.run(&["stats"]);
+        assert_eq!(with_records(&store), 6);
+    }
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    store.config("[stats]\nhistory_days = 300\n");
+    let all = store.run(&["stats", "--json"]);
+    assert_eq!(with_records(&store), 4);
+    store.config("[stats]\nhistory_days = 5\n");
+    store.run(&["stats"]);
+    assert_eq!(with_records(&store), 0);
+    let sums = |json: &str| json[..json.find("\"output_reduction\"").unwrap()].to_string();
+    assert_eq!(sums(&store.run(&["stats", "--json"])), sums(&all));
+    fs::remove_dir_all(&store.home).unwrap();
 }
 
 #[cfg(unix)]

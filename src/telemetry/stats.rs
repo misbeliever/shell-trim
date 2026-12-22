@@ -117,6 +117,15 @@ pub struct StatsSnapshot {
     pub recent_events: Vec<(u64, String, String, String, usize, usize)>, // ts, agent, cmd, path, raw_tok, out_tok
 }
 
+impl StatsSnapshot {
+    /// For misses that only the totals of older days still count.
+    pub fn unlisted_misses(&self) -> Option<String> {
+        let n = self.misses_count.saturating_sub(self.misses.len());
+        let (s, are) = if n == 1 { ("", "is") } else { ("es", "are") };
+        (n > 0).then(|| format!("{n} older miss{s} {are} counted above but no longer listed."))
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct RecommendationReport {
     pub actions: Vec<Recommendation>,
@@ -336,93 +345,71 @@ enum StatsLoad {
     },
 }
 
-fn compute_stats(
-    cutoff: Option<u64>,
-    agent_filter: Option<&str>,
-    model_filter: Option<&str>,
-    reread_window_secs: u64,
-    recommend: bool,
-) -> StatsLoad {
-    let mut cache = ModelTimelineCache::default();
-    compute_stats_with_cache(
-        cutoff,
-        agent_filter,
-        model_filter,
-        reread_window_secs,
-        recommend,
-        &mut cache,
-    )
+/// How many days a report reads in full; older ones come from their totals.
+const RECENT_DAYS: u64 = 14;
+/// Days before the window searched for the start of a session and its map.
+const LOOKBACK_DAYS: u64 = 7;
+
+/// Save the totals of each finished day before `recent` that has none, or that got late
+/// records since.
+fn summarize_days(recent: u64, now: u64, window: u64, model_cache: &mut ModelTimelineCache) {
+    for day in days() {
+        if day.number >= recent || day.records.is_none() || day.summarized {
+            continue;
+        }
+        let Some((mut events, mut next)) = day_with_next(day.number) else {
+            continue;
+        };
+        events.sort_by_key(|e| e.ts);
+        let owned = events.len();
+        // A retry just after midnight belongs to the call it repeats
+        let end = events.last().map_or(0, |e| e.ts);
+        next.retain(|e| e.ts >= end && e.ts - end <= window);
+        next.sort_by_key(|e| e.ts);
+        events.append(&mut next);
+        // Sessions are deleted sooner than totals: name their models now
+        enrich_models_from_sessions(&mut events, model_cache);
+        let rows = tally(&events, owned, now, window, &mut StatsSnapshot::default());
+        if !write_totals(&day, &rows) {
+            return; // read-only here, as in a sandbox
+        }
+    }
 }
 
-fn compute_stats_with_cache(
-    cutoff: Option<u64>,
-    agent_filter: Option<&str>,
-    model_filter: Option<&str>,
+/// Count the first `owned` events by group; the rest only show what followed them.
+/// The single calls worth listing go to `snap`.
+fn tally(
+    events: &[Event],
+    owned: usize,
+    now: u64,
     reread_window_secs: u64,
-    recommend: bool,
-    model_cache: &mut ModelTimelineCache,
-) -> StatsLoad {
-    let raw = read_all_logs();
-    if raw.trim().is_empty() {
-        return StatsLoad::EmptyLog;
-    }
-
-    let now = now_secs();
-    let mut earlier_maps = Vec::new();
-    let mut session_starts = BTreeMap::new();
-    let mut events: Vec<Event> = raw
-        .lines()
-        .filter_map(parse_event)
-        .filter_map(|event| {
-            if recommend && let Some(session) = event.session.as_ref().filter(|id| !id.is_empty()) {
-                let start = session_starts
-                    .entry((event.agent.clone(), session.clone()))
-                    .or_insert(event.ts);
-                *start = (*start).min(event.ts);
-            }
-            if cutoff.is_none_or(|cutoff| event.ts >= cutoff) {
-                Some(event)
-            } else {
-                if recommend && event.cmd == "map" {
-                    earlier_maps.push(event);
-                }
-                None
-            }
-        })
-        .collect();
-    enrich_models_from_sessions(&mut events, model_cache);
-    events.retain(|e| {
-        agent_filter.is_none_or(|af| e.agent.to_lowercase() == af)
-            && model_filter.is_none_or(|mf| e.model_key().to_lowercase().contains(mf))
-    });
-    if events.is_empty() {
-        return StatsLoad::EmptyFiltered;
-    }
-    events.sort_by_key(|e| e.ts);
-
-    let mut total_raw_bytes = 0usize;
-    let mut total_out_bytes = 0usize;
-    let mut snap = StatsSnapshot {
-        earlier_maps,
-        session_starts,
-        events_count: events.len(),
-        ..StatsSnapshot::default()
-    };
-
+    snap: &mut StatsSnapshot,
+) -> Rows {
     let mut reductions = Vec::new();
-    let mut rg_all_raw = 0;
-    let mut rg_all_output = 0;
-    let mut rg_all_retry_waste = 0;
+    let mut rows = Rows::new();
     let is_rg_all = |e: &Event| e.cmd == "rg" && e.path == "rg" && e.req_mode == "all";
-    for e in &events {
-        total_raw_bytes += e.raw_bytes;
-        total_out_bytes += e.out_bytes;
-        snap.raw_tokens += e.raw_tokens;
-        snap.out_tokens += e.out_tokens;
-        if is_rg_all(e) {
-            snap.rg_all_calls += 1;
-            rg_all_raw += e.raw_tokens;
-            rg_all_output += e.out_tokens;
+    let group = |e: &Event| Group {
+        cmd: e.cmd.clone(),
+        agent: e.agent.clone(),
+        model_key: e.model_key(),
+        lang: e.lang.clone(),
+        mode: e.display_mode().to_string(),
+        rg_all: is_rg_all(e),
+    };
+    for e in &events[..owned] {
+        let counts = rows.entry(group(e)).or_default();
+        counts.calls += 1;
+        counts.raw_bytes += e.raw_bytes;
+        counts.out_bytes += e.out_bytes;
+        counts.raw_tokens += e.raw_tokens;
+        counts.out_tokens += e.out_tokens;
+        if e.overlap_bytes > 0 {
+            counts.repeated_line_reads += 1;
+            counts.repeated_line_tokens += estimate_tokens_for_lang(e.overlap_bytes, &e.lang);
+        }
+        if e.eff_mode == "delta" {
+            counts.delta_stubs += 1;
+            counts.stub_tokens_avoided += e.raw_tokens.saturating_sub(e.out_tokens);
         }
         if e.raw_bytes > 0
             && !matches!(e.eff_mode.as_str(), "delta" | "block" | "symbol" | "slice")
@@ -430,26 +417,6 @@ fn compute_stats_with_cache(
             && !(e.cmd == "git" && matches!(e.path.as_str(), "git:status" | "git:log"))
         {
             reductions.push(e.raw_tokens as isize - e.out_tokens as isize);
-        }
-        let dmode = e.display_mode().to_string();
-        for b in [
-            snap.by_cmd.entry(e.cmd.clone()).or_default(),
-            snap.by_mode.entry(dmode).or_default(),
-            snap.by_agent.entry(e.agent.clone()).or_default(),
-            snap.by_model.entry(e.model_key()).or_default(),
-            snap.by_lang.entry(e.lang.clone()).or_default(),
-        ] {
-            b.reads += 1;
-            b.raw_tokens += e.raw_tokens;
-            b.out_tokens += e.out_tokens;
-        }
-        if e.overlap_bytes > 0 {
-            snap.repeated_line_reads += 1;
-            snap.repeated_line_tokens += estimate_tokens_for_lang(e.overlap_bytes, &e.lang);
-        }
-        if e.eff_mode == "delta" {
-            snap.delta_stubs += 1;
-            snap.stub_tokens_avoided += e.raw_tokens.saturating_sub(e.out_tokens);
         }
         if e.display_mode() == "pass" && e.raw_tokens >= LARGE_PASSTHROUGH_MIN_TOKENS {
             snap.large_passthroughs.push(LargePassthrough {
@@ -483,9 +450,10 @@ fn compute_stats_with_cache(
         }
         let previous = events[..i]
             .iter()
+            .enumerate()
             .rev()
-            .take_while(|e| next.ts.saturating_sub(e.ts) <= reread_window_secs)
-            .find(|e| {
+            .take_while(|(_, e)| next.ts.saturating_sub(e.ts) <= reread_window_secs)
+            .find(|(_, e)| {
                 e.cmd == next.cmd
                     && e.agent == next.agent
                     && e.session == next.session
@@ -495,11 +463,13 @@ fn compute_stats_with_cache(
                         e.fp == next.fp
                     }
             });
-        let Some(e) = previous else { continue };
+        let Some((_, e)) = previous.filter(|(at, _)| *at < owned) else {
+            continue;
+        };
         if e.eff_mode == "delta" {
             if is_read && next.req_mode == "raw" && (next.range.is_none() || next.range == e.range)
             {
-                snap.delta_raw_followups += 1;
+                rows.entry(group(e)).or_default().delta_raw_followups += 1;
                 snap.delta_retries
                     .push((e.ts, e.config_profile("delta").map(str::to_owned)));
             }
@@ -539,35 +509,20 @@ fn compute_stats_with_cache(
         if !drilldown && (is_symbol || (is_read && next.range.is_some() && coverage < 0.85)) {
             continue;
         }
-        for bucket in [
-            snap.by_cmd.entry(e.cmd.clone()).or_default(),
-            snap.by_mode
-                .entry(e.display_mode().to_string())
-                .or_default(),
-            snap.by_agent.entry(e.agent.clone()).or_default(),
-            snap.by_model.entry(e.model_key()).or_default(),
-            snap.by_lang.entry(e.lang.clone()).or_default(),
-        ] {
-            if drilldown {
-                bucket.drilldowns += 1;
-            } else {
-                bucket.misses += 1;
-                bucket.outline_misses += usize::from(outline_followup);
-                bucket.wasted_tokens += e.out_tokens;
-            }
-        }
+        let counts = rows.entry(group(e)).or_default();
         if drilldown {
-            snap.drilldowns += 1;
+            counts.drilldowns += 1;
             continue;
+        }
+        counts.misses += 1;
+        counts.outline_misses += usize::from(outline_followup);
+        counts.wasted_tokens += e.out_tokens;
+        if is_rg_all(e) || is_rg_all(next) {
+            counts.rg_all_retry_waste += e.out_tokens;
         }
 
         let delta = next.ts.saturating_sub(e.ts);
         let followup_mode = if is_read { "raw" } else { &next.req_mode };
-        snap.misses_count += 1;
-        snap.wasted_tokens += e.out_tokens;
-        if is_rg_all(e) || is_rg_all(next) {
-            rg_all_retry_waste += e.out_tokens;
-        }
         let model_key = e.model_key();
         let who = format_agent_model(&e.agent, &model_key);
         snap.misses.push(TrimMiss {
@@ -596,10 +551,24 @@ fn compute_stats_with_cache(
         ));
     }
 
-    snap.gross_saved = snap.raw_tokens as isize - snap.out_tokens as isize;
-    snap.net_saved = snap.gross_saved - snap.wasted_tokens as isize;
-    snap.gross_pct = pct(snap.gross_saved, snap.raw_tokens);
-    snap.net_pct = pct(snap.net_saved, snap.raw_tokens);
+    // Block expansions that no `trm read` followed. Other follow-ups are not recorded, and
+    // without a session id one agent's read could be taken for another's
+    for (i, e) in events[..owned].iter().enumerate() {
+        // A newer expansion may still get its read
+        let settled = now.saturating_sub(e.ts) > reread_window_secs;
+        if e.cmd == "rg" && e.eff_mode == "block" && e.session.is_some() && settled {
+            let counts = rows.entry(group(e)).or_default();
+            counts.block_expansions += 1;
+            let followed_by_read = events[i + 1..]
+                .iter()
+                .take_while(|n| n.ts.saturating_sub(e.ts) <= reread_window_secs)
+                .any(|n| n.cmd == "read" && n.agent == e.agent && n.session == e.session);
+            if !followed_by_read {
+                counts.turns_saved += 1;
+            }
+        }
+    }
+
     snap.sized_calls = reductions.len();
     if !reductions.is_empty() {
         reductions.sort_unstable();
@@ -607,34 +576,157 @@ fn compute_stats_with_cache(
         snap.median_reduction =
             Some((reductions[(reductions.len() - 1) / 2] as f64 + reductions[mid] as f64) / 2.0);
     }
-    if snap.rg_all_calls > 0 {
+    rows
+}
+
+/// Every figure of a report that is a sum. Returns the raw and printed bytes.
+fn add_up(rows: &Rows, snap: &mut StatsSnapshot) -> (usize, usize) {
+    let mut total = Counts::default();
+    let mut rg_all = Counts::default();
+    for (group, counts) in rows {
+        total.add(counts);
+        if group.rg_all {
+            rg_all.add(counts);
+        }
+        for bucket in [
+            snap.by_cmd.entry(group.cmd.clone()).or_default(),
+            snap.by_mode.entry(group.mode.clone()).or_default(),
+            snap.by_agent.entry(group.agent.clone()).or_default(),
+            snap.by_model.entry(group.model_key.clone()).or_default(),
+            snap.by_lang.entry(group.lang.clone()).or_default(),
+        ] {
+            bucket.reads += counts.calls;
+            bucket.raw_tokens += counts.raw_tokens;
+            bucket.out_tokens += counts.out_tokens;
+            bucket.misses += counts.misses;
+            bucket.wasted_tokens += counts.wasted_tokens;
+            bucket.drilldowns += counts.drilldowns;
+            bucket.outline_misses += counts.outline_misses;
+        }
+    }
+    snap.events_count = total.calls;
+    snap.raw_tokens = total.raw_tokens;
+    snap.out_tokens = total.out_tokens;
+    snap.misses_count = total.misses;
+    snap.wasted_tokens = total.wasted_tokens;
+    snap.drilldowns = total.drilldowns;
+    snap.delta_stubs = total.delta_stubs;
+    snap.stub_tokens_avoided = total.stub_tokens_avoided;
+    snap.delta_raw_followups = total.delta_raw_followups;
+    snap.repeated_line_reads = total.repeated_line_reads;
+    snap.repeated_line_tokens = total.repeated_line_tokens;
+    snap.block_expansions = total.block_expansions;
+    snap.turns_saved = total.turns_saved;
+
+    snap.gross_saved = snap.raw_tokens as isize - snap.out_tokens as isize;
+    snap.net_saved = snap.gross_saved - snap.wasted_tokens as isize;
+    snap.gross_pct = pct(snap.gross_saved, snap.raw_tokens);
+    snap.net_pct = pct(snap.net_saved, snap.raw_tokens);
+    snap.rg_all_calls = rg_all.calls;
+    if rg_all.calls > 0 {
         snap.rg_all_raw_share_pct =
-            (snap.raw_tokens > 0).then(|| pct(rg_all_raw as isize, snap.raw_tokens));
-        let remaining_raw = snap.raw_tokens - rg_all_raw;
+            (snap.raw_tokens > 0).then(|| pct(rg_all.raw_tokens as isize, snap.raw_tokens));
+        let remaining_raw = snap.raw_tokens - rg_all.raw_tokens;
         if remaining_raw > 0 {
-            let remaining_net = snap.net_saved - rg_all_raw as isize
-                + rg_all_output as isize
-                + rg_all_retry_waste as isize;
+            let remaining_net = snap.net_saved - rg_all.raw_tokens as isize
+                + rg_all.out_tokens as isize
+                + total.rg_all_retry_waste as isize;
             snap.net_pct_without_rg_all = Some(pct(remaining_net, remaining_raw));
         }
     }
+    (total.raw_bytes, total.out_bytes)
+}
 
-    // Block expansions that no `trm read` followed. Other follow-ups are not recorded, and
-    // without a session id one agent's read could be taken for another's
-    for (i, e) in events.iter().enumerate() {
-        // A newer expansion may still get its read
-        let settled = now.saturating_sub(e.ts) > reread_window_secs;
-        if e.cmd == "rg" && e.eff_mode == "block" && e.session.is_some() && settled {
-            snap.block_expansions += 1;
-            let followed_by_read = events[i + 1..]
-                .iter()
-                .take_while(|n| n.ts.saturating_sub(e.ts) <= reread_window_secs)
-                .any(|n| n.cmd == "read" && n.agent == e.agent && n.session == e.session);
-            if !followed_by_read {
-                snap.turns_saved += 1;
-            }
+fn compute_stats(
+    cutoff: Option<u64>,
+    agent_filter: Option<&str>,
+    model_filter: Option<&str>,
+    reread_window_secs: u64,
+    recommend: bool,
+    every_record: bool,
+) -> StatsLoad {
+    let mut cache = ModelTimelineCache::default();
+    compute_stats_with_cache(
+        cutoff,
+        agent_filter,
+        model_filter,
+        reread_window_secs,
+        recommend,
+        every_record,
+        &mut cache,
+    )
+}
+
+/// `every_record` reads single calls as far back as they are kept, not only recent ones.
+fn compute_stats_with_cache(
+    cutoff: Option<u64>,
+    agent_filter: Option<&str>,
+    model_filter: Option<&str>,
+    reread_window_secs: u64,
+    recommend: bool,
+    every_record: bool,
+    model_cache: &mut ModelTimelineCache,
+) -> StatsLoad {
+    let now = now_secs();
+    let usual_window = crate::config::Config::load().reread_window_secs;
+    // Saved totals count retries within the usual window, never one given for a single run
+    let every_record = every_record || reread_window_secs != usual_window;
+    let keep = crate::config::Config::history_days();
+    let today = now / DAY_SECS;
+    let recent = today.saturating_sub(keep.map_or(RECENT_DAYS, |days| days.min(RECENT_DAYS)));
+    maintain_logs();
+    summarize_days(recent, now, usual_window, model_cache);
+    if let Some(days) = keep {
+        expire_records(today.saturating_sub(days));
+    }
+    let history = read_history(Query {
+        cutoff,
+        detail_from: if every_record { 0 } else { recent },
+        lookback: if recommend { LOOKBACK_DAYS } else { 0 },
+    });
+    if !history.recorded {
+        return StatsLoad::EmptyLog;
+    }
+
+    let mut earlier_maps = Vec::new();
+    let mut session_starts = BTreeMap::new();
+    let mut events: Vec<Event> = Vec::new();
+    for event in history.events.iter().flat_map(|events| events.iter()) {
+        if recommend && let Some(session) = event.session.as_ref().filter(|id| !id.is_empty()) {
+            let start = session_starts
+                .entry((event.agent.clone(), session.clone()))
+                .or_insert(event.ts);
+            *start = (*start).min(event.ts);
+        }
+        if cutoff.is_none_or(|cutoff| event.ts >= cutoff) {
+            events.push(event.clone());
+        } else if recommend && event.cmd == "map" {
+            earlier_maps.push(event.clone());
         }
     }
+    enrich_models_from_sessions(&mut events, model_cache);
+    let wanted = |agent: &str, model_key: &str| {
+        agent_filter.is_none_or(|af| agent.to_lowercase() == af)
+            && model_filter.is_none_or(|mf| model_key.to_lowercase().contains(mf))
+    };
+    events.retain(|e| wanted(&e.agent, &e.model_key()));
+    events.sort_by_key(|e| e.ts);
+
+    let mut snap = StatsSnapshot {
+        earlier_maps,
+        session_starts,
+        ..StatsSnapshot::default()
+    };
+    let mut rows = tally(&events, events.len(), now, reread_window_secs, &mut snap);
+    for (group, counts) in history.totals.into_iter().flatten() {
+        if wanted(&group.agent, &group.model_key) {
+            rows.entry(group).or_default().add(&counts);
+        }
+    }
+    if rows.is_empty() {
+        return StatsLoad::EmptyFiltered;
+    }
+    let (total_raw_bytes, total_out_bytes) = add_up(&rows, &mut snap);
 
     // 7-day savings sparkline buckets (oldest -> newest)
     let mut daily = vec![0usize; 7];
@@ -720,7 +812,7 @@ pub fn load_snapshot_with_cache(
 ) -> StatsSnapshot {
     let cutoff = since_secs.map(|d| now_secs().saturating_sub(d));
     let window = crate::config::Config::load().reread_window_secs;
-    match compute_stats_with_cache(cutoff, None, None, window, true, model_cache) {
+    match compute_stats_with_cache(cutoff, None, None, window, true, false, model_cache) {
         StatsLoad::Ready { snap, .. } => *snap,
         _ => StatsSnapshot::default(),
     }
@@ -728,7 +820,7 @@ pub fn load_snapshot_with_cache(
 
 pub fn load_report_stats(cutoff: Option<u64>) -> (StatsSnapshot, Vec<Event>) {
     let window = crate::config::Config::load().reread_window_secs;
-    match compute_stats(cutoff, None, None, window, false) {
+    match compute_stats(cutoff, None, None, window, false, true) {
         StatsLoad::Ready { snap, events, .. } => (*snap, events),
         _ => (StatsSnapshot::default(), Vec::new()),
     }

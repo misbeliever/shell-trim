@@ -1,7 +1,8 @@
-//! Recording events: the local logs, their locks, privacy and size limits.
+//! Recording events: the local logs, their locks, privacy, history and size limits.
 
 mod event;
 mod fingerprint;
+mod history;
 mod identity;
 mod location;
 mod maintenance;
@@ -10,15 +11,20 @@ pub use event::*;
 pub use fingerprint::command_fingerprint;
 pub(crate) use fingerprint::logged_search_fingerprint;
 use fingerprint::{fingerprint_key, search_fingerprint};
+pub(crate) use history::recorded_events;
+pub(super) use history::{
+    Counts, DAY_SECS, Group, Query, Rows, day_with_next, days, expire_records, read_history,
+    write_totals,
+};
 use identity::detect_provider_and_model;
 pub(super) use identity::infer_provider;
 pub(crate) use identity::{detect_agent, detect_session};
 pub(crate) use location::command_location;
 use location::{grep_location, rg_location};
-use maintenance::{MAX_LOG_BYTES, maintain_logs};
+use maintenance::{FILE_ON_WRITE_BYTES, MAX_NAMED_LOG_BYTES, MAX_UNFILED_BYTES};
+pub(super) use maintenance::{maintain_logs, move_fallback, reset_logs};
 #[cfg(test)]
-pub(super) use maintenance::{move_fallback, prune_logs, reset_telemetry_files};
-pub(super) use maintenance::{read_all_logs, reset_logs};
+pub(super) use maintenance::{prune_logs, reset_telemetry_files};
 
 use crate::config::{Config, ConfigSnapshot};
 use std::env;
@@ -30,19 +36,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Index of logged `trm` executions keyed by `(session_id, cmd)` -> sorted `(ts, identity)`
 /// entries: the search fingerprint for `rg`, otherwise the logged path.
 /// Used by `audit` to recognize pre-hook raw commands that `trm hook` rewrote at runtime.
-pub(crate) fn load_session_cmd_timestamps()
--> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
-    let raw = read_all_logs();
+/// Reads whole days, from the one that holds `since`.
+pub(crate) fn load_session_cmd_timestamps(
+    since: u64,
+) -> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
+    maintain_logs();
+    let history = read_history(Query {
+        cutoff: Some(since),
+        detail_from: 0,
+        lookback: 0,
+    });
     let mut index: std::collections::HashMap<(String, String), Vec<(u64, String)>> =
         std::collections::HashMap::new();
-    for ev in raw.lines().filter_map(parse_event) {
+    for ev in history.events.iter().flat_map(|events| events.iter()) {
         // A search is identified by its fingerprint; without one it matches no call
-        let identity = if ev.cmd == "rg" { ev.fp } else { Some(ev.path) };
-        if let (Some(sid), Some(identity)) = (ev.session, identity) {
+        let identity = if ev.cmd == "rg" {
+            ev.fp.as_ref()
+        } else {
+            Some(&ev.path)
+        };
+        if let (Some(sid), Some(identity)) = (&ev.session, identity) {
             index
-                .entry((sid, ev.cmd))
+                .entry((sid.clone(), ev.cmd.clone()))
                 .or_default()
-                .push((ev.ts, identity));
+                .push((ev.ts, identity.clone()));
         }
     }
     for v in index.values_mut() {
@@ -271,9 +288,12 @@ fn open_log_readonly(path: &Path) -> Option<File> {
 
 fn read_log(path: &Path) -> Option<String> {
     let mut file = open_log_readonly(path)?;
-    let mut content = String::new();
-    file.read_to_string(&mut content).ok()?;
-    Some(content)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8(bytes).unwrap_or_else(|e| {
+        // One damaged record must not hide the rest of the log
+        String::from_utf8_lossy(e.as_bytes()).into_owned()
+    }))
 }
 
 #[cfg(unix)]
@@ -309,9 +329,15 @@ pub(super) fn append_line(path: &Path, line: &str) -> bool {
     if file.write_all(record.as_bytes()).is_err() {
         return false;
     }
-    let oversized = file
-        .metadata()
-        .is_ok_and(|meta| meta.len() > MAX_LOG_BYTES as u64);
+    let limit = if fallback_log_path().is_none() {
+        MAX_NAMED_LOG_BYTES
+    } else if path == primary_log_path() && shared_lock.is_some() && primary_lock.is_some() {
+        FILE_ON_WRITE_BYTES
+    } else {
+        // Filing needs both locks. Trying again on every command would only cost time
+        MAX_UNFILED_BYTES
+    };
+    let oversized = file.metadata().is_ok_and(|meta| meta.len() > limit);
     drop((shared_lock, primary_lock));
     if oversized {
         maintain_logs();

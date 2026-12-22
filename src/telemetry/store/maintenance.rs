@@ -1,47 +1,33 @@
-//! Migrate fallback logs, compact archives, remove old search text, and enforce size limits.
+//! Collect fallback logs, remove old search text, and limit logs that cannot be filed.
 
 use super::{
-    claimed_fallback_paths, fallback_log_path, legacy_fallback_log_path, migrated_log_paths,
-    migrated_log_paths_in, open_log_readonly, owned_regular_file, parse_event, prepare_log_path,
-    primary_log_path, primary_telemetry_lock, read_log, serialize_event, telemetry_lock,
-    write_private_new,
+    claimed_fallback_paths, fallback_log_path, history, legacy_fallback_log_path,
+    migrated_log_paths, open_log_readonly, owned_regular_file, parse_event, primary_log_path,
+    primary_telemetry_lock, read_log, serialize_event, telemetry_lock, write_private_new,
 };
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Every local log copy as one text, after fallback logs are moved and old data pruned.
-pub(in crate::telemetry) fn read_all_logs() -> String {
-    flush_fallback_into_primary();
-    maintain_logs();
-    let fallback_lock = telemetry_lock(true);
-    let include_fallback = fallback_lock.is_some();
-    // Archived logs can be read without the fallback lock. Exclude live
-    // fallback files in that case so a concurrent migration cannot double-count.
-    let lock = fallback_lock.or_else(|| primary_telemetry_lock(true));
-    let primary = primary_log_path();
-    let mut raw = read_log(&primary).unwrap_or_default();
-    if let Some(dir) = fallback_log_path().and_then(|_| primary.parent()) {
-        if lock.is_some() {
-            raw.push_str(&read_migrated_logs(dir, migrated_log_paths_in(dir)));
-        } else {
-            raw.push_str(&read_migrated_logs_unlocked(dir, read_migrated_logs));
-        }
-    }
+/// Every log whose records are not filed under a day yet. The fallback logs are left out
+/// without their lock, so that a concurrent move cannot count them twice.
+pub(super) fn unfiled_logs(include_fallback: bool) -> Vec<PathBuf> {
+    let mut paths = vec![primary_log_path()];
+    paths.extend(migrated_log_paths());
     if include_fallback {
-        for path in [fallback_log_path(), legacy_fallback_log_path()]
-            .into_iter()
-            .flatten()
-            .chain(claimed_fallback_paths())
-        {
-            if let Some(records) = read_log(&path) {
-                raw.push_str(&records);
-            }
-        }
+        paths.extend(fallback_logs());
     }
-    raw
+    paths
+}
+
+fn fallback_logs() -> Vec<PathBuf> {
+    [fallback_log_path(), legacy_fallback_log_path()]
+        .into_iter()
+        .flatten()
+        .chain(claimed_fallback_paths())
+        .collect()
 }
 
 /// Delete every local log copy and return the main log's path.
@@ -68,10 +54,13 @@ pub(in crate::telemetry) fn move_fallback(fallback: &Path, dir: &Path) -> bool {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let migrated = dir.join(format!(
-        "events.migrated-{}-{nonce}.jsonl",
-        std::process::id()
-    ));
+    // Two moves in the same clock tick must not replace each other
+    let Some(migrated) = (nonce..nonce + 1000)
+        .map(|n| dir.join(format!("events.migrated-{}-{n}.jsonl", std::process::id())))
+        .find(|path| fs::symlink_metadata(path).is_err())
+    else {
+        return false;
+    };
     if fs::rename(fallback, &migrated).is_err() {
         return false;
     }
@@ -90,235 +79,103 @@ pub(in crate::telemetry) fn move_fallback(fallback: &Path, dir: &Path) -> bool {
     true
 }
 
-/// Move fallback logs into separate permanent files. Readers use the same lock,
-/// so each event is visible in exactly one location throughout the move.
-fn flush_fallback_into_primary() {
-    let Some(_) = fallback_log_path() else {
-        return;
-    };
-    let primary = primary_log_path();
-    let Some(_lock) = telemetry_lock(false) else {
-        return;
-    };
-    if !prepare_log_path(&primary) {
-        return;
-    }
-    let Some(dir) = primary.parent() else { return };
-    for fallback in [fallback_log_path(), legacy_fallback_log_path()] {
-        let Some(fallback) = fallback else { continue };
-        // Legacy paths are verified before and after the rename; EXDEV leaves source intact.
-        move_fallback(&fallback, dir);
-    }
-}
-
-/// All local logs together stay under this size; the oldest records go first.
-pub(super) const MAX_LOG_BYTES: usize = 10 * 1024 * 1024;
+/// A log named by `TRM_LOG_PATH` stays one file, so its oldest records go first.
+pub(super) const MAX_NAMED_LOG_BYTES: u64 = 10 * 1024 * 1024;
+/// Records that cannot be filed, as in a sandbox, stay under this size together.
+pub(super) const MAX_UNFILED_BYTES: u64 = 50 * 1024 * 1024;
+/// A command files the main log once it is this large; reports file it earlier.
+pub(super) const FILE_ON_WRITE_BYTES: u64 = 4 * 1024 * 1024;
+const FILE_ON_READ_BYTES: u64 = 1024 * 1024;
+const FILE_ON_READ_LOGS: usize = 32;
+/// Versions up to 0.3.35 merged old logs through this file.
 const COMPACTION_PENDING: &str = ".events-compaction.pending";
 const COMPACTION_STAGE: &str = ".events-compaction.tmp";
 const COMPACTION_HEADER: &str = "# trm compacted sources:";
-const COMPACTION_THRESHOLD: usize = 32;
 
-fn read_migrated_logs_unlocked(
-    dir: &Path,
-    mut read: impl FnMut(&Path, Vec<PathBuf>) -> String,
-) -> String {
-    let layout = || {
-        let pending = fs::symlink_metadata(dir.join(COMPACTION_PENDING)).is_ok();
-        let mut paths = migrated_log_paths_in(dir);
-        paths.sort_unstable();
-        (pending, paths)
-    };
-    let mut before = layout();
-    // Sandboxed readers can lack both locks. Keep the existing best-effort
-    // behavior if the layout continues to change after bounded retries.
-    for _ in 0..2 {
-        let records = read(dir, before.1.clone());
-        let after = layout();
-        if before == after {
-            return records;
-        }
-        before = after;
-    }
-    read(dir, before.1)
-}
-
-fn read_migrated_logs(dir: &Path, paths: Vec<PathBuf>) -> String {
-    let pending = read_pending_compaction(dir);
-    let mut records: String = paths
-        .into_iter()
-        .filter(|path| {
-            pending
-                .as_ref()
-                .is_none_or(|(sources, _)| !sources.contains(path))
-        })
-        .filter_map(|path| {
-            let mut records = read_log(&path)?;
-            if records.starts_with(COMPACTION_HEADER) {
-                let end = records.find('\n')?;
-                records.drain(..=end);
-            }
-            Some(records)
-        })
-        .collect();
-    if let Some((_, pending_records)) = pending {
-        records.push_str(&pending_records);
-    }
-    records
-}
-
-fn read_pending_compaction(dir: &Path) -> Option<(std::collections::BTreeSet<PathBuf>, String)> {
-    let text = read_log(&dir.join(COMPACTION_PENDING))?;
-    let (header, records) = text.split_once('\n')?;
-    let mut sources = std::collections::BTreeSet::new();
-    for name in header.strip_prefix(COMPACTION_HEADER)?.split(' ') {
-        if !name.starts_with("events.migrated-")
-            || !name.ends_with(".jsonl")
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        {
-            return None;
-        }
-        sources.insert(dir.join(name));
-    }
-    Some((sources, records.to_owned()))
-}
-
-/// Both telemetry locks must be held. Publishing the pending file makes it the
-/// sole readable copy of its listed sources, even if cleanup is interrupted.
-fn compact_migrated_logs(dir: &Path) -> bool {
+/// Finish a merge that an older version left halfway: its result holds every record of
+/// the files it names, some of which may already be gone.
+fn finish_old_compaction(dir: &Path) -> bool {
     let pending = dir.join(COMPACTION_PENDING);
-    let stage = dir.join(COMPACTION_STAGE);
-    let sources = match fs::symlink_metadata(&pending) {
-        Ok(_) => match read_pending_compaction(dir) {
-            Some((sources, _)) => sources,
-            None => return false,
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let paths = migrated_log_paths_in(dir);
-            if paths.len() < COMPACTION_THRESHOLD {
-                return true;
-            }
-            let mut names = Vec::new();
-            let mut sources = std::collections::BTreeSet::new();
-            let mut records = String::new();
-            for path in &paths {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-                {
-                    continue;
-                }
-                let Some(text) = read_log(path) else {
-                    continue;
-                };
-                names.push(name);
-                sources.insert(path.clone());
-                for line in text
-                    .lines()
-                    .filter(|line| !line.starts_with(COMPACTION_HEADER))
-                {
-                    records.push_str(line);
-                    records.push('\n');
-                }
-            }
-            if names.len() < COMPACTION_THRESHOLD {
-                return true;
-            }
-            let contents = format!("{COMPACTION_HEADER}{}\n{records}", names.join(" "));
-            if remove_if_present(&stage).is_err()
-                || write_private_new(&stage, contents.as_bytes()).is_err()
-                || fs::rename(&stage, &pending).is_err()
-            {
-                return false;
-            }
-            sources
-        }
-        Err(_) => return false,
-    };
-    let Ok(directory) = File::open(dir) else {
+    if fs::symlink_metadata(&pending).is_err() {
+        return true;
+    }
+    let Some(text) = read_log(&pending) else {
         return false;
     };
-    // Make the complete pending copy durable before removing any originals.
-    if directory.sync_all().is_err() {
+    let Some(names) = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(COMPACTION_HEADER))
+    else {
+        return false;
+    };
+    let names: Vec<&str> = names.split(' ').collect();
+    if names
+        .iter()
+        .any(|name| !name.starts_with("events.migrated-") || name.contains('/'))
+    {
         return false;
     }
-    for source in sources {
-        if remove_if_present(&source).is_err() {
-            return false;
-        }
-    }
-    // Choose a fresh name so an unreadable older archive stays untouched.
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let archive = dir.join(format!(
-        "events.migrated-compact-{}-{nonce}.jsonl",
-        std::process::id()
-    ));
-    directory.sync_all().is_ok()
-        && fs::symlink_metadata(&archive).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        && fs::rename(pending, archive).is_ok()
-        && directory.sync_all().is_ok()
+    names
+        .iter()
+        .all(|name| remove_if_present(&dir.join(name)).is_ok())
+        && move_fallback(&pending, dir)
 }
 
-/// Remove stored search text and enforce the size limit across every log copy.
+/// Move records into day files when it is time, remove search text that older versions
+/// stored, and limit logs that cannot be filed.
 /// `true` only if every existing copy was reached and is now clean.
-pub(super) fn maintain_logs() -> bool {
+pub(in crate::telemetry) fn maintain_logs() -> bool {
     // The same locks writers use. Without a fallback both names are one file.
     let shared_lock = telemetry_lock(false);
-    let primary_lock = fallback_log_path()
-        .is_some()
-        .then(|| primary_telemetry_lock(false))
-        .flatten();
+    let primary = primary_log_path();
+    if fallback_log_path().is_none() {
+        return shared_lock.is_some()
+            && listable(&primary)
+            && prune_logs(&[primary], MAX_NAMED_LOG_BYTES as usize);
+    }
+    let primary_lock = primary_telemetry_lock(false);
     if shared_lock.is_none() && primary_lock.is_none() {
         return false;
     }
-    let all_locked =
-        shared_lock.is_some() && (fallback_log_path().is_none() || primary_lock.is_some());
+    let mut ready = shared_lock.is_some() && primary_lock.is_some();
+    if ready && let Some(logs) = primary.parent() {
+        ready = finish_old_compaction(logs);
+        let today = history::today();
+        let unfiled = unfiled_logs(true);
+        let size: u64 = unfiled
+            .iter()
+            .filter_map(|path| fs::symlink_metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum();
+        if ready
+            && (!history::filed_today(logs, today)
+                || size >= FILE_ON_READ_BYTES
+                || unfiled.len() >= FILE_ON_READ_LOGS)
+        {
+            history::file_records(logs, &fallback_logs(), today);
+        } else {
+            // `/tmp` does not survive a restart: keep those records safe in the meantime
+            for log in fallback_logs() {
+                move_fallback(&log, logs);
+            }
+        }
+    }
     // A folder that cannot be listed may hide older copies
-    let listed = [Some(primary_log_path()), fallback_log_path()]
-        .into_iter()
-        .flatten()
-        .filter_map(|log| log.parent().map(Path::to_path_buf))
-        .all(|dir| match fs::read_dir(dir) {
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        });
-    let mut paths = vec![primary_log_path()];
-    if fallback_log_path().is_some()
-        && let Some(dir) = paths[0].parent()
-        && fs::symlink_metadata(dir.join(COMPACTION_PENDING)).is_ok()
-        && (!all_locked || !compact_migrated_logs(dir))
-    {
-        return false;
-    }
-    paths.extend(migrated_log_paths());
-    if shared_lock.is_some() {
-        paths.extend(
-            [fallback_log_path(), legacy_fallback_log_path()]
-                .into_iter()
-                .flatten(),
-        );
-        paths.extend(claimed_fallback_paths());
-    }
-    let pruned = prune_logs(&paths, MAX_LOG_BYTES);
-    let clean = all_locked && listed && pruned;
-    if all_locked
-        && listed
-        && fallback_log_path().is_some()
-        && let Some(dir) = paths[0].parent()
-    {
-        compact_migrated_logs(dir);
-    }
-    clean
+    let listed = listable(&primary) && fallback_log_path().is_none_or(|log| listable(&log));
+    let logs = unfiled_logs(shared_lock.is_some());
+    prune_logs(&logs, MAX_UNFILED_BYTES as usize) && ready && listed
+}
+
+fn listable(log: &Path) -> bool {
+    log.parent().is_none_or(|dir| match fs::read_dir(dir) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    })
 }
 
 /// A record without its search text; `None` drops a record that cannot be cleaned.
-fn without_search_text(line: &str) -> Option<String> {
+pub(super) fn without_search_text(line: &str) -> Option<String> {
     if line.starts_with(COMPACTION_HEADER) {
         return None;
     }
@@ -438,6 +295,7 @@ pub(in crate::telemetry) fn reset_telemetry_files(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("could not list telemetry logs: {e}")),
         }
+        history::reset_history(dir)?;
         remove_if_present(&dir.join(COMPACTION_PENDING))?;
         remove_if_present(&dir.join(COMPACTION_STAGE))?;
     }
@@ -453,7 +311,7 @@ pub(in crate::telemetry) fn reset_telemetry_files(
     Ok(())
 }
 
-fn remove_if_present(path: &Path) -> Result<(), String> {
+pub(super) fn remove_if_present(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(_) => fs::remove_file(path)
             .map_err(|e| format!("could not remove telemetry log {}: {e}", path.display())),
@@ -462,83 +320,5 @@ fn remove_if_present(path: &Path) -> Result<(), String> {
             "could not inspect telemetry log {}: {e}",
             path.display()
         )),
-    }
-}
-
-#[cfg(unix)]
-#[cfg(test)]
-mod compaction_tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn compaction_preserves_records_and_resumes_after_partial_cleanup() {
-        let dir = env::temp_dir().join(format!("trm_compaction_test_{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let mut expected = Vec::new();
-        for i in 0..COMPACTION_THRESHOLD {
-            let record = format!(r#"{{"ts":{i},"cmd":"read"}}"#);
-            write_private_new(
-                &dir.join(format!("events.migrated-{i}.jsonl")),
-                record.as_bytes(),
-            )
-            .unwrap();
-            expected.push(record);
-        }
-        write_private_new(&dir.join(COMPACTION_STAGE), b"interrupted staging write").unwrap();
-        let mut reads = 0;
-        let raw = read_migrated_logs_unlocked(&dir, |dir, paths| {
-            reads += 1;
-            if reads == 1 {
-                assert!(compact_migrated_logs(dir));
-            }
-            read_migrated_logs(dir, paths)
-        });
-        assert_eq!(reads, 2);
-        let archives = migrated_log_paths_in(&dir);
-        assert_eq!(archives.len(), 1);
-        let archive = &archives[0];
-        let archive_name = archive.file_name().unwrap().to_str().unwrap();
-        let mut actual: Vec<_> = raw.lines().map(str::to_owned).collect();
-        actual.sort();
-        expected.sort();
-        assert_eq!(actual, expected);
-        assert_eq!(
-            fs::metadata(archive).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(compact_migrated_logs(&dir));
-
-        let old_archive = read_migrated_logs(&dir, migrated_log_paths_in(&dir));
-        let remaining = "events.migrated-remaining.jsonl";
-        let removed = "events.migrated-removed.jsonl";
-        let later = "events.migrated-later.jsonl";
-        let remaining_record = "{\"ts\":100,\"cmd\":\"read\"}\n";
-        let removed_record = "{\"ts\":101,\"cmd\":\"read\"}\n";
-        let later_record = "{\"ts\":102,\"cmd\":\"read\"}\n";
-        write_private_new(&dir.join(remaining), remaining_record.as_bytes()).unwrap();
-        write_private_new(&dir.join(later), later_record.as_bytes()).unwrap();
-        // The pending bundle was published and one source removed before interruption.
-        let pending = format!(
-            "{COMPACTION_HEADER}{archive_name} {remaining} {removed}\n{old_archive}{remaining_record}{removed_record}"
-        );
-        write_private_new(&dir.join(COMPACTION_PENDING), pending.as_bytes()).unwrap();
-        let before = read_migrated_logs(&dir, migrated_log_paths_in(&dir));
-        assert_eq!(
-            before,
-            format!("{later_record}{old_archive}{remaining_record}{removed_record}")
-        );
-        assert!(compact_migrated_logs(&dir));
-        assert!(!archive.exists());
-        assert!(!dir.join(remaining).exists());
-        assert!(!dir.join(COMPACTION_PENDING).exists());
-        let after = read_migrated_logs(&dir, migrated_log_paths_in(&dir));
-        let sorted = |text: &str| {
-            let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
-            lines.sort();
-            lines
-        };
-        assert_eq!(sorted(&before), sorted(&after));
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -250,7 +250,7 @@ trm stats -s 7d -a -m -l --misses --recommend
 - `-j, --json` — output stats as JSON
 - `--misses` — list possible misses from raw or full follow-ups
 - `--recommend` — rank repeated operations by cumulative output tokens and suggest tuning or narrower commands
-- **Sandbox-safe logging:** writes to `~/.local/share/trm/events.jsonl` when writable, spills to `/tmp/trm-telemetry-<uid>/events.jsonl` inside sandboxed agent shells, and auto-merges into the persistent log when you run `trm stats`
+- **Sandbox-safe logging:** writes to `~/.local/share/trm/events.jsonl` when writable, spills to `/tmp/trm-telemetry-<uid>/events.jsonl` inside sandboxed agent shells, and auto-merges into the persistent log when you run `trm stats`. Records older than today's log are kept by day in `~/.local/share/trm/history/`
 - **Another location:** `TRM_TELEMETRY_DIR=<dir>` keeps both logs under one folder, `<dir>/primary/events.jsonl` and, when that cannot be written, `<dir>/fallback/events.jsonl`. `TRM_LOG_PATH=<file>` names a single log with no fallback and takes precedence
 
 ---
@@ -300,7 +300,11 @@ Adoption and bypasses come from local agent transcripts, which can predate your 
 
 ## Local telemetry
 
-**What the local log stores:** search patterns are never written. A search is labelled `rg` or `grep`, and retries are matched with a hash keyed by a random local `fingerprint.key`. For piped `rg` searches, the hash includes all matching rows before trimming. Inputs with identical matching rows can still look like retries. Piped `rg --raw` and piped `grep` retries cannot be verified because the native command writes directly to stdout, so they are excluded from retry matching. `trm audit` credits a hook-rewritten search only when that hash can be rebuilt from the transcript (Claude Code, which records the working folder); otherwise the call counts as not using `trm`. Text stored by older versions is removed on the first search or `trm stats` after upgrading; searches keep retrying until one cleanup of every log copy succeeds (marked by `<log file name>.search-text-removed` beside the log). The size limit is 10 MB across all log copies, oldest records dropped first. It is applied when `trm stats`, `trm ui`, `trm export` or `trm audit` reads the logs, and when a single log file passes 10 MB while being written; between those, the copies together can exceed it. `trm stats --reset` deletes all telemetry.
+**What the local log stores:** search patterns are never written. A search is labelled `rg` or `grep`, and retries are matched with a hash keyed by a random local `fingerprint.key`. For piped `rg` searches, the hash includes all matching rows before trimming. Inputs with identical matching rows can still look like retries. Piped `rg --raw` and piped `grep` retries cannot be verified because the native command writes directly to stdout, so they are excluded from retry matching. `trm audit` credits a hook-rewritten search only when that hash can be rebuilt from the transcript (Claude Code, which records the working folder); otherwise the call counts as not using `trm`. Text stored by older versions is removed on the first search or `trm stats` after upgrading; searches keep retrying until one cleanup of every log copy succeeds (marked by `<log file name>.search-text-removed` beside the log). `trm stats --reset` deletes all telemetry.
+
+**How long it is kept:** `trm stats`, `trm ui`, `trm export` and `trm audit` move records from the main log into `history/YYYY-MM-DD.jsonl`, one file per UTC day; a command does so itself once the main log passes 4 MB. Full records stay for 90 days (`history_days`; `0` keeps them all). Before they are deleted, the day's totals by command, agent, model, language and mode are saved in `history/YYYY-MM-DD.totals.jsonl`, which is kept for good and holds no paths or session names. Nothing is deleted when the config file cannot be read. One day holds at most 50 MB, so a runaway script cannot fill the disk or push out other days. Logs that cannot be moved there, as in a sandbox, are limited to 50 MB together, and a log named by `TRM_LOG_PATH` stays one file of at most 10 MB; both drop their oldest records first.
+
+A window shows what exists: `--since 30d` with six days of history covers six days. Sums always cover the whole window. To stay fast, `trm stats` and `trm ui` take days older than 14 days from their totals, so the median and lists of single calls cover the last 14 days; `--recommend`, `--misses` and `trm export` read every full record in the window. If a window starts partway through a day that only has totals, that day is left out. Totals count retries within `reread_window_secs` as set when they were saved; `--window` reads the full records again, so it changes only days that still have them.
 
 ## Configuration
 
@@ -317,6 +321,7 @@ rg_per_file = 6
 rg_max_chars = 180
 rg_auto_block = false
 reread_window_secs = 180
+history_days = 90
 ```
 
 In automatic mode, Markdown, JSON, and YAML files of at least 10 KiB (10,240 bytes) can use an outline even below the small-file line limit. The outline needs at least three headings or key entries and must be smaller than the full text. Set `outline_bytes = 0` to disable the byte rule. The earlier `markdown_outline_bytes` setting is accepted as an alias. Agent instruction files such as `AGENTS.md`, `CLAUDE.md`, and `SKILL.md` stay full in automatic mode. Explicit read modes and ranges take precedence.

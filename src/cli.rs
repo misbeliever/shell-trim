@@ -252,7 +252,7 @@ USAGE:
                                            --summary samples large JSON, --logs merges log lines;
                                            --summary also previews box tables (or run bare `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
-  trm ui [-s|--since 1h|24h|7d|all] [--once]  interactive terminal dashboard (alias: trm top)
+  trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health
   trm stats [options]                      (alias: trm gain)
   trm audit [options]                      scan Codex/Antigravity/Claude/Copilot/Pi logs for adoption %

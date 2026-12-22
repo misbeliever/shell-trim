@@ -18,6 +18,8 @@ pub struct Config {
     pub rg_max_chars: usize,
     pub rg_auto_block: bool,
     pub reread_window_secs: u64,
+    /// Days of full telemetry records to keep; `None` keeps them all.
+    pub history_days: Option<u64>,
 }
 
 pub(crate) struct ConfigSnapshot {
@@ -107,6 +109,7 @@ impl Default for Config {
             rg_max_chars: 180,
             rg_auto_block: false,
             reread_window_secs: 180,
+            history_days: Some(90),
         }
     }
 }
@@ -132,6 +135,16 @@ impl Config {
 
     pub fn load() -> Self {
         Self::load_from(&Self::path())
+    }
+
+    /// How many days of full records to keep. Records are deleted by this number, so a
+    /// config that exists but cannot be read, as in a sandbox, keeps everything.
+    pub fn history_days() -> Option<u64> {
+        match fs::read_to_string(Self::path()) {
+            Ok(content) => Self::parse(&content).history_days,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default().history_days,
+            Err(_) => None,
+        }
     }
 
     fn load_from(path: &std::path::Path) -> Self {
@@ -261,6 +274,10 @@ impl Config {
                     if let Ok(n) = val.parse() {
                         cfg.reread_window_secs = n;
                     }
+                }
+                // 0, or a value that cannot be read, deletes nothing
+                "history_days" | "stats.history_days" => {
+                    cfg.history_days = val.parse().ok().filter(|days| *days > 0);
                 }
                 _ => {}
             }

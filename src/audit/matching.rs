@@ -142,16 +142,18 @@ fn hooked_form(kind: ReadCmdKind) -> Option<(&'static str, ReadCmdKind)> {
     })
 }
 
+/// Agents whose commands `trm hook` can rewrite.
+pub(super) fn has_hook(agent: &str) -> bool {
+    matches!(agent, "agy" | "antigravity" | "claude")
+}
+
 /// The `(call, segment)` pairs the hook turned into `trm` runs. All calls take part,
 /// counted or not, so that none is credited with another's event.
 pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(usize, usize)> {
     // (whether it needs the hook, when, which segment) and the events it could be
     let mut wanting = Vec::new();
     for (index, call) in calls.iter().enumerate() {
-        let (true, Some(call_ts)) = (
-            matches!(call.agent.as_str(), "agy" | "antigravity" | "claude"),
-            call.ts,
-        ) else {
+        let (true, Some(call_ts)) = (has_hook(&call.agent), call.ts) else {
             continue;
         };
         for (part, segment) in classify_shell_command(&call.cmd).iter().enumerate() {

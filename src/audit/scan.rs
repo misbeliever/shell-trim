@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::JsonParser;
 
-use super::matching::count_calls;
+use super::matching::{count_calls, has_hook};
 use super::{AuditBucket, BypassSample, Call, Calls, mark_counted};
 
 pub(super) type ScanSessionsResult = (
@@ -77,9 +77,6 @@ pub(super) fn scan_sessions_with_cache(
     let mut files_scanned = 0usize;
     let mut runner_candidates = BTreeMap::new();
     let mut calls = Calls::default();
-    // Every event: a call before the cutoff still claims its own
-    let hook_events = crate::telemetry::load_session_cmd_timestamps();
-
     let want_agent = |name: &str| -> bool { agent_filter.is_none_or(|f| f == name) };
 
     if let Ok(custom) = env::var("TRM_AUDIT_DIR") {
@@ -130,6 +127,15 @@ pub(super) fn scan_sessions_with_cache(
     // Only now is it known when each call first ran. A call that only old files hold
     // stays out, as those files do
     mark_counted(&mut calls.all, cutoff, exclude_undated);
+    // The calls of the day before still claim their own events, though they do not count
+    let hook_events = calls
+        .all
+        .iter()
+        .filter(|call| call.counted && has_hook(&call.agent))
+        .filter_map(|call| call.ts)
+        .min()
+        .map(|first| crate::telemetry::load_session_cmd_timestamps(first.saturating_sub(86_400)))
+        .unwrap_or_default();
     count_calls(
         &calls.all,
         &hook_events,

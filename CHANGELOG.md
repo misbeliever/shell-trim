@@ -4,6 +4,8 @@
 
 ### Changes
 
+- **Keep months of statistics instead of days.** All records together were limited to 10 MB, which a busy setup fills in about six days, so `trm stats --since 30d` could never show a month. Records are now stored by day and kept in full for 90 days (`history_days` in the config), and each day's totals are kept for good. Older logs are moved over by the first report. An older `trm` on the same computer no longer sees records that were moved.
+- **Refresh `trm ui` faster, and add a 30-day window.** The dashboard reads each finished day once instead of the whole log on every refresh. With 90 days of history a refresh takes less processor time than six days did before.
 - **Shorter Claude rules.** `trm install --only claude` now writes a four-line block, about 45% shorter, in the Codex style. It drops the advice to run `trm grep <pattern> <path>`, which fails on a folder without `-r`, and says plainly not to pipe `trm` output. In A/B runs it answered as correctly as the old block and piped `trm` less often.
 - **Shorter Antigravity rules.** `trm install --only agy` now writes a four-line block, about 30% shorter (686 → 480 bytes with `rg`), matching the Codex/Claude style and forbidding piped `trm` output. In a 5-task live A/B benchmark on `gemini-4-neon-medium`, it kept 5/5 correctness with 0 native bypasses and 0 piped `trm` calls (both with and without the hook), cut premature `--raw`/`--all` calls from 3 to 1, and lowered total tokens by ~4.2%.
 

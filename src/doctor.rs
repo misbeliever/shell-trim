@@ -230,10 +230,8 @@ pub fn run() -> Result<(), String> {
     }
 
     let log_path = home.join(".local/share/trm/events.jsonl");
-    if log_path.exists() {
-        let lines = fs::read_to_string(&log_path)
-            .map(|s| s.lines().count())
-            .unwrap_or(0);
+    let lines = crate::telemetry::recorded_events();
+    if lines > 0 || log_path.exists() {
         outln!(
             "  [{}] telemetry: {} ({lines} events)",
             t.green("ok "),

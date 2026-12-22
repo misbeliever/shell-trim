@@ -21,6 +21,7 @@ const WINDOWS: &[(&str, Option<u64>)] = &[
     ("1h", Some(3_600)),
     ("24h", Some(86_400)),
     ("7d", Some(7 * 86_400)),
+    ("30d", Some(30 * 86_400)),
     ("all", None),
 ];
 
@@ -70,7 +71,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let mut win_idx = match opts.since_label.as_deref() {
         Some("1h") => 0,
         Some("7d") => 2,
-        Some("all") => 3,
+        Some("30d") => 3,
+        Some("all") => 4,
         _ => 1, // default 24h
     };
     let mut tab: usize = 0; // Overview, Agents, Misses, Live, Context, Recommendations
@@ -617,6 +619,34 @@ mod tests {
         render_live_tab(&theme, 130, false, &stats, &mut body);
         assert_eq!(body.len(), 3);
         assert!(body[1].ends_with("git:diff · ~/work/shell-trim"));
+    }
+
+    #[test]
+    fn the_misses_tab_does_not_call_older_misses_none() {
+        for (misses_count, expected) in [
+            (0, "None detected in this window."),
+            (3, "3 older misses are counted above but no longer listed."),
+        ] {
+            let mut stats = StatsSnapshot::default();
+            stats.misses_count = misses_count;
+            let tab = render_frame(
+                &Theme { color: false },
+                2,
+                "all",
+                None,
+                0,
+                0,
+                false,
+                false,
+                120,
+                40,
+                &stats,
+                &AuditSummary::default(),
+                &ContextSnapshot::default(),
+            );
+            assert!(tab.contains(expected), "{tab}");
+            assert_eq!(tab.contains("None detected"), misses_count == 0, "{tab}");
+        }
     }
 
     #[test]

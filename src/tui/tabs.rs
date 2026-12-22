@@ -244,7 +244,8 @@ pub(super) fn render_misses_tab(
     body: &mut Vec<String>,
 ) {
     body.push(t.bold("Possible trim misses (recent retries):"));
-    if stats.recent_misses.is_empty() {
+    let unlisted = stats.unlisted_misses();
+    if stats.recent_misses.is_empty() && unlisted.is_none() {
         body.push(t.green("  None detected in this window."));
     } else {
         for m in &stats.recent_misses {
@@ -253,6 +254,9 @@ pub(super) fn render_misses_tab(
                 t.dim("?"),
                 truncate(m, w.saturating_sub(6))
             ));
+        }
+        if let Some(note) = unlisted {
+            body.push(format!("  {}", t.dim(&note)));
         }
     }
     body.push(String::new());
@@ -274,7 +278,7 @@ pub(super) fn render_misses_tab(
         telemetry::LARGE_PASSTHROUGH_MIN_TOKENS
     )));
     if stats.large_passthroughs.is_empty() {
-        body.push(t.green("  No large outputs passed through untrimmed."));
+        body.push(t.green("  No recent large outputs passed through untrimmed."));
     } else {
         let now = telemetry::now_secs();
         let max_line = w.saturating_sub(6);
