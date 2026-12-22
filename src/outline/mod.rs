@@ -945,6 +945,78 @@ mod tests {
     }
 
     #[test]
+    fn raw_strings_do_not_hide_the_functions_after_them() {
+        let go = [
+            "func First() string {",
+            "\tsep := `\\`",
+            "\treturn sep",
+            "}",
+            "func Second() string {",
+            "\treturn `{`",
+            "}",
+            "func Third() int {",
+            "\treturn 3",
+            "}",
+        ];
+        let swift = [
+            "func one() -> String {",
+            "    let s = #\"a \"{ b\"#",
+            "    return s",
+            "}",
+            "func two() -> String {",
+            "    return \"\\(names[\"{\"] ?? \"{\")\"",
+            "}",
+            "func three() -> Int {",
+            "    return 3",
+            "}",
+        ];
+        for (lines, lang, names) in [
+            (
+                &go,
+                Language::Go,
+                [("First", 1, 4), ("Second", 5, 7), ("Third", 8, 10)],
+            ),
+            (
+                &swift,
+                Language::Swift,
+                [("one", 1, 4), ("two", 5, 7), ("three", 8, 10)],
+            ),
+        ] {
+            let expected = names.map(|(name, start, end)| (name, (start, end)));
+            assert_symbols(lines, lang, &expected);
+        }
+    }
+
+    #[test]
+    fn code_in_comments_is_dead_and_code_in_strings_is_not() {
+        let rust = [
+            "impl Dense {",
+            "    /*",
+            "    pub(crate) fn gone(&self) -> usize {",
+            "        1",
+            "    }",
+            "    */",
+            "    /// Kept.",
+            "    pub(crate) fn iter(&self) -> usize {",
+            "        2",
+            "    }",
+            "}",
+        ];
+        let outline = extract_outline(&rust, Language::Rust).join("\n");
+        assert!(!outline.contains("gone"), "{outline}");
+        assert_symbols(&rust, Language::Rust, &[("iter", (7, 10))]);
+        let js = [
+            "run(`",
+            "  function markersAt(time) {",
+            "    return time;",
+            "  }",
+            "`);",
+        ];
+        let outline = extract_outline(&js, Language::JavaScript).join("\n");
+        assert!(outline.contains("function markersAt(time)"), "{outline}");
+    }
+
+    #[test]
     fn js_template_text_does_not_end_a_declaration() {
         let js = [
             "export const findUser = (id) => sql`",

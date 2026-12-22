@@ -21,6 +21,7 @@ mod pipe;
 mod read;
 mod read_delta;
 mod repo_preferences;
+mod scanner;
 mod search;
 mod stream;
 mod style;

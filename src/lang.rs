@@ -20,8 +20,8 @@ pub enum Language {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommentStyle {
-    /// `//` and `/* ... */` (nested if `nested_block = true`)
-    Slash { nested_block: bool },
+    /// `//` and `/* ... */`
+    Slash,
     /// `#` line comments (Python, Shell, YAML, TOML)
     Hash { python_docstrings: bool },
     /// `--` and `/* ... */`
@@ -96,12 +96,12 @@ impl Language {
 
     pub fn comment_style(&self) -> CommentStyle {
         match self {
-            Language::Swift | Language::Rust => CommentStyle::Slash { nested_block: true },
-            Language::TypeScript | Language::JavaScript | Language::Go | Language::CLike => {
-                CommentStyle::Slash {
-                    nested_block: false,
-                }
-            }
+            Language::Swift
+            | Language::Rust
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Go
+            | Language::CLike => CommentStyle::Slash,
             Language::Python => CommentStyle::Hash {
                 python_docstrings: true,
             },

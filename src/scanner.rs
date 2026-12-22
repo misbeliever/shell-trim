@@ -1,0 +1,513 @@
+//! Tells code, text and comments apart in languages with `//` comments. The comment
+//! filter and the outlines both read files through it, so they cannot disagree.
+
+use crate::lang::Language;
+use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Code,
+    /// Strings, characters and regexes with their delimiters, and the delimiters of code
+    /// inside a string, such as `${` and `}`.
+    Text,
+    LineComment,
+    BlockComment {
+        doc: bool,
+    },
+}
+
+/// What closes the open string, and how it is read until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Quote {
+    byte: u8,
+    count: usize,
+    /// `#` after the closing quote; an escape needs as many after its backslash.
+    hashes: usize,
+    escapes: bool,
+    multiline: bool,
+}
+
+/// Code inside a string: `${…}` in a JS template, `\(…)` in Swift.
+#[derive(Debug, Clone, Copy)]
+struct Interpolation {
+    quote: Quote,
+    open: u8,
+    close: u8,
+    /// Brackets of the same kind opened inside it.
+    nested: usize,
+}
+
+/// What starts at a byte of code.
+enum Start {
+    Quote(Quote, usize),
+    /// A whole regex: the byte after it.
+    Regex(usize),
+    InterpolationEnd,
+    LineComment,
+    BlockComment {
+        doc: bool,
+    },
+}
+
+/// Regexes without an end on one line after which no more are looked for: each search
+/// reads to the end of the line, which takes very long on a long one.
+const MAX_UNCLOSED_REGEXES: usize = 100;
+
+/// Reads a file line by line and remembers what goes on over a line end.
+pub(crate) struct Scanner {
+    lang: Language,
+    /// Depth of `/*`, which only Swift and Rust nest, and whether it is a doc comment.
+    comment: usize,
+    doc: bool,
+    quote: Option<Quote>,
+    /// Innermost last.
+    interpolations: Vec<Interpolation>,
+    /// On the current line.
+    unclosed_regexes: usize,
+}
+
+impl Scanner {
+    pub(crate) fn new(lang: Language) -> Self {
+        Self {
+            lang,
+            comment: 0,
+            doc: false,
+            quote: None,
+            interpolations: Vec::new(),
+            unclosed_regexes: 0,
+        }
+    }
+
+    /// Between two lines: whether a block comment goes on.
+    pub(crate) fn in_comment(&self) -> bool {
+        self.comment > 0
+    }
+
+    /// Between two lines: whether a string goes on.
+    pub(crate) fn in_text(&self) -> bool {
+        self.quote.is_some()
+    }
+
+    /// Between two lines: whether code inside a string goes on.
+    pub(crate) fn in_interpolation(&self) -> bool {
+        !self.interpolations.is_empty()
+    }
+
+    /// Every part of the next line in order, leaving no gap. Parts of the same kind can
+    /// follow each other.
+    pub(crate) fn line(&mut self, line: &str, mut part: impl FnMut(Kind, Range<usize>)) {
+        self.unclosed_regexes = 0;
+        let mut at = 0;
+        while at < line.len() {
+            let (kind, end) = self.next(line, at);
+            part(kind, at..end);
+            at = end;
+        }
+        // A string that cannot go on ends here, closed or not
+        let ends = |quote: &Quote| !quote.multiline && !line.ends_with('\\');
+        if self.quote.as_ref().is_some_and(ends) {
+            self.quote = None;
+        }
+        if let Some(outermost) = self.interpolations.iter().position(|i| ends(&i.quote)) {
+            self.interpolations.truncate(outermost);
+            self.quote = None;
+        }
+    }
+
+    fn next(&mut self, line: &str, from: usize) -> (Kind, usize) {
+        let b = line.as_bytes();
+        if self.comment > 0 {
+            return (
+                Kind::BlockComment { doc: self.doc },
+                self.comment_end(b, from),
+            );
+        }
+        if let Some(quote) = self.quote {
+            return (Kind::Text, self.text_end(b, from, quote));
+        }
+        let mut i = from;
+        while i < b.len() {
+            let Some(start) = self.start(line, i) else {
+                if let Some(inside) = self.interpolations.last_mut() {
+                    if b[i] == inside.open {
+                        inside.nested += 1;
+                    } else if b[i] == inside.close {
+                        inside.nested -= 1;
+                    }
+                }
+                i += 1;
+                continue;
+            };
+            if i > from {
+                break; // the code before it is a part of its own
+            }
+            return match start {
+                Start::Quote(quote, len) => {
+                    self.quote = Some(quote);
+                    (Kind::Text, i + len)
+                }
+                Start::Regex(end) => (Kind::Text, end),
+                Start::InterpolationEnd => {
+                    self.quote = self.interpolations.pop().map(|inside| inside.quote);
+                    (Kind::Text, i + 1)
+                }
+                Start::LineComment => (Kind::LineComment, b.len()),
+                Start::BlockComment { doc } => {
+                    self.comment = 1;
+                    self.doc = doc;
+                    (Kind::BlockComment { doc }, i + 2)
+                }
+            };
+        }
+        (Kind::Code, i)
+    }
+
+    fn start(&mut self, line: &str, i: usize) -> Option<Start> {
+        let b = line.as_bytes();
+        let rest = &b[i..];
+        let js = matches!(self.lang, Language::TypeScript | Language::JavaScript);
+        let quote = |count, hashes, escapes, multiline| Quote {
+            byte: rest[0],
+            count,
+            hashes,
+            escapes,
+            multiline,
+        };
+        match rest[0] {
+            b'"' => {
+                let triple = matches!(self.lang, Language::Swift | Language::CLike)
+                    && rest.starts_with(b"\"\"\"");
+                let count = if triple { 3 } else { 1 };
+                let multiline = triple || self.lang == Language::Rust;
+                Some(Start::Quote(quote(count, 0, true, multiline), count))
+            }
+            b'\'' => {
+                // A Rust lifetime such as `'a` opens no character literal
+                let lifetime = self.lang == Language::Rust
+                    && rest
+                        .get(1)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                    && rest.get(2) != Some(&b'\'');
+                (!lifetime).then(|| Start::Quote(quote(1, 0, true, false), 1))
+            }
+            b'`' => {
+                let go = self.lang == Language::Go;
+                Some(Start::Quote(quote(1, 0, !go, go || js), 1))
+            }
+            b'r' if self.lang == Language::Rust => {
+                // `r"…"`, `r#"…"#`, `br"…"` and `cr"…"`, but not a name that ends in `r`
+                let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                let prefixed =
+                    i > 0 && matches!(b[i - 1], b'b' | b'c') && (i < 2 || !ident(b[i - 2]));
+                if i > 0 && ident(b[i - 1]) && !prefixed {
+                    return None;
+                }
+                let hashes = count_hashes(&rest[1..]);
+                (rest.get(1 + hashes) == Some(&b'"')).then(|| {
+                    let raw = Quote {
+                        byte: b'"',
+                        ..quote(1, hashes, false, true)
+                    };
+                    Start::Quote(raw, hashes + 2)
+                })
+            }
+            // Only the first of a run, so that a long one is counted once
+            b'#' if self.lang == Language::Swift && !b[..i].ends_with(b"#") => {
+                let hashes = count_hashes(rest);
+                let count = if rest[hashes..].starts_with(b"\"\"\"") {
+                    3
+                } else {
+                    usize::from(rest.get(hashes) == Some(&b'"'))
+                };
+                (count > 0).then(|| {
+                    let raw = Quote {
+                        byte: b'"',
+                        ..quote(count, hashes, true, count == 3)
+                    };
+                    Start::Quote(raw, hashes + count)
+                })
+            }
+            b'/' => match rest.get(1) {
+                Some(b'/') => Some(Start::LineComment),
+                Some(b'*') => Some(Start::BlockComment {
+                    doc: matches!(rest.get(2), Some(b'*' | b'!')) && !rest.starts_with(b"/**/"),
+                }),
+                _ if js
+                    && self.unclosed_regexes < MAX_UNCLOSED_REGEXES
+                    && starts_js_regex(line, i) =>
+                {
+                    let end = js_regex_end(b, i);
+                    self.unclosed_regexes += usize::from(end.is_none());
+                    end.map(Start::Regex)
+                }
+                _ => None,
+            },
+            c => self
+                .interpolations
+                .last()
+                .is_some_and(|inside| c == inside.close && inside.nested == 0)
+                .then_some(Start::InterpolationEnd),
+        }
+    }
+
+    fn comment_end(&mut self, b: &[u8], mut i: usize) -> usize {
+        let nests = matches!(self.lang, Language::Swift | Language::Rust);
+        while i < b.len() {
+            if b[i..].starts_with(b"*/") {
+                self.comment -= 1;
+                i += 2;
+                if self.comment == 0 {
+                    return i;
+                }
+            } else if nests && b[i..].starts_with(b"/*") {
+                self.comment += 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        i
+    }
+
+    fn text_end(&mut self, b: &[u8], mut i: usize, quote: Quote) -> usize {
+        let brackets = match (self.lang, quote.byte) {
+            (Language::TypeScript | Language::JavaScript, b'`') => Some((b'{', b'}')),
+            (Language::Swift, b'"') => Some((b'(', b')')),
+            _ => None,
+        };
+        while i < b.len() {
+            let mut opens = b[i] == b'$' && quote.byte == b'`' && b.get(i + 1) == Some(&b'{');
+            let mut next = i + 1;
+            if quote.escapes && b[i] == b'\\' && count_hashes(&b[i + 1..]) >= quote.hashes {
+                next += quote.hashes;
+                opens = quote.byte == b'"' && b.get(next) == Some(&b'(');
+                if !(opens && brackets.is_some()) {
+                    i = (next + 1).min(b.len());
+                    continue;
+                }
+            }
+            if opens && let Some((open, close)) = brackets {
+                self.quote = None;
+                self.interpolations.push(Interpolation {
+                    quote,
+                    open,
+                    close,
+                    nested: 0,
+                });
+                return next + 1;
+            }
+            if b[i] == quote.byte
+                && b[i..].iter().take(quote.count).all(|c| *c == quote.byte)
+                && b.len() - i >= quote.count
+                && count_hashes(&b[i + quote.count..]) >= quote.hashes
+            {
+                self.quote = None;
+                return i + quote.count + quote.hashes;
+            }
+            i += 1;
+        }
+        i
+    }
+}
+
+fn count_hashes(b: &[u8]) -> usize {
+    b.iter().take_while(|c| **c == b'#').count()
+}
+
+/// Whether the `/` at `at` can start a JS regex: it neither divides nor belongs to a JSX tag.
+fn starts_js_regex(line: &str, at: usize) -> bool {
+    let before = line[..at].trim_end();
+    let word = before
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+        .next();
+    let starts = match before.chars().next_back() {
+        _ if matches!(word, Some("return" | "typeof" | "case")) => true,
+        None => true,
+        Some('>') => before.ends_with("=>"),
+        Some(c) => "([{,=:;!&|?+-*%^~".contains(c),
+    };
+    starts && line.as_bytes().get(at + 1) != Some(&b'>')
+}
+
+/// Where the JS regex whose `/` is at `at` ends, or `None` if it does not on this line.
+fn js_regex_end(b: &[u8], at: usize) -> Option<usize> {
+    let mut in_class = false;
+    let mut i = at + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each line with its parts marked: code as it is, `‹text›`, and `«comment»`.
+    /// Parts of one kind that touch are marked as one.
+    fn marked(lang: Language, lines: &[&str]) -> Vec<String> {
+        let mut scanner = Scanner::new(lang);
+        lines
+            .iter()
+            .map(|line| {
+                let mut out = String::new();
+                let (mut last, mut end) = (None, 0);
+                let close = |last| match last {
+                    None | Some('c') => "",
+                    Some('t') => "›",
+                    Some(_) => "»",
+                };
+                scanner.line(line, |kind, part| {
+                    assert_eq!(part.start, end, "no gaps in {line}");
+                    end = part.end;
+                    let kind = match kind {
+                        Kind::Code => 'c',
+                        Kind::Text => 't',
+                        Kind::LineComment | Kind::BlockComment { .. } => '/',
+                    };
+                    if last != Some(kind) {
+                        out.push_str(close(last));
+                        out.push_str(match kind {
+                            'c' => "",
+                            't' => "‹",
+                            _ => "«",
+                        });
+                    }
+                    last = Some(kind);
+                    out.push_str(&line[part]);
+                });
+                assert_eq!(end, line.len(), "all of {line}");
+                out + close(last)
+            })
+            .collect()
+    }
+
+    /// The marks are the expectation: the scanner gets the same lines without them.
+    fn check(lang: Language, expected: &[&str]) {
+        let plain: Vec<String> = expected
+            .iter()
+            .map(|line| line.replace(['‹', '›', '«', '»'], ""))
+            .collect();
+        let lines: Vec<&str> = plain.iter().map(String::as_str).collect();
+        assert_eq!(marked(lang, &lines), expected);
+    }
+
+    #[test]
+    fn js_templates_regexes_and_comments() {
+        let lines = [
+            "a = ‹`x ${›b ? ‹`http://${›c‹}`› : ‹\"}\"} // no`›; «// yes»",
+            "b = ‹`${›{ a: { b: 1 } }.a‹}`›; «/* one */» c",
+            "d = ‹`${›items.map((i) => {",
+            "  return i; «// yes»",
+            "})‹} text // no›",
+            "‹}`›; e = f / g / h; «// yes»",
+            "i = ‹/[/`\"]+\\/{/›g; j = ‹'it\\'s // no'›;",
+            "«/* {»",
+            "«`'\" */» k = ‹'open›",
+            "l = 1; «// yes»",
+            "return ‹/`/›.test(m) && <br /> && </p>",
+            "m = ‹'goes on \\›",
+            "‹// no'›; «// yes»",
+        ];
+        check(Language::TypeScript, &lines);
+        check(Language::JavaScript, &lines);
+    }
+
+    #[test]
+    fn swift_strings_of_every_form() {
+        check(
+            Language::Swift,
+            &[
+                "a = ‹\"x \\(›b[‹\"k\"›] ?? ‹\"//\") y\"› «// yes»",
+                "b = ‹#\"a \"{ \\(no) \\#(›c(1)‹) \\\"#› «// yes»",
+                "d = ‹\"\"\"›",
+                "‹ \" // no \\(›e {",
+                "}‹) \"›",
+                "‹\"\"\"› «/* a /* b */ c»",
+                "«*/» f = ‹##\"\"\"›",
+                "‹\"\"\"#›",
+                "‹\"\"\"##› g",
+                "h = ‹\"\\(›open",
+                "i = 1 «// yes»",
+                "#if DEBUG",
+            ],
+        );
+    }
+
+    #[test]
+    fn rust_go_and_c_strings() {
+        check(
+            Language::Rust,
+            &[
+                "fn a<'b>(c: &'b str) { ‹'\"'›; ‹'\\''›; ‹b'{'› «// yes»"
+                    .replace("‹b'", "b‹'")
+                    .as_str(),
+                "r‹\"no\"›".replace("r‹", "‹r").as_str(),
+                "‹r#\"a \" // no›",
+                "‹\\\"#› for x in bar‹\"s\"› {}",
+                "‹\"goes on // no›",
+                "‹\\\" here\"›; r#type «/* a /* b */ c */» d",
+            ],
+        );
+        check(
+            Language::Go,
+            &[
+                "a := ‹`\\`› «// yes»",
+                "b := ‹`goes on // no›",
+                "‹\\`› + ‹\"\\\"\"› + ‹'\"'› / c / d",
+            ],
+        );
+        check(
+            Language::CLike,
+            &[
+                "a = ‹\"goes on \\›",
+                "‹// no\"›; «// yes»",
+                "#error can‹'t›",
+                "b = ‹\"\"\"›",
+                "‹ \" { // no›",
+                "‹\"\"\"›; c / d; «/** doc»",
+                "« * { */» e",
+            ],
+        );
+    }
+
+    #[test]
+    fn any_text_is_read_whole_and_in_linear_time() {
+        let bits = [
+            "\"", "'", "`", "/", "*", "\\", "#", "r", "${", "}", "(", ")", "é", "🦀", " ", "a",
+            "\\(", "=/[",
+        ];
+        let mut seed = 7u64;
+        for lang in [
+            Language::TypeScript,
+            Language::Swift,
+            Language::Rust,
+            Language::Go,
+            Language::CLike,
+        ] {
+            for _ in 0..2_000 {
+                let mut line = String::new();
+                for _ in 0..14 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    line.push_str(bits[(seed % bits.len() as u64) as usize]);
+                }
+                // `marked` checks that the parts are whole characters without gaps
+                marked(lang, &[&line, &line]);
+            }
+            for bit in bits {
+                let start = std::time::Instant::now();
+                marked(lang, &[&bit.repeat(100_000)]);
+                assert!(start.elapsed().as_secs() < 5, "{lang:?} {bit}");
+            }
+        }
+    }
+}

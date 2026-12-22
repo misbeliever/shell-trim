@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Read strings and comments the same way everywhere.** Shortened reads and outlines each had their own idea of where a string or a comment ends, and each got some cases wrong. Both now use one scanner:
+  - Shortened JavaScript and TypeScript files no longer lose the rest of a line after `//` in a template inside a template, such as `` `${ok ? `http://a` : b}` ``, or in a regex after `return`, such as `return /\byarn\//`.
+  - Go outlines no longer stop at a raw string that ends in a backslash, such as `` `\` ``. The functions after it were missing from `--outline`, and `-s` cut the function short.
+  - Swift outlines understand `#"…"#` strings and `\(…)` inside strings, so a quote or `{` in them no longer cuts a function short.
+- **Leave commented-out code out of outlines.** Functions, types and imports inside `/* … */`, often examples in documentation, were listed as if they were real.
+
 ## v0.3.36 — Months of Statistics and Whole Functions in Outlines
 
 ### Changes

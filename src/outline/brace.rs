@@ -1,221 +1,53 @@
 use super::compact_signature;
 use crate::lang::Language;
+use crate::scanner::{Kind, Scanner};
 
-/// Pre-compute for each line its brace delta (`{` minus `}`), whether `{` appeared, and
-/// whether it ends inside a JS template string. Braces in strings and comments are ignored.
-fn scan_braces(lines: &[&str], lang: Language) -> Vec<(i32, bool, bool)> {
-    let nested_block = matches!(lang, Language::Swift | Language::Rust);
-    let rust = lang == Language::Rust;
-    let js = matches!(lang, Language::TypeScript | Language::JavaScript);
-    let mut out = Vec::with_capacity(lines.len());
-    let mut block_depth: usize = 0;
-    let mut in_triple = false;
-    let mut in_backtick = false;
-    // Rust strings may span lines: plain ones, and raw `r#"…"#` with this many hashes
-    let mut in_double = false;
-    let mut raw_hashes: Option<usize> = None;
-    // The braces open inside each `${…}` of a JS template string, innermost last
-    let mut templates: Vec<u32> = Vec::new();
-
-    for raw in lines {
-        let b = raw.as_bytes();
-        let len = b.len();
-        let mut i = 0;
-        let mut delta: i32 = 0;
-        let mut saw_open = false;
-        if !rust {
-            in_double = false;
-        }
-        let mut in_single = false;
-
-        while i < len {
-            if let Some(hashes) = raw_hashes {
-                // No escapes inside: only `"` and the same number of `#` close it
-                if b[i] == b'"' && b[i + 1..].iter().take_while(|&&c| c == b'#').count() >= hashes {
-                    raw_hashes = None;
-                    i += 1 + hashes;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if block_depth > 0 {
-                if nested_block && i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
-                    block_depth += 1;
-                    i += 2;
-                    continue;
-                }
-                if i + 1 < len && b[i] == b'*' && b[i + 1] == b'/' {
-                    block_depth -= 1;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if in_triple {
-                if i + 2 < len && &b[i..i + 3] == b"\"\"\"" {
-                    in_triple = false;
-                    i += 3;
-                    continue;
-                }
-                if b[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if in_backtick {
-                if b[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if js && b[i..].starts_with(b"${") {
-                    in_backtick = false;
-                    templates.push(0);
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'`' {
-                    in_backtick = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_double {
-                if b[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'"' {
-                    in_double = false;
-                }
-                i += 1;
-                continue;
-            }
-            if in_single {
-                if b[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'\'' {
-                    in_single = false;
-                }
-                i += 1;
-                continue;
-            }
-
-            // Rust raw strings `r"…"`, `r#"…"#`, `br"…"` and `cr"…"`, as filter.rs reads them
-            if rust && b[i] == b'r' {
-                let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-                let prefixed =
-                    i > 0 && matches!(b[i - 1], b'b' | b'c') && (i < 2 || !ident(b[i - 2]));
-                let after_ident = i > 0 && ident(b[i - 1]) && !prefixed;
-                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-                if !after_ident && b.get(i + 1 + hashes) == Some(&b'"') {
-                    raw_hashes = Some(hashes);
-                    i += 2 + hashes;
-                    continue;
-                }
-            }
-            if i + 2 < len && &b[i..i + 3] == b"\"\"\"" {
-                in_triple = true;
-                i += 3;
-                continue;
-            }
-            if b[i] == b'"' {
-                in_double = true;
-                i += 1;
-                continue;
-            }
-            if b[i] == b'\'' {
-                let is_lifetime = lang == Language::Rust
-                    && i + 1 < len
-                    && (b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_')
-                    && !(i + 2 < len && b[i + 2] == b'\'');
-                if !is_lifetime {
-                    in_single = true;
-                }
-                i += 1;
-                continue;
-            }
-            if b[i] == b'`' {
-                in_backtick = true;
-                i += 1;
-                continue;
-            }
-            if i + 1 < len && b[i] == b'/' && b[i + 1] == b'/' {
-                break;
-            }
-            if i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
-                block_depth = 1;
-                i += 2;
-                continue;
-            }
-            if js
-                && b[i] == b'/'
-                && let Some(end) = js_regex_end(raw, i)
-            {
-                i = end;
-                continue;
-            }
-            if b[i] == b'{' {
-                if let Some(open) = templates.last_mut() {
-                    *open += 1;
-                }
-                delta += 1;
-                saw_open = true;
-            } else if b[i] == b'}' {
-                if templates.last() == Some(&0) {
-                    templates.pop();
-                    in_backtick = true;
-                } else {
-                    if let Some(open) = templates.last_mut() {
-                        *open -= 1;
-                    }
-                    delta -= 1;
-                }
-            }
-            i += 1;
-        }
-
-        out.push((delta, saw_open, js && in_backtick));
-    }
-
-    out
+/// What the outline needs to know about one line.
+struct LineInfo {
+    /// It starts inside a block comment, where code is dead. Code in a string is not:
+    /// tests and shaders keep whole functions there.
+    in_comment: bool,
+    /// `{` minus `}`, leaving out strings and comments.
+    delta: i32,
+    opens: bool,
+    /// Where its last code or string ends: before a closing comment and blanks.
+    code_end: usize,
+    /// It ends inside a string, whose text ends no declaration.
+    in_text: bool,
 }
 
-/// Where the JS regex literal whose `/` is at `at` ends, or `None` if that `/` divides or
-/// belongs to a JSX tag.
-fn js_regex_end(line: &str, at: usize) -> Option<usize> {
-    let before = line[..at].trim_end();
-    let word = before
-        .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-        .next();
-    let starts = match before.chars().next_back() {
-        _ if matches!(word, Some("return" | "typeof" | "case")) => true,
-        Some('<') => false,
-        Some('>') => before.ends_with("=>"),
-        last => crate::filter::is_regex_preceding_char(last),
-    };
-    let b = line.as_bytes();
-    if !starts || b.get(at + 1) == Some(&b'>') {
-        return None;
-    }
-    let mut in_class = false;
-    let mut i = at + 1;
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 1,
-            b'[' => in_class = true,
-            b']' => in_class = false,
-            b'/' if !in_class => return Some(i + 1),
-            _ => {}
+fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
+    let mut scanner = Scanner::new(lang);
+    let scan = |line: &&str| {
+        let in_comment = scanner.in_comment();
+        let (mut delta, mut opens, mut code_end) = (0, false, 0);
+        scanner.line(line, |kind, part| {
+            let (start, text) = (part.start, &line[part]);
+            if kind == Kind::Code {
+                for c in text.bytes() {
+                    match c {
+                        b'{' => {
+                            delta += 1;
+                            opens = true;
+                        }
+                        b'}' => delta -= 1,
+                        _ => {}
+                    }
+                }
+            }
+            if matches!(kind, Kind::Code | Kind::Text) && !text.trim().is_empty() {
+                code_end = start + text.trim_end().len();
+            }
+        });
+        LineInfo {
+            in_comment,
+            delta,
+            opens,
+            code_end,
+            in_text: scanner.in_text(),
         }
-        i += 1;
-    }
-    None
+    };
+    lines.iter().map(scan).collect()
 }
 
 /// Where the parameter list whose `(` is at byte `open` of line `idx` closes: that line,
@@ -226,43 +58,40 @@ fn params_end<'a>(
     idx: usize,
     open: usize,
 ) -> Option<(usize, &'a str)> {
-    let js = matches!(lang, Language::TypeScript | Language::JavaScript);
+    let mut scanner = Scanner::new(lang);
     let mut depth = 0usize;
-    let mut quote = None;
     for (end, line) in lines.iter().enumerate().skip(idx).take(SIGNATURE_MAX_LINES) {
-        let b = line.as_bytes();
-        let mut i = if end == idx { open } else { 0 };
-        // Only a template string goes on over a line end
-        quote = quote.filter(|&q| q == b'`');
-        while i < b.len() {
-            match (quote, b[i]) {
-                (_, b'\\') => i += 1,
-                (Some(q), c) => {
-                    if c == q {
-                        quote = None;
-                    }
-                }
-                (None, c @ (b'"' | b'\'' | b'`')) => quote = Some(c),
-                (None, b'/') if b.get(i + 1) == Some(&b'/') => break,
-                (None, b'/') if js => {
-                    if let Some(end) = js_regex_end(line, i) {
-                        i = end;
-                        continue;
-                    }
-                }
-                (None, b'(') => depth += 1,
-                (None, b')') => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some((end, line[i + 1..].trim()));
-                    }
-                }
-                _ => {}
+        let from = if end == idx { open } else { 0 };
+        let mut close = None;
+        scanner.line(&line[from..], |kind, part| {
+            if kind != Kind::Code || close.is_some() {
+                return;
             }
-            i += 1;
+            let start = from + part.start;
+            for (i, c) in line[from..][part].bytes().enumerate() {
+                match c {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close = Some(start + i);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if let Some(close) = close {
+            return Some((end, line[close + 1..].trim()));
         }
     }
     None
+}
+
+/// One line without its closing comment, read as if nothing goes on from the line above.
+fn code_part(line: &str, lang: Language) -> &str {
+    &line[..scan_lines(&[line], lang)[0].code_end]
 }
 
 const SIGNATURE_MAX_LINES: usize = 40;
@@ -348,7 +177,7 @@ fn c_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
         return None;
     }
     let (mut end, rest) = params_end(lines, Language::CLike, idx, open)?;
-    let mut text = strip_trailing_line_comment(rest, Language::CLike);
+    let mut text = code_part(rest, Language::CLike);
     let mut initializers = false;
     loop {
         let one_line = text.ends_with('}') && text.contains(") {");
@@ -365,7 +194,7 @@ fn c_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
         while lines.get(end)?.trim().is_empty() {
             end += 1;
         }
-        text = strip_trailing_line_comment(lines[end].trim(), Language::CLike);
+        text = code_part(lines[end].trim(), Language::CLike);
         if !goes_on && !text.starts_with(['{', ':', ',']) {
             return None;
         }
@@ -377,45 +206,43 @@ fn c_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
 fn find_block_end(
     lines: &[&str],
     lang: Language,
-    brace_info: &[(i32, bool, bool)],
+    info: &[LineInfo],
     start_idx: usize,
     sig_end: usize,
     base_depth: i32,
 ) -> usize {
     let js = matches!(lang, Language::TypeScript | Language::JavaScript);
     let indent = |line: &str| line.len() - line.trim_start().len();
+    let code = |i: usize| &lines[i][..info[i].code_end];
     let mut depth = base_depth;
     let mut opened = false;
     // A JS arrow function whose body starts below its `=>`: that body may be any
     // expression, so braces do not tell where it ends
     let expression = js
-        && strip_trailing_line_comment(lines[sig_end].trim(), lang).ends_with("=>")
-        && brace_info[start_idx..=sig_end]
+        && code(sig_end).ends_with("=>")
+        && info[start_idx..=sig_end]
             .iter()
-            .map(|line| line.0)
+            .map(|line| line.delta)
             .sum::<i32>()
             == 0;
-    for (i, &(delta, saw_open, in_template)) in brace_info.iter().enumerate().skip(start_idx) {
-        if saw_open && !expression {
+    for (i, line) in info.iter().enumerate().skip(start_idx) {
+        if line.opens && !expression {
             opened = true;
         }
-        depth += delta;
+        depth += line.delta;
         if !opened && depth < base_depth {
             // Crossed an enclosing closing brace before opening one (e.g. protocol requirement)
             return start_idx;
         }
-        // The text of a template string ends nothing
-        if i < sig_end || in_template {
+        // The text of a string ends nothing
+        if i < sig_end || line.in_text {
             continue;
         }
         if opened && depth <= base_depth {
             return i;
         }
         // A declaration that ends before any `{` (trait method, prototype, unit struct)
-        if !opened
-            && (!expression || depth == base_depth)
-            && strip_trailing_line_comment(lines[i].trim(), lang).ends_with(';')
-        {
+        if !opened && (!expression || depth == base_depth) && code(i).ends_with(';') {
             return i;
         }
         // JS without semicolons: the next statement starts at the declaration's indentation
@@ -816,7 +643,7 @@ fn classify_c_like(trimmed: &str, depth: i32) -> DeclKind {
 }
 
 pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> {
-    let brace_info = scan_braces(lines, lang);
+    let info = scan_lines(lines, lang);
     let mut out = Vec::new();
 
     let mut depth: i32 = 0;
@@ -859,10 +686,12 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
 
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        let (delta, ..) = brace_info[i];
+        let LineInfo {
+            delta, in_comment, ..
+        } = info[i];
 
         // Handle Go multi-line `import ( ... )`
-        if lang == Language::Go && trimmed == "import (" && depth == 0 {
+        if lang == Language::Go && trimmed == "import (" && depth == 0 && !in_comment {
             let start = i;
             let mut count = 0;
             i += 1;
@@ -881,13 +710,14 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             continue;
         }
 
-        let mut kind = if depth <= 2 {
+        let declares = depth <= 2 && !in_comment;
+        let mut kind = if declares {
             classify_brace_line(trimmed, lang, depth)
         } else {
             DeclKind::None
         };
         let mut sig_end = i;
-        if depth <= 2 && matches!(kind, DeclKind::None | DeclKind::Callable) {
+        if declares && matches!(kind, DeclKind::None | DeclKind::Callable) {
             let found = match lang {
                 Language::TypeScript | Language::JavaScript => js_signature_end(lines, i, depth)
                     .or_else(|| {
@@ -923,7 +753,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                 let mut balance = delta;
                 while balance > 0 && i + 1 < lines.len() {
                     i += 1;
-                    let next_delta = brace_info[i].0;
+                    let next_delta = info[i].delta;
                     depth += next_delta;
                     balance += next_delta;
                     import_end = i;
@@ -954,7 +784,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Container => {
                 let start_idx = find_brace_decorator_start(lines, i, lang);
-                let end_idx = find_block_end(lines, lang, &brace_info, i, sig_end, depth);
+                let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
@@ -970,7 +800,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Callable => {
                 let start_idx = find_brace_decorator_start(lines, i, lang);
-                let end_idx = find_block_end(lines, lang, &brace_info, i, sig_end, depth);
+                let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
@@ -983,8 +813,8 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                 ));
                 if end_idx > i {
                     // Skip the callable's body
-                    for &(d, ..) in &brace_info[i..=end_idx] {
-                        depth += d;
+                    for line in &info[i..=end_idx] {
+                        depth += line.delta;
                     }
                     i = end_idx + 1;
                 } else {
@@ -1128,13 +958,13 @@ fn find_brace_decorator_start(lines: &[&str], decl_idx: usize, lang: Language) -
         }
 
         // Multi-line decorator/attribute closing line: `})` / `)` for `@...(...)` or `]` for `#[...]`
-        let code_part = strip_trailing_line_comment(trimmed, lang);
+        let code = code_part(trimmed, lang);
         let closes_attr = match lang {
-            Language::Rust => code_part.ends_with(']'),
-            _ => code_part.ends_with(')'),
+            Language::Rust => code.ends_with(']'),
+            _ => code.ends_with(')'),
         };
         if closes_attr && line_indent >= decl_indent {
-            let delta = brace_reverse_paren_delta(code_part);
+            let delta = brace_reverse_paren_delta(code);
             if delta > 0 {
                 paren_depth = delta;
                 continue;
@@ -1164,7 +994,7 @@ fn is_multiline_attr_open(trimmed: &str, lang: Language) -> bool {
 /// Returns true iff `trimmed` consists solely of one or more complete attributes/decorators
 /// (and optional trailing `//` comment), with no trailing code such as `@Input() a = 1;`.
 fn is_standalone_attr_line(trimmed: &str, lang: Language) -> bool {
-    let code = strip_trailing_line_comment(trimmed, lang);
+    let code = code_part(trimmed, lang);
     if code.is_empty() {
         return false;
     }
@@ -1280,55 +1110,6 @@ fn skip_balanced_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Optio
         i += 1;
     }
     if depth == 0 { Some(i) } else { None }
-}
-
-fn strip_trailing_line_comment(trimmed: &str, lang: Language) -> &str {
-    let bytes = trimmed.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
-    while i < len {
-        if (in_single || in_double || in_backtick) && bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
-            continue;
-        }
-        if !in_double && !in_backtick && bytes[i] == b'\'' {
-            // A Rust lifetime like `'a` opens no character literal, as in scan_braces
-            let is_lifetime = lang == Language::Rust
-                && !in_single
-                && i + 1 < len
-                && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
-                && !(i + 2 < len && bytes[i + 2] == b'\'');
-            if !is_lifetime {
-                in_single = !in_single;
-            }
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_backtick && bytes[i] == b'"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_double && bytes[i] == b'`' {
-            in_backtick = !in_backtick;
-            i += 1;
-            continue;
-        }
-        if !in_single
-            && !in_double
-            && !in_backtick
-            && i + 1 < len
-            && bytes[i] == b'/'
-            && bytes[i + 1] == b'/'
-        {
-            return trimmed[..i].trim_end();
-        }
-        i += 1;
-    }
-    trimmed
 }
 
 /// Net `(closing - opening)` bracket count on a brace-language line (ignoring `//` comments and strings).

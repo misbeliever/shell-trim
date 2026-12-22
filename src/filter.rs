@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::lang::{CommentStyle, Language};
+use crate::scanner::{Kind, Scanner};
 
 const LONG_LINE_THRESHOLD: usize = 500;
 const LONG_LINE_KEEP: usize = 240;
@@ -26,14 +27,9 @@ pub fn filter_lines(
     // Line numbers holding string, heredoc or block scalar content: shown untouched
     let mut verbatim = HashSet::new();
     let stripped: Vec<(usize, Option<String>)> = match lang.comment_style() {
-        CommentStyle::Slash { nested_block } => strip_slash_comments(
-            lines,
-            start_line_num,
-            nested_block,
-            lang,
-            strength,
-            &mut verbatim,
-        ),
+        CommentStyle::Slash => {
+            strip_slash_comments(lines, start_line_num, lang, strength, &mut verbatim)
+        }
         CommentStyle::Hash { python_docstrings } => strip_hash_comments(
             lines,
             start_line_num,
@@ -198,352 +194,40 @@ fn is_kept_slash_line_comment(comment: &str) -> bool {
         || body.starts_with("SAFETY:")
 }
 
-pub(crate) fn is_regex_preceding_char(ch: Option<char>) -> bool {
-    match ch {
-        None => true,
-        Some(c) => matches!(
-            c,
-            '(' | '['
-                | '{'
-                | ','
-                | '='
-                | ':'
-                | ';'
-                | '!'
-                | '&'
-                | '|'
-                | '?'
-                | '+'
-                | '-'
-                | '*'
-                | '%'
-                | '^'
-                | '~'
-                | '<'
-                | '>'
-                | '\n'
-        ),
-    }
-}
-
 fn strip_slash_comments(
     lines: &[&str],
     start_line_num: usize,
-    nested_block: bool,
     lang: Language,
     strength: FilterStrength,
     verbatim: &mut HashSet<usize>,
 ) -> Vec<(usize, Option<String>)> {
-    let rust = lang == Language::Rust;
+    let mut scanner = Scanner::new(lang);
     let mut results = Vec::with_capacity(lines.len());
-    let mut block_depth: usize = 0;
-    let mut block_is_doc = false;
-    let mut in_triple_double = false; // Swift """..."""
-    let mut in_backtick = false; // JS/TS/Go `...`
-    let mut raw_hashes: Option<usize> = None; // Swift #"..."# or Rust r#"..."#
-    let mut in_double = false; // carried across lines for Rust only
-    let mut raw_triple = false; // Swift #"""..."""#
-
-    for (idx, raw_line) in lines.iter().enumerate() {
+    for (idx, line) in lines.iter().enumerate() {
         let line_num = start_line_num + idx;
-        let orig_has_non_ws = !raw_line.trim().is_empty();
-        let bytes = raw_line.as_bytes();
-        let len = bytes.len();
-        let mut i = 0;
-        let mut out = String::with_capacity(len);
-        if !rust {
-            in_double = false;
-        }
-        let started_in_string =
-            (rust && in_double) || raw_hashes.is_some() || in_triple_double || in_backtick;
-        let mut in_single = false;
-        let mut in_regex = false;
-        let mut in_regex_class = false;
-        let mut last_non_ws: Option<char> = None;
-
-        while i < len {
-            if let Some(hashes) = raw_hashes {
-                let quotes = if raw_triple { 3 } else { 1 };
-                if bytes[i..].starts_with(&b"\"\"\""[..quotes])
-                    && i + quotes + hashes <= len
-                    && bytes[i + quotes..i + quotes + hashes]
-                        .iter()
-                        .all(|&b| b == b'#')
-                {
-                    out.push_str(&"\"\"\""[..quotes]);
-                    for _ in 0..hashes {
-                        out.push('#');
-                    }
-                    raw_hashes = None;
-                    i += quotes + hashes;
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
+        let started_in_text = scanner.in_text() || scanner.in_interpolation();
+        let mut out = String::with_capacity(line.len());
+        scanner.line(line, |kind, part| {
+            let part = &line[part];
+            let kept = match kind {
+                Kind::Code | Kind::Text => true,
+                Kind::LineComment => is_kept_slash_line_comment(part),
+                Kind::BlockComment { doc } => doc,
+            };
+            let code = matches!(kind, Kind::Code | Kind::Text);
+            if kept && (code || strength == FilterStrength::Minimal) {
+                out.push_str(part);
             }
-
-            if block_depth > 0 {
-                if nested_block && i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    block_depth += 1;
-                    if strength == FilterStrength::Minimal && block_is_doc {
-                        out.push_str("/*");
-                    }
-                    i += 2;
-                    continue;
-                }
-                if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    block_depth -= 1;
-                    if strength == FilterStrength::Minimal && block_is_doc {
-                        out.push_str("*/");
-                    }
-                    if block_depth == 0 {
-                        block_is_doc = false;
-                    }
-                    i += 2;
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                if strength == FilterStrength::Minimal && block_is_doc {
-                    out.push(ch);
-                }
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if in_triple_double {
-                if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
-                    out.push_str("\"\"\"");
-                    in_triple_double = false;
-                    i += 3;
-                    continue;
-                }
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if in_backtick {
-                // Go raw strings have no escapes
-                if lang != Language::Go && bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if bytes[i] == b'`' {
-                    in_backtick = false;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if in_regex {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if bytes[i] == b'[' {
-                    in_regex_class = true;
-                } else if bytes[i] == b']' {
-                    in_regex_class = false;
-                } else if bytes[i] == b'/' && !in_regex_class {
-                    in_regex = false;
-                    last_non_ws = Some('/');
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if in_double {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    in_double = false;
-                    last_non_ws = Some('"');
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if in_single {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    in_single = false;
-                    last_non_ws = Some('\'');
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            // Detect Rust raw strings `r#"..."#` / `br#"..."#` and Swift raw strings `#"..."#`
-            if bytes[i] == b'r' || bytes[i] == b'#' {
-                let mut j = i;
-                let mut has_r = false;
-                if bytes[j] == b'r' {
-                    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-                    // `br"…"` and `cr"…"` are raw strings too
-                    let prefixed = rust
-                        && i > 0
-                        && matches!(bytes[i - 1], b'b' | b'c')
-                        && (i < 2 || !ident(bytes[i - 2]));
-                    let prev_ident = i > 0 && ident(bytes[i - 1]) && !prefixed;
-                    if !prev_ident {
-                        has_r = true;
-                        j += 1;
-                    }
-                }
-                let hash_start = j;
-                while j < len && bytes[j] == b'#' {
-                    j += 1;
-                }
-                let h_count = j - hash_start;
-                // Rust's `r"…"` has no hashes and no escapes
-                if (h_count > 0 || (rust && has_r))
-                    && j < len
-                    && bytes[j] == b'"'
-                    && (has_r || nested_block)
-                {
-                    raw_triple = !rust && bytes[j..].starts_with(b"\"\"\"");
-                    if raw_triple {
-                        j += 2;
-                    }
-                    out.push_str(&raw_line[i..=j]);
-                    raw_hashes = Some(h_count);
-                    i = j + 1;
-                    continue;
-                }
-            }
-
-            // Not inside any string or comment
-            if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
-                in_triple_double = true;
-                out.push_str("\"\"\"");
-                i += 3;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_double = true;
-                out.push('"');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                // Avoid treating Rust lifetimes like `'a` as char literals
-                let is_lifetime = rust
-                    && i + 1 < len
-                    && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
-                    && !(i + 2 < len && bytes[i + 2] == b'\'');
-                if !is_lifetime {
-                    in_single = true;
-                }
-                out.push('\'');
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'`' {
-                in_backtick = true;
-                out.push('`');
-                i += 1;
-                continue;
-            }
-
-            // Line comment `//`
-            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                let rest = &raw_line[i..];
-                if strength == FilterStrength::Minimal && is_kept_slash_line_comment(rest) {
-                    out.push_str(rest);
-                }
-                break;
-            }
-
-            // Block comment `/*`
-            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                let is_empty_block = i + 3 < len && bytes[i + 2] == b'*' && bytes[i + 3] == b'/';
-                let is_doc = !is_empty_block
-                    && i + 2 < len
-                    && (bytes[i + 2] == b'*' || bytes[i + 2] == b'!');
-                block_depth = 1;
-                block_is_doc = is_doc;
-                if strength == FilterStrength::Minimal && block_is_doc {
-                    out.push_str("/*");
-                }
-                i += 2;
-                continue;
-            }
-
-            // JS/TS regex literal `/pattern/flags` (when not `//` or `/*` and preceded by operator/delimiter)
-            if !nested_block
-                && bytes[i] == b'/'
-                && is_regex_preceding_char(last_non_ws)
-                && i + 1 < len
-                && bytes[i + 1] != b'/'
-                && bytes[i + 1] != b'*'
-                && raw_line[i + 1..].contains('/')
-            {
-                in_regex = true;
-                in_regex_class = false;
-                out.push('/');
-                i += 1;
-                continue;
-            }
-
-            let ch = raw_line[i..].chars().next().unwrap();
-            if !ch.is_whitespace() {
-                last_non_ws = Some(ch);
-            }
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-
-        let open_string =
-            (rust && in_double) || raw_hashes.is_some() || in_triple_double || in_backtick;
-        if started_in_string || open_string {
+        });
+        if started_in_text || scanner.in_text() || scanner.in_interpolation() {
             verbatim.insert(line_num);
-            results.push((line_num, Some(raw_line.to_string())));
+            results.push((line_num, Some(line.to_string())));
             continue;
         }
-
-        let trimmed_end = out.trim_end().to_string();
-        if orig_has_non_ws && trimmed_end.trim().is_empty() {
-            results.push((line_num, None));
-        } else {
-            results.push((line_num, Some(trimmed_end)));
-        }
+        out.truncate(out.trim_end().len());
+        let dropped = out.trim().is_empty() && !line.trim().is_empty();
+        results.push((line_num, (!dropped).then_some(out)));
     }
-
     results
 }
 
@@ -1048,6 +732,46 @@ mod tests {
             items
                 .iter()
                 .any(|it| matches!(it, FilteredItem::Omitted { start: 4, end: 6 }))
+        );
+    }
+
+    /// Lines of code whose strings look like comments, and comments beside them.
+    fn assert_code_kept(lang: Language, lines: &[&str]) {
+        for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
+            let text = kept_lines(&filter_lines(lines, 1, lang, strength)).join("\n");
+            for line in lines {
+                let code = line.split("// DROP").next().unwrap().trim_end();
+                assert!(text.contains(code), "{strength:?} {code}\n{text}");
+            }
+            assert!(!text.contains("DROP"), "{strength:?}\n{text}");
+        }
+    }
+
+    #[test]
+    fn text_inside_interpolated_text_is_not_a_comment() {
+        assert_code_kept(
+            Language::TypeScript,
+            &[
+                "const u = `x ${b ? `http://one.example/a` : `y`} z`; // DROP",
+                "const v = `${{ a: `//${1}` }.a}//`; // DROP",
+                "const w = 1; // DROP",
+            ],
+        );
+        assert_code_kept(
+            Language::Swift,
+            &[
+                "let u = \"\\(base ?? \"http://one.example\")/a\" // DROP",
+                "let v = #\"\\#(base ?? \"//\") \\(no // text)\"# // DROP",
+                "let w = 1 // DROP",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_backslash_escapes_nothing_in_a_go_raw_string() {
+        assert_code_kept(
+            Language::Go,
+            &["sep := `\\` // DROP", "url := `http://` // DROP"],
         );
     }
 
