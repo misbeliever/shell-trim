@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.37 — One Scanner for Strings and Comments
 
 ### Fixes
 
