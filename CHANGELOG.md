@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.38 — Safer Line Skipping and a Full Codex Audit
 
 ### Changes
 
