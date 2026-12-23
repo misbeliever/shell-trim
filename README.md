@@ -68,7 +68,7 @@ In a FreePaw Swift test run, the default 8 KiB preview cut off the failing asser
 
 ### When you need the full output
 
-Omission notices tell you what was left out. Use `--all` to lift supported limits or `--raw` for native output. For pipelines that need exact bytes, use the native command or put `--raw` immediately after the TRM subcommand.
+Omission notices tell you what was left out. Use `--all` to lift supported limits or `--raw` for native output. Output that another command reads (`trm rg x | wc -l`) is exact without either.
 
 ```sh
 trm rg --all "trim_logs" src/

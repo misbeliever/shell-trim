@@ -37,8 +37,8 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = cli::parse(&args).map(|command| {
-        if output::stdout_is_saved() {
-            cli::exact_for_saved_output(command, &args)
+        if output::stdout_is_saved() || output::stdout_feeds_a_command() {
+            cli::exact_output(command, &args)
         } else {
             command
         }

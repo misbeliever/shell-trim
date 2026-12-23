@@ -373,6 +373,145 @@ fn assert_closes_cleanly(mut cmd: Command) {
     );
 }
 
+/// `trm … | wc -l` counts what trm prints. It has to be what the tool itself prints.
+#[cfg(unix)]
+#[test]
+fn another_command_reads_exact_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("piped_exact");
+    let (repo, bin) = (dir.join("repo"), dir.join("bin"));
+    fs::create_dir_all(repo.join("target")).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let source: String = (0..400)
+        .map(|i| format!("// note {i}\nfn f{i}() {{\n    let a = {i};\n}}\n"))
+        .collect();
+    fs::write(repo.join("c.rs"), &source).unwrap();
+    for i in 0..30 {
+        fs::write(repo.join(format!("target/built{i}.rs")), "let x = 1;\n").unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "a@b"],
+        &["config", "user.name", "a"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "c.rs"],
+        &["commit", "-qm", "base"],
+    ] {
+        native(&repo, "git", args);
+    }
+    for i in 0..25 {
+        let message = format!("change {i}\n\nWhy it was made.");
+        native(
+            &repo,
+            "git",
+            &["commit", "-q", "--allow-empty", "-m", &message],
+        );
+    }
+    fs::write(repo.join("c.rs"), source.replace("let a", "let b")).unwrap();
+    // Builds print more than trm shows, and fail with their own status
+    for (tool, passed, total) in [
+        (
+            "cargo",
+            "test t$i ... ok",
+            "test result: ok. 5 passed; 0 failed",
+        ),
+        (
+            "swift",
+            "Test Case '-[A.B t$i]' passed (0.001 seconds).",
+            "Executed 5 tests, with 0 failures (0 unexpected) in 0.005 (0.006) seconds",
+        ),
+    ] {
+        let path = bin.join(tool);
+        let body = format!(
+            "for i in 1 2 3 4 5; do echo \"{passed}\"; done\necho 'Building' >&2\n\
+             echo '{total}'\nexit 3\n"
+        );
+        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let run = |shell: &str, script: &str| {
+        let out = common::test_command(shell)
+            .env("PATH", &path)
+            .env("T", env!("CARGO_BIN_EXE_trm"))
+            .current_dir(&repo)
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let shells: Vec<&str> = ["sh", "bash", "zsh"]
+        .into_iter()
+        .filter(|shell| Command::new(shell).args(["-c", ":"]).output().is_ok())
+        .collect();
+    for shell in shells {
+        for (ours, native) in [
+            ("rg -nH let c.rs", "rg -nH let c.rs"),
+            ("rg --all -nH let c.rs", "rg -nH let c.rs"),
+            ("rg -nH -C1 'note 7' c.rs", "rg -nH -C1 'note 7' c.rs"),
+            ("read c.rs", "cat c.rs"),
+            ("git log", "git log"),
+            ("git show HEAD~25", "git show HEAD~25"),
+            ("git diff", "git diff"),
+            ("git status", "git status"),
+            ("find . -name '*.rs'", "find . -name '*.rs'"),
+            ("ls -la", "ls -la"),
+            ("cargo test", "cargo test"),
+            ("swift test", "swift test"),
+        ] {
+            let trimmed = run(shell, &format!("\"$T\" {ours}")).1;
+            let exact = run(shell, &format!("command {native}")).1;
+            assert!(
+                trimmed.len() < exact.len(),
+                "{shell}: {ours}: {trimmed:.200}"
+            );
+            // The way output reaches a command is the same for every tool: one tries them all
+            let forms = [
+                "@ | cat",
+                "@ 2>&1 | cat",
+                "x=$(@); echo $?; printf '%s\n' \"$x\"",
+                "@ | wc -l",
+                "@ | grep -c let",
+                "@ | tail -3 | sort",
+                "(@) | cat",
+                "{ :; @; } | cat; :",
+                "for i in 1 2; do @; done | cat",
+                "@ | (cat; echo end)",
+            ];
+            let tried = if ours.starts_with("rg -nH let") {
+                &forms[..]
+            } else {
+                &forms[..3]
+            };
+            for form in tried {
+                let got = run(shell, &form.replace('@', &format!("\"$T\" {ours}")));
+                let exact = run(shell, &form.replace('@', &format!("command {native}")));
+                assert!(
+                    got == exact,
+                    "{shell}: {ours}: {form}: {:.200} instead of {:.200}",
+                    format!("{got:?}"),
+                    format!("{exact:?}")
+                );
+            }
+        }
+        // What was asked for is kept, and the agent's own output is still short
+        for (script, lines) in [
+            (r#""$T" rg --max 3 let c.rs | grep -c let"#, "3\n"),
+            (r#""$T" read c.rs -r 1-7 | grep -c ''"#, "7\n"),
+            (r#""$T" read c.rs --head 4 | grep -c ''"#, "4\n"),
+        ] {
+            assert_eq!(run(shell, script).1, lines, "{shell}: {script}");
+        }
+        let outline = run(shell, r#""$T" read --outline c.rs | cat"#).1;
+        assert!(outline.contains("[trm: outline"), "{shell}: {outline}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn broken_pipe_stops_silently_with_success_status() {
     let dir = temp_dir("broken_pipe");

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Give other commands exact output.** `trm rg x | wc -l` counted the shortened lines, and `trm rg x | grep y` could find nothing where there were matches. `rg`, `git`, `ls`, `find`, `cargo`, `swift` and whole-file `read` now print exactly what the real tool prints when a pipe or `$(…)` hands their output to another command, as they already did for `> file`. Output the agent reads itself is trimmed as before, and limits you ask for (`rg --max`, `read -r`) are kept. In a replay of 14 days of agent commands, 102 of 353 pipelines into a filter or counter had given a different result than the real tool. Exact output adds about 1.4% to Codex's tool output, nearly all of it from `trm rg … | head`; `trm rg --max N` stays short. Piped commands no longer count in `trm stats`, whose savings for them were not real.
+
 ## v0.3.38 — Safer Line Skipping and a Full Codex Audit
 
 ### Changes

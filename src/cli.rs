@@ -983,9 +983,9 @@ pub(crate) fn git_subcommand_args(forwarded: &[String]) -> &[String] {
     &[]
 }
 
-/// For output saved to a file: the real tool in place of any command that would trim
-/// it. Explicit selections (`read -r`, `--outline`, `rg --max`, …) are kept.
-pub fn exact_for_saved_output(command: Command, args: &[String]) -> Command {
+/// For output saved to a file or read by another command: the real tool in place of any
+/// command that would trim it. Explicit selections (`read -r`, `--outline`, `rg --max`, …) are kept.
+pub fn exact_output(command: Command, args: &[String]) -> Command {
     let native = |program: &'static str, args: Vec<String>| {
         Command::Native(NativeOptions {
             program,
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[test]
     fn saved_pipe_output_keeps_explicit_summary() {
-        let saved = |args: &[&str]| exact_for_saved_output(parse(&s(args)).unwrap(), &s(args));
+        let saved = |args: &[&str]| exact_output(parse(&s(args)).unwrap(), &s(args));
         assert!(matches!(saved(&["pipe"]), Command::Native(_)));
         assert!(matches!(saved(&["pipe", "--summary"]), Command::Pipe(o) if o.summary));
         assert!(matches!(saved(&["pipe", "--logs"]), Command::Pipe(o) if o.logs));
