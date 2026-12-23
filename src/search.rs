@@ -561,7 +561,9 @@ fn format_grouped_or_raw(
     } else {
         opts.max_total.unwrap_or(cfg.rg_max_total)
     };
-    let per_file = if opts.all {
+    // The default limit per file must not hide matches that `--max N` asked for
+    let lifted = opts.max_total.is_some() && cfg.rg_per_file == Config::default().rg_per_file;
+    let per_file = if opts.all || (opts.per_file.is_none() && lifted) {
         usize::MAX
     } else {
         opts.per_file.unwrap_or(cfg.rg_per_file)

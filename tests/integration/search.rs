@@ -484,6 +484,66 @@ fn rg_limit_notices_name_the_limit_that_dropped_matches() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The default limit per file must not hide matches that `--max N` asked for.
+#[test]
+fn rg_max_shows_that_many_matches_without_a_limit_per_file() {
+    let dir = temp_dir("rg_max_alone");
+    let lines = |name: &str, n: usize| -> String {
+        (1..=n)
+            .map(|i| format!("    needle {name}{i:02} in a line of the sample\n"))
+            .collect()
+    };
+    for (name, n) in [("a", 20), ("b", 9), ("c", 30)] {
+        fs::write(dir.join(format!("{name}.txt")), lines(name, n)).unwrap();
+    }
+    let config = dir.join("trm.toml");
+    fs::write(&config, "").unwrap();
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_CONFIG", &config)
+            .args(["rg", "--no-stats"])
+            .args(args)
+            .args(["needle", "-g", "*.txt"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The matches shown per file, with every match either shown or counted as left out
+    let shown = |args: &[&str]| {
+        let out = run(args);
+        let of = |name: &str| out.matches(&format!("needle {name}")).count();
+        let counts = [of("a"), of("b"), of("c")];
+        let left_out: usize = out
+            .split("(+")
+            .skip(1)
+            .chain(out.split("[trm: +").skip(1))
+            .map(|rest| rest.split(' ').next().unwrap().parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(
+            counts.iter().sum::<usize>() + left_out,
+            59,
+            "{args:?}: {out}"
+        );
+        counts
+    };
+    assert_eq!(shown(&["--max", "25"]), [20, 5, 0]);
+    assert_eq!(shown(&["--max=32"]), [20, 9, 3]);
+    assert_eq!(shown(&["--max", "59"]), [20, 9, 30]);
+    assert_eq!(shown(&["--max", "500", "-n"]), [20, 9, 30]);
+    // Context lines come after matches, and never take their place
+    assert_eq!(shown(&["--max", "29", "-A1"])[..2], [20, 9]);
+    // Without `--max`, or with a limit of the user's own, each file is still cut
+    assert_eq!(shown(&[]), [6, 6, 6]);
+    assert_eq!(shown(&["--max", "25", "--per-file", "4"]), [4, 4, 4]);
+    fs::write(&config, "[rg]\nper_file = 3\n").unwrap();
+    assert_eq!(shown(&["--max", "25"]), [3, 3, 3]);
+    fs::write(&config, "[rg]\nmax_total = 30\n").unwrap();
+    assert_eq!(shown(&[]), [6, 6, 6]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn grep_matches_real_grep_and_caps_only_on_request() {
     let dir = temp_dir("grep_parity");

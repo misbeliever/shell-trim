@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **Show as many matches as `--max` asks for.** `trm rg --max 30 x` still stopped at six matches per file, so it could show far fewer than 30. `--max N` now shows the first N matches and says how many it left out. `--per-file`, and a `per_file` you changed in the config, still apply. In a replay of 1,174 real `trm rg … | head -N` searches, `trm rg --max N` prints about 21% less than `head` does. Plain `trm rg` keeps its limits of 6 per file and 50 in total.
+
 ## v0.3.39 — Exact Output for Pipes
 
 ### Fixes
