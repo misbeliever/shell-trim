@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.39 — Exact Output for Pipes
 
 ### Fixes
 
