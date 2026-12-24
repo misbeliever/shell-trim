@@ -1501,14 +1501,14 @@ export class DataService {
         ];
         assert_eq!(markdown_headings(&same_length), ["L6-6| # After"]);
         // A closing fence is missing. The second one may also be meant to close the first
-        // block, so what follows it stays visible
+        // block, so what follows it stays visible, but not the text of the first block
         let missing = [
             "```bash", "ls", "# Before", "```bash", "# x", "```", "# After", "```bash", "# x",
             "```",
         ];
         assert_eq!(
             markdown_headings(&missing),
-            ["L3-4| # Before", "L5-6| # x", "L7-8| # After", "L9-10| # x"]
+            ["L5-6| # x", "L7-8| # After", "L9-10| # x"]
         );
         // A closing fence is shorter than the opening one, or of the other kind
         for close in ["```", "~~~"] {
@@ -1534,6 +1534,90 @@ export class DataService {
             "```bash", "ls", "``` done", "# After", "```sh", "ls", "``` done",
         ];
         assert_eq!(markdown_headings(&text), ["L4-7| # After"]);
+    }
+
+    #[test]
+    fn markdown_examples_hold_any_number_of_code_blocks() {
+        let blocks = [
+            "# Doc",       // 1
+            "## Example",  // 2
+            "```markdown", // 3
+            "# Title",     // 4
+            "```bash",     // 5
+            "# list",      // 6
+            "```",         // 7
+            "## Usage",    // 8
+            "```[lang]",   // 9
+            "# run",       // 10
+            "```",         // 11
+            "## Notes",    // 12
+            "```bash",     // 13
+            "run",         // 14
+            "```",         // 15
+            "end",         // 16
+            "```",         // 17
+            "## After",    // 18
+            "text",        // 19
+        ];
+        assert_eq!(
+            markdown_headings(&blocks),
+            ["L1-19| # Doc", "L2-17| ## Example", "L18-19| ## After"]
+        );
+        // Without a fence left over, the example was never closed
+        let mut open = blocks;
+        open[16] = "";
+        assert_eq!(
+            markdown_headings(&open),
+            [
+                "L1-5| # Doc",
+                "L2-5| ## Example",
+                "L6-9| # list",
+                "L8-9| ## Usage",
+                "L10-19| # run",
+                "L12-17| ## Notes",
+                "L18-19| ## After",
+            ]
+        );
+    }
+
+    #[test]
+    fn text_of_an_unclosed_markdown_code_block_is_no_heading() {
+        let unclosed = [
+            "## Code",
+            "```python",
+            "def a():",
+            "    # one",
+            "    pass",
+            "",
+            "```python",
+            "# two",
+            "b()",
+            "```",
+            "## After",
+        ];
+        // The second block may be the text after the first
+        assert_eq!(
+            markdown_headings(&unclosed),
+            ["L1-7| ## Code", "L8-11| # two", "L11-11| ## After"]
+        );
+        // A language after the marks does not close a block, however many bare fences follow
+        let language = [
+            "```sh",
+            "ls",
+            "```sh",
+            "ls",
+            "```",
+            "```python",
+            "x",
+            "```sh",
+            "# a",
+            "```",
+            "# Text",
+            "```",
+            "x",
+            "```",
+        ];
+        assert_eq!(markdown_headings(&language), ["L11-14| # Text"]);
     }
 
     #[test]

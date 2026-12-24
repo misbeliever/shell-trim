@@ -7,6 +7,14 @@ struct Fence<'a> {
     info: &'a str,
 }
 
+impl Fence<'_> {
+    /// Whether the text directly after the marks can be a language, as in "```sh".
+    fn has_language(&self) -> bool {
+        self.info
+            .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '{' | '['))
+    }
+}
+
 fn fence(line: usize, text: &str) -> Option<Fence<'_>> {
     let text = text.trim();
     let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
@@ -40,37 +48,27 @@ fn code_lines(lines: &[&str]) -> Vec<bool> {
     while let Some(open) = fences.get(at) {
         let mut closing = (at + 1..fences.len())
             .filter(|&k| fences[k].mark == open.mark && fences[k].length >= open.length);
-        let mut start = open.line;
-        let mut close = closing.next();
-        if let Some(inner) = close.filter(|&k| !fences[k].info.is_empty()) {
-            // A fence with text in this block. If two bare fences follow, it may start a
-            // block in this one. If one does, this block may never have been closed: that
-            // fence closes the other, and the text between the two may hold headings.
-            // Otherwise it can only be meant to close this one.
-            let mut next_bare = || closing.next().filter(|&k| fences[k].info.is_empty());
-            let after = (next_bare(), next_bare());
-            if let (Some(bare), Some(outer)) = after
-                && (starts_example(open, &fences[inner])
-                    || !lines[fences[inner].line..fences[bare].line]
-                        .iter()
-                        .any(|line| heading(line).is_some()))
-            {
-                close = Some(outer);
+        let close = example_end(lines, &fences, open, closing.clone()).or_else(|| {
+            doubt = doubt.min(open.line);
+            let inner = closing.next()?;
+            let bare = |k: &usize| fences[*k].info.is_empty();
+            let mut after = closing.clone().map(|k| bare(&k));
+            let paired = after.next() == Some(true) && after.next() != Some(true);
+            // Text that is no language is meant to close this block, unless the fence
+            // forms a block with the next one and this block was never closed
+            if fences[inner].has_language() || paired {
+                closing.find(bare)
             } else {
-                doubt = doubt.min(open.line);
-                if let (Some(bare), None) = after {
-                    start = fences[inner].line;
-                    close = Some(bare);
-                }
+                Some(inner)
             }
-        }
+        });
         let Some(close) = close else {
             // Open to the end of the file, so some fences may have been paired wrong
             code[open.line..].fill(true);
             doubt = 0;
             break;
         };
-        let block = start..=fences[close].line;
+        let block = open.line..=fences[close].line;
         if open.info.is_empty() && close == at + 1 {
             // After a stray fence, a closing and an opening one look like this too
             doubtful[block.clone()].fill(true);
@@ -88,13 +86,40 @@ fn code_lines(lines: &[&str]) -> Vec<bool> {
     code
 }
 
-/// Whether `inner` starts a block in the Markdown example that `open` starts, rather than
-/// close it with a stray word: a language of its own follows its marks directly.
-fn starts_example(open: &Fence, inner: &Fence) -> bool {
-    let [outer, language] = [open, inner].map(|fence| fence.info.split_whitespace().next());
-    matches!(outer, Some("markdown" | "md" | "mdx"))
-        && outer != language
-        && inner.info.starts_with(|c: char| c.is_alphanumeric())
+/// The fence that ends a block whose inner fences pair up: the first bare one left when
+/// each fence with text is paired with the next bare one. A Markdown example can hold any
+/// number of blocks in other languages. Any other block may instead have lost its closing
+/// fence, so it can hold only one, and none with a heading.
+fn example_end(
+    lines: &[&str],
+    fences: &[Fence],
+    open: &Fence,
+    closing: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    let language = open.info.split_whitespace().next();
+    let markdown = matches!(language, Some("markdown" | "md" | "mdx"));
+    let mut inner: Option<&Fence> = None;
+    let mut last = false;
+    for k in closing {
+        let fence = &fences[k];
+        match (inner.take(), fence.info.is_empty()) {
+            (None, true) => return Some(k),
+            (None, false) if !last => inner = Some(fence),
+            (Some(start), true) => {
+                let example = markdown && language != start.info.split_whitespace().next();
+                if !(example && start.has_language())
+                    && lines[start.line..fence.line]
+                        .iter()
+                        .any(|line| heading(line).is_some())
+                {
+                    return None;
+                }
+                last = !example;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The level and text of a heading the outline lists.
