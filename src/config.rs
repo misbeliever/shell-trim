@@ -293,11 +293,7 @@ pub fn run_delta(enabled: Option<bool>) -> Result<(), String> {
         let Some(value) = enabled else {
             return Ok(((active.delta, active.delta_ranges), None));
         };
-        let mut updated = edit_delta(content, value)?;
-        // Off means no lines left out at all, ranges included
-        if !value && active.delta_ranges {
-            updated = edit_setting(&updated, "read", "delta_ranges", "delta_ranges", "false")?;
-        }
+        let updated = edit_delta(content, value)?;
         Ok(((value, active.delta_ranges && value), Some(updated)))
     })?;
     outln!(
@@ -313,14 +309,19 @@ pub fn run_delta(enabled: Option<bool>) -> Result<(), String> {
     Ok(())
 }
 
+/// Turn delta on or off; off means no lines left out at all, ranges included
 fn edit_delta(content: &str, enabled: bool) -> Result<String, &'static str> {
-    edit_setting(
+    let mut updated = edit_setting(
         content,
         "read",
         "delta",
         "delta",
         if enabled { "true" } else { "false" },
-    )
+    )?;
+    if !enabled && Config::parse(content).delta_ranges {
+        updated = edit_setting(&updated, "read", "delta_ranges", "delta_ranges", "false")?;
+    }
+    Ok(updated)
 }
 
 pub(crate) const RECOMMENDED_RG_TOTAL: usize = 100;
@@ -555,6 +556,7 @@ fn edit_setting(
     let mut value_range = None;
     let mut offset = 0;
     let mut dotted_table = false;
+    let mut first_header = None;
     let unsupported = "cannot safely edit this config layout";
     let bare_key = |key: &str| {
         !key.is_empty()
@@ -570,6 +572,7 @@ fn edit_setting(
                 return Err(unsupported);
             }
             if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                first_header.get_or_insert(offset);
                 section = header.trim();
                 let normalized = section.to_ascii_lowercase();
                 if !bare_key(section)
@@ -624,7 +627,13 @@ fn edit_setting(
     } else {
         "\n"
     };
-    let at = table_header_end.unwrap_or(content.len());
+    // A file that sets the table's keys as root `table.key = …` lines gets one more, before
+    // the first table header, so it stays out of that table
+    let at = match (table_header_end, dotted_table) {
+        (Some(end), _) => end,
+        (None, true) => first_header.unwrap_or(content.len()),
+        (None, false) => content.len(),
+    };
     let prefix = if at > 0 && !content[..at].ends_with('\n') {
         newline
     } else {
@@ -632,10 +641,9 @@ fn edit_setting(
     };
     let setting = if table_header_end.is_some() {
         format!("{prefix}{field} = {replacement}{newline}")
+    } else if dotted_table {
+        format!("{prefix}{table}.{field} = {replacement}{newline}")
     } else {
-        if dotted_table {
-            return Err(unsupported);
-        }
         format!("{prefix}[{table}]{newline}{field} = {replacement}{newline}")
     };
     updated.insert_str(at, &setting);
@@ -645,6 +653,39 @@ fn edit_setting(
 #[cfg(test)]
 mod tests {
     use super::{Config, edit_setting};
+
+    #[test]
+    fn every_way_to_turn_delta_off_turns_range_delta_off() {
+        use super::{ConfigChange, edit_delta};
+        for content in [
+            "[read]\ndelta = true\ndelta_ranges = true\n",
+            "read.delta_ranges = true\n",
+            "read.delta_ranges = true\n\n[rg]\nmax_total = 50\n",
+            "delta_ranges = true\n",
+        ] {
+            for off in [
+                edit_delta(content, false).unwrap(),
+                ConfigChange::Delta(false).edit(content).unwrap(),
+            ] {
+                let config = Config::parse(&off);
+                assert!(
+                    !config.delta && !config.delta_ranges,
+                    "{content:?} -> {off:?}"
+                );
+                assert_eq!(
+                    Config::parse(&off).rg_max_total,
+                    Config::parse(content).rg_max_total
+                );
+            }
+        }
+        assert_eq!(
+            edit_delta("read.delta_ranges = true\n\n[rg]\nmax_total = 50\n", false).unwrap(),
+            "read.delta_ranges = false\n\nread.delta = false\n[rg]\nmax_total = 50\n"
+        );
+        // On leaves the range setting as it is
+        let on = edit_delta("read.delta_ranges = true\n", true).unwrap();
+        assert_eq!(on, "read.delta_ranges = true\nread.delta = true\n");
+    }
 
     #[cfg(unix)]
     #[test]

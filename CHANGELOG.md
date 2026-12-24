@@ -5,7 +5,7 @@
 ### Changes
 
 - **Show as many matches as `--max` asks for.** `trm rg --max 30 x` still stopped at six matches per file, so it could show far fewer than 30. `--max N` now shows the first N matches and says how many it left out. `--per-file`, and a `per_file` you changed in the config, still apply. In a replay of 1,174 real `trm rg … | head -N` searches, `trm rg --max N` prints about 21% less than `head` does. Plain `trm rg` keeps its limits of 6 per file and 50 in total.
-- **Stop recommending `delta_ranges`.** `trm stats --recommend` and the dashboard suggested leaving out lines a session had already read, but `trm` cannot see when an agent cut its output. In a replay of 14 days of Codex sessions, 12% of the lines it would leave out had never reached the agent. The setting still works if you turn it on; `trm delta status` now says when it is on, and `trm delta off` turns it off too. The "Repeated lines" total in `trm stats` stays, no longer says the session already had those lines, and now also counts a read that repeats only lines already printed.
+- **Stop recommending `delta_ranges`.** `trm stats --recommend` and the dashboard suggested leaving out lines a session had already read, but `trm` cannot see when an agent cut its output. In a replay of 14 days of Codex sessions, 12% of the lines it would leave out had never reached the agent. The setting still works if you turn it on; `trm delta status` now says when it is on, and `trm delta off` and the `trm stats` advice to turn delta off turn it off too. The "Repeated lines" total in `trm stats` stays, no longer says the session already had those lines, and now also counts a read that repeats only lines already printed.
 
 ### Fixes
 
