@@ -216,7 +216,13 @@ fn session_id_for_transcript(agent: &str, path: &Path) -> Option<String> {
             .and_then(|p| p.parent())
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned()),
-        "claude" => path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        // A subagent's file is in `<session>/subagents/`, and trm logs the session
+        "claude" => path
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|name| name == "subagents"))
+            .and_then(Path::parent)
+            .map_or_else(|| path.file_stem(), Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned()),
         _ => None,
     }
 }
@@ -370,12 +376,18 @@ fn scan_audit_line(
         }
     }
 
+    // Claude names the session on each row; the path says it for the others
+    let mut row_session = None;
     // Only Claude's calls are read with their IDs
     let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
     let cmds: Vec<(Option<String>, String)> = match agent {
         "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
         "codex" => anonymous(extract_codex_cmds(line, &mut context.saved)),
-        "claude" => extract_claude_cmds(line),
+        "claude" => {
+            let (session, cmds) = extract_claude_cmds(line);
+            row_session = session;
+            cmds
+        }
         "copilot" => anonymous(extract_copilot_cmds(line)),
         "pi" => anonymous(extract_pi_cmds(line)),
         _ => Vec::new(),
@@ -389,6 +401,7 @@ fn scan_audit_line(
     let cwd = (agent == "claude")
         .then(|| extract_json_string_field(line, "\"cwd\""))
         .flatten();
+    let session = row_session.or_else(|| session_id.map(str::to_string));
     for (id, cmd) in cmds {
         let call = Call {
             agent: agent.to_string(),
@@ -399,7 +412,7 @@ fn scan_audit_line(
             model: context.model.clone(),
             cmd,
             cwd: cwd.clone(),
-            sessions: session_id.map(str::to_string).into_iter().collect(),
+            sessions: session.clone().into_iter().collect(),
         };
         entries.push((id, call));
     }
@@ -429,13 +442,18 @@ fn extract_antigravity_cmds(line: &str) -> Vec<String> {
     out
 }
 
-/// The Bash commands on one transcript row with their call IDs. Claude stores a call
-/// again in `api-request-blob` rows, and a resumed session copies rows.
-fn extract_claude_cmds(line: &str) -> Vec<(Option<String>, String)> {
+/// The session one transcript row names, and its Bash commands with their call IDs. Claude
+/// stores a call again in `api-request-blob` rows, and a resumed session copies rows.
+fn extract_claude_cmds(line: &str) -> (Option<String>, Vec<(Option<String>, String)>) {
     if !line.contains("\"Bash\"") || !line.contains("\"tool_use\"") {
-        return Vec::new();
+        return (None, Vec::new());
     }
     let row = JsonParser::parse(line).ok();
+    let session = row
+        .as_ref()
+        .and_then(|row| row.get("sessionId")?.as_str())
+        .filter(|session| !session.is_empty())
+        .map(str::to_string);
     let calls: Vec<_> = row
         .as_ref()
         .and_then(|row| row.get("message")?.get("content")?.as_array())
@@ -448,19 +466,18 @@ fn extract_claude_cmds(line: &str) -> Vec<(Option<String>, String)> {
         .collect();
     // A row of another shape has no ids to tell calls apart
     if calls.is_empty() {
-        return extract_all_command_fields(line)
-            .into_iter()
-            .map(|cmd| (None, cmd))
-            .collect();
+        let cmds = extract_all_command_fields(line);
+        return (session, cmds.into_iter().map(|cmd| (None, cmd)).collect());
     }
-    calls
+    let cmds = calls
         .into_iter()
         .filter_map(|call| {
             let cmd = call.get("input")?.get("command")?.as_str()?;
             let id = call.get("id").and_then(|v| v.as_str());
             Some((id.map(str::to_string), cmd.to_string()))
         })
-        .collect()
+        .collect();
+    (session, cmds)
 }
 
 fn extract_copilot_cmds(line: &str) -> Vec<String> {

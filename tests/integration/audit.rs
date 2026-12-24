@@ -931,3 +931,80 @@ fn audit_reports_what_codex_read_and_what_it_cut() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// 2020-01-01T00:00:00Z
+const START: u64 = 1_577_836_800;
+
+/// What `trm` logs for a run that ended `second` seconds after `START`.
+fn logged(session: &str, second: u64, cmd: &str, path: &str) -> String {
+    format!(
+        "{{\"ts\":{},\"cmd\":\"{cmd}\",\"agent\":\"claude\",\"session\":\"{session}\",\"provider\":\"unknown\",\"model\":\"unknown\",\"path\":\"{path}\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"trimmed\",\"range\":null,\"total_lines\":1,\"raw_bytes\":72,\"out_bytes\":72,\"raw_tokens\":19,\"out_tokens\":19}}\n",
+        START + second
+    )
+}
+
+/// A Claude row that calls Bash. `extra` is more fields of the row, each ending in a comma.
+fn claude_call(id: &str, second: u64, command: &str, extra: &str) -> String {
+    format!(
+        "{{\"type\":\"assistant\",{extra}\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+        iso_utc(START + second),
+        json_quote(command)
+    )
+}
+
+/// `trm audit --json` over Claude transcripts, given as paths and rows, and a log.
+fn claude_audit(dir: &std::path::Path, files: &[(&str, String)], events: &str) -> String {
+    let transcripts = dir.join("transcripts");
+    let _ = fs::remove_dir_all(&transcripts);
+    for (name, rows) in files {
+        let file = transcripts.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, rows).unwrap();
+    }
+    let log = dir.join("events.jsonl");
+    fs::write(&log, events).unwrap();
+    let out = telemetry_command(&log)
+        .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+        .args(["audit", "--since", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn audit_credits_a_subagent_call_to_the_session_that_started_it() {
+    let dir = temp_dir("audit_subagent");
+    let event = logged("parent", 10, "git", "git:status");
+    let named = "\"sessionId\":\"parent\",";
+    // Claude names the session on each row; without that, the folder does
+    for (file, extra) in [
+        ("p/parent.jsonl", ""),
+        ("p/parent/subagents/agent-1.jsonl", named),
+        ("p/parent/subagents/agent-1.jsonl", ""),
+        ("p/parent/subagents/workflows/w/agent-1.jsonl", ""),
+        // Older versions kept these files next to the session's own
+        ("p/agent-1.jsonl", named),
+    ] {
+        let rows = claude_call("a", 5, "git status", extra);
+        let report = claude_audit(&dir, &[(file, rows)], &event);
+        assert!(
+            report.contains("\"adopted\":1,\"bypasses\":0"),
+            "{file} {extra}: {report}"
+        );
+    }
+    // A session and its subagent share one event: only one of two calls made it
+    let report = claude_audit(
+        &dir,
+        &[
+            ("p/parent.jsonl", claude_call("a", 5, "git status", named)),
+            (
+                "p/parent/subagents/agent-1.jsonl",
+                claude_call("b", 6, "git status", named),
+            ),
+        ],
+        &event,
+    );
+    assert!(report.contains("\"adopted\":1,\"bypasses\":1"), "{report}");
+    let _ = fs::remove_dir_all(&dir);
+}
