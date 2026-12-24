@@ -151,8 +151,10 @@ pub(super) fn has_hook(agent: &str) -> bool {
 /// The `(call, segment)` pairs the hook turned into `trm` runs. All calls take part,
 /// counted or not, so that none is credited with another's event.
 pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(usize, usize)> {
-    // (whether it needs the hook, when, which segment) and the events it could be
+    // (whether it needs the hook, whether only an older hook rewrote it, when, which
+    // segment) and the events it could be
     let mut wanting = Vec::new();
+    let claude_functions = crate::hook::claude_functions();
     for (index, call) in calls.iter().enumerate() {
         let (true, Some(call_ts)) = (has_hook(&call.agent), call.ts) else {
             continue;
@@ -185,7 +187,11 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
                 call_ts,
             );
             if !found.is_empty() {
-                wanting.push(((needs_hook, call_ts, index, part), found));
+                // The hook leaves Claude's own `find` alone, so it claims last: the event may
+                // be that of an `ls` after it
+                let older_hook =
+                    needs_hook && call.agent == "claude" && runs_by_name(sub_cmd, claude_functions);
+                wanting.push(((needs_hook, older_hook, call_ts, index, part), found));
             }
         }
     }
@@ -195,7 +201,7 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
         .into_iter()
         .zip(assign(&wants))
         .filter(|((needs_hook, ..), served)| *needs_hook && *served)
-        .map(|((_, _, index, part), _)| (index, part))
+        .map(|((.., index, part), _)| (index, part))
         .collect()
 }
 
