@@ -159,6 +159,8 @@ struct AuditBucket {
     find: usize,
     /// Claude Code's `find`, a function of its shell that runs another tool than `trm find`
     find_own: usize,
+    /// Its `rg` where none is installed, which is such a function too
+    rg_own: usize,
 }
 
 impl AuditBucket {
@@ -172,6 +174,7 @@ impl AuditBucket {
             + self.grep
             + self.ls_exact
             + self.find_own
+            + self.rg_own
             + self.trm_exact
     }
 

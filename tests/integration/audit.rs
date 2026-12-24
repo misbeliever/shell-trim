@@ -976,3 +976,55 @@ fn audit_does_not_count_claudes_own_find_as_a_bypass() {
     assert!(!text.contains("(find) find"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_does_not_count_claudes_own_rg_as_a_bypass_where_none_is_installed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("audit_claude_rg");
+    let (none, tools) = (dir.join("none"), dir.join("tools"));
+    for path in [&none, &tools] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(tools.join("rg"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(tools.join("rg"), fs::Permissions::from_mode(0o755)).unwrap();
+    // The last one asks for a program, which no function stands for
+    let commands = ["rg foo src", "cd src && rg --files", "command rg foo"];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(dir.join("s.jsonl"), rows).unwrap();
+    let audit = |agent: &str, path: &std::path::Path, args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("{agent}:{}", dir.display()))
+            .env("PATH", path)
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // `trm rg` could not run there; with `rg` installed it stands in for each of them
+    for (path, bypasses, own) in [(&none, 1, 2), (&tools, 3, 0)] {
+        let json = audit("claude", path, &["--json"]);
+        for expected in [
+            format!("\"rg\":{bypasses},"),
+            format!("\"bypasses\":{bypasses},"),
+            format!("\"rg_own\":{own},"),
+        ] {
+            assert!(json.contains(&expected), "{expected}: {json}");
+        }
+    }
+    let text = audit("claude", &none, &["--bypasses"]);
+    assert!(text.contains("Claude's own rg 2"), "{text}");
+    assert!(!text.contains("(rg) rg"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}

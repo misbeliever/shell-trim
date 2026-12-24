@@ -3,8 +3,8 @@ use std::hash::Hash;
 use std::path::Path;
 
 use super::shell::{
-    classify_shell_command, explicit_trm_telemetry_cmd, ls_prints_the_same, piped_kind, runs_exact,
-    runs_find_by_name, shell_words,
+    classify_shell_command, explicit_trm_telemetry_cmd, ls_prints_the_same, piped_kind,
+    runs_by_name, runs_exact, shell_words,
 };
 use super::{AuditBucket, BypassSample, Call, ReadCmdKind};
 
@@ -208,6 +208,7 @@ pub(super) fn count_calls(
     runner_candidates: &mut BTreeMap<&'static str, usize>,
 ) {
     let hooked = hooked_segments(calls, hook_events);
+    let claude_functions = crate::hook::claude_functions();
     for (index, call) in calls.iter().enumerate() {
         if !call.counted {
             continue;
@@ -254,8 +255,10 @@ pub(super) fn count_calls(
                 ReadCmdKind::TrmRead | ReadCmdKind::TrmRg => runs_exact(&sub_cmd),
                 ReadCmdKind::Ls | ReadCmdKind::TrmFs => ls_prints_the_same(&sub_cmd),
                 // The hook leaves it alone too; an older one that did not is credited
-                ReadCmdKind::Find => {
-                    agent == "claude" && kind == raw_kind && runs_find_by_name(&sub_cmd)
+                ReadCmdKind::Find | ReadCmdKind::Rg => {
+                    agent == "claude"
+                        && kind == raw_kind
+                        && runs_by_name(&sub_cmd, claude_functions)
                 }
                 _ => false,
             };
@@ -269,6 +272,7 @@ pub(super) fn count_calls(
                         ReadCmdKind::Grep => bucket.grep += 1,
                         ReadCmdKind::Ls => bucket.ls_exact += 1,
                         ReadCmdKind::Find => bucket.find_own += 1,
+                        ReadCmdKind::Rg => bucket.rg_own += 1,
                         _ => bucket.trm_exact += 1,
                     }
                 }

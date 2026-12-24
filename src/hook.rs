@@ -102,7 +102,7 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
 /// ignored files and binaries, and `find` takes other options than the system's. `rg` is one
 /// only where none is installed. `trm` cannot run a function, so through it these would
 /// search other files, or fail.
-fn claude_functions() -> &'static [&'static str] {
+pub(crate) fn claude_functions() -> &'static [&'static str] {
     if crate::install::ripgrep_available() {
         &["grep", "find"]
     } else {

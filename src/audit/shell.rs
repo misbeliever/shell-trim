@@ -141,12 +141,12 @@ pub(super) fn runs_exact(cmd: &str) -> bool {
     }
 }
 
-/// Whether the shell looks `find` up by name here, so a function of that name runs instead.
-pub(super) fn runs_find_by_name(cmd: &str) -> bool {
+/// Whether the shell looks one of these names up here, so a function of that name runs.
+pub(super) fn runs_by_name(cmd: &str, names: &[&str]) -> bool {
     shell_words(cmd)
         .iter()
         .find(|word| !word.contains('=') && *word != "time")
-        .is_some_and(|word| word == "find")
+        .is_some_and(|word| names.contains(&word.as_str()))
 }
 
 /// Whether this `ls` or `trm ls` prints what plain `ls` would: `trm` shortens long listings
