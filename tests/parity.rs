@@ -624,6 +624,146 @@ fn find_judges_noisy_folders_only_below_the_starting_path() {
 }
 
 #[test]
+fn find_shows_the_noisy_folders_a_test_names() {
+    let dir = workspace("find_named_noisy");
+    for i in 0..7 {
+        for file in [
+            format!("pkgs/p{i}/node_modules/dep/dist/index.js"),
+            format!("pkgs/p{i}/node_modules/dep/.git/HEAD"),
+            format!("pkgs/p{i}/target/debug/lib{i}.rlib"),
+            format!("pkgs/p{i}/src/index.js"),
+        ] {
+            write(&dir, &file, "");
+        }
+    }
+    for args in [
+        &[".", "-type", "d", "-name", "node_modules"][..],
+        &[".", "-name", "node_modules", "-prune"],
+        &[".", "-name", "node_mod*"],
+        &[".", "-name", "[Nn]ode_modules"],
+        &[".", "-iname", "NODE_MODULES"],
+        // Named folders inside another noisy folder
+        &[".", "-name", ".git"],
+        &[".", "(", "-name", ".git", "-o", "-name", "target", ")"],
+        &[".", "!", "!", "-name", "target"],
+        &[".", "-path", "*/target/*", "-name", "*.rlib"],
+        &[
+            "pkgs",
+            "-path",
+            "*/dep/.git/*",
+            "-o",
+            "-path",
+            "*/target/*",
+            "-type",
+            "f",
+        ],
+        &["pkgs", "-path", "*/node_modules/*", "-name", "*.js"],
+        &[".", "-ipath", "*/Target/*", "-type", "f"],
+        &[".", "-wholename", "*/target*", "-type", "f"],
+        &[".", "-regex", ".*/target/.*", "-type", "f"],
+        &[".", "-regex", r".*/\.git/.*"],
+        &[
+            ".",
+            "-path",
+            "*/src",
+            "-prune",
+            "-o",
+            "-path",
+            "*/target/*",
+            "-type",
+            "f",
+        ],
+    ] {
+        assert_find_shows_all(&dir, args);
+    }
+
+    // These name no build or git folder, or name one to leave it out
+    for (hidden, args) in [
+        (14, &[".", "-name", "*.js", "-o", "-name", "*.rlib"][..]),
+        (7, &[".", "-type", "f", "-name", "H*"]),
+        (7, &[".", "-path", "*/debug/*"]),
+        (
+            14,
+            &[
+                "pkgs",
+                "-type",
+                "f",
+                "!",
+                "-path",
+                "*/node_modules/*",
+                "-o",
+                "-name",
+                "HEAD",
+            ],
+        ),
+        (
+            7,
+            &[
+                ".",
+                "-type",
+                "f",
+                "-not",
+                "-name",
+                "node_modules",
+                "-name",
+                "*.js",
+            ],
+        ),
+        // Only the folder itself is named, not what is in it
+        (7, &[".", "-name", "target", "-o", "-name", "*.js"]),
+        // find lists a pruned folder here too, but the search is for the rest
+        (
+            7,
+            &[
+                ".",
+                "-name",
+                "node_modules",
+                "-prune",
+                "-o",
+                "-name",
+                "*.js",
+            ],
+        ),
+        (
+            14,
+            &[
+                ".",
+                "(",
+                "-name",
+                "node_modules",
+                "-o",
+                "-name",
+                "target",
+                ")",
+                "-prune",
+                "-o",
+                "-name",
+                "*.js",
+            ],
+        ),
+    ] {
+        let mut ours = vec!["find"];
+        ours.extend_from_slice(args);
+        let ours = text(&trm(&dir, &ours).stdout);
+        assert!(
+            ours.contains(&format!("[trm: {hidden} noisy build/git paths hidden")),
+            "{args:?}: {ours}"
+        );
+    }
+    // The pattern repeats the starting path, which names nothing below it
+    for i in 0..9 {
+        fs::create_dir_all(dir.join(format!("dist/lib{i}/dist"))).unwrap();
+        write(&dir, &format!("dist/app/dist/f{i}.js"), "");
+    }
+    let args = ["find", "dist/app", "-path", "dist/app/*.js"];
+    let ours = text(&trm(&dir, &args).stdout);
+    assert!(ours.contains("[trm: 9 noisy"), "{ours}");
+    // A name is not a path: this asks for every such folder below
+    assert_find_shows_all(&dir, &["dist", "-name", "dist"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn find_counts_hidden_paths_when_grouping() {
     let dir = workspace("find_grouped_notice");
     write(&dir, "d/top", "");

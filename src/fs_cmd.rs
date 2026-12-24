@@ -226,7 +226,7 @@ fn format_ls_groups(dirs: &[String], files: &[String], show_all: bool) -> String
 
 pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let mut tool = fs_tool("find", opts);
-    let Some((args, roots)) = print0_args(&opts.args).filter(|_| !opts.raw) else {
+    let Some((args, roots, tests)) = print0_args(&opts.args).filter(|_| !opts.raw) else {
         // Output of any other form may not be a list of paths. Only a trm flag that
         // reached find needs its stderr captured, for the hint
         if opts
@@ -258,7 +258,10 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         {
             return None;
         }
-        let noise = Noise { roots };
+        let noise = Noise {
+            roots,
+            named: named_tests(&tests),
+        };
         let compact = compact_find_output(records, &noise, opts.all);
         if compact.len() < output.stdout.len() || opts.all {
             Some(compact)
@@ -268,9 +271,12 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     })
 }
 
+/// One test or operator of a `find` expression, and its value if it takes one.
+type Token<'a> = (&'a str, Option<&'a str>);
+
 /// The same search with NUL-ended paths, so a newline in a name is not a separator.
 /// `None` unless every argument is understood and the only output is the paths.
-fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String])> {
+fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String], Vec<Token<'_>>)> {
     let is_option = |a: &String| {
         matches!(
             a.as_str(),
@@ -293,9 +299,11 @@ fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String])> {
     let mut has_or = false;
     let mut depth = 0usize;
     let mut need_operand = false;
+    let mut tokens = Vec::new();
     let mut i = start;
     while i < args.len() {
         let arg = args[i].as_str();
+        tokens.push((arg, None));
         let (is_global, values) = match arg {
             "-maxdepth" | "-mindepth" => (true, 1),
             "-xdev" | "-mount" => (true, 0),
@@ -338,6 +346,10 @@ fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String])> {
         if next > args.len() {
             return None;
         }
+        if values == 1 {
+            tokens.pop();
+            tokens.push((arg, Some(args[i + 1].as_str())));
+        }
         if is_global && globals_leading {
             globals_end = next;
         } else {
@@ -358,12 +370,14 @@ fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String])> {
         out.push(")".to_string());
     }
     out.push("-print0".to_string());
-    Some((out, &args[paths_start..start]))
+    Some((out, &args[paths_start..start], tokens))
 }
 
 /// Which results of a search are build or git noise.
 struct Noise<'a> {
     roots: &'a [String],
+    /// The tests on a name or path that results were asked to pass.
+    named: Vec<(&'a str, &'a str)>,
 }
 
 impl Noise<'_> {
@@ -377,11 +391,140 @@ impl Noise<'_> {
                 .filter_map(|root| Some((root, path_below(path, root)?)))
                 .all(|(root, below)| {
                     let in_packages = is_in_packages(root);
-                    below.split('/').any(|dir| {
-                        NOISY_DIRS.contains(&dir) && !(in_packages && PACKAGE_DIRS.contains(&dir))
-                    })
+                    let is_noise = |dir: &&str| {
+                        NOISY_DIRS.contains(dir) && !(in_packages && PACKAGE_DIRS.contains(dir))
+                    };
+                    below.split('/').any(|dir| is_noise(&dir)) && !self.names_folder_in(below, root)
                 })
     }
+
+    /// `-name` asks for the folder itself, `-path` and `-regex` for what is in it too.
+    fn names_folder_in(&self, below: &str, root: &str) -> bool {
+        let name = below.rsplit('/').next().unwrap_or_default();
+        self.named.iter().any(|&(test, pattern)| {
+            let named = |pattern: &str, dir: &str| {
+                NOISY_DIRS.contains(&dir) && names_folder(test, pattern, dir)
+            };
+            if matches!(test, "-name" | "-iname") {
+                return named(pattern, name);
+            }
+            // The pattern can repeat the starting path, which names nothing below it
+            let pattern = path_below(pattern, root).unwrap_or(pattern);
+            below.split('/').any(|dir| named(pattern, dir))
+        })
+    }
+}
+
+/// The name and path tests that are not negated and not there to `-prune` a folder from
+/// a search for something else, as in `-name target -prune -o -name '*.rs'`.
+fn named_tests<'a>(tokens: &[Token<'a>]) -> Vec<(&'a str, &'a str)> {
+    let mut named = Vec::new();
+    let mut outer = Vec::new();
+    let (mut group_negated, mut negate) = (false, false);
+    for (i, &(token, value)) in tokens.iter().enumerate() {
+        match token {
+            "!" | "-not" => negate = !negate,
+            "(" => {
+                outer.push(group_negated);
+                group_negated ^= std::mem::take(&mut negate);
+            }
+            ")" => group_negated = outer.pop().unwrap_or(false),
+            "-a" | "-and" | "-o" | "-or" => {}
+            _ => {
+                let negated = group_negated ^ std::mem::take(&mut negate);
+                if let Some(value) = value
+                    && !negated
+                    && matches!(
+                        token.trim_start_matches("-i").trim_start_matches('-'),
+                        "name" | "path" | "wholename" | "regex"
+                    )
+                    && !is_pruned_away(&tokens[i + 1..])
+                {
+                    named.push((token, value));
+                }
+            }
+        }
+    }
+    named
+}
+
+/// Whether what passed the test before `rest` is pruned and something else is listed.
+fn is_pruned_away(rest: &[Token]) -> bool {
+    let mut depth = 0usize;
+    let mut pruned = false;
+    // In an `-o` branch the test does not belong to
+    let mut other_branch = false;
+    for &(token, _) in rest {
+        match token {
+            "(" => depth += 1,
+            ")" if depth > 0 => depth -= 1,
+            ")" => other_branch = false,
+            _ if depth > 0 => {}
+            "-prune" => pruned |= !other_branch,
+            "-o" | "-or" if pruned => return true,
+            "-o" | "-or" => other_branch = true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the pattern of a `find` test spells out this folder, as `*/target/*` and
+/// `node_mod*` do, and does not just match it, as `*` and `d*` do.
+fn names_folder(test: &str, pattern: &str, dir: &str) -> bool {
+    let (pattern, dir) = if test.starts_with("-i") {
+        (pattern.to_lowercase(), dir.to_lowercase())
+    } else {
+        (pattern.to_string(), dir.to_string())
+    };
+    if !test.ends_with("regex") {
+        return pattern.split('/').any(|part| glob_spells(part, &dir));
+    }
+    let pattern = pattern.replace("\\.", ".");
+    pattern.match_indices(&dir).any(|(at, _)| {
+        let in_word = |c: char| c.is_alphanumeric() || "_-".contains(c);
+        let after = &pattern[at + dir.len()..];
+        // A dot goes on with the name, as in `dist.js`, unless it is repeated: `dist.*`
+        let extended = after
+            .strip_prefix('.')
+            .is_some_and(|a| a.starts_with(in_word));
+        !pattern[..at].ends_with(in_word) && !after.starts_with(in_word) && !extended
+    })
+}
+
+/// Whether a glob without `/` matches `name` with three or more characters written out.
+fn glob_spells(glob: &str, name: &str) -> bool {
+    const WILD: char = '\0';
+    let mut pattern = String::new();
+    let mut chars = glob.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => pattern.push(WILD),
+            '[' if chars.as_str().contains(']') => {
+                chars.by_ref().find(|c| *c == ']');
+                pattern.push(WILD);
+            }
+            '\\' => pattern.extend(chars.next()),
+            _ => pattern.push(c),
+        }
+    }
+    if pattern.chars().filter(|c| *c != WILD).count() < 3 {
+        return false;
+    }
+    let mut parts = pattern.split(WILD);
+    let Some(mut rest) = parts.next().and_then(|first| name.strip_prefix(first)) else {
+        return false;
+    };
+    let Some(last) = parts.next_back() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+    }
+    rest.ends_with(last)
 }
 
 /// The rest of a path `find` printed for this starting path, which it repeats as typed
@@ -580,7 +723,10 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
 ./tests/integration.rs
 ";
         let roots = [".".to_string()];
-        let noise = Noise { roots: &roots };
+        let noise = Noise {
+            roots: &roots,
+            named: Vec::new(),
+        };
         let out = compact_find_output(&raw.replace('\n', "\0"), &noise, false);
         assert!(out.contains("./src/ main.rs, cli.rs"), "got: {out}");
         assert!(out.contains("./tests/ integration.rs"), "got: {out}");
