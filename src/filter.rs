@@ -590,29 +590,235 @@ fn opens_block_scalar(code: &str) -> bool {
     })
 }
 
-/// Where a SQL line scan is, carried from one line to the next.
+/// Where a SQL scan is, carried from one line to the next.
+#[derive(Clone, PartialEq, Eq)]
 enum SqlState {
     Code,
-    BlockComment,
+    /// Inside `/* … */`, this many levels deep where comments nest
+    BlockComment(usize),
     /// Inside `'…'`, `"…"`, `` `…` `` or `[…]`, which a doubled `close` does not end
     Quote {
         close: u8,
-        escapes: SqlEscapes,
+        backslash: bool,
     },
     /// Until this exact text: a `$tag$` dollar quote, an Oracle `q'[…]'` quote, or a
     /// hint or MySQL `/*! … */` comment, which changes what a statement does
     Until(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SqlEscapes {
-    /// Backticks and brackets
-    None,
-    /// PostgreSQL `E'…'`: a backslash hides the next character
-    Backslash,
-    /// Plain `'…'` and `"…"`: a backslash before the quote ends the string in standard
-    /// SQL but not in MySQL
-    Dialect,
+/// How one family of SQL dialects reads a line. Every line is read both ways, and only
+/// what both take for a comment is cut.
+#[derive(Clone, Copy)]
+struct SqlDialect {
+    /// A backslash hides the next character in `'…'` and `"…"`
+    backslash_strings: bool,
+    /// `/* /* */ */` is one comment
+    nested_comments: bool,
+    /// `--` right after code starts a comment only before a space or the line end
+    spaced_dashes: bool,
+    /// `#` starts a comment
+    hash_comments: bool,
+    /// `[…]` quotes a name, within one line
+    bracket_names: bool,
+}
+
+/// The SQL standard and PostgreSQL
+const STANDARD_SQL: SqlDialect = SqlDialect {
+    backslash_strings: false,
+    nested_comments: true,
+    spaced_dashes: false,
+    hash_comments: false,
+    bracket_names: false,
+};
+
+/// MySQL and SQL Server
+const MYSQL_TSQL: SqlDialect = SqlDialect {
+    backslash_strings: true,
+    nested_comments: false,
+    spaced_dashes: true,
+    hash_comments: true,
+    bracket_names: true,
+};
+
+struct SqlScan {
+    dialect: SqlDialect,
+    state: SqlState,
+    /// After a MySQL `DELIMITER` command, `$$` ends statements instead of quoting
+    dollar_quotes: bool,
+}
+
+impl SqlScan {
+    fn new(dialect: SqlDialect) -> Self {
+        Self {
+            dialect,
+            state: SqlState::Code,
+            dollar_quotes: true,
+        }
+    }
+
+    fn in_text(&self) -> bool {
+        matches!(self.state, SqlState::Quote { .. } | SqlState::Until(_))
+    }
+
+    /// Whether both readings stand at the same place. Whether a backslash escapes only
+    /// matters once one ends a string where the other does not.
+    fn agrees(&self, other: &Self) -> bool {
+        match (&self.state, &other.state) {
+            (SqlState::Quote { close: a, .. }, SqlState::Quote { close: b, .. }) => a == b,
+            (a, b) => a == b,
+        }
+    }
+
+    /// The line without its comments, leaving the state where the line ends.
+    fn line(&mut self, line: &str) -> String {
+        let dialect = self.dialect;
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        // Start of the text kept since the last comment
+        let mut kept_from = (!matches!(self.state, SqlState::BlockComment(_))).then_some(0);
+        let mut i = 0;
+        while i < len {
+            let byte = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            match &mut self.state {
+                SqlState::BlockComment(depth) => {
+                    if byte == b'*' && next == Some(b'/') {
+                        *depth -= 1;
+                        i += 2;
+                        if *depth == 0 {
+                            self.state = SqlState::Code;
+                            kept_from = Some(i);
+                        }
+                    } else if byte == b'/' && next == Some(b'*') && dialect.nested_comments {
+                        *depth += 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                SqlState::Until(close) => match line[i..].find(close.as_str()) {
+                    Some(at) => {
+                        i += at + close.len();
+                        self.state = SqlState::Code;
+                    }
+                    None => i = len,
+                },
+                SqlState::Quote { close, backslash } => {
+                    let close = *close;
+                    if byte == b'\\' && *backslash {
+                        i += 2;
+                    } else if byte != close {
+                        i += 1;
+                    } else if next == Some(close) {
+                        i += 2;
+                    } else {
+                        self.state = SqlState::Code;
+                        i += 1;
+                    }
+                }
+                SqlState::Code => {
+                    let prefix =
+                        |at: usize, letters: &[u8]| at >= 1 && letters.contains(&bytes[at - 1]);
+                    let comment = |out: &mut String, kept_from: &mut Option<usize>| {
+                        if let Some(from) = kept_from.take() {
+                            out.push_str(&line[from..i]);
+                        }
+                    };
+                    match byte {
+                        b'\'' => {
+                            let q_quote = prefix(i, b"qQ")
+                                && (sql_word_start(bytes, i - 1)
+                                    || prefix(i - 1, b"nN") && sql_word_start(bytes, i - 2));
+                            // Any delimiter but a space; only ASCII ones are read here
+                            if let (true, Some(open)) = (q_quote, next.filter(u8::is_ascii_graphic))
+                            {
+                                let close = match open {
+                                    b'[' => b']',
+                                    b'{' => b'}',
+                                    b'(' => b')',
+                                    b'<' => b'>',
+                                    other => other,
+                                };
+                                self.state = SqlState::Until(format!("{}'", close as char));
+                                i += 2;
+                                continue;
+                            }
+                            // PostgreSQL `E'…'` has backslash escapes in every dialect
+                            let e_string = prefix(i, b"eE") && sql_word_start(bytes, i - 1);
+                            self.state = SqlState::Quote {
+                                close: b'\'',
+                                backslash: e_string || dialect.backslash_strings,
+                            };
+                            i += 1;
+                        }
+                        b'"' => {
+                            self.state = SqlState::Quote {
+                                close: b'"',
+                                backslash: dialect.backslash_strings,
+                            };
+                            i += 1;
+                        }
+                        b'`' => {
+                            self.state = SqlState::Quote {
+                                close: b'`',
+                                backslash: false,
+                            };
+                            i += 1;
+                        }
+                        b'[' if dialect.bracket_names => {
+                            self.state = SqlState::Quote {
+                                close: b']',
+                                backslash: false,
+                            };
+                            i += 1;
+                        }
+                        b'$' => match sql_dollar_tag(line, i).filter(|_| self.dollar_quotes) {
+                            Some(tag) => {
+                                i += tag.len();
+                                self.state = SqlState::Until(tag.to_string());
+                            }
+                            None => i += 1,
+                        },
+                        b'-' if next == Some(b'-') => {
+                            // `5--3` subtracts in MySQL
+                            let after_code = !line[..i].trim().is_empty();
+                            let spaced = bytes.get(i + 2).is_none_or(u8::is_ascii_whitespace);
+                            if dialect.spaced_dashes && after_code && !spaced {
+                                i += 2;
+                                continue;
+                            }
+                            comment(&mut out, &mut kept_from);
+                            break;
+                        }
+                        b'#' if dialect.hash_comments => {
+                            comment(&mut out, &mut kept_from);
+                            break;
+                        }
+                        b'/' if next == Some(b'*') => {
+                            if matches!(bytes.get(i + 2), Some(b'!' | b'+')) {
+                                self.state = SqlState::Until("*/".into());
+                                i += 3;
+                            } else {
+                                comment(&mut out, &mut kept_from);
+                                self.state = SqlState::BlockComment(1);
+                                i += 2;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+        }
+        if let Some(from) = kept_from {
+            out.push_str(&line[from.min(len)..]);
+        }
+        // A bracketed name does not go on past its line
+        if matches!(self.state, SqlState::Quote { close: b']', .. }) {
+            self.state = SqlState::Code;
+        }
+        out
+    }
 }
 
 /// A byte that can be part of a name, so `E'`, `q'` or `$tag$` right after one is not a
@@ -647,182 +853,90 @@ fn sql_dollar_tag(line: &str, at: usize) -> Option<&str> {
     (bytes.get(end) == Some(&b'$')).then(|| &line[at..=end])
 }
 
-/// Removes `--` and `/* */` comments outside strings, quoted names and dollar quotes.
-/// Lines in or across a string come through as they are. Where SQL dialects read a line
-/// differently, so a cut could take code or string text, that line and the rest are kept.
+/// The `COPY … FROM stdin;` that pg_dump writes before rows of data, which end at `\.`
+fn opens_copy_data(line: &str) -> bool {
+    let line = line.trim().to_ascii_lowercase();
+    line.starts_with("copy ") && line.ends_with(';') && line.contains(" from stdin")
+}
+
+/// A MySQL client command that changes the statement delimiter, such as `DELIMITER $$`
+fn is_delimiter_command(line: &str) -> bool {
+    let line = line.trim_start();
+    line.get(..10)
+        .is_some_and(|word| word.eq_ignore_ascii_case("delimiter "))
+}
+
+/// Removes `--`, `#` and `/* */` comments outside strings, quoted names and dollar
+/// quotes. Each line is read as standard SQL and PostgreSQL read it, and as MySQL and SQL
+/// Server do; only what both read as a comment is cut, and a line they read differently
+/// is kept whole. Lines in or across a string come through as they are. Once the two
+/// readings disagree on where a string or comment ends, nothing more is cut. A comment
+/// that never ends means something was misread, so the lines it would hide are kept.
 fn strip_sql_comments(
     lines: &[&str],
     start_line_num: usize,
     verbatim: &mut HashSet<usize>,
 ) -> Vec<(usize, Option<String>)> {
-    let mut results = Vec::with_capacity(lines.len());
-    let mut state = SqlState::Code;
-    let mut lost = false;
+    let mut results: Vec<(usize, Option<String>)> = Vec::with_capacity(lines.len());
+    let mut scans = [SqlScan::new(STANDARD_SQL), SqlScan::new(MYSQL_TSQL)];
+    let mut agree = true;
+    let mut copy_data = false;
+    // Where the open block comment began, as an index into `results`
+    let mut comment_start: Option<usize> = None;
 
     for (idx, line) in lines.iter().enumerate() {
         let line_num = start_line_num + idx;
-        let started_in_text = !matches!(state, SqlState::Code | SqlState::BlockComment);
-        let bytes = line.as_bytes();
-        let len = bytes.len();
-        let mut out = String::with_capacity(len);
-        // Start of the text kept since the last comment
-        let mut kept_from = 0;
-        let mut i = 0;
-        // Backslashes right before `i` inside a plain string
-        let mut backslashes = 0usize;
-        while i < len && !lost {
-            match &mut state {
-                SqlState::BlockComment => {
-                    let rest = &line[i..];
-                    let close = rest.find("*/");
-                    // A nested `/*` is part of the comment in PostgreSQL only
-                    if rest
-                        .find("/*")
-                        .is_some_and(|open| close.is_none_or(|c| open < c))
-                    {
-                        lost = true;
-                        break;
-                    }
-                    match close {
-                        Some(at) => {
-                            state = SqlState::Code;
-                            i += at + 2;
-                            kept_from = i;
-                        }
-                        None => i = len,
-                    }
-                }
-                SqlState::Until(close) => match line[i..].find(close.as_str()) {
-                    Some(at) => {
-                        i += at + close.len();
-                        state = SqlState::Code;
-                    }
-                    None => i = len,
-                },
-                SqlState::Quote { close, escapes } => {
-                    let (close, escapes) = (*close, *escapes);
-                    let byte = bytes[i];
-                    if byte == b'\\' && escapes == SqlEscapes::Backslash {
-                        i += 2;
-                        continue;
-                    }
-                    if byte == b'\\' && escapes == SqlEscapes::Dialect {
-                        backslashes += 1;
-                        i += 1;
-                        continue;
-                    }
-                    let escaped = backslashes % 2 == 1;
-                    backslashes = 0;
-                    if byte != close {
-                        i += 1;
-                    } else if escaped {
-                        lost = true;
-                    } else if bytes.get(i + 1) == Some(&close) {
-                        i += 2;
-                    } else {
-                        state = SqlState::Code;
-                        i += 1;
-                    }
-                }
-                SqlState::Code => {
-                    let byte = bytes[i];
-                    let next = bytes.get(i + 1).copied();
-                    match byte {
-                        b'\'' => {
-                            let prefix = |at: usize, letters: &[u8]| {
-                                at >= 1 && letters.contains(&bytes[at - 1])
-                            };
-                            let q_quote = prefix(i, b"qQ")
-                                && (sql_word_start(bytes, i - 1)
-                                    || prefix(i - 1, b"nN") && sql_word_start(bytes, i - 2));
-                            let delimiter = next.filter(|b| !b.is_ascii_whitespace());
-                            if let (true, Some(open)) = (q_quote, delimiter) {
-                                let close = match open {
-                                    b'[' => b']',
-                                    b'{' => b'}',
-                                    b'(' => b')',
-                                    b'<' => b'>',
-                                    other => other,
-                                };
-                                state = SqlState::Until(format!("{}'", close as char));
-                                i += 2;
-                                continue;
-                            }
-                            let escapes = if prefix(i, b"eE") && sql_word_start(bytes, i - 1) {
-                                SqlEscapes::Backslash
-                            } else {
-                                SqlEscapes::Dialect
-                            };
-                            state = SqlState::Quote {
-                                close: b'\'',
-                                escapes,
-                            };
-                            i += 1;
-                        }
-                        b'"' | b'`' | b'[' => {
-                            let (close, escapes) = match byte {
-                                b'"' => (b'"', SqlEscapes::Dialect),
-                                b'`' => (b'`', SqlEscapes::None),
-                                _ => (b']', SqlEscapes::None),
-                            };
-                            state = SqlState::Quote { close, escapes };
-                            i += 1;
-                        }
-                        b'$' => match sql_dollar_tag(line, i) {
-                            Some(tag) => {
-                                i += tag.len();
-                                state = SqlState::Until(tag.to_string());
-                            }
-                            None => i += 1,
-                        },
-                        b'-' if next == Some(b'-') => {
-                            let code_before =
-                                !out.trim().is_empty() || !line[kept_from..i].trim().is_empty();
-                            // MySQL needs a space after `--`: `5--3` is a subtraction there
-                            let spaced = bytes.get(i + 2).is_none_or(u8::is_ascii_whitespace);
-                            if code_before && !spaced {
-                                lost = true;
-                                break;
-                            }
-                            out.push_str(&line[kept_from..i]);
-                            kept_from = len;
-                            i = len;
-                        }
-                        b'/' if next == Some(b'*') => {
-                            if matches!(bytes.get(i + 2), Some(b'!' | b'+')) {
-                                state = SqlState::Until("*/".into());
-                                i += 3;
-                            } else {
-                                out.push_str(&line[kept_from..i]);
-                                state = SqlState::BlockComment;
-                                i += 2;
-                            }
-                        }
-                        _ => i += 1,
-                    }
-                }
-            }
-        }
-        if lost {
-            // This line and every one after it
-            for (offset, line) in lines.iter().enumerate().skip(idx) {
-                verbatim.insert(start_line_num + offset);
-                results.push((start_line_num + offset, Some(line.to_string())));
-            }
-            break;
-        }
-        let in_text = !matches!(state, SqlState::Code | SqlState::BlockComment);
-        if started_in_text || in_text {
-            verbatim.insert(line_num);
-            results.push((line_num, Some(line.to_string())));
+        let raw = || Some(line.to_string());
+        if !agree {
+            results.push((line_num, raw()));
             continue;
         }
-        if !matches!(state, SqlState::BlockComment) && kept_from < len {
-            out.push_str(&line[kept_from..]);
+        if copy_data {
+            verbatim.insert(line_num);
+            results.push((line_num, raw()));
+            copy_data = *line != r"\.";
+            continue;
         }
-        out.truncate(out.trim_end().len());
-        let dropped = out.trim().is_empty() && !line.trim().is_empty();
-        results.push((line_num, (!dropped).then_some(out)));
+        let started_in_text = scans[0].in_text();
+        let in_comment = matches!(scans[0].state, SqlState::BlockComment(_));
+        if !started_in_text && !in_comment && is_delimiter_command(line) {
+            for scan in &mut scans {
+                scan.dollar_quotes = false;
+            }
+            results.push((line_num, raw()));
+            continue;
+        }
+        let standard = scans[0].line(line);
+        let other = scans[1].line(line);
+        if !scans[0].agrees(&scans[1]) {
+            agree = false;
+            results.push((line_num, raw()));
+            continue;
+        }
+        match scans[0].state {
+            SqlState::BlockComment(_) if !in_comment => comment_start = Some(results.len()),
+            SqlState::BlockComment(_) => {}
+            _ => comment_start = None,
+        }
+        if started_in_text || scans[0].in_text() {
+            verbatim.insert(line_num);
+            results.push((line_num, raw()));
+        } else if standard != other {
+            results.push((line_num, raw()));
+        } else {
+            let mut out = standard;
+            out.truncate(out.trim_end().len());
+            let dropped = out.trim().is_empty() && !line.trim().is_empty();
+            results.push((line_num, (!dropped).then_some(out)));
+        }
+        if scans[0].state == SqlState::Code && opens_copy_data(line) {
+            copy_data = true;
+        }
+    }
+    if let Some(start) = comment_start {
+        for (num, text) in &mut results[start..] {
+            *text = Some(lines[*num - start_line_num].to_string());
+        }
     }
 
     results
@@ -1005,7 +1119,8 @@ mod tests {
                 r#"INSERT INTO "audit--log" (msg) VALUES (1);"#,
                 "SELECT $$ -- inside dollar quote $$;",
                 "SELECT $fn$ /* not a comment */ $$ -- $fn$ AS body;",
-                "SELECT [a--b], `c--d` FROM t;",
+                // SQL Server reads `[a--b]` as a name, others read `--` as a comment
+                "SELECT [a--b], `c--d` FROM t; -- DROP",
                 r#"SELECT "say ""--hi""" FROM t;"#,
                 "SELECT $1 FROM t",
                 "SELECT a$b$",
@@ -1044,42 +1159,161 @@ mod tests {
         assert_eq!(kept_lines(&items)[2..], ["SELECT 1;", "SELECT 2;"]);
     }
 
+    fn sql_kept(lines: &[&str]) -> Vec<String> {
+        let min = kept_lines(&filter_lines(
+            lines,
+            1,
+            Language::Sql,
+            FilterStrength::Minimal,
+        ));
+        let agg = kept_lines(&filter_lines(
+            lines,
+            1,
+            Language::Sql,
+            FilterStrength::Aggressive,
+        ));
+        assert_eq!(min, agg, "{lines:?}");
+        min
+    }
+
     #[test]
-    fn sql_that_dialects_read_differently_is_kept_from_there_on() {
+    fn sql_lines_dialects_read_differently_are_kept_whole() {
         // A backslash before a quote ends a string in standard SQL but not in MySQL; a
-        // `/*` inside a comment nests in PostgreSQL but not in MySQL; `5--3` is a comment
-        // in standard SQL but a subtraction in MySQL
+        // `/*` inside a comment nests in PostgreSQL but not in MySQL; `5--3` and `#` are
+        // comments in one and code in the other; `[…]` names a column in SQL Server only
         for trap in [
             r"SELECT 'it\'s -- here' FROM t; -- kept",
             r#"SELECT "it\"s -- here" FROM t; -- kept"#,
             "/* outer /* inner */ SELECT 1; */ -- kept",
             "SELECT 5--3; -- kept",
+            "SELECT data #>> '{a}' FROM t; -- kept",
+            "SELECT [a--b] FROM t; -- kept",
         ] {
             let lines = [
                 "-- DROP before",
                 "SELECT 0;",
                 trap,
-                "-- kept after",
+                "-- DROP after",
                 "SELECT 1;",
             ];
-            for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
-                let items = filter_lines(&lines, 1, Language::Sql, strength);
-                assert_eq!(kept_lines(&items), lines[1..], "{strength:?}: {trap}");
-            }
+            assert_eq!(sql_kept(&lines), ["SELECT 0;", trap, "SELECT 1;"], "{trap}");
         }
-        // Every pair of fragments, multibyte text included: no panic, and every kept line
-        // is the file's line or that line with comments cut out
+        // An even run of backslashes cannot hide the closing quote
+        let lines = [r"SELECT 'C:\\' AS p; -- DROP", "-- DROP", "SELECT 1;"];
+        assert_eq!(sql_kept(&lines), [r"SELECT 'C:\\' AS p;", "SELECT 1;"]);
+    }
+
+    #[test]
+    fn sql_after_the_readings_part_ways_nothing_is_cut() {
+        for lines in [
+            // The string ends here in standard SQL, and goes on in MySQL
+            &[r"SELECT 'C:\'", "-- kept", "FROM t; -- kept", "SELECT 1;"][..],
+            // A comment with an apostrophe in MySQL is a string in standard SQL
+            &[
+                "# Don't run this on production",
+                "INSERT INTO imports VALUES (1, 'data/*.csv');",
+                "CREATE TABLE t (id int);",
+                "-- kept",
+                "SELECT 1;",
+            ],
+            // The first `*/` ends the comment in MySQL only; its first line is kept too
+            &["/* outer", "/* inner */", "SELECT 1;", "*/", "-- kept"],
+        ] {
+            assert_eq!(sql_kept(lines), lines, "{lines:?}");
+        }
+        // The rest is still shortened where the output says so
+        let long = format!("('{}'),", "x".repeat(600));
+        let lines = [r"INSERT INTO t VALUES ('a\'", long.as_str(), "('b');"];
+        let kept = sql_kept(&lines);
+        assert!(kept[1].ends_with("… [+365 chars]"), "{kept:?}");
+    }
+
+    #[test]
+    fn sql_dumps_and_client_commands() {
+        // pg_dump rows are data, not SQL, up to `\.`
+        let lines = [
+            "COPY public.people (id, name) FROM stdin;",
+            "1\tSean O'Brien",
+            "2\t-- not a comment /*",
+            r"\.",
+            "ALTER TABLE routes ADD CONSTRAINT c CHECK ((path <> '/admin/*'::text));",
+            "-- DROP",
+            "CREATE INDEX i ON t (a);",
+            "GRANT SELECT ON t TO r;",
+        ];
+        let mut expected = lines.to_vec();
+        expected.remove(5);
+        assert_eq!(sql_kept(&lines), expected);
+        assert_bodies_kept(Language::Sql, &lines, &[2, 3]);
+        // After MySQL's `DELIMITER $$`, `$$` ends a statement instead of quoting
+        let lines = [
+            "DELIMITER $$",
+            "CREATE PROCEDURE p()",
+            "BEGIN",
+            "  -- DROP",
+            "  SELECT 1;",
+            "END $$",
+            "DELIMITER ;",
+            "-- DROP",
+            "SELECT 2;",
+        ];
+        let expected: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| !l.contains("DROP"))
+            .collect();
+        assert_eq!(sql_kept(&lines), expected);
+        // PostgreSQL arrays are not SQL Server names
+        let lines = [
+            "INSERT INTO grids (cells) VALUES (ARRAY[[1,2],[3,4]]);",
+            "UPDATE users SET slug = regexp_replace(name, '[^a-z0-9]+', '-', 'g');",
+            "INSERT INTO imports (pattern) VALUES ('data/*.csv');",
+            "-- DROP",
+            "CREATE TABLE audit (id bigint PRIMARY KEY);",
+            "GRANT SELECT ON audit TO reporting;",
+        ];
+        let expected: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| !l.contains("DROP"))
+            .collect();
+        assert_eq!(sql_kept(&lines), expected);
+        // A multibyte q-quote delimiter is read as a plain string, without a panic
+        let lines = ["SELECT q'«déjà vu»' FROM dual; -- DROP", "SELECT 1;"];
+        assert_eq!(
+            sql_kept(&lines),
+            ["SELECT q'«déjà vu»' FROM dual;", "SELECT 1;"]
+        );
+        // A comment that never ends hides nothing
+        let lines = [
+            "SELECT 1; /* never closed",
+            "CREATE TABLE x (id int);",
+            "SELECT 2;",
+        ];
+        assert_eq!(sql_kept(&lines), lines);
+    }
+
+    #[test]
+    fn sql_fragments_never_panic_or_hide_the_last_line() {
+        // Every three fragments, multibyte text included, on two lines of a file: no
+        // panic, every kept line is the file's line or that line with parts cut out, and
+        // the last line, which nothing after it can close a comment around, is kept
         let parts = [
-            "é", "'", "''", "\"", "`", "[", "]", "$", "$$", "$é$", "$1", "E'", r"E'\", "q'[", "]'",
-            "--", "-- ü", "/*", "*/", "/*+", r"\", r"\'", " ", "x",
+            "é", "'", "''", "\"", "`", "[", "]", "$", "$$", "$é$", "$1", "E'", r"E'\", "q'", "q'[",
+            "]'", "«", "--", "--x", "-- ü", "#", "/*", "*/", "/*+", r"\", r"\'", " ", "x",
         ];
         for a in parts {
             for b in parts {
                 for c in parts {
                     let line = format!("{a}{b}{c}");
-                    let lines = [line.as_str(), "x é -- y", "/* é"];
+                    let lines = [line.as_str(), "x é -- y", line.as_str(), "SELECT keep;"];
                     for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
-                        for item in filter_lines(&lines, 1, Language::Sql, strength) {
+                        let items = filter_lines(&lines, 1, Language::Sql, strength);
+                        let last = items.iter().any(|item| {
+                            matches!(item, FilteredItem::Line { text, .. } if text == "SELECT keep;")
+                        });
+                        assert!(last, "{lines:?}: {items:?}");
+                        for item in items {
                             if let FilteredItem::Line { num, text } = item {
                                 let source = lines[num - 1];
                                 let mut rest = source;
@@ -1095,10 +1329,6 @@ mod tests {
                 }
             }
         }
-        // An even run of backslashes cannot hide the closing quote
-        let lines = [r"SELECT 'C:\\' AS p; -- DROP", "-- DROP", "SELECT 1;"];
-        let items = filter_lines(&lines, 1, Language::Sql, FilterStrength::Minimal);
-        assert_eq!(kept_lines(&items), [r"SELECT 'C:\\' AS p;", "SELECT 1;"]);
     }
 
     #[test]

@@ -244,6 +244,69 @@ fn sql_reads_keep_strings_and_quoted_names_whole() {
 }
 
 #[test]
+fn sql_dumps_keep_every_statement() {
+    let dir = temp_dir("sql_dumps");
+    let read = |name: &str, src: &str| {
+        let file = dir.join(name);
+        fs::write(&file, src).unwrap();
+        let out = trm_command()
+            .args(["read", file.to_str().unwrap(), "--no-stats"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let statements: String = (0..90)
+        .map(|i| format!("-- index {i}\nCREATE INDEX i{i} ON t (c{i});\n"))
+        .collect();
+    // A quote in pg_dump row data, then a `/*` inside a string
+    let pg = format!(
+        "COPY public.people (id, name) FROM stdin;\n1\tSean O'Brien\n\\.\n\
+         ALTER TABLE routes ADD CONSTRAINT c CHECK ((path <> '/admin/*'::text));\n\
+         {statements}GRANT SELECT ON t TO r;\n"
+    );
+    // An apostrophe in a MySQL `#` comment
+    let mysql = format!(
+        "# Don't run this on production\nINSERT INTO imports VALUES (1, 'data/*.csv');\n\
+         {statements}GRANT SELECT ON t TO r;\n"
+    );
+    // A PostgreSQL array, then a `/*` inside a string
+    let arrays = format!(
+        "INSERT INTO grids VALUES (ARRAY[[1,2],[3,4]]);\n\
+         UPDATE u SET s = regexp_replace(n, '[^a-z0-9]+', '-', 'g');\n\
+         INSERT INTO imports VALUES ('data/*.csv');\n{statements}GRANT SELECT ON t TO r;\n"
+    );
+    for (name, src) in [
+        ("pg.sql", &pg),
+        ("mysql.sql", &mysql),
+        ("arrays.sql", &arrays),
+    ] {
+        let out = read(name, src);
+        for i in 0..90 {
+            assert!(
+                out.contains(&format!("CREATE INDEX i{i} ON t (c{i});\n")),
+                "{name} {i}:\n{out}"
+            );
+        }
+        assert!(out.contains("GRANT SELECT ON t TO r;"), "{name}:\n{out}");
+        assert!(!out.contains("lines omitted"), "{name}:\n{out}");
+    }
+    assert!(read("pg.sql", &pg).contains("1\tSean O'Brien\n"));
+    // Comments are still cut where both readings agree
+    assert!(!read("arrays.sql", &arrays).contains("-- index"));
+
+    let mut q = String::from("SELECT q'«déjà vu»' FROM dual;\n");
+    q.push_str(&statements);
+    assert!(read("q.sql", &q).starts_with("SELECT q'«déjà vu»' FROM dual;\n"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn python_comments_docstrings_and_outline() {
     let dir = temp_dir("py_test");
     let file = dir.join("worker.py");
