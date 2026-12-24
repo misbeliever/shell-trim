@@ -37,7 +37,8 @@ pub(super) fn imported_files<'a>(
             };
             // Relative to the file that holds the import, behind any link
             let folder = file.parent().unwrap_or(&file);
-            for word in import_words(&content) {
+            // Each name once: looking up a file is the slow part
+            for word in import_words(&content).into_iter().collect::<BTreeSet<_>>() {
                 if let Some(path) = resolve(home, folder, &word)
                     && found.insert(path.clone())
                 {
@@ -64,7 +65,11 @@ fn resolve(home: &Path, folder: &Path, word: &str) -> Option<PathBuf> {
             Some(rest) => home.join(rest),
             None => folder.join(word),
         };
-        let path = without_dots(&path);
+        let path = if word.contains("..") || word.ends_with('/') {
+            without_dots(&path)
+        } else {
+            path
+        };
         (is_text_name(&path) && path.is_file()).then(|| fs::canonicalize(path).ok())?
     })
 }
