@@ -2337,3 +2337,34 @@ fn lines_already_shown_are_never_left_out_of_a_pipe() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn ruby_perl_and_env_lines_are_never_cut_at_a_hash() {
+    // trm has no lexer for these: `#` can be inside `qw()`, `%w[]`, a regex or a value
+    let dir = temp_dir("hash_without_lexer");
+    let cases = [
+        ("big.pl", "my @tags = qw(alpha #beta gamma);"),
+        ("big.rb", "WORDS = %w[alpha #beta gamma]"),
+        ("re.rb", "tag = s =~ / #(\\w+)/ ? $1 : nil"),
+        ("Gemfile", "gem 'rails', git: 'https://x/#main' # pin"),
+        ("app.env", "PASSWORD=pa ss #word"),
+        ("site.conf", "match ^/a #b;"),
+    ];
+    for (name, line) in cases {
+        let file = dir.join(name);
+        let body = format!("{line}\nkeep = 1 # c\n");
+        fs::write(&file, &body).unwrap();
+        for mode in ["--minimal", "--aggressive"] {
+            let out = trm_command()
+                .arg("read")
+                .arg(&file)
+                .arg(mode)
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.lines().any(|l| l == line), "{name} {mode}: {text}");
+            assert!(text.contains("keep = 1"), "{name} {mode}: {text}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

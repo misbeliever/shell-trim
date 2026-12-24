@@ -39,9 +39,10 @@ impl Language {
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
             let lower = name.to_lowercase();
             match lower.as_str() {
-                "makefile" | "dockerfile" | "podfile" | "gemfile" | "vagrantfile" => {
-                    return Language::Shell;
-                }
+                "makefile" | "dockerfile" => return Language::Shell,
+                // Ruby, whose `#` can be inside `%w[]`, a regex or a heredoc, which the
+                // shell lexer does not know, so its comments are left alone
+                "podfile" | "gemfile" | "vagrantfile" => return Language::Generic,
                 "package.swift" => return Language::Swift,
                 "cargo.toml" => return Language::Toml,
                 _ => {}
@@ -63,9 +64,9 @@ impl Language {
             "go" | "golang" => Language::Go,
             "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "kt"
             | "kts" | "cs" | "objc" => Language::CLike,
-            "sh" | "bash" | "zsh" | "fish" | "shell" | "rb" | "pl" | "conf" | "env" => {
-                Language::Shell
-            }
+            "sh" | "bash" | "zsh" | "fish" | "shell" => Language::Shell,
+            // Ruby, Perl and config files are not shell: a `#` can be inside `qw()`,
+            // `%w[]`, a regex, POD or a value. With no lexer for them, nothing is cut.
             "yml" | "yaml" => Language::Yaml,
             "json" | "jsonc" => Language::Json,
             "md" | "mdx" | "markdown" => Language::Markdown,
