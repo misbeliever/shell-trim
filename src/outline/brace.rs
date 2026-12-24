@@ -1135,14 +1135,15 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
 
         // Directly in a block of a JS string, `name(…) {` is a method only if that block is
         // a class: a field in a GraphQL query looks the same. One level deeper, the rules
-        // leave out methods and nothing else.
+        // leave out methods and nothing else. The code around the string does not matter.
         let js = matches!(lang, Language::TypeScript | Language::JavaScript);
         let block = info[i]
             .text_block
-            .filter(|_| js && string.0 > 0 && level == 1);
+            .filter(|_| js && string.0 > 0 && info[i].text_depth == 1);
         let rules = match block {
-            Some(block) if !block.is_class(lines) => 2,
-            _ => level,
+            Some(block) if block.is_class(lines) => 1,
+            Some(_) => 2,
+            None => level,
         };
 
         let declares = level <= 2 && !in_comment;
@@ -1175,10 +1176,21 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
         let mut no_body = None;
         if matches!(kind, DeclKind::Container | DeclKind::Callable)
             && matches!(lang, Language::Rust | Language::Swift | Language::Go)
-            // In a string that started above, code and text cannot be told apart
-            && !i.checked_sub(1).is_some_and(|above| info[above].in_text)
         {
-            match signature_end(lines, lang, i) {
+            // In a string that started above, the text is read as code up to where it ends
+            let within = match i.checked_sub(1) {
+                Some(above) if info[above].in_text => {
+                    let same = |line: &&LineInfo| line.in_text && line.string == info[i].string;
+                    &lines[..i + info[i..]
+                        .iter()
+                        .take(SIGNATURE_SCAN_LINES + 1)
+                        .take_while(same)
+                        .count()
+                        .max(1)]
+                }
+                _ => lines,
+            };
+            match signature_end(within, lang, i) {
                 Some((end, true)) => sig_end = end,
                 Some((end, false)) => no_body = Some(end),
                 None => {}

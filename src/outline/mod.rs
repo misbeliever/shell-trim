@@ -1750,6 +1750,97 @@ export class DataService {
     }
 
     #[test]
+    fn declarations_without_a_body_in_a_string_end_where_they_end() {
+        let go = [
+            "const src = `",           // 1
+            "package demo",            // 2
+            "func (C) f()",            // 3
+            "type I interface{ g() }", // 4
+            "func h(",                 // 5
+            "\ta int,",                // 6
+            ")",                       // 7
+            "func main() {",           // 8
+            "}",                       // 9
+            "func last()",             // 10
+            "`",                       // 11
+            "func after() {",          // 12
+            "}",                       // 13
+        ];
+        assert_symbols(
+            &go,
+            Language::Go,
+            &[
+                ("f", (3, 3)),
+                ("I", (4, 4)),
+                ("h", (5, 7)),
+                ("main", (8, 9)),
+                ("last", (10, 10)),
+                ("after", (12, 13)),
+            ],
+        );
+        let swift = [
+            "let src = \"\"\"",         // 1
+            "    @attached func ext()", // 2
+            "    struct A {",           // 3
+            "        func b()",         // 4
+            "        func c() {}",      // 5
+            "    }",                    // 6
+            "    \"\"\"",               // 7
+            "class D {",                // 8
+            "    func e() {}",          // 9
+            "}",                        // 10
+        ];
+        assert_symbols(
+            &swift,
+            Language::Swift,
+            &[
+                ("ext", (2, 2)),
+                ("A", (3, 6)),
+                ("b", (4, 4)),
+                ("c", (5, 5)),
+                ("D", (8, 10)),
+                ("e", (9, 9)),
+            ],
+        );
+    }
+
+    #[test]
+    fn methods_of_a_class_in_a_string_are_listed_inside_an_object_too() {
+        let js = [
+            "const example = {",                       // 1
+            "  js: `",                                 // 2
+            "export class Hello extends LitElement {", // 3
+            "  constructor() {",                       // 4
+            "    super()",                             // 5
+            "  }",                                     // 6
+            "  render() {",                            // 7
+            "    return 1",                            // 8
+            "  }",                                     // 9
+            "}",                                       // 10
+            "`,",                                      // 11
+            "  query: `",                              // 12
+            "query User($id: ID!) {",                  // 13
+            "  user(id: $id) {",                       // 14
+            "    name",                                // 15
+            "  }",                                     // 16
+            "}",                                       // 17
+            "`,",                                      // 18
+            "}",                                       // 19
+        ];
+        assert_symbols(
+            &js,
+            Language::JavaScript,
+            &[
+                ("Hello", (3, 10)),
+                ("constructor", (4, 6)),
+                ("render", (7, 9)),
+            ],
+        );
+        let out = extract_outline(&js, Language::JavaScript).join("\n");
+        assert!(!out.contains("user("), "{out}");
+    }
+
+    #[test]
     fn swift_requirements_without_a_body_end_where_they_end() {
         let swift = [
             "protocol P: AnyObject {",                    // 1
