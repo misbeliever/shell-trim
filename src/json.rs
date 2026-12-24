@@ -208,15 +208,28 @@ pub(crate) struct JsonParser<'a> {
     pos: usize,
     /// Arrays and objects open around `pos`
     depth: usize,
+    /// Which keys to read, by the depth of their object. The others are left out
+    keep: fn(usize, &str) -> bool,
 }
 
 impl<'a> JsonParser<'a> {
     pub(crate) fn parse(src: &'a str) -> Result<JsonValue, String> {
+        Self::parse_only(src, |_, _| true)
+    }
+
+    /// Reads only the keys that `keep` wants, given the depth of their object (1 for the
+    /// outermost). The values of others are passed over without a check of their contents,
+    /// which is much faster for long ones.
+    pub(crate) fn parse_only(
+        src: &'a str,
+        keep: fn(usize, &str) -> bool,
+    ) -> Result<JsonValue, String> {
         let mut p = Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
             depth: 0,
+            keep,
         };
         let val = p.parse_value()?;
         p.skip_ws();
@@ -232,6 +245,7 @@ impl<'a> JsonParser<'a> {
             bytes: src.as_bytes(),
             pos: start,
             depth: 0,
+            keep: |_, _| true,
         };
         let val = p.parse_string().ok()?;
         Some((val, p.pos))
@@ -273,6 +287,44 @@ impl<'a> JsonParser<'a> {
             Some(b) => Err(format!("unexpected '{}' at byte {}", b as char, self.pos)),
             None => Err("unexpected EOF while parsing JSON".into()),
         }
+    }
+
+    /// Moves past one value, by its quotes and brackets alone.
+    fn skip_value(&mut self) -> Result<(), String> {
+        let mut open = 0usize;
+        self.skip_ws();
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => self.skip_string()?,
+                b'{' | b'[' => open += 1,
+                // The end of a number or literal
+                b',' | b'}' | b']' if open == 0 => return Ok(()),
+                b'}' | b']' => open -= 1,
+                _ => {}
+            }
+            self.pos += 1;
+            if open == 0 && matches!(b, b'"' | b'}' | b']') {
+                return Ok(());
+            }
+        }
+        Err("unexpected EOF while parsing JSON".into())
+    }
+
+    /// Moves from a string's first quote to its last.
+    fn skip_string(&mut self) -> Result<(), String> {
+        self.pos += 1;
+        while let Some(at) = self
+            .bytes
+            .get(self.pos..)
+            .and_then(|rest| rest.iter().position(|b| matches!(b, b'"' | b'\\')))
+        {
+            self.pos += at;
+            if self.bytes[self.pos] == b'"' {
+                return Ok(());
+            }
+            self.pos += 2;
+        }
+        Err("unterminated JSON string".into())
     }
 
     fn parse_container(&mut self) -> Result<JsonValue, String> {
@@ -489,8 +541,12 @@ impl<'a> JsonParser<'a> {
             let key = self.parse_string()?;
             self.skip_ws();
             self.expect(b':')?;
-            let val = self.parse_value()?;
-            entries.push((key, val));
+            if (self.keep)(self.depth, &key) {
+                let val = self.parse_value()?;
+                entries.push((key, val));
+            } else {
+                self.skip_value()?;
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -720,5 +776,49 @@ mod tests {
                 assert_eq!(parsed.to_compact_string(), compact, "seed {seed}, {name}");
             }
         }
+    }
+
+    #[test]
+    fn unwanted_keys_are_passed_over_and_the_rest_read_the_same() {
+        fn keep(depth: usize, key: &str) -> bool {
+            !(key.len() + depth).is_multiple_of(3)
+        }
+        fn prune(value: &JsonValue, depth: usize) -> JsonValue {
+            match value {
+                JsonValue::Array(items) => {
+                    JsonValue::Array(items.iter().map(|v| prune(v, depth + 1)).collect())
+                }
+                JsonValue::Object(entries) => JsonValue::Object(
+                    entries
+                        .iter()
+                        .filter(|(key, _)| keep(depth + 1, key))
+                        .map(|(key, v)| (key.clone(), prune(v, depth + 1)))
+                        .collect(),
+                ),
+                other => other.clone(),
+            }
+        }
+        let mut dropped = 0;
+        for seed in 1..=2000u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let value = random_value(&mut dice, 4);
+            let expected = prune(&value, 0);
+            dropped += usize::from(expected != value);
+            for text in [value.to_compact_string(), value.to_pretty_string(2)] {
+                let parsed = JsonParser::parse_only(&text, keep);
+                assert_eq!(parsed.as_ref(), Ok(&expected), "seed {seed}\n{text}");
+            }
+        }
+        assert!(dropped > 100, "only {dropped} values lost a key");
+        // An unfinished line stays an error, wherever it stops
+        let text = r#"{"a":{"b":["\"}\\",-1.5,{}]},"c":[null,"x"],"d":12}"#;
+        for end in 0..text.len() {
+            assert!(
+                JsonParser::parse_only(&text[..end], |_, _| false).is_err(),
+                "{}",
+                &text[..end]
+            );
+        }
+        assert!(JsonParser::parse_only(text, |_, _| false).is_ok());
     }
 }

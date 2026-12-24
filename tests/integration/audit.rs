@@ -681,8 +681,10 @@ fn audit_counts_a_literal_bar_as_a_direct_command() {
     let json = String::from_utf8(out.stdout).unwrap();
     for expected in [
         "\"rg\":1,",
-        "\"cargo\":2,",
-        "\"bypasses\":3,\"total\":3",
+        // `>|` saves the output, `2>|` only the errors
+        "\"cargo\":1,",
+        "\"saved\":1,",
+        "\"bypasses\":2,\"total\":2",
         "\"piped\":{\"total\":1,\"native\":{\"cargo\":1}",
     ] {
         assert!(json.contains(expected), "{expected}: {json}");
@@ -733,7 +735,7 @@ fn audit_counts_commands_trm_leaves_exact_apart_from_adoption() {
     let text = audit(&["--bypasses"]);
     assert!(
         text.contains(
-            "Exact output (outside adoption): 10 (cat 1, head 1, tail 1, sed -n 1, grep 1, ls 0, through trm 5)"
+            "Exact output (outside adoption): 10 (cat 1, head 1, tail 1, sed -n 1, grep 1, ls 0, through trm 5, saved or discarded 0)"
         ),
         "{text}"
     );
@@ -850,7 +852,7 @@ fn audit_counts_only_listings_trm_shortens_as_bypasses() {
     }
     let text = audit(&["--bypasses"]);
     assert!(
-        text.contains("10 (cat 0, head 0, tail 0, sed -n 0, grep 0, ls 9, through trm 1)"),
+        text.contains("10 (cat 0, head 0, tail 0, sed -n 0, grep 0, ls 9, through trm 1, saved or discarded 0)"),
         "{text}"
     );
     assert!(text.contains("(ls) ls -la\n"), "{text}");
@@ -953,5 +955,371 @@ fn bypassed_commands_print_without_control_characters() {
     let bad = text.chars().find(|c| c.is_control() && *c != '\n');
     assert_eq!(bad, None, "{text:?}");
     assert!(text.contains(r"a\u{1b}]0;pwned\u{7}"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 2020-01-01T00:00:00Z
+const START: u64 = 1_577_836_800;
+
+/// What `trm` logs for a run that ended `second` seconds after `START`.
+fn logged(session: &str, second: u64, cmd: &str, path: &str) -> String {
+    format!(
+        "{{\"ts\":{},\"cmd\":\"{cmd}\",\"agent\":\"claude\",\"session\":\"{session}\",\"provider\":\"unknown\",\"model\":\"unknown\",\"path\":\"{path}\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"trimmed\",\"range\":null,\"total_lines\":1,\"raw_bytes\":72,\"out_bytes\":72,\"raw_tokens\":19,\"out_tokens\":19}}\n",
+        START + second
+    )
+}
+
+/// A Claude row that calls Bash. `extra` is more fields of the row, each ending in a comma.
+fn claude_call(id: &str, second: u64, command: &str, extra: &str) -> String {
+    format!(
+        "{{\"type\":\"assistant\",{extra}\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{id}\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+        iso_utc(START + second),
+        json_quote(command)
+    )
+}
+
+/// `trm audit --json` over Claude transcripts, given as paths and rows, and a log.
+fn claude_audit(dir: &std::path::Path, files: &[(&str, String)], events: &str) -> String {
+    let transcripts = dir.join("transcripts");
+    let _ = fs::remove_dir_all(&transcripts);
+    for (name, rows) in files {
+        let file = transcripts.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, rows).unwrap();
+    }
+    let log = dir.join("events.jsonl");
+    fs::write(&log, events).unwrap();
+    let out = telemetry_command(&log)
+        .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+        .args(["audit", "--since", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn audit_credits_a_subagent_call_to_the_session_that_started_it() {
+    let dir = temp_dir("audit_subagent");
+    let event = logged("parent", 10, "git", "git:status");
+    let named = "\"sessionId\":\"parent\",";
+    // Claude names the session on each row; without that, the folder does
+    for (file, extra) in [
+        ("p/parent.jsonl", ""),
+        ("p/parent/subagents/agent-1.jsonl", named),
+        ("p/parent/subagents/agent-1.jsonl", ""),
+        ("p/parent/subagents/workflows/w/agent-1.jsonl", ""),
+        // Older versions kept these files next to the session's own
+        ("p/agent-1.jsonl", named),
+    ] {
+        let rows = claude_call("a", 5, "git status", extra);
+        let report = claude_audit(&dir, &[(file, rows)], &event);
+        assert!(
+            report.contains("\"adopted\":1,\"bypasses\":0"),
+            "{file} {extra}: {report}"
+        );
+    }
+    // A session and its subagent share one event: only one of two calls made it
+    let report = claude_audit(
+        &dir,
+        &[
+            ("p/parent.jsonl", claude_call("a", 5, "git status", named)),
+            (
+                "p/parent/subagents/agent-1.jsonl",
+                claude_call("b", 6, "git status", named),
+            ),
+        ],
+        &event,
+    );
+    assert!(report.contains("\"adopted\":1,\"bypasses\":1"), "{report}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The row that brings a call's result back. `background` is a call that still runs.
+fn claude_result(id: &str, second: u64, background: bool) -> String {
+    let extra = if background {
+        "\"toolUseResult\":{\"backgroundTaskId\":\"b1\"},"
+    } else {
+        ""
+    };
+    format!(
+        "{{\"type\":\"user\",{extra}\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"content\":\"done\"}}]}},\"timestamp\":\"{}\"}}\n",
+        iso_utc(START + second)
+    )
+}
+
+/// The row that says a background call ended.
+fn claude_notice(id: &str, second: u64) -> String {
+    format!(
+        "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"{}\",\"content\":\"<task-notification>\\n<tool-use-id>{id}</tool-use-id>\\n<status>completed</status>\\n</task-notification>\"}}\n",
+        iso_utc(START + second)
+    )
+}
+
+#[test]
+fn audit_knows_a_background_call_by_the_text_of_its_result() {
+    let dir = temp_dir("audit_moved");
+    // Rows of subagents have no `toolUseResult`, so only the text says that the call runs on
+    let result = |second: u64, content: &str| {
+        claude_result("a", second, false)
+            .replace("\"content\":\"done\"", &format!("\"content\":{content}"))
+    };
+    let moved = "Command did not complete within its 120s timeout and was moved to the background (ID: b1). Output is being written to: /tmp/b1.output.";
+    let task = format!(
+        "{{\"resultType\":\"task\",\"taskId\":\"b1\",\"status\":\"working\",\"statusMessage\":\"{moved}\"}}"
+    );
+    let task_text = json_quote(&task);
+    let notice = claude_notice("a", 300);
+    let mut wrong = Vec::new();
+    for (what, result, notice, event, adopted) in [
+        ("task", result(120, &task_text), &*notice, 299, 1),
+        ("after the notice", result(120, &task_text), &notice, 301, 0),
+        ("no notice", result(2, &task_text), "", 30, 1),
+        (
+            "text items",
+            result(2, &format!("[{{\"type\":\"text\",\"text\":{task_text}}}]")),
+            "",
+            30,
+            1,
+        ),
+        ("older text", result(2, &json_quote(moved)), "", 30, 1),
+        (
+            "older text after some output",
+            result(2, &json_quote(&format!("Compiling x\n{moved}"))),
+            "",
+            30,
+            1,
+        ),
+        (
+            "started in the background",
+            result(
+                2,
+                &json_quote(
+                    "Command running in background with ID: b1. Output is being written to: /tmp/b1.output.",
+                ),
+            ),
+            "",
+            30,
+            1,
+        ),
+        // Only the notice tells
+        ("other words", result(2, "\"goes on\""), &notice, 299, 1),
+        (
+            "a finished command that printed the message",
+            result(2, &json_quote(&format!("src/a.rs:5: {moved}\n> {task}"))),
+            "",
+            30,
+            0,
+        ),
+        (
+            "a finished task",
+            result(2, &json_quote(&task.replace("working", "completed"))),
+            "",
+            30,
+            0,
+        ),
+    ] {
+        let named = "\"sessionId\":\"parent\",";
+        let rows = claude_call("a", 0, "cargo test", named) + &result;
+        let event = logged("parent", event, "cargo", "cargo:test");
+        // The notice is in the parent's file
+        for files in [
+            vec![
+                ("p/parent.jsonl", notice.to_string()),
+                ("p/parent/subagents/agent-1.jsonl", rows.clone()),
+            ],
+            vec![("p/parent.jsonl", rows.clone() + notice)],
+        ] {
+            let report = claude_audit(&dir, &files, &event);
+            let expected = format!("\"adopted\":{adopted},\"bypasses\":{},", 1 - adopted);
+            if !report.contains(&expected) {
+                let at = report.find("\"adopted\"").unwrap();
+                wrong.push(format!(
+                    "{what}, {} files: want {expected} got {}",
+                    files.len(),
+                    &report[at..]
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_waits_for_a_hook_event_as_long_as_the_call_ran() {
+    let dir = temp_dir("audit_slow");
+    let call = |id: &str, second: u64, command: &str| claude_call(id, second, command, "");
+    let test = |second: u64| logged("s", second, "cargo", "cargo:test");
+    let item = |id: &str| format!("{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",");
+    let two_results = claude_result("a", 200, false).replace(
+        &item("a"),
+        &format!("{}\"content\":\"\"}},{}", item("a"), item("b")),
+    );
+    for (what, rows, events, adopted, bypasses) in [
+        (
+            "a slow build",
+            call("a", 0, "cargo test") + &claude_result("a", 180, false),
+            test(180),
+            1,
+            0,
+        ),
+        (
+            "a quick command after a slow one",
+            call("a", 0, "cargo test && git status") + &claude_result("a", 91, false),
+            test(90) + &logged("s", 91, "git", "git:status"),
+            2,
+            0,
+        ),
+        (
+            "an event after the call ended is another command's",
+            call("a", 0, "cargo test") + &claude_result("a", 10, false),
+            test(30),
+            0,
+            1,
+        ),
+        (
+            "a slow explicit call keeps its event from a native one",
+            call("a", 0, "trm cargo test")
+                + &call("b", 80, "cargo test")
+                + &claude_result("a", 90, false)
+                + &claude_result("b", 95, false),
+            test(90),
+            1,
+            1,
+        ),
+        (
+            "a background call ends with its notice, not with its first result",
+            call("a", 0, "cargo test") + &claude_result("a", 1, true) + &claude_notice("a", 200),
+            test(199),
+            1,
+            0,
+        ),
+        (
+            "a background call without a notice",
+            call("a", 0, "cargo test") + &claude_result("a", 1, true),
+            test(50),
+            1,
+            0,
+        ),
+        (
+            "nothing says when the call ended",
+            call("a", 0, "cargo test"),
+            test(61),
+            0,
+            1,
+        ),
+        (
+            "a stored request repeats a result later",
+            call("a", 0, "cargo test")
+                + &claude_result("a", 10, false)
+                + &claude_result("a", 100, false).replace("\"user\"", "\"api-request-blob\""),
+            test(90),
+            0,
+            1,
+        ),
+        (
+            "one row brings back two calls",
+            call("a", 5, "cargo test") + &call("b", 5, "cargo build") + &two_results,
+            test(195) + &logged("s", 196, "cargo", "cargo:build"),
+            2,
+            0,
+        ),
+    ] {
+        let report = claude_audit(&dir, &[("s.jsonl", rows)], &events);
+        let expected = format!("\"adopted\":{adopted},\"bypasses\":{bypasses},");
+        assert!(report.contains(&expected), "{what}: {report}");
+    }
+    // A slow native call and a quick hooked one inside it: the event is the quick one's
+    let rows = call("slow", 0, "cargo test --lib")
+        + &call("quick", 100, "cargo test --doc")
+        + &claude_result("quick", 110, false)
+        + &claude_result("slow", 300, false);
+    claude_audit(&dir, &[("s.jsonl", rows)], &test(105));
+    let out = telemetry_command(&dir.join("events.jsonl"))
+        .env(
+            "TRM_AUDIT_DIR",
+            format!("claude:{}", dir.join("transcripts").display()),
+        )
+        .args(["audit", "--since", "all", "--bypasses"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("(cargo) cargo test --lib"), "{text}");
+    assert!(!text.contains("(cargo) cargo test --doc"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_counts_output_no_one_reads_apart_from_adoption() {
+    let dir = temp_dir("audit_saved");
+    let report = |command: &str| {
+        let rows = claude_call("a", 0, command, "");
+        claude_audit(&dir, &[("s.jsonl", rows)], "")
+    };
+    let mut wrong = Vec::new();
+    let mut expect = |command: &str, expected: &str| {
+        let report = report(command);
+        if !report.contains(expected) {
+            let at = report.find("\"adopted\"").unwrap();
+            wrong.push(format!("{command}: want {expected} got {}", &report[at..]));
+        }
+    };
+    for command in [
+        "rg x > out",
+        "git diff > p.patch",
+        "git diff >> p.patch",
+        "cargo test > log 2>&1",
+        "cargo test 2>&1 >log",
+        "cargo test &> log",
+        "swift build >| log",
+        "find src -name x 1>out",
+        "cd a && git log >\"$OUT\" 2>/dev/null",
+        // Thrown away, errors too
+        "cargo build >/dev/null 2>&1",
+        "git diff >/dev/null",
+    ] {
+        expect(
+            command,
+            "\"adopted\":0,\"bypasses\":0,\"total\":0,\"adoption_pct\":0.0",
+        );
+        expect(command, "\"exact\":1,\"ls_exact\":0,\"saved\":1,");
+    }
+    // `trm` saves nothing there either
+    for command in ["trm git diff > p", "trm rg x &>o", "trm read a -s f > o"] {
+        expect(command, "\"adopted\":0,\"bypasses\":0,");
+        expect(command, "\"exact\":1,\"ls_exact\":0,\"saved\":0,");
+    }
+    for command in [
+        "rg x 2>/dev/null",
+        "git diff 2> err",
+        "cargo test 2>&1",
+        "cargo test >&2",
+        "rg '>' src",
+        "rg \"a > b\" src",
+        r"rg a\>b src",
+        "rg x $(git ls-files > list)",
+        "git diff \"$(git log --format=\"%H -> %s\" -1)\"",
+        "rg \"$(echo \"x\" | sed \"s/a > b/c/\")\" src",
+        // cargo's own messages are still read, and `trm cargo` shortens them
+        "cargo build >/dev/null",
+    ] {
+        expect(command, "\"adopted\":0,\"bypasses\":1,");
+    }
+    let nested = "trm rg \"$(printf \"%s\" \"a => b\")\" src";
+    expect(nested, "\"adopted\":1,\"bypasses\":0,");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A saved `trm` run logs nothing, so the event is the hooked command's
+    let rows = claude_call("a", 0, "trm cargo test > log", "")
+        + &claude_call("b", 10, "cargo test", "")
+        + &claude_result("a", 100, false)
+        + &claude_result("b", 100, false);
+    let report = claude_audit(
+        &dir,
+        &[("s.jsonl", rows)],
+        &logged("s", 50, "cargo", "cargo:test"),
+    );
+    assert!(report.contains("\"adopted\":1,\"bypasses\":0,"), "{report}");
     let _ = fs::remove_dir_all(&dir);
 }

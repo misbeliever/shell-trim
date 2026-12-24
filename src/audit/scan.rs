@@ -5,11 +5,11 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::json::JsonParser;
+use crate::json::{JsonParser, JsonValue};
 
 use super::codex::{Output, Saved, extract_codex_cmds, extract_codex_output};
 use super::matching::{count_calls, has_hook};
-use super::{AuditBucket, BypassSample, Call, Calls, OutputTotals, mark_counted};
+use super::{AuditBucket, BypassSample, Call, Calls, End, OutputTotals, mark_counted};
 
 pub(super) type ScanSessionsResult = (
     BTreeMap<String, AuditBucket>,
@@ -26,6 +26,8 @@ struct Context {
     model: String,
     ts: Option<u64>,
     saved: Saved,
+    /// When each of Claude's calls ended
+    ends: HashMap<String, End>,
 }
 
 struct CachedAuditFile {
@@ -52,6 +54,7 @@ impl Default for CachedAuditFile {
                 model: "unknown".to_string(),
                 ts: None,
                 saved: Saved::new(),
+                ends: HashMap::new(),
             },
             entries: Vec::new(),
             outputs: Vec::new(),
@@ -142,6 +145,7 @@ pub(super) fn scan_sessions_with_cache(
     // Only now is it known when each call first ran. A call that only old files hold
     // stays out, as those files do
     mark_counted(&mut calls.all, cutoff, exclude_undated);
+    calls.set_ends();
     let read = OutputTotals::of(&calls.outputs, cutoff, exclude_undated);
     if read.calls > 0 {
         by_agent.entry("codex".to_string()).or_default().output = read;
@@ -216,7 +220,13 @@ fn session_id_for_transcript(agent: &str, path: &Path) -> Option<String> {
             .and_then(|p| p.parent())
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned()),
-        "claude" => path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+        // A subagent's file is in `<session>/subagents/`, and trm logs the session
+        "claude" => path
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|name| name == "subagents"))
+            .and_then(Path::parent)
+            .map_or_else(|| path.file_stem(), Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned()),
         _ => None,
     }
 }
@@ -342,6 +352,9 @@ fn scan_file(
         call.counted = false;
         calls.add(id.clone(), call);
     }
+    for (id, &end) in &cached.context.ends {
+        calls.add_end(id, end);
+    }
     calls.outputs.extend_from_slice(&cached.outputs);
 }
 
@@ -370,12 +383,22 @@ fn scan_audit_line(
         }
     }
 
+    // Claude names the session on each row; the path says it for the others
+    let mut row_session = None;
     // Only Claude's calls are read with their IDs
     let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
     let cmds: Vec<(Option<String>, String)> = match agent {
         "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
         "codex" => anonymous(extract_codex_cmds(line, &mut context.saved)),
-        "claude" => extract_claude_cmds(line),
+        "claude" => {
+            for (id, end) in extract_claude_ends(line) {
+                let known = context.ends.entry(id).or_insert(end);
+                *known = end.min(*known);
+            }
+            let (session, cmds) = extract_claude_cmds(line);
+            row_session = session;
+            cmds
+        }
         "copilot" => anonymous(extract_copilot_cmds(line)),
         "pi" => anonymous(extract_pi_cmds(line)),
         _ => Vec::new(),
@@ -389,17 +412,19 @@ fn scan_audit_line(
     let cwd = (agent == "claude")
         .then(|| extract_json_string_field(line, "\"cwd\""))
         .flatten();
+    let session = row_session.or_else(|| session_id.map(str::to_string));
     for (id, cmd) in cmds {
         let call = Call {
             agent: agent.to_string(),
             ts: context.ts,
             timed,
+            end: None,
             recent: false,
             counted: false,
             model: context.model.clone(),
             cmd,
             cwd: cwd.clone(),
-            sessions: session_id.map(str::to_string).into_iter().collect(),
+            sessions: session.clone().into_iter().collect(),
         };
         entries.push((id, call));
     }
@@ -429,13 +454,18 @@ fn extract_antigravity_cmds(line: &str) -> Vec<String> {
     out
 }
 
-/// The Bash commands on one transcript row with their call IDs. Claude stores a call
-/// again in `api-request-blob` rows, and a resumed session copies rows.
-fn extract_claude_cmds(line: &str) -> Vec<(Option<String>, String)> {
+/// The session one transcript row names, and its Bash commands with their call IDs. Claude
+/// stores a call again in `api-request-blob` rows, and a resumed session copies rows.
+fn extract_claude_cmds(line: &str) -> (Option<String>, Vec<(Option<String>, String)>) {
     if !line.contains("\"Bash\"") || !line.contains("\"tool_use\"") {
-        return Vec::new();
+        return (None, Vec::new());
     }
     let row = JsonParser::parse(line).ok();
+    let session = row
+        .as_ref()
+        .and_then(|row| row.get("sessionId")?.as_str())
+        .filter(|session| !session.is_empty())
+        .map(str::to_string);
     let calls: Vec<_> = row
         .as_ref()
         .and_then(|row| row.get("message")?.get("content")?.as_array())
@@ -448,19 +478,113 @@ fn extract_claude_cmds(line: &str) -> Vec<(Option<String>, String)> {
         .collect();
     // A row of another shape has no ids to tell calls apart
     if calls.is_empty() {
-        return extract_all_command_fields(line)
-            .into_iter()
-            .map(|cmd| (None, cmd))
-            .collect();
+        let cmds = extract_all_command_fields(line);
+        return (session, cmds.into_iter().map(|cmd| (None, cmd)).collect());
     }
-    calls
+    let cmds = calls
         .into_iter()
         .filter_map(|call| {
             let cmd = call.get("input")?.get("command")?.as_str()?;
             let id = call.get("id").and_then(|v| v.as_str());
             Some((id.map(str::to_string), cmd.to_string()))
         })
-        .collect()
+        .collect();
+    (session, cmds)
+}
+
+/// The calls that ended, if this row says so, and when. A call moved to the background gets
+/// a result at once and ends with a notification. A stored request repeats both later.
+fn extract_claude_ends(line: &str) -> Vec<(String, End)> {
+    // These are long and name their type first; in another order the full check finds it
+    if extract_json_string_field(line, "\"type\"").as_deref() == Some("api-request-blob") {
+        return Vec::new();
+    }
+    let result = line.contains("\"tool_result\"");
+    if !result && !(line.contains("<tool-use-id>") && line.contains("<status>")) {
+        return Vec::new();
+    }
+    let ends = if result {
+        claude_result_ids(line)
+    } else {
+        claude_notice_id(line)
+    };
+    let Some((time, ids)) = ends else {
+        return Vec::new();
+    };
+    let Some(end) = parse_iso8601_utc(&time) else {
+        return Vec::new();
+    };
+    let end = if result {
+        End::Result(end)
+    } else {
+        End::Notice(end)
+    };
+    ids.into_iter().map(|id| (id, end)).collect()
+}
+
+/// When a row brought back results, and for which calls. The results are most of a
+/// transcript, so their text is passed over.
+fn claude_result_ids(line: &str) -> Option<(String, Vec<String>)> {
+    let mut row = JsonParser::parse_only(line, |depth, key| match depth {
+        1 => matches!(key, "type" | "timestamp" | "message" | "toolUseResult"),
+        2 => matches!(key, "content" | "backgroundTaskId"),
+        // The items of `content`
+        4 => matches!(key, "type" | "tool_use_id"),
+        _ => false,
+    })
+    .ok()?;
+    let runs_on = row
+        .get("toolUseResult")
+        .is_some_and(|result| result.get("backgroundTaskId").is_some());
+    if row.get("type")?.as_str()? != "user" || runs_on {
+        return None;
+    }
+    // Rows of subagents have no `toolUseResult`: only the text says that a call runs on
+    if row.get("toolUseResult").is_none() && line.contains("background") {
+        row = JsonParser::parse(line).ok()?;
+    }
+    let ids = row
+        .get("message")?
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+        .filter(|item| !item.get("content").is_some_and(says_it_runs_on))
+        .filter_map(|item| Some(item.get("tool_use_id")?.as_str()?.to_string()))
+        .collect();
+    Some((row.get("timestamp")?.as_str()?.to_string(), ids))
+}
+
+/// Whether a result is the message that the command runs on in the background. Older
+/// versions put it in plain text after the output so far.
+fn says_it_runs_on(content: &JsonValue) -> bool {
+    let says = |text: &str| {
+        text.lines().any(|line| {
+            line.starts_with("{\"resultType\":\"task\"") && line.contains("\"status\":\"working\"")
+                || line.starts_with("Command ")
+                    && line.contains("background")
+                    && line.contains(" Output is being written to: ")
+        })
+    };
+    match content.as_array() {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| item.get("text")?.as_str())
+            .any(says),
+        None => content.as_str().is_some_and(says),
+    }
+}
+
+/// When a notification about a background call came, and which call it was.
+fn claude_notice_id(line: &str) -> Option<(String, Vec<String>)> {
+    let row = JsonParser::parse(line).ok()?;
+    if row.get("type")?.as_str()? != "queue-operation" {
+        return None;
+    }
+    let text = row.get("content")?.as_str()?;
+    let (_, rest) = text.split_once("<tool-use-id>")?;
+    let id = rest.split_once("</tool-use-id>")?.0.to_string();
+    Some((row.get("timestamp")?.as_str()?.to_string(), vec![id]))
 }
 
 fn extract_copilot_cmds(line: &str) -> Vec<String> {

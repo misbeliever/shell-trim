@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use super::matching::{HookEvents, assign, hooked_segments};
-use super::shell::{classify_shell_command, explicit_trm_telemetry_cmd};
-use super::{Call, Calls, ReadCmdKind, mark_counted};
+use super::shell::{Goes, classify_shell_command, explicit_trm_telemetry_cmd, output_goes};
+use super::{Call, Calls, End, ReadCmdKind, mark_counted};
 
 #[test]
 fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
@@ -18,6 +18,7 @@ fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
         agent: "agy".into(),
         ts: Some(ts),
         timed: true,
+        end: None,
         recent: true,
         counted: true,
         model: "unknown".into(),
@@ -343,6 +344,172 @@ tail() { note tail "$1"; return "$RC"; }
     );
 }
 
+/// Bash itself says where each redirect sends output: a function prints one word to stdout
+/// and one to stderr, and the files are read afterwards.
+#[test]
+fn redirects_send_output_where_bash_sends_it() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("trm_bash_redirect_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let parts = [
+        "",
+        "a",
+        "2",
+        "'2'",
+        "\\2",
+        ">f",
+        "> f",
+        ">>f",
+        ">|f",
+        "1>f",
+        "1>>f",
+        "2>f",
+        "2>>f",
+        "2>|f",
+        "&>f",
+        "&>>f",
+        ">&f",
+        ">& f",
+        "2>&1",
+        "1>&2",
+        ">&2",
+        ">& 2",
+        "2>& 1",
+        "12>f",
+        "3>f",
+        "3>&1",
+        ">&3",
+        "2>&3",
+        "3>&2",
+        // (not `>&-`: writing to it fails, and bash prints that text later)
+        ">/dev/null",
+        "2>/dev/null",
+        "&>/dev/null",
+        ">/dev/stderr",
+        ">\"/dev/null\"",
+        "2>/dev/stdout",
+        ">/dev/fd/2",
+        "a>f",
+        "a2>f",
+        "'>f'",
+        "\">f\"",
+        "\\>f",
+        "a\\>f",
+        "\\&>f",
+        "'a'>f",
+        "$'\\'>'>f",
+        "$'\\'>f'",
+        ">'f g'",
+        ">f\\ g",
+        "><(:)",
+        "$(echo >g)",
+        "`echo >g`",
+        "\"$(echo a >g)\"",
+        ">\"$(echo f)\"",
+        ">$(echo f)",
+        "<f",
+        "0<>f",
+        "<>f",
+        "<<<a",
+    ];
+    // Quotes inside a quoted substitution. Each `>` here is text or the substitution's own,
+    // but for one that starts a word
+    let nested = [
+        "\"$(echo \"a > b\")\"",
+        "\"$(printf %s \"%H -> %s\" -1)\"",
+        "\"$(echo \"x\" | sed \"s/a > b/c/\")\"",
+        "\"$(echo \"$(echo \"a > b\")\" '\" > ')\"",
+        "\"$(echo \")\" \"a > b\")\"",
+        "\"$(echo ')\"' $'\\'\"' \"a > b\")\"",
+        "\"$( (echo a); echo \"a > b\")\"",
+        "\"$(echo \"a\" >\"g\")\"",
+        "\"$(echo a # \" ) '\n echo \"a > b\")\"",
+        "\"$(echo \"${x:-\"a > b\"}\" \\\" \"a > b\")\"",
+        "$(echo \"$(echo \") > b\")\")",
+        "\"`echo \"a > b\"`\"",
+        "\"`echo \\`echo a\\` \"a > b\"`\"",
+        "\"${x:-\"a > b\"}\"",
+        "\"${x:-it's > b}\"",
+        "${x:-a > b}",
+        "${x:-'}' > b}",
+        "\"$((2 > 1))\"",
+        "2>\"$(echo \"f > g\")\"",
+        "2>${x:-a > b}",
+        ">\"$(echo \"f g\")\"",
+        "2>$'a\\' > b'",
+    ];
+    let around = [
+        "",
+        ">f",
+        "2>f",
+        ">/dev/null",
+        "\"$(echo \"a\")\">f",
+        "2>&1 >f",
+    ];
+    let mut wrong = Vec::new();
+    let mut compared = 0;
+    let lists = parts.iter().map(|first| (first, &parts[..]));
+    for (first, seconds) in lists.chain(nested.iter().map(|first| (first, &around[..]))) {
+        // Every pair in one bash, each in a subshell of its own
+        let mut script = String::from(
+            // `OO`: a second `>f` writes its `E` over the first byte
+            "f() { echo ran >&9; printf OO; printf E >&2; }\nexec 2>&1 9>notes\n",
+        );
+        for second in seconds {
+            // `eval`: macOS's bash 3.2 does not know `&>>`, and only this one may fail
+            let quoted = format!("f {first} {second}").replace('\'', r"'\''");
+            script.push_str(&format!(
+                ": >f; : >'f g'; ( eval '{quoted}' ) 2>&1; echo @@\n\
+                 read -r a <f; read -r b <'f g'; echo \"$a$b@@\" >&9\n"
+            ));
+        }
+        let Ok(out) = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let runs: Vec<&str> = text.split("@@\n").collect();
+        let notes = fs::read_to_string(dir.join("notes")).unwrap();
+        let notes = notes.split("@@\n");
+        assert_eq!(runs.len(), seconds.len() + 1, "{first:?}: {text}");
+        for ((second, ran), note) in seconds.iter().zip(runs).zip(notes) {
+            // A redirect bash refuses, such as from a closed descriptor
+            if !note.starts_with("ran\n") {
+                continue;
+            }
+            let cmd = format!("f {first} {second}");
+            let (stdout, stderr) = output_goes(&cmd);
+            compared += 1;
+            let truth = (ran.contains('O'), ran.contains('E'), note.contains('O'));
+            let ours = (
+                stdout == Goes::Out,
+                stderr == Goes::Out,
+                stdout == Goes::File,
+            );
+            if ours != truth {
+                wrong.push(format!("{cmd}: {stdout:?} {stderr:?}, bash {ran:?}"));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(compared > 2000, "only {compared} were compared");
+    assert!(
+        wrong.is_empty(),
+        "{} of {compared} differ:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(40)].join("\n")
+    );
+    // A `case` would need its own scan, so everything after it is left as it was
+    let case = "f \"$(case x in x) echo \"a > b\";; esac)\"";
+    assert_eq!(output_goes(case), (Goes::Out, Goes::Out));
+}
+
 #[test]
 fn operators_inside_a_substitution_belong_to_it() {
     let read = |cmd: &str| -> Vec<(ReadCmdKind, Option<&'static str>)> {
@@ -431,6 +598,8 @@ fn a_long_command_is_read_in_linear_time() {
         format!("rg a{}", "\nrg b".repeat(8_000)),
         // Nothing closes these
         format!("rg a{}", " ((".repeat(60_000)),
+        format!("rg a{}", " \"$(".repeat(40_000)),
+        format!("rg a{}", " \"$(b)\"".repeat(20_000)),
     ] {
         let start = Instant::now();
         let found = classify_shell_command(&command).len();
@@ -473,6 +642,8 @@ struct EventFx {
 struct Fixture {
     /// In the order the files were read
     copies: Vec<CopyFx>,
+    /// When a call ended, for some calls, and whether a notice says so or its result
+    ends: Vec<(&'static str, bool, u64)>,
     events: Vec<EventFx>,
     cutoff: Option<u64>,
     exclude_undated: bool,
@@ -519,6 +690,7 @@ fn fixture_calls(fx: &Fixture) -> Calls {
                 agent: copy.agent.to_string(),
                 ts: copy.ts,
                 timed: copy.timed,
+                end: None,
                 recent: copy.recent,
                 counted: false,
                 model: "model".into(),
@@ -529,6 +701,11 @@ fn fixture_calls(fx: &Fixture) -> Calls {
         );
     }
     mark_counted(&mut calls.all, fx.cutoff, fx.exclude_undated);
+    for &(id, notice, end) in &fx.ends {
+        let row = if notice { End::Notice } else { End::Result };
+        calls.add_end(id, row(end));
+    }
+    calls.set_ends();
     calls
 }
 
@@ -582,13 +759,13 @@ struct Contention {
 /// The `(call, segment)` pairs the hook is credited with, by trying assignments.
 fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
     let merged = model_merge(fx);
-    let agents: Vec<&str> = {
+    let firsts: Vec<(&str, Option<&str>)> = {
         // The agent of a merged call is that of its first copy
         let mut firsts = Vec::new();
         let mut seen = HashSet::new();
         for copy in &fx.copies {
             if copy.id.is_none_or(|id| seen.insert(id)) {
-                firsts.push(copy.agent);
+                firsts.push((copy.agent, copy.id));
             }
         }
         firsts
@@ -599,14 +776,26 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
         part: usize,
         hook: bool,
         ts: u64,
+        latest: u64,
         candidates: Vec<usize>,
     }
     let mut segments = Vec::new();
     for (call, (ts, cmd, sessions, _, _)) in merged.iter().enumerate() {
-        let (Some(ts), true) = (ts, matches!(agents[call], "claude" | "agy" | "antigravity"))
-        else {
+        let (Some(ts), true) = (
+            ts,
+            matches!(firsts[call].0, "claude" | "agy" | "antigravity"),
+        ) else {
             continue;
         };
+        // The call's first notice, or else its first result, unless that is before the call
+        let latest = fx
+            .ends
+            .iter()
+            .filter(|(id, ..)| Some(*id) == firsts[call].1)
+            .min_by_key(|&&(_, notice, end)| (!notice, end))
+            .map(|&(_, _, end)| end)
+            .filter(|end| end >= ts)
+            .unwrap_or(*ts + 60);
         for (part, hook, kind, arg) in fixture_segments(cmd) {
             let candidates = fx
                 .events
@@ -619,7 +808,7 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
                     };
                     e.cmd == kind
                         && sessions.contains(&e.session)
-                        && (*ts..=*ts + 60).contains(&e.ts)
+                        && (*ts..=latest).contains(&e.ts)
                         && (kind != "cargo" || names)
                 })
                 .map(|(at, _)| at)
@@ -629,12 +818,14 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
                 part,
                 hook,
                 ts: *ts,
+                latest,
                 candidates,
             });
         }
     }
-    // Explicit `trm` commands first, then by time, then in the order read
-    segments.sort_by_key(|s| (s.hook, s.ts, s.call, s.part));
+    // Explicit `trm` commands first, then by the last moment an event can come, then by
+    // time, then in the order read
+    segments.sort_by_key(|s| (s.hook, s.latest, s.ts, s.call, s.part));
 
     // Whether every segment in `chosen` can be given a different event
     fn servable(chosen: &[&Segment], at: usize, used: &mut Vec<usize>) -> bool {
@@ -759,6 +950,7 @@ fn a_call_before_the_cutoff_keeps_the_event_it_made() {
             copy(Some("old"), "cargo test", Some(1000), "s1"),
             copy(Some("new"), "cargo test", Some(1020), "s1"),
         ],
+        ends: vec![],
         events: vec![
             event("s1", "cargo", "cargo:test", 1015),
             event("s1", "cargo", "cargo:test", 1025),
@@ -780,6 +972,7 @@ fn a_call_two_sessions_hold_leaves_the_other_call_its_event() {
             copy(Some("shared"), "cargo test", Some(1000), "s2"),
             copy(Some("only"), "cargo test", Some(1005), "s2"),
         ],
+        ends: vec![],
         events: vec![
             event("s2", "cargo", "cargo:test", 1006),
             event("s1", "cargo", "cargo:test", 1010),
@@ -799,6 +992,7 @@ fn identical_calls_at_one_time_are_served_in_the_order_they_were_read() {
             copy(Some("a"), "cargo test", Some(1000), "s1"),
             copy(Some("b"), "cargo test", Some(1000), "s1"),
         ],
+        ends: vec![],
         events: vec![event("s1", "cargo", "cargo:test", 1003)],
         cutoff: None,
         exclude_undated: false,
@@ -890,8 +1084,13 @@ fn random_fixture(seed: u64) -> Fixture {
             }
         })
         .collect();
+    // Some calls take minutes; an end before the call is another copy's
+    let ends = (0..dice.below(5))
+        .map(|_| (dice.pick(&ids), dice.below(3) == 0, 995 + dice.below(150)))
+        .collect();
     Fixture {
         copies,
+        ends,
         events,
         cutoff: (dice.below(2) == 0).then(|| 1000 + dice.below(60)),
         exclude_undated: dice.below(2) == 0,

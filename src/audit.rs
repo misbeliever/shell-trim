@@ -149,7 +149,8 @@ struct AuditBucket {
     trm_git: usize,
     git: usize,
     git_checks: usize,
-    /// `trm cat`, `head`, `tail`, `sed`, unlimited `trm grep` and short `trm ls`
+    /// `trm cat`, `head`, `tail`, `sed`, unlimited `trm grep`, short `trm ls`, and any
+    /// `trm` run whose output went to a file or nowhere
     trm_exact: usize,
     trm_fs: usize,
     /// Listings `trm ls` shortens
@@ -157,6 +158,8 @@ struct AuditBucket {
     /// Those it prints as they are
     ls_exact: usize,
     find: usize,
+    /// Other native calls whose output went to a file or nowhere
+    saved: usize,
 }
 
 impl AuditBucket {
@@ -170,6 +173,7 @@ impl AuditBucket {
             + self.grep
             + self.ls_exact
             + self.trm_exact
+            + self.saved
     }
 
     fn build_bypasses(&self) -> usize {
@@ -271,6 +275,8 @@ struct Call {
     ts: Option<u64>,
     /// Whether `ts` is the row's own time, not that of a row before it
     timed: bool,
+    /// When its result came back, if the transcript says so
+    end: Option<u64>,
     /// Whether a file new enough for the report holds the call
     recent: bool,
     /// Whether the report counts it
@@ -282,15 +288,42 @@ struct Call {
     sessions: Vec<String>,
 }
 
+/// When a call ended and which row says so, in the order they are trusted: the result of a
+/// call moved to the background comes at once, and the notice when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    Notice(u64),
+    Result(u64),
+}
+
 #[derive(Default)]
 struct Calls {
     all: Vec<Call>,
     outputs: Vec<codex::Output>,
     /// Where each call with an ID sits in `all`
     by_id: HashMap<String, usize>,
+    /// When the calls with an ID ended
+    ends: HashMap<String, End>,
 }
 
 impl Calls {
+    /// The first notice of a call's end counts, or else its first result: a stored or
+    /// resumed copy comes later.
+    fn add_end(&mut self, id: &str, end: End) {
+        let known = self.ends.entry(id.to_string()).or_insert(end);
+        *known = end.min(*known);
+    }
+
+    /// Tell each call when it ended, once every file is read: the first copy of a call
+    /// and its result can be in different files.
+    fn set_ends(&mut self) {
+        for (id, &at) in &self.by_id {
+            self.all[at].end = self.ends.get(id).map(|end| match *end {
+                End::Notice(end) | End::Result(end) => end,
+            });
+        }
+    }
+
     /// Count a call once. A repeat adds its session, and the earliest timed copy says
     /// when and where the call was made, whichever file is read first.
     fn add(&mut self, id: Option<String>, call: Call) {

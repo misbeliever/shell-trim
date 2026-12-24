@@ -40,6 +40,20 @@ pub(super) struct Classified {
     pub(super) cmd: String,
     /// The form of the pipeline it starts, if it is piped into anything
     pub(super) piped: Option<&'static str>,
+    /// Its output goes into a file, so `trm` would run the real tool and log nothing
+    pub(super) saved: bool,
+    /// The agent reads none of the output that `trm` could shorten
+    pub(super) unread: bool,
+}
+
+/// Where a command's output goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Goes {
+    /// To the agent, or to a place this scan does not know
+    Out,
+    File,
+    /// `/dev/null`, or closed
+    Nowhere,
 }
 
 /// Split a shell command line into segments and classify file-reading commands.
@@ -70,10 +84,19 @@ pub(super) fn classify_shell_command(cmd: &str) -> Vec<Classified> {
                     "native"
                 }
             });
+            let (stdout, stderr) = output_goes(trimmed);
+            // `trm` shortens a build's messages even if its stdout is thrown away
+            let build = matches!(
+                kind,
+                ReadCmdKind::Cargo | ReadCmdKind::Swift | ReadCmdKind::TrmBuild
+            );
             results.push(Classified {
                 kind,
                 cmd: trimmed.to_string(),
                 piped,
+                saved: stdout == Goes::File,
+                unread: stdout == Goes::File
+                    || stdout == Goes::Nowhere && !(build && stderr == Goes::Out),
             });
         }
     }
@@ -876,6 +899,174 @@ fn pipe_stages(stmt: &str) -> Vec<&str> {
     }
     stages.push(&stmt[start..]);
     stages
+}
+
+/// Where the redirects of one command send its stdout and stderr, taken in order as the
+/// shell does: `2>&1 >f` still shows errors, `>f 2>&1` does not.
+pub(super) fn output_goes(cmd: &str) -> (Goes, Goes) {
+    let bytes = cmd.as_bytes();
+    // By descriptor; what stdin and those above stderr are is not known
+    let mut fds = [Goes::Out; 10];
+    // Where the word before a `>` starts, which may be a descriptor, and the last `&` or `<`
+    let (mut word_at, mut operator_at) = (0, usize::MAX);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(end) = past_nested(bytes, i) {
+            i = end;
+            continue;
+        }
+        if b == b'\\' {
+            i += 1;
+        } else if b == b'>' && bytes.get(i + 1) != Some(&b'(') {
+            let before = (operator_at.wrapping_add(1) == i).then(|| bytes[operator_at]);
+            let fd = match &bytes[word_at..i] {
+                [] => Some(1),
+                [n] if n.is_ascii_digit() => Some(usize::from(n - b'0')),
+                n if n.iter().all(u8::is_ascii_digit) => None,
+                // The end of a word, which `>` cuts off
+                _ => Some(1),
+            };
+            i += 1;
+            while matches!(bytes.get(i), Some(b'>' | b'|')) {
+                i += 1;
+            }
+            let copies = bytes.get(i) == Some(&b'&');
+            i += usize::from(copies);
+            let (target, end) = redirect_target(bytes, i);
+            i = end;
+            word_at = i;
+            let descriptor = |name: &[u8]| match name {
+                [n] if n.is_ascii_digit() => Some(fds[usize::from(n - b'0')]),
+                _ => None,
+            };
+            let mut both = before == Some(b'&');
+            let goes = if copies && target == b"-" {
+                Goes::Nowhere
+            } else if copies
+                && let Some(goes) = descriptor(target.strip_suffix(b"-").unwrap_or(&target))
+            {
+                goes
+            } else {
+                both |= copies;
+                match target.as_slice() {
+                    b"" => Goes::Out,
+                    b"/dev/null" => Goes::Nowhere,
+                    b"/dev/stdout" => fds[1],
+                    b"/dev/stderr" => fds[2],
+                    path => match path.strip_prefix(b"/dev/fd/") {
+                        Some(name) => descriptor(name).unwrap_or(Goes::Out),
+                        None if path.starts_with(b"/dev/") || path.starts_with(b"/proc/") => {
+                            Goes::Out
+                        }
+                        None => Goes::File,
+                    },
+                }
+            };
+            if both {
+                (fds[1], fds[2]) = (goes, goes);
+            } else if let Some(fd) = fd
+                // `<>` opens stdin
+                && before != Some(b'<')
+            {
+                fds[fd] = goes;
+            }
+            continue;
+        } else if b.is_ascii_whitespace() || matches!(b, b'&' | b'<') {
+            word_at = i + 1;
+            if matches!(b, b'&' | b'<') {
+                operator_at = i;
+            }
+        }
+        i += 1;
+    }
+    (fds[1], fds[2])
+}
+
+/// The word a redirect names, without its outer quotes, and where it ends. Empty before
+/// anything but a word, such as `>(…)`.
+fn redirect_target(bytes: &[u8], mut at: usize) -> (Vec<u8>, usize) {
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let mut word = Vec::new();
+    while let Some(&b) = bytes.get(at) {
+        if b" \t\n;&|<>()`".contains(&b) {
+            break;
+        }
+        if let Some(end) = past_nested(bytes, at) {
+            word.extend_from_slice(&bytes[at + 1..end.max(at + 2) - 1]);
+            at = end;
+            continue;
+        }
+        at += usize::from(b == b'\\');
+        word.extend(bytes.get(at));
+        at += 1;
+    }
+    (word, at.min(bytes.len()))
+}
+
+/// Where the quotes, `${…}`, brackets or backticks that open at `start` end, with all that
+/// is nested in them: a `$(…)` inside double quotes has quotes of its own. The end of the
+/// command if nothing closes them, or if a `case` in them makes that unclear.
+fn past_nested(bytes: &[u8], start: usize) -> Option<usize> {
+    // What closes each open part. `{` stands for the `}` of a `${…}` inside double quotes,
+    // where a `'` is an ordinary character
+    let mut open: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let top = open.last().copied();
+        let quoted = matches!(top, Some(b'"' | b'{'));
+        match b {
+            b'\\' if top.is_some() => i += 1,
+            b'`' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'`' {
+                    i += 1 + usize::from(bytes[i] == b'\\');
+                }
+            }
+            b'\'' if !quoted => {
+                let ansi = opens_ansi_quote(bytes, i);
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1 + usize::from(ansi && bytes[i] == b'\\');
+                }
+            }
+            b'"' if top == Some(b'"') => drop(open.pop()),
+            b'"' => open.push(b'"'),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                open.push(if quoted { b'{' } else { b'}' });
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                open.push(b')');
+                i += 1;
+            }
+            b'(' if !quoted && top != Some(b'}') => open.push(b')'),
+            b')' if top == Some(b')') => drop(open.pop()),
+            b'}' if matches!(top, Some(b'{' | b'}')) => drop(open.pop()),
+            b'#' if top == Some(b')') && b" \t\n;&|(".contains(&bytes[i - 1]) => {
+                while i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'c' if top == Some(b')')
+                && b" \t\n;&|(".contains(&bytes[i - 1])
+                && bytes[i..].starts_with(b"case")
+                && bytes.get(i + 4).is_none_or(u8::is_ascii_whitespace) =>
+            {
+                return Some(bytes.len());
+            }
+            _ => {}
+        }
+        i += 1;
+        if open.is_empty() {
+            // One byte is an ordinary character, which opens nothing
+            return (i > start + 1).then_some(i.min(bytes.len()));
+        }
+    }
+    Some(bytes.len())
 }
 
 pub(super) fn explicit_trm_telemetry_cmd(kind: ReadCmdKind, sub_cmd: &str) -> Option<&'static str> {
