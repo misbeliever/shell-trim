@@ -222,7 +222,11 @@ fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, b
     // The brackets open so far. Only Rust needs its `<`: they may hold braces, as in
     // `Matrix<{ N + 1 }>`. One that is a comparison goes with the bracket around it.
     let mut brackets: Vec<u8> = Vec::new();
+    // How many of them are not `<`
+    let mut nested = 0;
     let mut previous = b' ';
+    let mut goes_on = false;
+    let holds_items = rust && lines[idx].contains("macro_rules!");
     // The last line with code, and whether the declaration may be complete there
     let mut last: Option<(usize, bool)> = None;
     let window = lines.iter().enumerate().skip(idx);
@@ -243,19 +247,33 @@ fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, b
         {
             return Some((end, false));
         }
+        // Without a `;` or `{` of its own, as in a table inside a macro call. After a
+        // comma, an `impl` can only be a type between `<` and `>`
+        let complete = !goes_on || previous == b',' && brackets.is_empty();
+        if rust
+            && i > idx
+            && !holds_items
+            && !brackets.contains(&b'{')
+            && starts_rust_item(code, nested == 0 && complete)
+        {
+            return None;
+        }
         for c in code.bytes().filter(|c| !c.is_ascii_whitespace()) {
-            let nested = brackets.iter().any(|&open| open != b'<');
             let argument = !brackets.is_empty() && matches!(previous, b'<' | b',' | b'=');
             match c {
-                b'{' if !nested && !argument => return Some((i, true)),
-                b';' if !nested => return Some((i, false)),
-                b'(' | b'[' | b'{' => brackets.push(c),
+                b'{' if nested == 0 && !argument => return Some((i, true)),
+                b';' if nested == 0 => return Some((i, false)),
+                b'(' | b'[' | b'{' => {
+                    brackets.push(c);
+                    nested += 1;
+                }
                 b'<' if rust => brackets.push(c),
                 b'>' if previous != b'-' && brackets.last() == Some(&b'<') => {
                     brackets.pop();
                 }
                 b')' | b']' | b'}' => {
                     brackets.truncate(brackets.iter().rposition(|&open| open != b'<')?);
+                    nested -= 1;
                 }
                 _ => {}
             }
@@ -264,7 +282,7 @@ fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, b
         if lang == Language::Go && brackets.is_empty() {
             return Some((i, false));
         }
-        let goes_on = code.ends_with([',', ':', '&', '=', '<'])
+        goes_on = code.ends_with([',', ':', '&', '=', '<'])
             || code.ends_with("->")
             || code.split_whitespace().next_back() == Some("where");
         last = Some((
@@ -275,6 +293,26 @@ fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, b
     // The file ends with it
     last.filter(|&(_, complete)| complete && idx + SIGNATURE_SCAN_LINES >= lines.len())
         .map(|(end, _)| (end, false))
+}
+
+/// Whether a line of Rust starts another item: with a keyword that no signature holds
+/// outside braces, or with `impl` where it is no type.
+fn starts_rust_item(code: &str, complete: bool) -> bool {
+    let core = strip_leading_words(
+        code,
+        &["pub", "async", "unsafe", "const", "extern", "default"],
+    );
+    let core = core.trim_start_matches('"').trim_start();
+    // `fn(` is a type
+    let named = |rest: &str| {
+        let rest = rest.trim_start();
+        rest.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+    };
+    ["struct", "enum", "trait", "mod", "macro_rules!"]
+        .iter()
+        .any(|word| starts_with_kw(core, word))
+        || starts_with_kw(core, "fn") && named(&core[2..])
+        || complete && starts_with_kw(core, "impl")
 }
 
 fn is_swift_condition(code: &str) -> bool {

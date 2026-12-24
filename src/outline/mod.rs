@@ -1466,6 +1466,40 @@ export class DataService {
     }
 
     #[test]
+    fn rust_signatures_that_never_end_are_read_quickly() {
+        let table = "fn op<i>(a: u8, b: Vec<u8>) -> u8,\n".repeat(20_000);
+        let unclosed = "impl f<i> < < (\n)\n".repeat(20_000);
+        let open = "pub fn op(\n".repeat(20_000);
+        let types = "impl Foo<u8>,\n".repeat(20_000);
+        for text in [table, unclosed, open, types] {
+            let text = format!("m! {{\n{text}}}\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let start = std::time::Instant::now();
+            assert_eq!(extract_outline(&lines, Language::Rust).len(), 20_000);
+            let took = start.elapsed();
+            assert!(took.as_secs() < 5, "{} took {took:?}", lines[1]);
+        }
+        // An `impl` or a `fn` in a type starts no item
+        let lines = [
+            "fn a() ->",                             // 1
+            "    impl Fn(u8) -> Result<",            // 2
+            "        impl Copy,",                    // 3
+            "        Foo<{ 1 }>,",                   // 4
+            "    >",                                 // 5
+            "where",                                 // 6
+            "    fn(u8) -> u8: Copy,",               // 7
+            "    unsafe extern \"C\" fn(u8): Copy,", // 8
+            "{",                                     // 9
+            "}",                                     // 10
+            "struct S(",                             // 11
+            "    pub fn(u8),",                       // 12
+            "    pub u8,",                           // 13
+            ");",                                    // 14
+        ];
+        assert_symbols(&lines, Language::Rust, &[("a", (1, 10)), ("S", (11, 14))]);
+    }
+
+    #[test]
     fn rust_braces_in_const_arguments_open_no_body() {
         let lines = [
             "impl<T, const N: usize> Tr for Foo<T, { N }>", // 1
