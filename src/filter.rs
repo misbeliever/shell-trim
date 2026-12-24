@@ -853,17 +853,25 @@ fn sql_dollar_tag(line: &str, at: usize) -> Option<&str> {
     (bytes.get(end) == Some(&b'$')).then(|| &line[at..=end])
 }
 
-/// The `COPY … FROM stdin;` that pg_dump writes before rows of data, which end at `\.`
+/// The `COPY … FROM stdin;` that pg_dump writes, or psql's `\copy … from stdin`, before
+/// rows of data, which end at `\.`
 fn opens_copy_data(line: &str) -> bool {
     let line = line.trim().to_ascii_lowercase();
-    line.starts_with("copy ") && line.ends_with(';') && line.contains(" from stdin")
+    (line.starts_with("copy ") && line.ends_with(';') || line.starts_with("\\copy "))
+        && line.contains(" from stdin")
 }
 
-/// A MySQL client command that changes the statement delimiter, such as `DELIMITER $$`
-fn is_delimiter_command(line: &str) -> bool {
-    let line = line.trim_start();
-    line.get(..10)
-        .is_some_and(|word| word.eq_ignore_ascii_case("delimiter "))
+/// The delimiter of a MySQL client command such as `DELIMITER $$`: at the start of the
+/// line, alone, and with no quote, comma or bracket. A column or an option named
+/// `delimiter` is not one.
+fn delimiter_command(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    let (word, delimiter) = (words.next()?, words.next()?);
+    (!line.starts_with(char::is_whitespace)
+        && word.eq_ignore_ascii_case("delimiter")
+        && words.next().is_none()
+        && !delimiter.contains(['\'', '"', '`', ',', '(', ')', '[', ']']))
+    .then_some(delimiter)
 }
 
 /// Removes `--`, `#` and `/* */` comments outside strings, quoted names and dollar
@@ -899,9 +907,13 @@ fn strip_sql_comments(
         }
         let started_in_text = scans[0].in_text();
         let in_comment = matches!(scans[0].state, SqlState::BlockComment(_));
-        if !started_in_text && !in_comment && is_delimiter_command(line) {
-            for scan in &mut scans {
-                scan.dollar_quotes = false;
+        if let Some(delimiter) = delimiter_command(line).filter(|_| !started_in_text && !in_comment)
+        {
+            // With `$$` ending statements, `$$` quotes nothing
+            if delimiter.contains('$') {
+                for scan in &mut scans {
+                    scan.dollar_quotes = false;
+                }
             }
             results.push((line_num, raw()));
             continue;
@@ -1263,6 +1275,48 @@ mod tests {
             .filter(|l| !l.contains("DROP"))
             .collect();
         assert_eq!(sql_kept(&lines), expected);
+        // A COPY option or a column named `delimiter` is not MySQL's command, so `$$`
+        // still quotes after it
+        for named in [
+            "  DELIMITER ','",
+            "  delimiter char(1) NOT NULL DEFAULT ','",
+            "  delimiter text",
+        ] {
+            let lines = [
+                "CREATE TABLE t (",
+                named,
+                ");",
+                "COMMENT ON TABLE t IS $$Don't edit by hand$$;",
+                "INSERT INTO help (body) VALUES ('Steps:",
+                "-- step one: back up",
+                "-- step two: migrate",
+                "');",
+                "-- DROP",
+                "SELECT 1;",
+            ];
+            let expected: Vec<&str> = lines.iter().copied().filter(|l| *l != "-- DROP").collect();
+            assert_eq!(sql_kept(&lines), expected, "{named}");
+        }
+        // `DELIMITER //` leaves dollar quotes alone
+        let lines = [
+            "DELIMITER //",
+            "SELECT $$ -- kept $$; -- DROP",
+            "DELIMITER ;",
+        ];
+        assert_eq!(
+            sql_kept(&lines),
+            ["DELIMITER //", "SELECT $$ -- kept $$;", "DELIMITER ;"]
+        );
+        // psql's `\copy` rows are data too
+        let lines = [
+            r"\copy people (id, name) from stdin",
+            "1\tSean O'Brien",
+            r"\.",
+            "INSERT INTO help VALUES ('a",
+            "-- kept",
+            "');",
+        ];
+        assert_eq!(sql_kept(&lines), lines);
         // PostgreSQL arrays are not SQL Server names
         let lines = [
             "INSERT INTO grids (cells) VALUES (ARRAY[[1,2],[3,4]]);",
