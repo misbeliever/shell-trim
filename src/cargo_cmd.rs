@@ -208,12 +208,11 @@ impl Filter for CargoFilter {
     fn line(&mut self, stderr: bool, line: &str) -> Keep {
         let trimmed = line.trim();
         if stderr || self.merged {
-            // Every line of a build script's output is its own. It ends at Cargo's next
-            // line that is not indented, or at its next status line, as with
-            // `--keep-going`; a script line laid out just as that is taken for one.
-            if self.in_build_output
-                && (!line.is_empty() && !line.starts_with(' ') || is_status_line(line))
-            {
+            // Every line of a build script's output is its own, however it looks: a
+            // script can print a line laid out as Cargo's status. It ends at Cargo's next
+            // line that is not indented. With `--keep-going` there may be none, so the
+            // crates built after a failing script are shown as well.
+            if self.in_build_output && !line.is_empty() && !line.starts_with(' ') {
                 self.in_build_output = false;
             }
             self.in_build_output |= matches!(trimmed, "--- stdout" | "--- stderr");
@@ -446,6 +445,8 @@ Caused by:
   process didn't exit successfully: `/w/target/debug/build/bs-1/build-script-build` (exit status: 101)
   --- stdout
   Running `cc -c foo.c`
+   Compiling demo v0.1.0 (/w)
+  Downloaded libfoo v1.2.3
 
   --- stderr
   Checking for libfoo... not found
@@ -486,12 +487,13 @@ warning: build failed, waiting for other jobs to finish...
     }
 
     #[test]
-    fn a_build_script_block_ends_at_cargos_next_status_line() {
-        // With `--keep-going`, Cargo goes on building with no unindented line between
+    fn a_build_script_block_shows_lines_laid_out_as_cargos_status() {
+        // A script line can look just like Cargo's own; with `--keep-going` the crates
+        // built after the script are shown too, since nothing tells them apart
         let raw = "  --- stderr
   Checking for libfoo... not found
    Compiling b v0.1.0 (/w/b)
-  Checking for libbar... found
+warning: build failed, waiting for other jobs to finish...
    Compiling c v0.1.0 (/w/c)
 ";
         for (merged, stderr) in [(false, true), (true, false)] {
@@ -499,7 +501,7 @@ warning: build failed, waiting for other jobs to finish...
             filter.merged = merged;
             assert_eq!(
                 filtered(&mut filter, &[(stderr, raw)], false),
-                "  --- stderr\n  Checking for libfoo... not found\n  Checking for libbar... found\n",
+                "  --- stderr\n  Checking for libfoo... not found\n   Compiling b v0.1.0 (/w/b)\nwarning: build failed, waiting for other jobs to finish...\n",
                 "merged={merged}"
             );
         }
