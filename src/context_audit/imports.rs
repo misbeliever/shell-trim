@@ -1,11 +1,9 @@
 //! The files a `CLAUDE.md` pulls in with `@path`, found the way Claude Code finds them.
 //! What counts as an import was compared with `/context` in Claude Code 2.1.358.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-use super::discovery::skill_parts;
 
 /// How many files deep Claude Code follows imports.
 const MAX_HOPS: usize = 4;
@@ -57,15 +55,22 @@ fn resolve(home: &Path, folder: &Path, word: &str) -> Option<PathBuf> {
 
 /// The text after each `@` that can start an import.
 fn import_words(content: &str) -> Vec<String> {
-    let text = prose(content);
     let mut words = Vec::new();
+    for block in text_blocks(content) {
+        words_in(&without_spans(&block), &mut words);
+    }
+    words
+}
+
+fn words_in(text: &str, words: &mut Vec<String>) {
     let (mut in_tag, mut tag_end) = (false, None);
     for (at, mark) in text.match_indices(['@', '<', '>']) {
         if mark != "@" {
             if mark == ">" && in_tag {
                 tag_end = Some(at + 1);
             }
-            in_tag = mark == "<";
+            in_tag = mark == "<"
+                && text[at + 1..].starts_with(|c: char| c == '/' || c.is_ascii_alphabetic());
             continue;
         }
         let before = &text[..at];
@@ -89,96 +94,418 @@ fn import_words(content: &str) -> Vec<String> {
             words.push(word);
         }
     }
-    words
 }
 
-/// Markdown without its frontmatter, code blocks, code spans and HTML comments.
-fn prose(content: &str) -> String {
-    let body = skill_parts(content).map_or(content, |(_, body)| body);
-    let mut text = String::with_capacity(body.len());
-    let mut fence: Option<(char, usize)> = None;
-    let (mut blank, mut in_list, mut in_code) = (true, false, false);
+/// Claude Code ends frontmatter at the next `---`, wherever that is.
+fn without_frontmatter(content: &str) -> &str {
+    content
+        .strip_prefix("---")
+        .and_then(|rest| rest.split_once('\n'))
+        .filter(|(first, _)| first.trim().is_empty())
+        .and_then(|(_, rest)| rest.split_once("---"))
+        .map_or(content, |(_, body)| body.trim_start())
+}
+
+/// What a line of Markdown can be inside.
+enum Container {
+    Quote,
+    /// A list item, with the width of the indent that keeps a line in it
+    Item(usize),
+}
+
+/// What the last line left open.
+enum Open {
+    Nothing,
+    Paragraph,
+    Fence(char, usize),
+    /// An HTML block, up to the line that holds this text, or a blank one
+    Html(&'static str),
+}
+
+/// Quotes and lists nested deeper than this are not read.
+const MAX_NESTING: usize = 50;
+
+/// The paragraphs, headings and list item lines of a Markdown file, one by one: a code span or a
+/// comment cannot reach from one into the next. Leaves out frontmatter, code and HTML blocks.
+fn text_blocks(content: &str) -> Vec<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let body = without_frontmatter(content);
+    let mut blocks = Vec::new();
+    let mut paragraph = String::new();
+    let mut containers: Vec<Container> = Vec::new();
+    let mut open = Open::Nothing;
+    // Whether the last line was blank or a block of its own
+    let mut after_block = true;
     for line in body.lines() {
-        // A fence can open inside a quote or a list item
-        let list_item = line.trim_start().trim_start_matches(|c: char| {
-            c.is_whitespace() || c.is_ascii_digit() || "->*+.)".contains(c)
-        });
-        let mark = list_item.chars().next().unwrap_or(' ');
-        let run = list_item.chars().take_while(|&c| c == mark).count();
-        let is_mark = matches!(mark, '`' | '~') && run >= 3;
-        if let Some((open, len)) = fence {
-            if is_mark && mark == open && run >= len && list_item[run..].trim().is_empty() {
-                fence = None;
+        let line = line.replace('\t', "    ");
+        let mut rest = line.as_str();
+        let mut kept = 0;
+        for container in &containers {
+            let text = rest.trim_start_matches(' ');
+            let indent = rest.len() - text.len();
+            let blank = text.trim().is_empty();
+            match container {
+                Container::Quote if indent < 4 && text.starts_with('>') => {
+                    rest = text[1..].strip_prefix(' ').unwrap_or(&text[1..]);
+                }
+                Container::Item(_) if blank => rest = "",
+                Container::Item(width) if indent >= *width => rest = &rest[*width..],
+                // A line of plain text goes on with what is open, also outside the container
+                Container::Item(_) if !after_block && !ends_list(rest) => {}
+                Container::Quote
+                    if !blank && matches!(open, Open::Paragraph) && !starts_block(rest, false) =>
+                {
+                    kept = containers.len();
+                    break;
+                }
+                _ => break,
             }
-            continue;
+            kept += 1;
         }
-        if is_mark && !(mark == '`' && list_item[run..].contains('`')) {
-            fence = Some((mark, run));
-            text.push('\n');
-            blank = true;
-            continue;
+        if kept < containers.len() {
+            containers.truncate(kept);
+            blocks.push(std::mem::take(&mut paragraph));
+            open = Open::Nothing;
         }
-        let indented = line.starts_with("    ") || line.starts_with('\t');
-        if line.trim().is_empty() {
-            blank = true;
-        } else if indented && (in_code || (blank && !in_list)) {
-            in_code = true;
-            continue;
-        } else {
-            in_code = false;
-            if !line.starts_with([' ', '\t']) && blank {
-                in_list = false;
+        let blank = rest.trim().is_empty();
+        after_block = blank || is_block_line(rest);
+
+        match open {
+            Open::Fence(mark, len) => {
+                if fence(rest).is_some_and(|(m, l, info)| m == mark && l >= len && info.is_empty())
+                {
+                    open = Open::Nothing;
+                }
+                continue;
             }
-            let item = line
-                .trim_start()
-                .trim_start_matches(|c: char| c.is_ascii_digit());
-            in_list |= ["- ", "* ", "+ ", ". ", ") "]
-                .iter()
-                .any(|m| item.starts_with(m));
-            blank = false;
+            Open::Html(end) => {
+                if end.is_empty() && blank {
+                    open = Open::Nothing;
+                } else if !end.is_empty()
+                    && let Some(at) = rest.to_ascii_lowercase().find(end)
+                {
+                    open = Open::Nothing;
+                    // Claude Code reads on behind a comment
+                    if end == "-->" {
+                        blocks.push(rest[at + end.len()..].to_string());
+                    }
+                }
+                continue;
+            }
+            _ => {}
         }
-        text.push_str(line);
-        text.push('\n');
+
+        loop {
+            let text = rest.trim_start_matches(' ');
+            let indent = rest.len() - text.len();
+            let in_paragraph = matches!(open, Open::Paragraph);
+            let in_item = matches!(containers.last(), Some(Container::Item(_)));
+            if indent < 4
+                && containers.len() < MAX_NESTING
+                && !(in_paragraph && is_underline(text))
+                && let Some((container, inner)) = container(text, indent, in_paragraph)
+            {
+                blocks.push(std::mem::take(&mut paragraph));
+                open = Open::Nothing;
+                containers.push(container);
+                rest = inner;
+                after_block = rest.trim().is_empty() || is_block_line(rest);
+                continue;
+            }
+            let ends_paragraph = text.trim().is_empty()
+                || (in_paragraph && is_underline(text))
+                || (indent < 4 && starts_block(rest, true))
+                || (indent >= 4 && !in_paragraph);
+            if ends_paragraph {
+                blocks.push(std::mem::take(&mut paragraph));
+                open = Open::Nothing;
+                if indent >= 4 {
+                    // Indented code
+                } else if let Some((mark, len, _)) = fence(text) {
+                    open = Open::Fence(mark, len);
+                } else if is_heading(text) {
+                    blocks.push(text.to_string());
+                } else if let Some(end) = html_block(text, false) {
+                    open = html_from(text, end, &mut blocks);
+                }
+            } else if (in_item || !in_paragraph)
+                && let Some(end) = html_block(text, false)
+            {
+                open = html_from(text, end, &mut blocks);
+            } else {
+                paragraph.push_str(text);
+                paragraph.push('\n');
+                open = Open::Paragraph;
+                // Claude Code reads the lines of a list item one by one
+                if in_item {
+                    blocks.push(std::mem::take(&mut paragraph));
+                }
+            }
+            break;
+        }
     }
-    without_spans(&text)
+    blocks.push(paragraph);
+    blocks
 }
 
-fn without_spans(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(['`', '<']) {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(comment) = rest.strip_prefix("<!--") {
-            out.push(' ');
-            // One that never closes hides the rest
-            rest = comment.split_once("-->").map_or("", |(_, after)| after);
-            continue;
-        }
-        let run = rest.len() - rest.trim_start_matches('`').len();
-        if run == 0 {
-            out.push('<');
-            rest = &rest[1..];
-            continue;
-        }
-        // A code span ends in its paragraph, at a run of as many backticks
-        let paragraph = rest.split("\n\n").next().unwrap_or(rest);
-        let mut from = run;
-        let mut end = None;
-        while let Some(next) = paragraph[from..].find('`') {
-            let start = from + next;
-            let tail = &paragraph[start..];
-            let len = tail.len() - tail.trim_start_matches('`').len();
-            from = start + len;
-            if len == run {
-                end = Some(from);
-                break;
+/// What is open after a line that starts an HTML block.
+fn html_from(text: &str, end: &'static str, blocks: &mut Vec<String>) -> Open {
+    let after = if end == "-->" { "<!--".len() } else { 1 };
+    match text.to_ascii_lowercase()[after..].find(end) {
+        Some(at) if !end.is_empty() => {
+            // Claude Code reads on behind a comment
+            if end == "-->" {
+                blocks.push(text[after + at + end.len()..].to_string());
             }
+            Open::Nothing
         }
-        out.push_str(if end.is_some() { " " } else { &rest[..run] });
-        rest = &rest[end.unwrap_or(run)..];
+        _ => Open::Html(end),
     }
-    out.push_str(rest);
+}
+
+/// Whether a line starts a new block, and so cannot go on with an open paragraph.
+fn starts_block(rest: &str, in_paragraph: bool) -> bool {
+    let text = rest.trim_start_matches(' ');
+    let indent = rest.len() - text.len();
+    // Behind spaces, HTML does not interrupt a paragraph
+    indent < 4
+        && (is_block_line(text)
+            || container(text, indent, in_paragraph).is_some()
+            || ((!in_paragraph || indent == 0) && html_block(text, in_paragraph).is_some()))
+}
+
+/// Whether a line that is not indented enough for a list item ends it, with no blank line
+/// before.
+fn ends_list(rest: &str) -> bool {
+    let text = rest.trim_start_matches(' ');
+    rest.len() - text.len() < 4
+        && (is_block_line(text)
+            || (!text.starts_with('>') && container(text, 0, false).is_some())
+            || text.strip_prefix('<').is_some_and(|tag| {
+                tag.starts_with("!--")
+                    || (tag.starts_with(|c: char| c.is_ascii_alphabetic()) && tag.contains('>'))
+            }))
+}
+
+/// A line that is a block by itself: a code fence, a heading, a rule or indented code.
+fn is_block_line(rest: &str) -> bool {
+    let text = rest.trim_start_matches(' ');
+    rest.len() - text.len() >= 4 || is_rule(text) || is_heading(text) || fence(text).is_some()
+}
+
+/// The quote or list item a line opens, and the text in it.
+fn container(text: &str, indent: usize, in_paragraph: bool) -> Option<(Container, &str)> {
+    if let Some(inner) = text.strip_prefix('>') {
+        return Some((Container::Quote, inner.strip_prefix(' ').unwrap_or(inner)));
+    }
+    if is_rule(text) {
+        return None;
+    }
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let marks: &[char] = if digits == 0 {
+        &['-', '*', '+']
+    } else {
+        &['.', ')']
+    };
+    let inner = text[digits..].strip_prefix(marks)?;
+    let content = inner.trim_start_matches(' ');
+    let spaces = inner.len() - content.len();
+    if digits > 9 || (spaces == 0 && !content.is_empty()) {
+        return None;
+    }
+    if in_paragraph && (content.is_empty() || (digits > 0 && &text[..digits] != "1")) {
+        return None;
+    }
+    // Wider than four spaces is an indented code block in the item
+    let spaces = if content.is_empty() || spaces > 4 {
+        1
+    } else {
+        spaces
+    };
+    let inner = inner.get(spaces..).unwrap_or("");
+    Some((Container::Item(indent + digits + 1 + spaces), inner))
+}
+
+fn is_rule(text: &str) -> bool {
+    ['-', '*', '_']
+        .iter()
+        .any(|&mark| text.chars().all(|c| c == mark || c == ' ') && text.matches(mark).count() >= 3)
+}
+
+fn is_underline(text: &str) -> bool {
+    let text = text.trim_end();
+    !text.is_empty() && ['=', '-'].iter().any(|&m| text.chars().all(|c| c == m))
+}
+
+fn is_heading(text: &str) -> bool {
+    let after = text.trim_start_matches('#');
+    (1..=6).contains(&(text.len() - after.len())) && (after.is_empty() || after.starts_with(' '))
+}
+
+/// The mark, length and info text of a code fence.
+fn fence(rest: &str) -> Option<(char, usize, &str)> {
+    let text = rest.trim_start_matches(' ');
+    let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = text.trim_start_matches(mark);
+    let len = text.len() - info.len();
+    (rest.len() - text.len() < 4 && len >= 3 && !(mark == '`' && info.contains('`')))
+        .then(|| (mark, len, info.trim()))
+}
+
+/// The text that ends the HTML block a line starts; an empty one stands for a blank line.
+fn html_block(text: &str, in_paragraph: bool) -> Option<&'static str> {
+    let inner = text.strip_prefix('<')?;
+    if inner.starts_with("!--") {
+        return Some("-->");
+    }
+    if inner.starts_with('?') {
+        return Some("?>");
+    }
+    if inner.starts_with("![CDATA[") {
+        return Some("]]>");
+    }
+    if inner.starts_with('!') {
+        return Some(">");
+    }
+    let closing = inner.starts_with('/');
+    let inner = inner.strip_prefix('/').unwrap_or(inner);
+    let after = inner.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+    let name = inner[..inner.len() - after.len()].to_ascii_lowercase();
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if !(after.is_empty() || after.starts_with([' ', '>']) || after.starts_with("/>")) {
+        return None;
+    }
+    if !closing {
+        let raw = [
+            ("script", "</script>"),
+            ("pre", "</pre>"),
+            ("style", "</style>"),
+            ("textarea", "</textarea>"),
+        ];
+        if let Some((_, end)) = raw.iter().find(|(tag, _)| *tag == name) {
+            return Some(end);
+        }
+    }
+    // Any other tag starts a block only when it has the line to itself
+    let tag = after.trim_end();
+    let alone = tag.ends_with('>') && tag.matches(['<', '>']).count() == 1;
+    (HTML_BLOCK_TAGS.contains(&name.as_str()) || (alone && !in_paragraph)).then_some("")
+}
+
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "menuitem",
+    "meta",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+];
+
+/// A block without its code spans and comments.
+fn without_spans(text: &str) -> String {
+    let ticks = |text: &str| text.len() - text.trim_start_matches('`').len();
+    // The last run of each length, so that one nothing closes is not searched for again
+    let mut last_run: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut at = 0;
+    while let Some(next) = text[at..].find('`') {
+        at += next;
+        let run = ticks(&text[at..]);
+        last_run.insert(run, at);
+        at += run;
+    }
+    let last_comment_end = text.rfind("-->").unwrap_or(0);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(next) = text[at..].find(['`', '<', '\\']) {
+        out.push_str(&text[at..at + next]);
+        at += next;
+        let rest = &text[at..];
+        let run = ticks(rest);
+        if run > 0 && last_run.get(&run).is_some_and(|&last| last > at) {
+            // It ends at the next run of as many backticks
+            at += run;
+            while let Some(next) = text[at..].find('`') {
+                at += next;
+                let len = ticks(&text[at..]);
+                at += len;
+                if len == run {
+                    break;
+                }
+            }
+            out.push(' ');
+        } else if rest.starts_with("<!--") && last_comment_end >= at + 4 {
+            at += 4 + rest[4..].find("-->").unwrap_or(0) + 3;
+            out.push(' ');
+        } else {
+            // An escaped character, a run of backticks or `<`
+            let len = match rest.strip_prefix('\\') {
+                Some(after) if after.starts_with(['`', '<', '\\']) => 2,
+                _ => run.max(1),
+            };
+            out.push_str(&rest[..len]);
+            at += len;
+        }
+    }
+    out.push_str(&text[at..]);
     out
 }
 
@@ -213,8 +540,64 @@ mod tests {
                 "x <!-- @a.md --> y\n<!-- @b.md\n-->\n@c.md\n<!-- open\n@d.md\n",
                 "c.md",
             ),
+            // A code span ends with its list line, heading or quote
+            ("- one ` tick\n- @a.md\n- two ` tick\n", "a.md"),
+            ("- one ` tick\n  @a.md\n  two ` tick\n", "a.md"),
+            ("# use `x\n@a.md and `y\n", "a.md"),
+            ("x ` y\n***\n@a.md ` z\n", "a.md"),
+            ("x ` y\n===\n@a.md ` z\n", "a.md"),
+            ("x ` y\n> @a.md ` z\n", "a.md"),
+            ("> x ` y\n@a.md ` z\n", ""),
+            ("x ` y\n2. @a.md ` z\n", ""),
+            ("x ` y\r\n\r\n@a.md ` z\r\n", "a.md"),
+            ("x \\` @a.md ` y\n", "a.md"),
+            (
+                "| h | i |\n|---|---|\n| ` | @a.md |\n| ` | @b.md |\n",
+                "b.md",
+            ),
+            // A fence ends with its quote or list item
+            ("> ```\n> code\n\n@a.md\n", "a.md"),
+            ("> ```\n@a.md\n", "a.md"),
+            ("- a\n  ```\n  code\n\ntext\n\n@a.md\n", "a.md"),
+            ("1. a\n   ```\n   c\n\n   @a.md\n2. @b.md\n", "b.md"),
+            ("- ```\n  c\n@a.md\n", ""),
+            ("```\n    ```\n@a.md\n", ""),
+            ("- a\n\n      @a.md\n", ""),
+            ("- a\n\ntext\n\n    @a.md\n", ""),
+            ("\u{feff}@a.md\n", "a.md"),
+            ("\u{feff}---\nn: @a.md\n---\n@b.md\n", "b.md"),
+            ("--- \nn: @a.md\n--- \n@b.md\n", "b.md"),
+            // An HTML block goes on to a blank line, or to its own end
+            ("<details>\n@a.md\n</details>\n", ""),
+            ("<details>\n\n@a.md\n\n</details>\n", "a.md"),
+            ("<Note>\n@a.md\n\n@b.md\n", "b.md"),
+            ("text\n<div>\n@a.md\n\n@b.md", "b.md"),
+            ("text\n<b>\n@a.md\n<br> @b.md\n", "a.md b.md"),
+            ("<script>\n\n@a.md\n\n</script>\n@b.md\n", "b.md"),
+            ("> <div>\n@a.md\n", "a.md"),
+            ("- <div>\n@a.md\n", ""),
+            ("<!-- x --> @a.md\n<!-- ` -->\n@b.md ` x\n", "a.md b.md"),
+            ("<!-- a\n\n@a.md\n\n-->\n@b.md\n", "b.md"),
+            ("x <!-- a\n\n@a.md\n\n--> @b.md\n", "a.md b.md"),
+            ("`<!--` @a.md\n", "a.md"),
         ] {
             assert_eq!(import_words(text).join(" "), expected, "{text:?}");
+        }
+    }
+
+    /// Reading to the end of a paragraph for every code span took over a minute here.
+    #[test]
+    fn a_long_paragraph_is_scanned_once() {
+        let runs: String = (1..1500).map(|n| "`".repeat(n) + " x ").collect();
+        for text in [
+            "| `a` | x |\n".repeat(100_000),
+            "x <!-- a `` b\n".repeat(80_000),
+            "- a `` b ` c\n".repeat(80_000),
+            runs,
+        ] {
+            let start = std::time::Instant::now();
+            assert_eq!(import_words(&(text + "\n@a.md")), ["a.md"]);
+            assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         }
     }
 }
