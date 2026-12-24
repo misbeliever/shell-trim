@@ -3,6 +3,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 mod discovery;
+mod imports;
 mod mcp_probe;
 mod report;
 

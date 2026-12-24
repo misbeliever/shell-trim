@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::json::JsonParser;
 use crate::telemetry;
 
+use super::imports::imported_files;
 use super::{
     MIN_SHARED_BLOCK_BYTES, McpServerConfig, McpTransport, RuleItem, RuleOverlap, SkillItem,
 };
@@ -40,18 +41,34 @@ fn add_readers(readers: &mut Vec<&'static str>, more: &[&'static str]) {
     }
 }
 
-/// Whether the project has instructions Claude Code reads in place of `AGENTS.md`. They can
-/// be in any folder from the working directory up; your own `~/.claude/CLAUDE.md` is not one.
-fn has_claude_instructions(home: &Path, ancestors: &[PathBuf]) -> bool {
-    let own = home.join(".claude/CLAUDE.md");
-    ancestors.first().is_some_and(|cwd| {
-        cwd.ancestors().any(|dir| {
-            ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"]
-                .iter()
-                .map(|file| dir.join(file))
-                .any(|path| path != own && path.is_file())
-        })
-    })
+/// The project instructions Claude Code loads, which it reads in place of `AGENTS.md`. They
+/// can be in any folder from the working directory up; your own `~/.claude/CLAUDE.md` is not
+/// one of them.
+fn claude_instructions(home: &Path, ancestors: &[PathBuf]) -> Vec<PathBuf> {
+    // Compare real folders: either path can go through a link
+    let real = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let own = real(&home.join(".claude"));
+    let mut files = Vec::new();
+    for dir in folders_up(ancestors) {
+        for file in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
+            let path = dir.join(file);
+            let is_own =
+                file.ends_with("CLAUDE.md") && path.parent().map(real) == Some(own.clone());
+            if path.is_file() && !is_own {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// Every folder from the working directory up, past the repository. Claude Code skips the root
+/// of the file system unless it starts there.
+fn folders_up(ancestors: &[PathBuf]) -> impl Iterator<Item = &Path> {
+    let cwd = ancestors.first().map(PathBuf::as_path);
+    cwd.into_iter()
+        .flat_map(Path::ancestors)
+        .filter(move |dir| dir.parent().is_some() || Some(*dir) == cwd)
 }
 
 /// The agents that load an instruction file of this name when a session starts in or below
@@ -62,6 +79,8 @@ fn instruction_readers(dir: &Path, file: &str, claude_instructions: bool) -> Vec
         "AGENTS.override.md" => vec!["codex", "pi"],
         "AGENTS.md" => vec!["agy", "cursor", "copilot"],
         "CLAUDE.md" => vec!["claude", "cursor", "copilot"],
+        ".claude/CLAUDE.md" => vec!["claude", "copilot"],
+        "CLAUDE.local.md" => vec!["claude"],
         "GEMINI.md" => vec!["agy", "copilot"],
         _ => Vec::new(),
     };
@@ -115,21 +134,49 @@ where
         "cursor",
         &mut candidates,
     );
-    let claude_instructions = has_claude_instructions(home, ancestors);
-    for dir in ancestors {
-        for file in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
-            candidates.push(RuleCandidate {
-                agent: "repo",
-                readers: instruction_readers(dir, file, claude_instructions),
-                path: dir.join(file),
-                check_frontmatter: false,
-            });
+    let claude_files = claude_instructions(home, ancestors);
+    let claude_instructions = !claude_files.is_empty();
+    for dir in folders_up(ancestors) {
+        let in_project = ancestors.iter().any(|a| a == dir);
+        for file in [
+            "AGENTS.override.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".claude/CLAUDE.md",
+            "CLAUDE.local.md",
+            "GEMINI.md",
+        ] {
+            let path = dir.join(file);
+            // Your own one is already listed
+            if file == ".claude/CLAUDE.md" && !claude_files.contains(&path) {
+                continue;
+            }
+            let mut readers = instruction_readers(dir, file, claude_instructions);
+            // Only these two look above the repository
+            readers.retain(|agent| in_project || ["claude", "pi"].contains(agent));
+            if !readers.is_empty() {
+                candidates.push(RuleCandidate {
+                    agent: "repo",
+                    readers,
+                    path,
+                    check_frontmatter: false,
+                });
+            }
         }
+    }
+    for dir in ancestors {
         for (folder, ext, reader) in [
             (".cursor/rules", "mdc", "cursor"),
             (".agents/rules", "md", "agy"),
         ] {
             collect_dir_files(&dir.join(folder), ext, "repo", reader, &mut candidates);
+        }
+    }
+    let read_by_claude = candidates.iter().filter(|c| c.readers.contains(&"claude"));
+    let imported = imported_files(home, read_by_claude.map(|c| c.path.as_path()));
+    for candidate in &mut candidates {
+        if fs::canonicalize(&candidate.path).is_ok_and(|path| imported.contains(&path)) {
+            add_readers(&mut candidate.readers, &["claude"]);
         }
     }
     // A file with two names keeps the one the requested agent knows
@@ -518,7 +565,7 @@ where
     }
 }
 
-fn skill_parts(content: &str) -> Option<(&str, &str)> {
+pub(super) fn skill_parts(content: &str) -> Option<(&str, &str)> {
     let rest = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))?;

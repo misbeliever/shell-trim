@@ -294,9 +294,11 @@ Exported reports include a repeated-operations ranking that `trm inspect` can di
 
 | Project file | Charged to |
 | :-- | :-- |
-| `AGENTS.md` | Codex, Pi, Antigravity, Cursor, Copilot CLI; Claude Code when there is no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` in the folder or above it |
+| `AGENTS.md` | Codex, Pi, Antigravity, Cursor, Copilot CLI; Claude Code when there is no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` in the folder or above it, or when one it loads imports the file with `@AGENTS.md` |
 | `AGENTS.override.md` | Codex and Pi, in place of the `AGENTS.md` beside it |
 | `CLAUDE.md` | Claude Code, Cursor, Copilot CLI; Pi when the same folder has no `AGENTS.md` |
+| `.claude/CLAUDE.md` | Claude Code, Copilot CLI |
+| `CLAUDE.local.md` | Claude Code |
 | `GEMINI.md` | Antigravity, Copilot CLI |
 | `.cursor/rules/*.mdc` | Cursor |
 | `.agents/rules/*.md` | Antigravity |
@@ -305,7 +307,7 @@ Exported reports include a repeated-operations ranking that `trm inspect` can di
 | `.mcp.json` | Claude Code, Copilot CLI |
 | `.cursor/mcp.json` | Cursor |
 
-Settings that change what an agent reads are not taken into account, and other project files, such as `.claude/skills` or `.github/copilot-instructions.md`, are not scanned.
+Claude Code and Pi also read their instruction files in the folders above the repository. Settings that change what an agent reads are not taken into account, and other project files, such as `.claude/skills`, `.github/copilot-instructions.md` or a file outside this table that an instruction file imports, are not scanned.
 
 The context audit flags always-on rule files of about 1,000 estimated tokens or more and skill bodies of about 2,000 tokens or more. Skill bodies are loaded on demand and are reported separately from startup metadata. The audit also lists repeated global and repo rule blocks for the same agent. It matches text after normalizing whitespace and shows file paths and line numbers. Review the matches before consolidating instructions. Use `--all` for the full list or `--json` for structured findings.
 
