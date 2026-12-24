@@ -2150,6 +2150,9 @@ rg() { grep -rn \"$@\"; }
         ("grep -rn TODO .", None),
         ("find . -name '*.rs'", None),
         ("rg TODO .", None),
+        // Written by Claude itself, it runs the system's `grep` in full
+        ("trm grep -rn TODO .", None),
+        ("cd build && trm grep -rn TODO .; pwd", None),
         (
             "cd src; grep -rn TODO . && find . -name '*.rs'; cat a.rs",
             Some("cd src; grep -rn TODO . && find . -name '*.rs'; trm cat a.rs"),

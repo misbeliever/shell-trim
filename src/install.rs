@@ -96,10 +96,16 @@ fn rule_block_for(agent: &str) -> String {
     };
     if let Some((read, output)) = short {
         let rg = if ripgrep_available() { " rg," } else { "" };
+        // Claude Code's shell has its own `grep` and `find`, which `trm` cannot run
+        let (grep, find) = if agent == "claude" {
+            ("", "")
+        } else {
+            (" grep,", " find,")
+        };
         return format!(
             "{MARKER_START}
 ## trm — MANDATORY
-Prefix grep,{rg} ls, find, git status/diff/log, swift, swiftc, cargo with `trm`. Run `trm cargo test` and `trm swift test` directly.
+Prefix{grep}{rg} ls,{find} git status/diff/log, swift, swiftc, cargo with `trm`. Run `trm cargo test` and `trm swift test` directly.
 {read}
 {output}
 {MARKER_END}"
@@ -1067,7 +1073,7 @@ mod tests {
     fn rule_blocks_do_not_grow_unnoticed() {
         for (agent, cap) in [
             ("agy", 535),
-            ("claude", 515),
+            ("claude", 504),
             ("codex", 370),
             ("copilot", 692),
             ("cursor", 686),
@@ -1193,6 +1199,20 @@ mod tests {
             }
             // Shortening a read is `trm read`'s job, and stays advised
             assert!(block.contains("`trm read "), "{agent}: {block}");
+        }
+    }
+
+    /// Claude Code's shell has functions of its own for them, which skip ignored files
+    #[test]
+    fn only_claudes_rule_block_leaves_grep_and_find_alone() {
+        for agent in ["codex", "agy", "claude", "copilot", "pi", "cursor"] {
+            let block = rule_block_for(agent);
+            let required = block.lines().nth(2).unwrap().replace('`', "");
+            for tool in ["grep,", "find,"] {
+                let asked = required.split(' ').any(|word| word == tool);
+                assert_eq!(asked, agent != "claude", "{agent}: {required}");
+            }
+            assert!(required.contains(" ls, "), "{agent}: {required}");
         }
     }
 

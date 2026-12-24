@@ -185,7 +185,14 @@ fn rewrite_parts_with(
         let wrapped =
             (!function && should_wrap(direct, wrap_passthrough)).then(|| format!("trm {direct}"));
         let command = wrapped.as_deref().unwrap_or(s);
-        match limit_grep(command).or(wrapped) {
+        // Where `grep` is the agent's own, `trm grep` also searches the files that one
+        // skips, and a limit could cut the real match behind theirs
+        let limited = if functions.contains(&"grep") && s.starts_with("trm ") {
+            None
+        } else {
+            limit_grep(command)
+        };
+        match limited.or(wrapped) {
             // The blanks around the command stay as written
             Some(new) => {
                 let start = part.len() - part.trim_start_matches([' ', '\t']).len();
