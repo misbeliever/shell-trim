@@ -52,7 +52,7 @@ fn main() -> ExitCode {
             "trm",
             1,
         ),
-        Ok(cli::Command::Read(opts)) => finish(read::run(&opts), "trm read", 1),
+        Ok(cli::Command::Read(opts)) => finish_code(read::run(&opts), "trm read", 1),
         Ok(cli::Command::Search(opts)) => finish_code(search::run(&opts), "trm rg", 2),
         Ok(cli::Command::Native(opts)) => {
             finish_code(read::run_native(&opts), &format!("trm {}", opts.program), 1)

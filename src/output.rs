@@ -11,39 +11,43 @@ use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static PIPE_CLOSED: AtomicBool = AtomicBool::new(false);
+static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// True once a write or flush observed a closed pipe.
 pub fn pipe_closed() -> bool {
     PIPE_CLOSED.load(Ordering::Relaxed)
 }
 
+/// True once a write or flush failed for any reason, a closed pipe included.
+pub fn write_failed() -> bool {
+    WRITE_FAILED.load(Ordering::Relaxed)
+}
+
 fn is_broken_pipe(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::BrokenPipe
 }
 
-fn closed() -> String {
-    PIPE_CLOSED.store(true, Ordering::Relaxed);
-    String::new()
+fn failed(err: &io::Error) -> String {
+    WRITE_FAILED.store(true, Ordering::Relaxed);
+    if is_broken_pipe(err) {
+        PIPE_CLOSED.store(true, Ordering::Relaxed);
+        return String::new();
+    }
+    format!("write failed: {err}")
 }
 
 /// Write bytes to stdout, stopping immediately if the reader has gone away.
 pub fn write(bytes: &[u8]) -> Result<(), String> {
-    match io::stdout().lock().write_all(bytes) {
-        Ok(()) => Ok(()),
-        Err(e) if is_broken_pipe(&e) => Err(closed()),
-        Err(e) => Err(format!("write failed: {e}")),
-    }
+    io::stdout().lock().write_all(bytes).map_err(|e| failed(&e))
 }
 
 /// Write bytes and flush, treating a closed pipe as a clean stop.
 pub fn write_flush(bytes: &[u8]) -> Result<(), String> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    match out.write_all(bytes).and_then(|()| out.flush()) {
-        Ok(()) => Ok(()),
-        Err(e) if is_broken_pipe(&e) => Err(closed()),
-        Err(e) => Err(format!("write failed: {e}")),
-    }
+    out.write_all(bytes)
+        .and_then(|()| out.flush())
+        .map_err(|e| failed(&e))
 }
 
 /// Write formatted output without a trailing newline.

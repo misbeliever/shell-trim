@@ -64,7 +64,8 @@ trm read Sources/App/DictationController.swift -r 150-175
 trm read logs/events.jsonl --head 5 -c 300
 trm read logs/app.log --tail 30
 
-# Multi-file reads & explicit mode overrides
+# Multi-file reads & explicit mode overrides. A file that cannot be read, or lacks the
+# -s symbol, is reported on stderr and the others are still read; the exit code is then 1
 trm read src/a.rs src/b.rs
 # Choose one explicit mode
 trm read src/big.ts --outline
