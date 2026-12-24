@@ -823,6 +823,89 @@ fn find_lists_paths_outside_build_folders_first_when_capped() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Packages and build output in seven projects, seven results for each kind.
+fn build_folders_fixture(name: &str) -> PathBuf {
+    let dir = workspace(name);
+    for i in 0..7 {
+        for file in [
+            "node_modules/dep/package.json",
+            "target/debug/l.rlib",
+            "src/widget.rs",
+        ] {
+            write(&dir, &format!("pkgs/p{i}/{file}"), "");
+        }
+    }
+    dir
+}
+
+/// The notice `trm find` has to give when it hides `hidden` paths.
+fn assert_find_hides(dir: &Path, hidden: usize, args: &[&str]) {
+    let mut ours = vec!["find"];
+    ours.extend_from_slice(args);
+    let ours = text(&trm(dir, &ours).stdout);
+    assert!(
+        ours.contains(&format!("[trm: {hidden} noisy build/git paths hidden")),
+        "{args:?}: {ours}"
+    );
+}
+
+#[test]
+fn find_shows_a_folder_named_before_a_wildcard_that_spans_slashes() {
+    let dir = build_folders_fixture("find_path_spans");
+    for args in [
+        &[".", "-path", "*node_modules*package.json"][..],
+        &["pkgs", "-path", "*target*rlib"],
+        &["pkgs", "-path", "pkgs/p?/target*.rlib"],
+        &["pkgs", "-path", "*target?debug?l*"],
+        &["pkgs", "-path", "*/[^/]*target*rlib"],
+        &["pkgs", "-ipath", "*Node_Mod*package.json"],
+    ] {
+        assert_find_shows_all(&dir, args);
+    }
+    for args in [
+        &["pkgs", "-path", "*p*.rlib"][..],
+        &["pkgs", "-path", "*debug*rlib"],
+        &["pkgs", "-path", "*t*bug*rlib"],
+    ] {
+        assert_find_hides(&dir, 7, args);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_reads_a_bracket_class_in_a_regex_folder_name() {
+    let dir = build_folders_fixture("find_regex_class");
+    for i in 0..7 {
+        write(&dir, &format!("pkgs/p{i}/.git/HEAD"), "");
+    }
+    for args in [
+        &["pkgs", "-regex", ".*/[t]arget/.*"][..],
+        &["pkgs", "-regex", ".*/[Tt]arget/.*"],
+        &["pkgs", "-regex", ".*/[.]git/.*"],
+        &["pkgs", "-regex", ".*/target[/.]debug.*"],
+        &["pkgs", "-regex", r".*/\.git/.*"],
+        &["pkgs", "-iregex", ".*/[N]ode[_]modules/.*"],
+    ] {
+        assert_find_shows_all(&dir, args);
+    }
+    for args in [
+        &["pkgs", "-regex", ".*/[^x]arget/.*rlib"][..],
+        &["pkgs", "-regex", ".*/[a-z]*/debug/.*"],
+        // The class goes on with the name: this asks for a file
+        &[
+            "pkgs",
+            "-regex",
+            ".*/target[.]js|.*rlib",
+            "-o",
+            "-name",
+            "*.rlib",
+        ],
+    ] {
+        assert_find_hides(&dir, 7, args);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn find_counts_hidden_paths_when_grouping() {
     let dir = workspace("find_grouped_notice");

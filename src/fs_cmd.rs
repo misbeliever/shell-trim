@@ -476,24 +476,62 @@ fn names_folder(test: &str, pattern: &str, dir: &str) -> bool {
     } else {
         (pattern.to_string(), dir.to_string())
     };
-    if !test.ends_with("regex") {
-        return pattern.split('/').any(|part| glob_spells(part, &dir));
+    if test.ends_with("regex") {
+        return regex_spells(&pattern, &dir);
     }
-    let pattern = pattern.replace("\\.", ".");
-    pattern.match_indices(&dir).any(|(at, _)| {
-        let in_word = |c: char| c.is_alphanumeric() || "_-".contains(c);
-        let after = &pattern[at + dir.len()..];
+    let pattern = mark_wildcards(&pattern);
+    if test.ends_with("name") && !test.ends_with("wholename") {
+        return glob_spells(&pattern, &dir);
+    }
+    // A wildcard in a path pattern matches `/` too, so the folder can begin or end at one,
+    // as in `*node_modules*package.json`
+    pattern.split('/').any(|part| {
+        let wild = || part.match_indices(WILD).map(|(at, _)| at);
+        std::iter::once(0).chain(wild()).any(|from| {
+            let ends = wild().map(|at| at + WILD.len_utf8());
+            ends.chain([part.len()])
+                .any(|to| from < to && glob_spells(&part[from..to], &dir))
+        })
+    })
+}
+
+/// Whether a regular expression has this folder's name as a word of its own. A character
+/// can be escaped or in a class, as in `\.git` and `[Tt]arget`.
+fn regex_spells(pattern: &str, dir: &str) -> bool {
+    let in_word = |c: char| c.is_alphanumeric() || "_-".contains(c);
+    pattern.char_indices().any(|(at, _)| {
+        let Some(after) = dir
+            .chars()
+            .try_fold(&pattern[at..], |rest, c| strip_regex_char(rest, c))
+        else {
+            return false;
+        };
         // A dot goes on with the name, as in `dist.js`, unless it is repeated: `dist.*`
-        let extended = after
-            .strip_prefix('.')
-            .is_some_and(|a| a.starts_with(in_word));
+        let extended = [".", "\\.", "[.]"].iter().any(|dot| {
+            after
+                .strip_prefix(dot)
+                .is_some_and(|a| a.starts_with(in_word))
+        });
         !pattern[..at].ends_with(in_word) && !after.starts_with(in_word) && !extended
     })
 }
 
-/// Whether a glob without `/` matches `name` with three or more characters written out.
-fn glob_spells(glob: &str, name: &str) -> bool {
-    const WILD: char = '\0';
+/// The rest of the pattern after a character that is written as `c`, `\c` or `[c…]`.
+fn strip_regex_char(pattern: &str, c: char) -> Option<&str> {
+    if let Some((class, rest)) = pattern.strip_prefix('[').and_then(|p| p.split_once(']')) {
+        return (class.contains(c) && !class.starts_with('^')).then_some(rest);
+    }
+    pattern
+        .strip_prefix('\\')
+        .unwrap_or(pattern)
+        .strip_prefix(c)
+}
+
+/// Stands for any wildcard of a glob.
+const WILD: char = '\0';
+
+/// A glob with its escapes resolved and each wildcard replaced by `WILD`.
+fn mark_wildcards(glob: &str) -> String {
     let mut pattern = String::new();
     let mut chars = glob.chars();
     while let Some(c) = chars.next() {
@@ -507,6 +545,11 @@ fn glob_spells(glob: &str, name: &str) -> bool {
             _ => pattern.push(c),
         }
     }
+    pattern
+}
+
+/// Whether a marked glob matches `name` with three or more characters written out.
+fn glob_spells(pattern: &str, name: &str) -> bool {
     if pattern.chars().filter(|c| *c != WILD).count() < 3 {
         return false;
     }
