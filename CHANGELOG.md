@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.40 — Safer Reads and Fairer Audits
 
 ### Changes
 
