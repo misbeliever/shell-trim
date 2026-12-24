@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// How many files deep Claude Code follows imports.
 const MAX_HOPS: usize = 4;
 /// Claude Code skips larger instruction files.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// No system opens a longer path.
+const MAX_PATH_BYTES: usize = 4096;
 
 /// The real paths of the files that `files` import, directly or through each other.
 pub(super) fn imported_files<'a>(
@@ -43,14 +45,34 @@ pub(super) fn imported_files<'a>(
 
 /// The file an import names, without the punctuation of the sentence around it.
 fn resolve(home: &Path, folder: &Path, word: &str) -> Option<PathBuf> {
-    let bare = word.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', '_']);
-    [word, bare].into_iter().find_map(|word| {
+    let word = word.trim_end();
+    let bare = word.trim_end_matches(['.', ',', ':', ';', '!', '?', ')', '}', '_']);
+    // A slash can only end the import itself
+    let bare = (!bare.ends_with('/')).then_some(bare);
+    [Some(word), bare].into_iter().flatten().find_map(|word| {
+        if word.ends_with("/.") {
+            return None;
+        }
         let path = match word.strip_prefix("~/") {
             Some(rest) => home.join(rest),
             None => folder.join(word),
         };
+        let path = without_dots(&path);
         path.is_file().then(|| fs::canonicalize(path).ok())?
     })
+}
+
+/// Goes back over a folder before `..` by name, whether or not it exists.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            out.pop();
+        } else {
+            out.push(part);
+        }
+    }
+    out
 }
 
 /// The text after each `@` that can start an import.
@@ -64,6 +86,7 @@ fn import_words(content: &str) -> Vec<String> {
 
 fn words_in(text: &str, words: &mut Vec<String>) {
     let (mut in_tag, mut tag_end) = (false, None);
+    let mut end = 0;
     for (at, mark) in text.match_indices(['@', '<', '>']) {
         if mark != "@" {
             if mark == ">" && in_tag {
@@ -80,20 +103,29 @@ fn words_in(text: &str, words: &mut Vec<String>) {
         {
             continue;
         }
-        let mut word = String::new();
-        let mut chars = text[at + 1..].chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' if chars.peek() == Some(&' ') => word.extend(chars.next()),
-                '#' | ']' | '<' | '*' | '|' => break,
-                _ if c.is_whitespace() => break,
-                _ => word.push(c),
-            }
+        let start = at + 1;
+        // Many imports can start in one run of text, which has one end
+        if end < start {
+            end = start + path_end(&text[start..]);
         }
-        if !word.is_empty() {
-            words.push(word);
+        if start < end && end - start <= MAX_PATH_BYTES {
+            words.push(text[start..end].replace("\\ ", " "));
         }
     }
+}
+
+/// Where the path of an import ends. A backslash ends it too, but for one before a space.
+fn path_end(text: &str) -> usize {
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' if chars.next_if(|&(_, next)| next == ' ').is_some() => {}
+            '\\' | '#' | ']' | '<' | '*' | '|' => return at,
+            _ if c.is_whitespace() => return at,
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 /// Claude Code ends frontmatter at the next `---`, wherever that is.
@@ -607,6 +639,8 @@ mod tests {
             ("<!-- a\n\n@a.md\n\n-->\n@b.md\n", "b.md"),
             ("x <!-- a\n\n@a.md\n\n--> @b.md\n", "a.md b.md"),
             ("`<!--` @a.md\n", "a.md"),
+            // A backslash ends the path, but for one before a space
+            ("@a.md\\\nx @b.md\\@c.md\n@d.md\\\\ x\n", "a.md b.md d.md"),
         ] {
             assert_eq!(import_words(text).join(" "), expected, "{text:?}");
         }
@@ -621,9 +655,13 @@ mod tests {
             "x <!-- a `` b\n".repeat(80_000),
             "- a `` b ` c\n".repeat(80_000),
             runs,
+            "_@".repeat(1_000_000),
+            "[@a".repeat(1_000_000),
+            ("_@/".repeat(1300) + "\n").repeat(500),
         ] {
             let start = std::time::Instant::now();
-            assert_eq!(import_words(&(text + "\n@a.md")), ["a.md"]);
+            let words = import_words(&(text + "\n\n@a.md"));
+            assert_eq!(words.last().unwrap(), "a.md");
             assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         }
     }
