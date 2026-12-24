@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::json::JsonParser;
+use crate::repo_preferences::git_dir;
 use crate::telemetry;
 
 use super::imports::{imported_files, is_blank};
@@ -43,17 +44,70 @@ fn add_readers(readers: &mut Vec<&'static str>, more: &[&'static str]) {
 
 /// The project instructions Claude Code loads, which it reads in place of `AGENTS.md`. They
 /// can be in any folder from the working directory up; a blank file is not one of them.
-fn claude_instructions(home: &Path, ancestors: &[PathBuf]) -> Vec<PathBuf> {
+fn claude_instructions(
+    home: &Path,
+    ancestors: &[PathBuf],
+    nested: Option<&NestedWorktree>,
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for dir in folders_up(ancestors) {
+        let around = nested.is_some_and(|tree| tree.is_around(dir));
         for file in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
             let path = dir.join(file);
-            if path.is_file() && !is_own_file(home, &path) && !is_blank_file(&path) {
+            if path.is_file()
+                && (!around || file == "CLAUDE.local.md")
+                && !is_own_file(home, &path)
+                && !is_blank_file(&path)
+            {
                 files.push(path);
             }
         }
     }
     files
+}
+
+/// A linked worktree inside its main checkout, which holds the same instruction files.
+struct NestedWorktree {
+    root: PathBuf,
+    main: PathBuf,
+}
+
+impl NestedWorktree {
+    fn find(ancestors: &[PathBuf]) -> Option<NestedWorktree> {
+        let root = ancestors.last()?;
+        let git_dir = git_dir(root)?;
+        // Only the git directory of a linked worktree has this file
+        let common = fs::read_to_string(git_dir.join("commondir")).ok()?;
+        let common = fs::canonicalize(git_dir.join(common.trim_end())).ok()?;
+        let main = if common.ends_with(".git") {
+            common.parent()?.to_path_buf()
+        } else {
+            common
+        };
+        let root = real_path(root);
+        (root != main && root.starts_with(&main)).then_some(NestedWorktree { root, main })
+    }
+
+    /// Whether a folder above the worktree is the main checkout or in it. Claude Code reads
+    /// only `CLAUDE.local.md` there.
+    fn is_around(&self, dir: &Path) -> bool {
+        let dir = real_path(dir);
+        dir.starts_with(&self.main) && !dir.starts_with(&self.root)
+    }
+
+    /// Whether Pi leaves this file out because the worktree has its own of that name.
+    fn hides_from_pi(&self, dir: &Path, file: &str) -> bool {
+        self.main.join(".git").exists()
+            && real_path(dir) == self.main
+            && pi_file(&self.root) == Some(file)
+    }
+}
+
+/// The one instruction file Pi reads in a folder.
+fn pi_file(dir: &Path) -> Option<&'static str> {
+    ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
+        .into_iter()
+        .find(|file| dir.join(file).is_file())
 }
 
 /// Whether this is your own `~/.claude/CLAUDE.md`, which is not a project file.
@@ -128,25 +182,19 @@ where
     } else {
         ".codex/AGENTS.md"
     };
-    let pi_file = [
-        ".pi/agent/AGENTS.override.md",
-        ".pi/agent/AGENTS.md",
-        ".pi/agent/CLAUDE.md",
-    ]
-    .into_iter()
-    .find(|file| home.join(file).is_file())
-    .unwrap_or(".pi/agent/AGENTS.md");
+    let pi_folder = home.join(".pi/agent");
+    let pi_path = pi_folder.join(pi_file(&pi_folder).unwrap_or("AGENTS.md"));
     let mut candidates: Vec<RuleCandidate> = [
-        ("codex", codex_file),
-        ("agy", ".gemini/config/GEMINI.md"),
-        ("claude", ".claude/CLAUDE.md"),
-        ("copilot", ".copilot/copilot-instructions.md"),
-        ("pi", pi_file),
+        ("codex", home.join(codex_file)),
+        ("agy", home.join(".gemini/config/GEMINI.md")),
+        ("claude", home.join(".claude/CLAUDE.md")),
+        ("copilot", home.join(".copilot/copilot-instructions.md")),
+        ("pi", pi_path),
     ]
-    .map(|(agent, file)| RuleCandidate {
+    .map(|(agent, path)| RuleCandidate {
         agent,
         readers: vec![agent],
-        path: home.join(file),
+        path,
     })
     .into();
     collect_dir_files(
@@ -156,8 +204,8 @@ where
         "cursor",
         &mut candidates,
     );
-    let claude_files = claude_instructions(home, ancestors);
-    let claude_instructions = !claude_files.is_empty();
+    let nested = NestedWorktree::find(ancestors);
+    let claude_instructions = !claude_instructions(home, ancestors, nested.as_ref()).is_empty();
     for dir in folders_up(ancestors) {
         let in_project = ancestors.iter().any(|a| a == dir);
         for file in [
@@ -176,6 +224,13 @@ where
             let mut readers = instruction_readers(dir, file, claude_instructions);
             // Only these two look above the repository
             readers.retain(|agent| in_project || ["claude", "pi"].contains(agent));
+            if let Some(tree) = &nested {
+                readers.retain(|&agent| match agent {
+                    "claude" => file == "CLAUDE.local.md" || !tree.is_around(dir),
+                    "pi" => !tree.hides_from_pi(dir, file),
+                    _ => true,
+                });
+            }
             candidates.push(RuleCandidate {
                 agent: "repo",
                 readers,

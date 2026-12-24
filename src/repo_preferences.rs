@@ -5,10 +5,11 @@ pub(crate) fn root(path: &Path) -> Option<&Path> {
     path.ancestors().find(|dir| dir.join(".git").exists())
 }
 
-fn setting_path(root: &Path, key: &str) -> Option<PathBuf> {
+/// The git directory of the checkout at `root`, also behind the `.git` file of a linked worktree.
+pub(crate) fn git_dir(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
-    let git_dir = if dot_git.is_dir() {
-        dot_git
+    if dot_git.is_dir() {
+        Some(dot_git)
     } else {
         let meta = fs::metadata(&dot_git).ok()?;
         if !meta.is_file() || meta.len() > 1024 * 1024 {
@@ -26,9 +27,12 @@ fn setting_path(root: &Path, key: &str) -> Option<PathBuf> {
         if !dir.join("HEAD").is_file() {
             return None;
         }
-        dir
-    };
-    Some(git_dir.join(format!("trm-{key}")))
+        Some(dir)
+    }
+}
+
+fn setting_path(root: &Path, key: &str) -> Option<PathBuf> {
+    Some(git_dir(root)?.join(format!("trm-{key}")))
 }
 
 pub(crate) fn get(root: &Path, key: &str) -> Option<(String, u64)> {

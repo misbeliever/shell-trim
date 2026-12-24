@@ -970,42 +970,6 @@ fn agy_is_charged_only_for_rules_that_are_always_on() {
 }
 
 #[test]
-fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
-    let dir = temp_dir("context_imported_rules");
-    let (home, repo) = (dir.join("home"), dir.join("repo"));
-    for folder in [".claude", ".gemini", ".cursor"] {
-        fs::create_dir_all(home.join(folder)).unwrap();
-    }
-    fs::create_dir_all(repo.join(".git")).unwrap();
-    for (file, text, reader) in [
-        (".agents/rules/style.md", "", "agy"),
-        (
-            ".agents/rules/style.md",
-            "---\ntrigger: manual\n---\n",
-            "agy",
-        ),
-        (
-            ".cursor/rules/style.mdc",
-            "---\nalwaysApply: false\n---\n",
-            "cursor",
-        ),
-    ] {
-        put(repo.join(file), &format!("{text}{}", "a ".repeat(4000)));
-        // Nobody loads it, so it is not listed
-        fs::write(repo.join("CLAUDE.md"), "text\n").unwrap();
-        assert!(!context_json(&home, &repo, &[]).contains(file), "{file}");
-        fs::write(repo.join("CLAUDE.md"), format!("@{file}\n")).unwrap();
-        assert!(charged(&home, &repo, "claude", 0) > 1000, "{file}");
-        assert!(charged(&home, &repo, reader, 0) < 1000, "{file}");
-        let json = context_json(&home, &repo, &[]);
-        let line = json.lines().find(|l| l.contains(file)).unwrap();
-        assert!(line.contains("\"read_by\": [\"claude\"]"), "{line}");
-        fs::remove_file(repo.join(file)).unwrap();
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn a_blank_claude_md_leaves_claude_with_agents_md() {
     let dir = temp_dir("context_blank");
     let (home, repo) = (dir.join("home"), dir.join("repo"));
@@ -1045,5 +1009,131 @@ fn a_blank_claude_md_leaves_claude_with_agents_md() {
         fs::remove_file(repo.join(file)).unwrap();
     }
     assert!(agents > 1000, "{agents}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_nested_worktree_does_not_count_the_main_checkout_too() {
+    let dir = fs::canonicalize(temp_dir("context_worktree")).unwrap();
+    let (home, main) = (dir.join("home"), dir.join("top/main"));
+    for folder in [".claude", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(&main).unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {error}");
+    };
+    // The files an agent is charged for, without the folder of the test
+    let files = |cwd: &std::path::Path, agent: &str| {
+        charged(&home, cwd, agent, 0);
+        let json = context_json(&home, cwd, &["--agent", agent]);
+        let mut files: Vec<String> = json
+            .lines()
+            .filter(|l| l.contains("\"has_trm\""))
+            .map(|l| l.split("\"path\": \"").nth(1).unwrap())
+            .map(|l| l.split('"').next().unwrap())
+            .map(|path| {
+                path.trim_start_matches(&format!("{}/top/", dir.display()))
+                    .into()
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    git(&main, &["init", "-q"]);
+    put(main.join("CLAUDE.md"), "main words");
+    put(main.join(".claude/CLAUDE.md"), "more words");
+    put(main.join("sub/file"), "");
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-q", "-m", "one"]);
+    let tree = main.join(".claude/worktrees/x");
+    git(&main, &["worktree", "add", "-q", ".claude/worktrees/x"]);
+    git(&main, &["worktree", "add", "-q", "../beside"]);
+    put(main.join("CLAUDE.local.md"), "local words");
+    put(main.join(".claude/worktrees/CLAUDE.md"), "between");
+    put(dir.join("top/CLAUDE.md"), "above");
+
+    // Claude Code 2.1.358 lists these files with `/context`
+    let own = [
+        "main/.claude/worktrees/x/.claude/CLAUDE.md",
+        "main/.claude/worktrees/x/CLAUDE.md",
+    ];
+    assert_eq!(
+        files(&tree, "claude"),
+        ["CLAUDE.md", own[0], own[1], "main/CLAUDE.local.md"]
+    );
+    assert_eq!(files(&tree.join("sub"), "claude").len(), 4);
+    // Pi leaves out only the file of the same name at the top of the main checkout
+    let above = "main/.claude/CLAUDE.md";
+    let between = "main/.claude/worktrees/CLAUDE.md";
+    assert_eq!(files(&tree, "pi"), ["CLAUDE.md", above, between, own[1]]);
+    // The main checkout itself and a worktree beside it are read as before
+    assert_eq!(files(&main, "claude").len(), 4);
+    assert_eq!(files(&dir.join("top/beside"), "claude").len(), 3);
+
+    // An instruction file only the main checkout has does not replace AGENTS.md
+    fs::remove_file(dir.join("top/CLAUDE.md")).unwrap();
+    fs::remove_file(main.join("CLAUDE.local.md")).unwrap();
+    fs::remove_file(tree.join("CLAUDE.md")).unwrap();
+    fs::remove_file(tree.join(".claude/CLAUDE.md")).unwrap();
+    put(main.join("AGENTS.md"), "main agents");
+    put(tree.join("AGENTS.md"), "tree agents");
+    let agents = "main/.claude/worktrees/x/AGENTS.md";
+    assert_eq!(files(&tree, "claude"), [agents]);
+    assert_eq!(files(&tree, "pi"), [above, between, agents]);
+    // Pi reads the main checkout's file when the worktree has none of that name
+    fs::remove_file(tree.join("AGENTS.md")).unwrap();
+    assert!(files(&tree, "claude").is_empty());
+    assert_eq!(files(&tree, "pi"), [above, between, "main/AGENTS.md"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
+    let dir = temp_dir("context_imported_rules");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    for folder in [".claude", ".gemini", ".cursor"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for (file, text, reader) in [
+        (".agents/rules/style.md", "", "agy"),
+        (
+            ".agents/rules/style.md",
+            "---\ntrigger: manual\n---\n",
+            "agy",
+        ),
+        (
+            ".cursor/rules/style.mdc",
+            "---\nalwaysApply: false\n---\n",
+            "cursor",
+        ),
+    ] {
+        put(repo.join(file), &format!("{text}{}", "a ".repeat(4000)));
+        // Nobody loads it, so it is not listed
+        fs::write(repo.join("CLAUDE.md"), "text\n").unwrap();
+        assert!(!context_json(&home, &repo, &[]).contains(file), "{file}");
+        fs::write(repo.join("CLAUDE.md"), format!("@{file}\n")).unwrap();
+        assert!(charged(&home, &repo, "claude", 0) > 1000, "{file}");
+        assert!(charged(&home, &repo, reader, 0) < 1000, "{file}");
+        let json = context_json(&home, &repo, &[]);
+        let line = json.lines().find(|l| l.contains(file)).unwrap();
+        assert!(line.contains("\"read_by\": [\"claude\"]"), "{line}");
+        fs::remove_file(repo.join(file)).unwrap();
+    }
     let _ = fs::remove_dir_all(&dir);
 }
