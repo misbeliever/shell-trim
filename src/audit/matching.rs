@@ -41,7 +41,8 @@ fn event_matches_sub_cmd(
             break;
         }
     }
-    if words.get(idx).map(|s| s.rsplit('/').next().unwrap_or(s)) == Some("trm") {
+    let program = |at: usize| words.get(at).and_then(|word| word.rsplit('/').next());
+    if matches!(program(idx), Some("trm" | "strm")) {
         idx += 1;
     }
     let args = words.get(idx + 1..).unwrap_or(&[]);
@@ -52,6 +53,8 @@ fn event_matches_sub_cmd(
         "git" | "cargo" | "swift" => identity
             .split_once(':')
             .is_none_or(|(_, sub)| sub.is_empty() || args.iter().any(|a| a == sub)),
+        // `ls` or `find`, then its arguments
+        "fs" => identity.split(':').next() == program(idx),
         _ => true,
     }
 }
@@ -188,7 +191,7 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
             );
             if !found.is_empty() {
                 // The hook leaves Claude's own `find` alone, so it claims last: the event may
-                // be that of an `ls` after it
+                // be that of `/usr/bin/find` after it
                 let older_hook =
                     needs_hook && call.agent == "claude" && runs_by_name(sub_cmd, claude_functions);
                 wanting.push(((needs_hook, older_hook, call_ts, index, part), found));

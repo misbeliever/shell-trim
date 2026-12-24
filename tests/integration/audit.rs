@@ -1035,40 +1035,74 @@ fn audit_gives_claudes_own_find_no_event_another_command_made() {
     let transcripts = dir.join("transcripts");
     fs::create_dir_all(&transcripts).unwrap();
     let log = dir.join("events.jsonl");
-    // One real record, to be moved to any time
-    let made = telemetry_command(&log)
-        .env("TRM_AGENT", "claude")
-        .env("TRM_SESSION", "s1")
-        .args(["ls", "-la", "."])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(made.status.success());
-    let template = fs::read_to_string(&log).unwrap();
-    let (_, rest) = template.trim_end().split_once(",\"cmd\"").unwrap();
+    fs::write(dir.join("x"), "").unwrap();
+    // One real record of each program, to be moved to any time
+    let [ran_find, ran_ls] = [&["find", ".", "-name", "x"][..], &["ls", "-la", "."]].map(|args| {
+        let _ = fs::remove_file(&log);
+        let made = telemetry_command(&log)
+            .env("TRM_AGENT", "claude")
+            .env("TRM_SESSION", "s1")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let record = fs::read_to_string(&log).unwrap();
+        let (_, rest) = record.trim_end().split_once(",\"cmd\"").unwrap();
+        rest.to_string()
+    });
+    let (ran_find, ran_ls) = (ran_find.as_str(), ran_ls.as_str());
     // 2020-01-01T00:00:00Z
     let start = 1_577_836_800u64;
     let (find, ls) = ("find . -name x", "ls -la .");
     let (find_ls, ls_find) = (&format!("{find}; {ls}"), &format!("{ls}; {find}"));
-    type Case<'a> = (&'a [(u64, &'a str)], &'a [u64], [usize; 3]);
+    type Case<'a> = (&'a [(u64, &'a str)], &'a [(u64, &'a str)], [usize; 3]);
     // Calls and events by second, then adopted, bypasses and Claude's own finds
-    let cases: [Case; 7] = [
+    let cases: [Case; 12] = [
         // The hook leaves `find` alone, so the one event is from the `ls`
-        (&[(0, find_ls)], &[0], [1, 0, 1]),
-        (&[(0, find), (1, ls)], &[1], [1, 0, 1]),
-        (&[(0, ls_find)], &[0], [1, 0, 1]),
+        (&[(0, find_ls)], &[(0, ran_ls)], [1, 0, 1]),
+        (&[(0, find), (1, ls)], &[(1, ran_ls)], [1, 0, 1]),
+        (&[(0, ls_find)], &[(0, ran_ls)], [1, 0, 1]),
+        // The audit does not classify these, so nothing else wants their event
+        (
+            &[(0, find), (1, "(trm ls -la .)")],
+            &[(1, ran_ls)],
+            [0, 0, 1],
+        ),
+        (
+            &[(0, find), (1, "for d in .; do trm ls -la $d; done")],
+            &[(1, ran_ls)],
+            [0, 0, 1],
+        ),
+        (
+            &[(0, find), (1, "if true; then trm ls -la .; fi")],
+            &[(1, ran_ls)],
+            [0, 0, 1],
+        ),
+        // An `ls` is known by its name in any folder, and after trm's short name
+        (
+            &[(0, find), (1, "/bin/ls -la .")],
+            &[(1, ran_ls)],
+            [1, 0, 1],
+        ),
+        (&[(0, "strm ls -la ."), (0, ls)], &[(0, ran_ls)], [1, 1, 0]),
         // The system's `find` is rewritten, and comes first too
         (
             &[(0, find), (1, "/usr/bin/find . -name x")],
-            &[1],
+            &[(1, ran_find)],
             [1, 0, 1],
         ),
         // An older hook rewrote both
-        (&[(0, find_ls)], &[0, 0], [2, 0, 0]),
-        (&[(0, find), (1, ls)], &[0, 1], [2, 0, 0]),
+        (&[(0, find_ls)], &[(0, ran_find), (0, ran_ls)], [2, 0, 0]),
+        (
+            &[(0, find), (1, ls)],
+            &[(0, ran_find), (1, ran_ls)],
+            [2, 0, 0],
+        ),
         // An `ls` that `trm` did not run is still a bypass
         (&[(0, find_ls)], &[], [0, 1, 1]),
     ];
+    let mut wrong = Vec::new();
     for (calls, events, [adopted, bypasses, own]) in cases {
         let rows: String = calls
             .iter()
@@ -1083,7 +1117,7 @@ fn audit_gives_claudes_own_find_no_event_another_command_made() {
         fs::write(transcripts.join("s1.jsonl"), rows).unwrap();
         let events: String = events
             .iter()
-            .map(|second| format!("{{\"ts\":{},\"cmd\"{rest}\n", start + second))
+            .map(|(second, ran)| format!("{{\"ts\":{},\"cmd\"{ran}\n", start + second))
             .collect();
         fs::write(&log, &events).unwrap();
         let out = telemetry_command(&log)
@@ -1097,8 +1131,11 @@ fn audit_gives_claudes_own_find_no_event_another_command_made() {
             format!("\"adopted\":{adopted},\"bypasses\":{bypasses},"),
             format!("\"find_own\":{own},"),
         ] {
-            assert!(json.contains(&expected), "{calls:?} {expected}: {json}");
+            if !json.contains(&expected) {
+                wrong.push(format!("{calls:?} {expected} {json}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let _ = fs::remove_dir_all(&dir);
 }
