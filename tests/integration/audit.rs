@@ -681,8 +681,10 @@ fn audit_counts_a_literal_bar_as_a_direct_command() {
     let json = String::from_utf8(out.stdout).unwrap();
     for expected in [
         "\"rg\":1,",
-        "\"cargo\":2,",
-        "\"bypasses\":3,\"total\":3",
+        // `>|` saves the output, `2>|` only the errors
+        "\"cargo\":1,",
+        "\"saved\":1,",
+        "\"bypasses\":2,\"total\":2",
         "\"piped\":{\"total\":1,\"native\":{\"cargo\":1}",
     ] {
         assert!(json.contains(expected), "{expected}: {json}");
@@ -733,7 +735,7 @@ fn audit_counts_commands_trm_leaves_exact_apart_from_adoption() {
     let text = audit(&["--bypasses"]);
     assert!(
         text.contains(
-            "Exact output (outside adoption): 10 (cat 1, head 1, tail 1, sed -n 1, grep 1, ls 0, through trm 5)"
+            "Exact output (outside adoption): 10 (cat 1, head 1, tail 1, sed -n 1, grep 1, ls 0, through trm 5, saved or discarded 0)"
         ),
         "{text}"
     );
@@ -850,7 +852,7 @@ fn audit_counts_only_listings_trm_shortens_as_bypasses() {
     }
     let text = audit(&["--bypasses"]);
     assert!(
-        text.contains("10 (cat 0, head 0, tail 0, sed -n 0, grep 0, ls 9, through trm 1)"),
+        text.contains("10 (cat 0, head 0, tail 0, sed -n 0, grep 0, ls 9, through trm 1, saved or discarded 0)"),
         "{text}"
     );
     assert!(text.contains("(ls) ls -la\n"), "{text}");
@@ -1117,5 +1119,75 @@ fn audit_waits_for_a_hook_event_as_long_as_the_call_ran() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("(cargo) cargo test --lib"), "{text}");
     assert!(!text.contains("(cargo) cargo test --doc"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_counts_output_no_one_reads_apart_from_adoption() {
+    let dir = temp_dir("audit_saved");
+    let report = |command: &str| {
+        let rows = claude_call("a", 0, command, "");
+        claude_audit(&dir, &[("s.jsonl", rows)], "")
+    };
+    let mut wrong = Vec::new();
+    let mut expect = |command: &str, expected: &str| {
+        let report = report(command);
+        if !report.contains(expected) {
+            let at = report.find("\"adopted\"").unwrap();
+            wrong.push(format!("{command}: want {expected} got {}", &report[at..]));
+        }
+    };
+    for command in [
+        "rg x > out",
+        "git diff > p.patch",
+        "git diff >> p.patch",
+        "cargo test > log 2>&1",
+        "cargo test 2>&1 >log",
+        "cargo test &> log",
+        "swift build >| log",
+        "find src -name x 1>out",
+        "cd a && git log >\"$OUT\" 2>/dev/null",
+        // Thrown away, errors too
+        "cargo build >/dev/null 2>&1",
+        "git diff >/dev/null",
+    ] {
+        expect(
+            command,
+            "\"adopted\":0,\"bypasses\":0,\"total\":0,\"adoption_pct\":0.0",
+        );
+        expect(command, "\"exact\":1,\"ls_exact\":0,\"saved\":1,");
+    }
+    // `trm` saves nothing there either
+    for command in ["trm git diff > p", "trm rg x &>o", "trm read a -s f > o"] {
+        expect(command, "\"adopted\":0,\"bypasses\":0,");
+        expect(command, "\"exact\":1,\"ls_exact\":0,\"saved\":0,");
+    }
+    for command in [
+        "rg x 2>/dev/null",
+        "git diff 2> err",
+        "cargo test 2>&1",
+        "cargo test >&2",
+        "rg '>' src",
+        "rg \"a > b\" src",
+        r"rg a\>b src",
+        "rg x $(git ls-files > list)",
+        // cargo's own messages are still read, and `trm cargo` shortens them
+        "cargo build >/dev/null",
+    ] {
+        expect(command, "\"adopted\":0,\"bypasses\":1,");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // A saved `trm` run logs nothing, so the event is the hooked command's
+    let rows = claude_call("a", 0, "trm cargo test > log", "")
+        + &claude_call("b", 10, "cargo test", "")
+        + &claude_result("a", 100, false)
+        + &claude_result("b", 100, false);
+    let report = claude_audit(
+        &dir,
+        &[("s.jsonl", rows)],
+        &logged("s", 50, "cargo", "cargo:test"),
+    );
+    assert!(report.contains("\"adopted\":1,\"bypasses\":0,"), "{report}");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -149,7 +149,8 @@ struct AuditBucket {
     trm_git: usize,
     git: usize,
     git_checks: usize,
-    /// `trm cat`, `head`, `tail`, `sed`, unlimited `trm grep` and short `trm ls`
+    /// `trm cat`, `head`, `tail`, `sed`, unlimited `trm grep`, short `trm ls`, and any
+    /// `trm` run whose output went to a file or nowhere
     trm_exact: usize,
     trm_fs: usize,
     /// Listings `trm ls` shortens
@@ -157,6 +158,8 @@ struct AuditBucket {
     /// Those it prints as they are
     ls_exact: usize,
     find: usize,
+    /// Other native calls whose output went to a file or nowhere
+    saved: usize,
 }
 
 impl AuditBucket {
@@ -170,6 +173,7 @@ impl AuditBucket {
             + self.grep
             + self.ls_exact
             + self.trm_exact
+            + self.saved
     }
 
     fn build_bypasses(&self) -> usize {

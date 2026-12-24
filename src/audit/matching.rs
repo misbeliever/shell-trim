@@ -164,8 +164,8 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
             .unwrap_or_else(|| call_ts.saturating_add(EVENT_WINDOW_SECS));
         for (part, segment) in classify_shell_command(&call.cmd).iter().enumerate() {
             let (kind, sub_cmd) = (&segment.kind, &segment.cmd);
-            // The hook leaves a pipeline alone
-            if segment.piped.is_some() {
+            // The hook leaves a pipeline alone, and a saved run logs nothing
+            if segment.piped.is_some() || segment.saved {
                 continue;
             }
             // Explicit `trm` calls claim first, so one can never mask a nearby bypass
@@ -249,19 +249,21 @@ pub(super) fn count_calls(
                 continue;
             }
             // The hook may have limited a plain grep, which then did save
-            let exact = match raw_kind {
-                ReadCmdKind::Cat | ReadCmdKind::Head | ReadCmdKind::Tail | ReadCmdKind::SedRead => {
-                    true
-                }
-                ReadCmdKind::Grep => {
-                    !(kind == ReadCmdKind::TrmRg
-                        && crate::hook::rewrite_shell_command(&sub_cmd)
-                            .is_some_and(|cmd| cmd.starts_with("trm grep --max")))
-                }
-                ReadCmdKind::TrmRead | ReadCmdKind::TrmRg => runs_exact(&sub_cmd),
-                ReadCmdKind::Ls | ReadCmdKind::TrmFs => ls_prints_the_same(&sub_cmd),
-                _ => false,
-            };
+            let exact = segment.unread
+                || match raw_kind {
+                    ReadCmdKind::Cat
+                    | ReadCmdKind::Head
+                    | ReadCmdKind::Tail
+                    | ReadCmdKind::SedRead => true,
+                    ReadCmdKind::Grep => {
+                        !(kind == ReadCmdKind::TrmRg
+                            && crate::hook::rewrite_shell_command(&sub_cmd)
+                                .is_some_and(|cmd| cmd.starts_with("trm grep --max")))
+                    }
+                    ReadCmdKind::TrmRead | ReadCmdKind::TrmRg => runs_exact(&sub_cmd),
+                    ReadCmdKind::Ls | ReadCmdKind::TrmFs => ls_prints_the_same(&sub_cmd),
+                    _ => false,
+                };
             if exact {
                 for bucket in [ab, mb] {
                     match raw_kind {
@@ -271,6 +273,11 @@ pub(super) fn count_calls(
                         ReadCmdKind::SedRead => bucket.sed_read += 1,
                         ReadCmdKind::Grep => bucket.grep += 1,
                         ReadCmdKind::Ls => bucket.ls_exact += 1,
+                        ReadCmdKind::Rg
+                        | ReadCmdKind::Git
+                        | ReadCmdKind::Swift
+                        | ReadCmdKind::Cargo
+                        | ReadCmdKind::Find => bucket.saved += 1,
                         _ => bucket.trm_exact += 1,
                     }
                 }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use super::matching::{HookEvents, assign, hooked_segments};
-use super::shell::{classify_shell_command, explicit_trm_telemetry_cmd};
+use super::shell::{Goes, classify_shell_command, explicit_trm_telemetry_cmd, output_goes};
 use super::{Call, Calls, ReadCmdKind, mark_counted};
 
 #[test]
@@ -341,6 +341,134 @@ tail() { note tail "$1"; return "$RC"; }
             .cloned()
             .collect::<Vec<_>>()
             .join("\n")
+    );
+}
+
+/// Bash itself says where each redirect sends output: a function prints one word to stdout
+/// and one to stderr, and the files are read afterwards.
+#[test]
+fn redirects_send_output_where_bash_sends_it() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("trm_bash_redirect_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let parts = [
+        "",
+        "a",
+        "2",
+        "'2'",
+        "\\2",
+        ">f",
+        "> f",
+        ">>f",
+        ">|f",
+        "1>f",
+        "1>>f",
+        "2>f",
+        "2>>f",
+        "2>|f",
+        "&>f",
+        "&>>f",
+        ">&f",
+        ">& f",
+        "2>&1",
+        "1>&2",
+        ">&2",
+        ">& 2",
+        "2>& 1",
+        "12>f",
+        "3>f",
+        "3>&1",
+        ">&3",
+        "2>&3",
+        "3>&2",
+        // (not `>&-`: writing to it fails, and bash prints that text later)
+        ">/dev/null",
+        "2>/dev/null",
+        "&>/dev/null",
+        ">/dev/stderr",
+        ">\"/dev/null\"",
+        "2>/dev/stdout",
+        ">/dev/fd/2",
+        "a>f",
+        "a2>f",
+        "'>f'",
+        "\">f\"",
+        "\\>f",
+        "a\\>f",
+        "\\&>f",
+        "'a'>f",
+        "$'\\'>'>f",
+        "$'\\'>f'",
+        ">'f g'",
+        ">f\\ g",
+        "><(:)",
+        "$(echo >g)",
+        "`echo >g`",
+        "\"$(echo a >g)\"",
+        ">\"$(echo f)\"",
+        ">$(echo f)",
+        "<f",
+        "0<>f",
+        "<>f",
+        "<<<a",
+    ];
+    let mut wrong = Vec::new();
+    let mut compared = 0;
+    for first in parts {
+        // Every pair in one bash, each in a subshell of its own
+        let mut script = String::from(
+            // `OO`: a second `>f` writes its `E` over the first byte
+            "f() { echo ran >&9; printf OO; printf E >&2; }\nexec 2>&1 9>notes\n",
+        );
+        for second in parts {
+            // `eval`: macOS's bash 3.2 does not know `&>>`, and only this one may fail
+            let quoted = format!("f {first} {second}").replace('\'', r"'\''");
+            script.push_str(&format!(
+                ": >f; : >'f g'; ( eval '{quoted}' ) 2>&1; echo @@\n\
+                 read -r a <f; read -r b <'f g'; echo \"$a$b@@\" >&9\n"
+            ));
+        }
+        let Ok(out) = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let runs: Vec<&str> = text.split("@@\n").collect();
+        let notes = fs::read_to_string(dir.join("notes")).unwrap();
+        let notes = notes.split("@@\n");
+        assert_eq!(runs.len(), parts.len() + 1, "{first:?}: {text}");
+        for ((second, ran), note) in parts.iter().zip(runs).zip(notes) {
+            // A redirect bash refuses, such as from a closed descriptor
+            if !note.starts_with("ran\n") {
+                continue;
+            }
+            let cmd = format!("f {first} {second}");
+            let (stdout, stderr) = output_goes(&cmd);
+            compared += 1;
+            let truth = (ran.contains('O'), ran.contains('E'), note.contains('O'));
+            let ours = (
+                stdout == Goes::Out,
+                stderr == Goes::Out,
+                stdout == Goes::File,
+            );
+            if ours != truth {
+                wrong.push(format!("{cmd}: {stdout:?} {stderr:?}, bash {ran:?}"));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(compared > 2000, "only {compared} were compared");
+    assert!(
+        wrong.is_empty(),
+        "{} of {compared} differ:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(40)].join("\n")
     );
 }
 
