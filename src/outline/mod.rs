@@ -1500,14 +1500,15 @@ export class DataService {
             "# After",
         ];
         assert_eq!(markdown_headings(&same_length), ["L6-6| # After"]);
-        // A closing fence is missing
+        // A closing fence is missing. The second one may also be meant to close the first
+        // block, so what follows it stays visible
         let missing = [
             "```bash", "ls", "# Before", "```bash", "# x", "```", "# After", "```bash", "# x",
             "```",
         ];
         assert_eq!(
             markdown_headings(&missing),
-            ["L3-6| # Before", "L7-10| # After"]
+            ["L3-4| # Before", "L5-6| # x", "L7-8| # After", "L9-10| # x"]
         );
         // A closing fence is shorter than the opening one, or of the other kind
         for close in ["```", "~~~"] {
@@ -1533,6 +1534,58 @@ export class DataService {
             "```bash", "ls", "``` done", "# After", "```sh", "ls", "``` done",
         ];
         assert_eq!(markdown_headings(&text), ["L4-7| # After"]);
+    }
+
+    #[test]
+    fn text_after_a_markdown_closing_fence_hides_no_later_heading() {
+        // The next block starts with a bare fence, so two bare ones follow
+        for close in ["```bash", "``` <!-- end -->", "``` done"] {
+            let bare = [
+                "# Setup", "```bash", "ls", close, "# Usage", "```", "plain", "```", "# API",
+            ];
+            assert_eq!(
+                markdown_headings(&bare),
+                ["L1-4| # Setup", "L5-8| # Usage", "L9-9| # API"],
+                "{close}"
+            );
+            // The bare block's closing fence has text too, before another bare block
+            let again = [
+                "```bash", "ls", close, "# Usage", "```", "plain", close, "# API", "```", "x",
+                "```", "# End",
+            ];
+            assert_eq!(
+                markdown_headings(&again),
+                ["L4-7| # Usage", "L8-11| # API", "L12-12| # End"],
+                "{close}"
+            );
+        }
+        // Closing marks at the end of a line of text
+        let inline = [
+            "```x = 1", "y = 2```", "text", "```x = 1", "y = 2```", "# Two", "```", "plain", "```",
+            "# End",
+        ];
+        assert_eq!(markdown_headings(&inline), ["L6-9| # Two", "L10-10| # End"]);
+    }
+
+    #[test]
+    fn a_stray_markdown_fence_hides_no_later_heading() {
+        // A template in a shorter fence than the example in it, closed after its end
+        let template = [
+            "```markdown",
+            "# Template",
+            "```",
+            "````",
+            "```sh",
+            "````",
+            "## Changes",
+            "```",
+            "## Guidelines",
+            "```",
+        ];
+        assert_eq!(
+            markdown_headings(&template),
+            ["L7-8| ## Changes", "L9-10| ## Guidelines"]
+        );
     }
 
     #[test]
