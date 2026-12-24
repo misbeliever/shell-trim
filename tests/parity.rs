@@ -807,6 +807,195 @@ fn git_status_names_every_native_path_with_its_state() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The groups `trm git status` prints, built from the long form of git's own status.
+fn native_status_groups(long: &str) -> Vec<String> {
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    for line in long.lines() {
+        match line {
+            "Unmerged paths:" => groups.push(("conflicts", Vec::new())),
+            "Changes to be committed:" => groups.push(("staged", Vec::new())),
+            "Changes not staged for commit:" => groups.push(("modified", Vec::new())),
+            "Untracked files:" => groups.push(("untracked", Vec::new())),
+            _ => {}
+        }
+        let Some(entry) = line.strip_prefix('\t') else {
+            continue;
+        };
+        let (name, entries) = groups.last_mut().unwrap();
+        // Git's short form also puts quotes around a name for its spaces
+        let quoted = |path: &str| match path.ends_with("sp ace") {
+            true => format!("\"{path}\""),
+            false => path.to_string(),
+        };
+        if *name == "untracked" {
+            entries.push(quoted(entry));
+            continue;
+        }
+        let (state, path) = entry.split_once(':').unwrap();
+        let state = match state {
+            "new file" => "A",
+            "modified" => "M",
+            "deleted" => "D",
+            "renamed" => "R",
+            "typechange" => "T",
+            "both modified" => "UU",
+            _ => panic!("{line}"),
+        };
+        // What changed inside a submodule
+        let path = path.split(" (").next().unwrap().trim_start();
+        entries.push(format!("{state} {}", quoted(path)));
+    }
+    groups.sort_by_key(|(name, _)| {
+        ["conflicts", "staged", "modified", "untracked"]
+            .iter()
+            .position(|group| group == name)
+    });
+    groups
+        .into_iter()
+        .map(|(name, entries)| format!("{name} ({}): {}", entries.len(), entries.join(", ")))
+        .collect()
+}
+
+#[test]
+fn git_status_paths_are_the_ones_git_prints_in_that_folder() {
+    let top = workspace("git_status_paths");
+    let library = top.join("library");
+    let dir = top.join("repo");
+    for repo in [&library, &dir] {
+        fs::create_dir_all(repo).unwrap();
+        git(repo, &["init", "-q"]);
+        git(repo, &["config", "user.email", "a@b"]);
+        git(repo, &["config", "user.name", "a"]);
+        git(repo, &["config", "commit.gpgsign", "false"]);
+    }
+    write(&library, "lib", "lib\n");
+    git(&library, &["add", "."]);
+    git(&library, &["commit", "-qm", "lib"]);
+    for file in [
+        "f.txt",
+        "both",
+        "sub/both",
+        "sub/old",
+        "sub/out",
+        "sub/deep/a.rs",
+        "sub/deep/gone",
+        "sub/sp ace",
+        "caf\u{e9}/x",
+    ] {
+        write(&dir, file, &format!("{file}\n"));
+    }
+    git(&dir, &["add", "."]);
+    let library = library.display().to_string();
+    let allow = "protocol.file.allow=always";
+    for path in ["sub/mod", "sub/moved-on", "sub/untracked-in"] {
+        git(
+            &dir,
+            &["-c", allow, "submodule", "--quiet", "add", &library, path],
+        );
+    }
+    git(&dir, &["commit", "-qm", "base"]);
+    let tree = top.join("tree");
+    git(
+        &dir,
+        &["worktree", "add", "-q", &tree.display().to_string()],
+    );
+    git(&dir, &["checkout", "-qb", "side"]);
+    write(&dir, "sub/both", "side\n");
+    git(&dir, &["commit", "-qam", "side"]);
+    git(&dir, &["checkout", "-q", "-"]);
+    write(&dir, "sub/both", "main\n");
+    git(&dir, &["commit", "-qam", "main"]);
+    run(&dir, "git", &["merge", "side"]);
+
+    // Changes that native status reports, in the main tree and in a linked one
+    for repo in [&dir, &tree] {
+        write(repo, "f.txt", "changed\n");
+        write(repo, "both", "changed\n");
+        write(repo, "sub/deep/a.rs", "changed\n");
+        write(repo, "sub/sp ace", "changed\n");
+        write(repo, "caf\u{e9}/x", "changed\n");
+        fs::remove_file(repo.join("sub/deep/gone")).unwrap();
+        git(repo, &["mv", "sub/old", "sub/new"]);
+        git(repo, &["mv", "sub/out", "out"]);
+        write(repo, "sub/new", "changed after the rename\n");
+        write(repo, "sub/fresh/x", "");
+        write(repo, "sub/fresh.txt", "");
+        write(repo, "top.txt", "");
+    }
+    write(&dir, "sub/mod/lib", "changed\n");
+    write(&dir, "sub/untracked-in/new", "");
+    let moved_on = dir.join("sub/moved-on");
+    git(
+        &moved_on,
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "on",
+        ],
+    );
+
+    let git_dir = dir.join(".git").display().to_string();
+    let work_tree = dir.display().to_string();
+    let explicit = [
+        ("GIT_DIR", git_dir.as_str()),
+        ("GIT_WORK_TREE", work_tree.as_str()),
+    ];
+    let check = |cwd: &Path, args: &[&str], env: &[(&str, &str)]| {
+        let output = |mut command: Command, first: &[&str]| {
+            let out = command
+                .args(first)
+                .args(args)
+                .current_dir(cwd)
+                .env("LC_ALL", "C")
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{cwd:?} {args:?}");
+            text(&out.stdout)
+        };
+        let native = native_status_groups(&output(test_command("git"), &["status"]));
+        assert!(!native.is_empty());
+        let ours = output(trm_command(), &["git", "status"]);
+        let ours: Vec<&str> = ours
+            .lines()
+            .filter(|l| !l.starts_with("branch: ") && !l.starts_with("state: "))
+            .collect();
+        assert_eq!(ours, native, "{cwd:?} {args:?} {env:?}");
+    };
+    for setting in ["false", "true"] {
+        git(&dir, &["config", "status.relativePaths", setting]);
+        for repo in [&dir, &tree] {
+            for folder in ["", "sub", "sub/deep", "sub/fresh"] {
+                for args in [&[][..], &["."], &["-uall"], &["-uno", "--", ".."]] {
+                    // `..` leaves the repository at its root, and `.` may hold no change
+                    if folder.is_empty() && args.contains(&"..") {
+                        continue;
+                    }
+                    check(&repo.join(folder), args, &[]);
+                }
+            }
+        }
+        check(&dir.join("sub"), &[], &explicit);
+        // Without a work tree of its own, a set GIT_DIR makes the folder the top
+        check(&dir.join("sub"), &[], &explicit[..1]);
+    }
+
+    // Colors would hide the columns the summary is built from
+    git(&dir, &["config", "color.status", "always"]);
+    let colored = text(&trm(&dir.join("sub"), &["git", "status"]).stdout);
+    assert!(colored.contains("M deep/a.rs"), "{colored}");
+    assert!(!colored.contains('\u{1b}'), "{colored}");
+    let _ = fs::remove_dir_all(&top);
+}
+
 #[test]
 fn a_plain_git_log_shows_twenty_commits_and_says_when_there_are_more() {
     let dir = repository("git_log");
