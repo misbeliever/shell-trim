@@ -391,7 +391,7 @@ fn scan_audit_line(
         "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
         "codex" => anonymous(extract_codex_cmds(line, &mut context.saved)),
         "claude" => {
-            if let Some((id, end)) = extract_claude_end(line) {
+            for (id, end) in extract_claude_ends(line) {
                 let known = context.ends.entry(id).or_insert(end);
                 *known = end.min(*known);
             }
@@ -492,37 +492,69 @@ fn extract_claude_cmds(line: &str) -> (Option<String>, Vec<(Option<String>, Stri
     (session, cmds)
 }
 
-/// The call that ended, if this row says so, and when. A call moved to the background gets
+/// The calls that ended, if this row says so, and when. A call moved to the background gets
 /// a result at once and ends with a notification. A stored request repeats both later.
-fn extract_claude_end(line: &str) -> Option<(String, u64)> {
+fn extract_claude_ends(line: &str) -> Vec<(String, u64)> {
+    // These are long and name their type first; in another order the full check finds it
+    if extract_json_string_field(line, "\"type\"").as_deref() == Some("api-request-blob") {
+        return Vec::new();
+    }
     let result = line.contains("\"tool_result\"");
     if !result && !(line.contains("<tool-use-id>") && line.contains("<status>")) {
+        return Vec::new();
+    }
+    let ends = if result {
+        claude_result_ids(line)
+    } else {
+        claude_notice_id(line)
+    };
+    let Some((time, ids)) = ends else {
+        return Vec::new();
+    };
+    let Some(end) = parse_iso8601_utc(&time) else {
+        return Vec::new();
+    };
+    ids.into_iter().map(|id| (id, end)).collect()
+}
+
+/// When a row brought back results, and for which calls. The results are most of a
+/// transcript, so their text is passed over.
+fn claude_result_ids(line: &str) -> Option<(String, Vec<String>)> {
+    let row = JsonParser::parse_only(line, |depth, key| match depth {
+        1 => matches!(key, "type" | "timestamp" | "message" | "toolUseResult"),
+        2 => matches!(key, "content" | "backgroundTaskId"),
+        // The items of `content`
+        4 => matches!(key, "type" | "tool_use_id"),
+        _ => false,
+    })
+    .ok()?;
+    let runs_on = row
+        .get("toolUseResult")
+        .is_some_and(|result| result.get("backgroundTaskId").is_some());
+    if row.get("type")?.as_str()? != "user" || runs_on {
         return None;
     }
+    let ids = row
+        .get("message")?
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+        .filter_map(|item| Some(item.get("tool_use_id")?.as_str()?.to_string()))
+        .collect();
+    Some((row.get("timestamp")?.as_str()?.to_string(), ids))
+}
+
+/// When a notification about a background call came, and which call it was.
+fn claude_notice_id(line: &str) -> Option<(String, Vec<String>)> {
     let row = JsonParser::parse(line).ok()?;
-    let kind = row.get("type")?.as_str()?;
-    let end = parse_iso8601_utc(row.get("timestamp")?.as_str()?)?;
-    let id = if result {
-        let content = row.get("message")?.get("content")?.as_array()?;
-        let item = content
-            .iter()
-            .find(|item| item.get("type").and_then(|v| v.as_str()) == Some("tool_result"))?;
-        let runs_on = row
-            .get("toolUseResult")
-            .is_some_and(|result| result.get("backgroundTaskId").is_some());
-        if kind != "user" || runs_on {
-            return None;
-        }
-        item.get("tool_use_id")?.as_str()?.to_string()
-    } else {
-        if kind != "queue-operation" {
-            return None;
-        }
-        let text = row.get("content")?.as_str()?;
-        let (_, rest) = text.split_once("<tool-use-id>")?;
-        rest.split_once("</tool-use-id>")?.0.to_string()
-    };
-    Some((id, end))
+    if row.get("type")?.as_str()? != "queue-operation" {
+        return None;
+    }
+    let text = row.get("content")?.as_str()?;
+    let (_, rest) = text.split_once("<tool-use-id>")?;
+    let id = rest.split_once("</tool-use-id>")?.0.to_string();
+    Some((row.get("timestamp")?.as_str()?.to_string(), vec![id]))
 }
 
 fn extract_copilot_cmds(line: &str) -> Vec<String> {

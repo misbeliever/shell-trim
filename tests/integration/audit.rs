@@ -1035,6 +1035,11 @@ fn audit_waits_for_a_hook_event_as_long_as_the_call_ran() {
             iso_utc(START + second)
         )
     };
+    let item = |id: &str| format!("{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",");
+    let two_results = claude_result("a", 200, false).replace(
+        &item("a"),
+        &format!("{}\"content\":\"\"}},{}", item("a"), item("b")),
+    );
     for (what, rows, events, adopted, bypasses) in [
         (
             "a slow build",
@@ -1096,6 +1101,13 @@ fn audit_waits_for_a_hook_event_as_long_as_the_call_ran() {
             test(90),
             0,
             1,
+        ),
+        (
+            "one row brings back two calls",
+            call("a", 5, "cargo test") + &call("b", 5, "cargo build") + &two_results,
+            test(195) + &logged("s", 196, "cargo", "cargo:build"),
+            2,
+            0,
         ),
     ] {
         let report = claude_audit(&dir, &[("s.jsonl", rows)], &events);
