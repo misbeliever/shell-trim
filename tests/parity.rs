@@ -2126,3 +2126,70 @@ fn a_rewritten_chain_prints_and_exits_like_the_command_as_written() {
     );
     assert_eq!(hooked(&dir, "/opt/bin/cat sub/f", system), None);
 }
+
+/// Claude Code's shell defines `grep` and `find` as functions running its own tools, which
+/// skip ignored files, and `rg` too where none is installed. `trm` cannot run a function.
+#[test]
+fn the_claude_hook_leaves_commands_its_shell_defines_as_functions() {
+    let dir = workspace("hook_functions");
+    write(&dir, "src/a.rs", "// TODO real\n");
+    for i in 0..80 {
+        write(&dir, &format!("build/g{i}.rs"), "// TODO generated\n");
+    }
+    fs::create_dir_all(dir.join("none")).unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_trm")).parent().unwrap();
+    // No `rg` here, whatever the machine has in /usr/bin
+    let system = format!("{}:/usr/bin:/bin", bin.display());
+    let empty = dir.join("none").display().to_string();
+    let functions = "grep() { command grep --exclude-dir=build \"$@\"; }
+find() { command find \"$@\" ! -path './build*'; }
+rg() { grep -rn \"$@\"; }
+";
+    let zsh = Path::new("/bin/zsh").exists().then_some("/bin/zsh");
+    for (command, rewritten) in [
+        ("grep -rn TODO .", None),
+        ("find . -name '*.rs'", None),
+        ("rg TODO .", None),
+        (
+            "cd src; grep -rn TODO . && find . -name '*.rs'; cat a.rs",
+            Some("cd src; grep -rn TODO . && find . -name '*.rs'; trm cat a.rs"),
+        ),
+    ] {
+        let ours = hooked(&dir, command, &empty);
+        for program in ["bash"].into_iter().chain(zsh) {
+            let shell = |line: &str| {
+                let out = test_command(program)
+                    .args(["-c", &format!("{functions}{line}")])
+                    .current_dir(&dir)
+                    .env("PATH", &system)
+                    .env("TRM_HOME", dir.join(".trm-home"))
+                    .output()
+                    .unwrap();
+                (text(&out.stdout), out.status.code())
+            };
+            assert_eq!(
+                shell(ours.as_deref().unwrap_or(command)),
+                shell(command),
+                "{program}: {command} -> {ours:?}"
+            );
+        }
+        assert_eq!(ours.as_deref(), rewritten, "{command}");
+    }
+    // An `rg` on PATH is the one `trm` runs, and so is a program given by its path
+    write(&dir, "tools/rg", "#!/bin/sh\n");
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(dir.join("tools/rg"))
+        .status()
+        .unwrap();
+    let tools = dir.join("tools").display().to_string();
+    assert_eq!(
+        hooked(&dir, "rg TODO .", &tools).as_deref(),
+        Some("trm rg TODO .")
+    );
+    if Path::new("/usr/bin/grep").exists() {
+        let full = hooked(&dir, "/usr/bin/grep -rn TODO src", "/usr/bin:/bin").unwrap();
+        assert!(full.starts_with("trm grep --max "), "{full}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

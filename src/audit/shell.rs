@@ -141,6 +141,14 @@ pub(super) fn runs_exact(cmd: &str) -> bool {
     }
 }
 
+/// Whether the shell looks `find` up by name here, so a function of that name runs instead.
+pub(super) fn runs_find_by_name(cmd: &str) -> bool {
+    shell_words(cmd)
+        .iter()
+        .find(|word| !word.contains('=') && *word != "time")
+        .is_some_and(|word| word == "find")
+}
+
 /// Whether this `ls` or `trm ls` prints what plain `ls` would: `trm` shortens long listings
 /// of one folder, and nothing that goes into a file.
 pub(super) fn ls_prints_the_same(cmd: &str) -> bool {

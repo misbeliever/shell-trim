@@ -931,3 +931,48 @@ fn audit_reports_what_codex_read_and_what_it_cut() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_does_not_count_claudes_own_find_as_a_bypass() {
+    let dir = temp_dir("audit_claude_find");
+    let commands = [
+        // Claude Code's shell runs its own tool for these, so `trm find` is no stand-in
+        "find . -name x",
+        "cd src && find . -name x",
+        "time find . -name x",
+        // The system's
+        "/usr/bin/find . -name x",
+        "command find . -name x",
+    ];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(dir.join("s.jsonl"), rows).unwrap();
+    let audit = |args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("claude:{}", dir.display()))
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = audit(&["--json"]);
+    for expected in [
+        "\"find\":2,\"adopted\":0,\"bypasses\":2,\"total\":2",
+        "\"exact\":3,\"ls_exact\":0,\"find_own\":3,",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let text = audit(&["--bypasses"]);
+    assert!(text.contains("Claude's own find 3"), "{text}");
+    assert!(!text.contains("(find) find"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
