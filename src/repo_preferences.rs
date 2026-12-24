@@ -219,6 +219,7 @@ pub(crate) fn read_key(lang: &str) -> Option<String> {
             | "python"
             | "go"
             | "c-like"
+            | "kotlin"
             | "shell"
             | "yaml"
             | "json"

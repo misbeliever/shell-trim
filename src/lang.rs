@@ -8,7 +8,9 @@ pub enum Language {
     Rust,
     Python,
     Go,
-    CLike, // C, C++, Obj-C, Java, Kotlin, C#
+    CLike, // C, C++, Obj-C, Java, C#
+    /// Outlined as C-like, but its strings hold code in `${…}`
+    Kotlin,
     Shell,
     Yaml,
     Json,
@@ -62,8 +64,9 @@ impl Language {
             "rs" | "rust" => Language::Rust,
             "py" | "pyi" | "pyw" | "python" => Language::Python,
             "go" | "golang" => Language::Go,
-            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "kt"
-            | "kts" | "cs" | "objc" => Language::CLike,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "cs"
+            | "objc" => Language::CLike,
+            "kt" | "kts" | "kotlin" => Language::Kotlin,
             "sh" | "bash" | "zsh" | "fish" | "shell" => Language::Shell,
             // Ruby, Perl and config files are not shell: a `#` can be inside `qw()`,
             // `%w[]`, a regex, POD or a value. With no lexer for them, nothing is cut.
@@ -85,6 +88,7 @@ impl Language {
             Language::Python => "python",
             Language::Go => "go",
             Language::CLike => "c-like",
+            Language::Kotlin => "kotlin",
             Language::Shell => "shell",
             Language::Yaml => "yaml",
             Language::Json => "json",
@@ -102,7 +106,8 @@ impl Language {
             | Language::TypeScript
             | Language::JavaScript
             | Language::Go
-            | Language::CLike => CommentStyle::Slash,
+            | Language::CLike
+            | Language::Kotlin => CommentStyle::Slash,
             Language::Python => CommentStyle::Hash {
                 python_docstrings: true,
             },
@@ -124,6 +129,7 @@ impl Language {
                 | Language::Python
                 | Language::Go
                 | Language::CLike
+                | Language::Kotlin
                 | Language::Markdown
                 | Language::Json
                 | Language::Yaml

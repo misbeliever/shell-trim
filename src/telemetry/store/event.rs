@@ -93,7 +93,7 @@ pub fn bytes_per_token_x10(lang: &str) -> usize {
         "json" => 32,
         "yaml" | "toml" | "sql" => 35,
         "git" | "search" | "fs" | "cargo" | "swiftc" => 37,
-        "swift" | "rust" | "ts" | "js" | "go" | "c-like" | "python" | "shell" => 38,
+        "swift" | "rust" | "ts" | "js" | "go" | "c-like" | "kotlin" | "python" | "shell" => 38,
         "markdown" | "text" => 42,
         _ => 40,
     }

@@ -2368,3 +2368,56 @@ fn ruby_perl_and_env_lines_are_never_cut_at_a_hash() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn kotlin_string_templates_hold_code_not_comments() {
+    let dir = temp_dir("kotlin_templates");
+    let file = dir.join("T.kt");
+    let mut src = String::from(
+        "fun f(a: String) {\n    val s = \"${a + \"/*\"}\" // why\n    val raw = \"\"\"C:\\path\\\"\"\" // raw\n}\n",
+    );
+    for n in 1..=31 {
+        src.push_str(&format!(
+            "// helper {n}\nfun g{n}(): Int {{\n    return {n}\n}}\n"
+        ));
+    }
+    fs::write(&file, &src).unwrap();
+    let read = |args: &[&str]| {
+        let out = trm_command()
+            .arg("read")
+            .arg(&file)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let minimal = read(&["--minimal"]);
+    assert!(
+        minimal.contains("    val s = \"${a + \"/*\"}\"\n"),
+        "{minimal}"
+    );
+    assert!(
+        minimal.contains("    val raw = \"\"\"C:\\path\\\"\"\"\n"),
+        "{minimal}"
+    );
+    for n in 1..=31 {
+        assert!(
+            minimal.contains(&format!("fun g{n}(): Int {{")),
+            "g{n}: {minimal}"
+        );
+    }
+    assert!(!minimal.contains("helper 7"), "{minimal}");
+    let outline = read(&["--outline"]);
+    assert!(outline.contains("L1-4| fun f(a: String)"), "{outline}");
+    assert!(outline.contains("L26-28| fun g6(): Int"), "{outline}");
+    assert_eq!(
+        read(&["-s", "g5"]),
+        "[L22-L24]\nfun g5(): Int {\n    return 5\n}\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

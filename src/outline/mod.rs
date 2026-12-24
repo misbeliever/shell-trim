@@ -16,7 +16,8 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
         | Language::JavaScript
         | Language::Rust
         | Language::Go
-        | Language::CLike => brace::outline_brace_lang(lines, lang),
+        | Language::CLike
+        | Language::Kotlin => brace::outline_brace_lang(lines, lang),
         _ => Vec::new(),
     }
 }
@@ -51,6 +52,7 @@ pub fn outline_overlapping(
             | Language::Rust
             | Language::Go
             | Language::CLike
+            | Language::Kotlin
     );
     // Look inside the innermost symbol that holds the whole range, then inside what it
     // holds, for as long as that finds more
@@ -93,7 +95,8 @@ pub fn outline_overlapping(
             let text = entry.split_once("| ").map_or("", |(_, text)| text);
             // A whole-file outline never reads code inside a function, so C-like rules
             // that tell a declaration by its shape would take statements for one
-            if lang == Language::CLike && !declares_in_body(text.trim()) {
+            if matches!(lang, Language::CLike | Language::Kotlin) && !declares_in_body(text.trim())
+            {
                 continue;
             }
             let label = if range.0 == range.1 {
@@ -1563,8 +1566,8 @@ export class DataService {
             "  }",
             "}",
         ];
-        assert_symbols(&kt, Language::CLike, &[("getString", (5, 7))]);
-        let out = extract_outline(&kt, Language::CLike).join("\n");
+        assert_symbols(&kt, Language::Kotlin, &[("getString", (5, 7))]);
+        let out = extract_outline(&kt, Language::Kotlin).join("\n");
         assert!(!out.contains("constructor() :"), "got: {out}");
 
         let cpp = [

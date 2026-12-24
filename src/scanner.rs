@@ -175,11 +175,15 @@ impl Scanner {
         };
         match rest[0] {
             b'"' => {
-                let triple = matches!(self.lang, Language::Swift | Language::CLike)
-                    && rest.starts_with(b"\"\"\"");
+                let triple = matches!(
+                    self.lang,
+                    Language::Swift | Language::CLike | Language::Kotlin
+                ) && rest.starts_with(b"\"\"\"");
                 let count = if triple { 3 } else { 1 };
                 let multiline = triple || self.lang == Language::Rust;
-                Some(Start::Quote(quote(count, 0, true, multiline), count))
+                // A Kotlin `"""` string is raw: a backslash escapes nothing
+                let escapes = !(triple && self.lang == Language::Kotlin);
+                Some(Start::Quote(quote(count, 0, escapes, multiline), count))
             }
             b'\'' => {
                 // A Rust lifetime such as `'a` opens no character literal
@@ -251,7 +255,10 @@ impl Scanner {
     }
 
     fn comment_end(&mut self, b: &[u8], mut i: usize) -> usize {
-        let nests = matches!(self.lang, Language::Swift | Language::Rust);
+        let nests = matches!(
+            self.lang,
+            Language::Swift | Language::Rust | Language::Kotlin
+        );
         while i < b.len() {
             if b[i..].starts_with(b"*/") {
                 self.comment -= 1;
@@ -273,14 +280,17 @@ impl Scanner {
         let brackets = match (self.lang, quote.byte) {
             (Language::TypeScript | Language::JavaScript, b'`') => Some((b'{', b'}')),
             (Language::Swift, b'"') => Some((b'(', b')')),
+            (Language::Kotlin, b'"') => Some((b'{', b'}')),
             _ => None,
         };
+        // `${` opens code in a JS template and in any Kotlin string, `\(` in a Swift one
+        let dollar = brackets == Some((b'{', b'}'));
         while i < b.len() {
-            let mut opens = b[i] == b'$' && quote.byte == b'`' && b.get(i + 1) == Some(&b'{');
+            let mut opens = dollar && b[i] == b'$' && b.get(i + 1) == Some(&b'{');
             let mut next = i + 1;
             if quote.escapes && b[i] == b'\\' && count_hashes(&b[i + 1..]) >= quote.hashes {
                 next += quote.hashes;
-                opens = quote.byte == b'"' && b.get(next) == Some(&b'(');
+                opens = self.lang == Language::Swift && b.get(next) == Some(&b'(');
                 if !(opens && brackets.is_some()) {
                     i = (next + 1).min(b.len());
                     continue;
@@ -476,6 +486,19 @@ mod tests {
                 "« * { */» e",
             ],
         );
+        // Kotlin strings hold code in `${…}`, `"""` is raw, and comments nest; Java's
+        // `"${url:http://x}"` is only text
+        check(
+            Language::Kotlin,
+            &[
+                "val s = ‹\"${›a + ‹\"/*\"}\"› «// yes»",
+                "val r = ‹\"\"\"C:\\\"\"\"› «/* a /* b */ c */» d",
+                "val t = ‹\"\"\"${›x‹} // no›",
+                "‹\"\"\"›; «// yes»",
+                "val u = ‹\"\\${not // no\"›",
+            ],
+        );
+        check(Language::CLike, &["@Value(‹\"${url:http://x}\"›) «// yes»"]);
     }
 
     #[test]
@@ -491,6 +514,7 @@ mod tests {
             Language::Rust,
             Language::Go,
             Language::CLike,
+            Language::Kotlin,
         ] {
             for _ in 0..2_000 {
                 let mut line = String::new();

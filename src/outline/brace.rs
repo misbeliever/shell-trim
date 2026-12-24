@@ -144,7 +144,7 @@ fn js_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
 
 /// The line where the body of a C-like function opens, if a function starts at `idx`:
 /// its `{` may be on a later line, after more parameters or a constructor's initializers.
-fn c_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
+fn c_signature_end(lines: &[&str], lang: Language, idx: usize, depth: i32) -> Option<usize> {
     let trimmed = lines[idx].trim();
     if trimmed.starts_with(['#', '/', '*', '{', '}', '@', ':'])
         || [
@@ -176,8 +176,8 @@ fn c_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
     if head.is_empty() || !is_name || depth > 1 && !head.contains(' ') {
         return None;
     }
-    let (mut end, rest) = params_end(lines, Language::CLike, idx, open)?;
-    let mut text = code_part(rest, Language::CLike);
+    let (mut end, rest) = params_end(lines, lang, idx, open)?;
+    let mut text = code_part(rest, lang);
     let mut initializers = false;
     loop {
         let one_line = text.ends_with('}') && text.contains(") {");
@@ -194,7 +194,7 @@ fn c_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
         while lines.get(end)?.trim().is_empty() {
             end += 1;
         }
-        text = code_part(lines[end].trim(), Language::CLike);
+        text = code_part(lines[end].trim(), lang);
         if !goes_on && !text.starts_with(['{', ':', ',']) {
             return None;
         }
@@ -297,7 +297,7 @@ fn classify_brace_line(trimmed: &str, lang: Language, depth: i32) -> DeclKind {
         Language::Rust => classify_rust(trimmed, depth),
         Language::TypeScript | Language::JavaScript => classify_ts_js(trimmed, depth),
         Language::Go => classify_go(trimmed, depth),
-        Language::CLike => classify_c_like(trimmed, depth),
+        Language::CLike | Language::Kotlin => classify_c_like(trimmed, depth),
         _ => DeclKind::None,
     }
 }
@@ -726,7 +726,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                         // Not a call whose callback holds the body
                         (rest.starts_with(['{', ':']) || rest.starts_with("=>")).then_some(end)
                     }),
-                Language::CLike => c_signature_end(lines, i, depth),
+                Language::CLike | Language::Kotlin => c_signature_end(lines, lang, i, depth),
                 _ => None,
             };
             if let Some(end) = found {
@@ -980,7 +980,11 @@ fn find_brace_decorator_start(lines: &[&str], decl_idx: usize, lang: Language) -
 fn is_multiline_attr_open(trimmed: &str, lang: Language) -> bool {
     match lang {
         Language::Rust => trimmed.starts_with("#["),
-        Language::TypeScript | Language::JavaScript | Language::Swift | Language::CLike => {
+        Language::TypeScript
+        | Language::JavaScript
+        | Language::Swift
+        | Language::CLike
+        | Language::Kotlin => {
             trimmed.starts_with('@')
                 && !trimmed.starts_with("@interface")
                 && !trimmed.starts_with("@implementation")
@@ -1023,7 +1027,11 @@ fn is_standalone_attr_line(trimmed: &str, lang: Language) -> bool {
             }
             count > 0
         }
-        Language::TypeScript | Language::JavaScript | Language::Swift | Language::CLike => {
+        Language::TypeScript
+        | Language::JavaScript
+        | Language::Swift
+        | Language::CLike
+        | Language::Kotlin => {
             while i < len {
                 while i < len && bytes[i].is_ascii_whitespace() {
                     i += 1;
