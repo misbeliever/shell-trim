@@ -295,7 +295,7 @@ Exported reports include a repeated-operations ranking that `trm inspect` can di
 | Project file | Charged to |
 | :-- | :-- |
 | `AGENTS.md` | Codex, Pi, Antigravity, Cursor, Copilot CLI; Claude Code when there is no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` in the folder or above it, or when one it loads imports the file with `@AGENTS.md` |
-| `AGENTS.override.md` | Codex and Pi, in place of the `AGENTS.md` beside it |
+| `AGENTS.override.md` | Codex and Pi, in place of the `AGENTS.md` beside it, also in `~/.codex` and `~/.pi/agent`; Codex passes over an empty one in `~/.codex` only |
 | `CLAUDE.md` | Claude Code, Cursor, Copilot CLI; Pi when the same folder has no `AGENTS.md` |
 | `.claude/CLAUDE.md` | Claude Code, Copilot CLI |
 | `CLAUDE.local.md` | Claude Code |

@@ -894,3 +894,41 @@ fn a_skill_name_hides_another_only_for_agents_that_read_both() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_override_replaces_agents_md_in_the_home_folders_too() {
+    let dir = temp_dir("context_override");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for folder in [".codex", ".pi/agent"] {
+        put(home.join(folder).join("AGENTS.md"), &"base ".repeat(100));
+    }
+    let rules = |agent: &str| charged(&home, &repo, agent, 0);
+    let base = rules("codex");
+    assert!(base > 0 && rules("pi") == base);
+    for folder in [".codex", ".pi/agent"] {
+        put(
+            home.join(folder).join("AGENTS.override.md"),
+            &"over ".repeat(1000),
+        );
+    }
+    for agent in ["codex", "pi"] {
+        assert!(rules(agent) > base * 9, "{agent}: {}", rules(agent));
+    }
+    let json = context_json(&home, &repo, &[]);
+    assert_eq!(json.matches("AGENTS.override.md\", \"bytes\"").count(), 2);
+    assert!(!json.contains("AGENTS.md\", \"bytes\""), "{json}");
+    // Codex skips an empty one in its home folder; Pi takes it
+    for folder in [".codex", ".pi/agent"] {
+        put(home.join(folder).join("AGENTS.override.md"), " \n");
+    }
+    assert_eq!(rules("codex"), base);
+    assert!(rules("pi") < base);
+    // In a project, codex-cli 0.180.0 reads neither file when the override is empty
+    // (`codex debug prompt-input`), although its documentation says it skips empty files
+    put(repo.join("AGENTS.md"), &"project ".repeat(500));
+    assert!(rules("codex") > base * 2);
+    put(repo.join("AGENTS.override.md"), "");
+    assert_eq!(rules("codex"), base);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -113,12 +113,27 @@ pub(super) fn scan_rules<F>(
 where
     F: Fn(&str) -> bool,
 {
+    // Codex and Pi read one file in their home folder too. Codex passes over an empty override
+    let has_text = |path: &Path| fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty());
+    let codex_file = if has_text(&home.join(".codex/AGENTS.override.md")) {
+        ".codex/AGENTS.override.md"
+    } else {
+        ".codex/AGENTS.md"
+    };
+    let pi_file = [
+        ".pi/agent/AGENTS.override.md",
+        ".pi/agent/AGENTS.md",
+        ".pi/agent/CLAUDE.md",
+    ]
+    .into_iter()
+    .find(|file| home.join(file).is_file())
+    .unwrap_or(".pi/agent/AGENTS.md");
     let mut candidates: Vec<RuleCandidate> = [
-        ("codex", ".codex/AGENTS.md"),
+        ("codex", codex_file),
         ("agy", ".gemini/config/GEMINI.md"),
         ("claude", ".claude/CLAUDE.md"),
         ("copilot", ".copilot/copilot-instructions.md"),
-        ("pi", ".pi/agent/AGENTS.md"),
+        ("pi", pi_file),
     ]
     .map(|(agent, file)| RuleCandidate {
         agent,
