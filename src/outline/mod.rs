@@ -18,6 +18,7 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
         | Language::Rust
         | Language::Go
         | Language::CLike
+        | Language::CSharp
         | Language::Kotlin => brace::outline_brace_lang(lines, lang),
         _ => Vec::new(),
     }
@@ -53,6 +54,7 @@ pub fn outline_overlapping(
             | Language::Rust
             | Language::Go
             | Language::CLike
+            | Language::CSharp
             | Language::Kotlin
     );
     // Look inside the innermost symbol that holds the whole range, then inside what it
@@ -96,7 +98,8 @@ pub fn outline_overlapping(
             let text = entry.split_once("| ").map_or("", |(_, text)| text);
             // A whole-file outline never reads code inside a function, so C-like rules
             // that tell a declaration by its shape would take statements for one
-            if matches!(lang, Language::CLike | Language::Kotlin) && !declares_in_body(text.trim())
+            if matches!(lang, Language::CLike | Language::CSharp | Language::Kotlin)
+                && !declares_in_body(text.trim())
             {
                 continue;
             }
@@ -543,6 +546,501 @@ pub(super) fn compact_signature(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declarations_after_raw_and_verbatim_strings_are_found() {
+        let cpp = [
+            "const char* json = R\"({\"a\": \"",
+            "/* {",
+            "})\";",
+            "int after() {",
+            "    return 1;",
+            "}",
+        ];
+        assert_symbols(&cpp, Language::from_ext("cpp"), &[("after", (4, 6))]);
+        let cs = [
+            "class A {",
+            "    string path = @\"C:\\\"; string q = @\"{",
+            "/* \";",
+            "    int After() {",
+            "        return 1;",
+            "    }",
+            "}",
+        ];
+        assert_symbols(&cs, Language::from_ext("cs"), &[("After", (4, 6))]);
+    }
+
+    #[test]
+    fn declarations_in_a_string_end_in_it_and_hide_none_after_them() {
+        let entries = |src: &str, ext| {
+            let lines: Vec<&str> = src.lines().collect();
+            let outline = extract_outline(&lines, Language::from_ext(ext));
+            let entry = |entry: &String| entry.trim_start().to_string();
+            outline.iter().map(entry).collect::<Vec<_>>()
+        };
+        let cpp = "const char* shader = R\"(
+uniform mat4 m;
+void main() {
+  // position
+  gl_Position = m;
+}
+float helper(vec2 p) {
+  return p.x;
+}
+void open() {
+)\";
+void after() {
+  x();
+}
+const char* one = R\"x(void first() {
+}
+void second() {
+}
+)x\";
+void last() {
+}";
+        let expected = [
+            "L3-6| void main()",
+            "L7-9| float helper(vec2 p)",
+            "L10-11| void open()",
+            "L12-14| void after()",
+            "L15-16| const char* one = R\"x(void first()",
+            "L17-18| void second()",
+            "L20-21| void last()",
+        ];
+        assert_eq!(entries(cpp, "cpp"), expected);
+        let cs = "public class Tpl
+{
+    const string Src = @\"
+class First
+{
+    void Run()
+    {
+        Go();
+    }
+}
+class Second
+{
+    void Stop()
+    {
+    }
+\";
+    public void After()
+    {
+    }
+}";
+        let expected = [
+            "L1-20| public class Tpl",
+            "L4-10|   class First",
+            "L6-9|     void Run()",
+            "L11-16|   class Second",
+            "L13-15|     void Stop()",
+            "L17-19|   public void After()",
+        ];
+        assert_eq!(entries(cs, "cs"), expected);
+        // Brackets of the code in a string, and of strings in that code, are not its own
+        let ts = "const code = `
+function main() {
+  ${items.map((item) => {
+    return '}' + `}`;
+  })}
+}
+function helper(p) {
+  return p.x;
+}
+`;
+function after() {
+  x();
+}";
+        let expected = [
+            "L2-6| function main()",
+            "L7-9| function helper(p)",
+            "L11-13| function after()",
+        ];
+        assert_eq!(entries(ts, "ts"), expected);
+    }
+
+    #[test]
+    fn a_body_after_a_string_that_opens_with_a_bracket_is_kept() {
+        let kotlin = r#"class Json(val body: String = """{
+}""") : Base(body) {
+}
+class ParserTest {
+    fun parsesObject() = check("""{
+        "a": 1
+    }""") { result ->
+        assertEquals(1, result.a)
+    }
+    fun parse(body: String = """{
+        "a": 1
+    }""", other: String = """{
+    }""") {
+        use(decode(body))
+    }
+    fun String.chained() = """{
+        "a": ${items.map { it }}
+    }"""
+        .let {
+            use(it)
+        }
+    fun json() = """{
+        "a": ${items.map { it }}
+    }"""
+    fun last() {
+        x()
+    }
+}"#;
+        let lines: Vec<&str> = kotlin.lines().collect();
+        let expected = [
+            ("Json", (1, 3)),
+            ("ParserTest", (4, 28)),
+            ("parsesObject", (5, 9)),
+            ("parse", (10, 15)),
+            ("chained", (16, 21)),
+            ("json", (22, 24)),
+            ("last", (25, 27)),
+        ];
+        assert_symbols(&lines, Language::Kotlin, &expected);
+        let cpp = r#"struct A {
+  void parse(std::string body = R"({
+    "a": 1
+  })") {
+    decode(body);
+  }
+  void below(std::string body = R"({
+  })")
+  {
+    decode(body);
+  }
+  A(int b) : json(R"({
+    "a": 1
+  })"),
+    b(b) {
+    decode(json);
+  }
+  void last() {
+    x();
+  }
+};
+auto program = compile(R"(void first() {
+}
+void second() {
+}
+)", [] {
+  x();
+});"#;
+        let lines: Vec<&str> = cpp.lines().collect();
+        let expected = [
+            ("parse", (2, 6)),
+            ("below", (7, 11)),
+            ("A(int", (12, 17)),
+            ("last", (18, 20)),
+            ("first", (22, 23)),
+            ("second", (24, 25)),
+        ];
+        assert_symbols(&lines, Language::CLike, &expected);
+    }
+
+    #[test]
+    fn a_declaration_goes_on_after_a_string_in_it() {
+        let kotlin = r#"class A {
+    fun page(): String = """function a() {
+    }
+    function b() {
+    }"""
+        .trimIndent()
+    fun last() {
+        x()
+    }
+}"#;
+        let lines: Vec<&str> = kotlin.lines().collect();
+        let expected = [("page", (2, 6)), ("last", (7, 9))];
+        assert_symbols(&lines, Language::Kotlin, &expected);
+        let cs = r#"class A {
+    string Page() => """function a() {
+    }
+    function b() {
+    }
+    """;
+    void Last() {
+        X();
+    }
+}"#;
+        let lines: Vec<&str> = cs.lines().collect();
+        let expected = [("Page", (2, 6)), ("Last", (7, 9))];
+        assert_symbols(&lines, Language::CSharp, &expected);
+        // Nor does a declaration without a body end with a string in its parameters
+        let kotlin = r#"data class Json(val n: Int = one(), val text: String = """{
+    }""",
+    val other: Int
+)
+interface Reader {
+    fun read(text: String = """{
+    }""",
+        other: Int)
+    fun last() {
+    }
+}"#;
+        let lines: Vec<&str> = kotlin.lines().collect();
+        let expected = [
+            ("Json", (1, 4)),
+            ("Reader", (5, 11)),
+            ("read", (6, 8)),
+            ("last", (9, 10)),
+        ];
+        assert_symbols(&lines, Language::Kotlin, &expected);
+    }
+
+    #[test]
+    fn fields_in_a_js_string_are_not_methods() {
+        let ts = "const USER = gql`
+  query User($id: ID!) {
+    user(id: $id) {
+      posts(first: 10) {
+        id
+      }
+    }
+    viewer(role: ADMIN) {
+      id
+    }
+  }
+`;
+const LOAD = gql`{
+  user(
+    id: $id
+  ) {
+    id
+  }
+}`;
+class Api {
+  static shader = `
+void main() {
+  run();
+}
+`;
+  static schema = gql`
+    type Query {
+      user(id: ID!): User
+    }
+  `;
+  user(id) {
+    return id;
+  }
+}
+const css = `
+  &:hover {
+    @include breakpoint(md) {
+    }
+    @supports not (x: y) {
+    }
+  }
+`;
+const code = `
+  const a = {};
+  {
+    describe('a', () => {
+    });
+  }
+  export class Store
+    extends Base
+  {
+    user(id: string) {
+    }
+    #hidden(id) {
+    }
+  }
+`;
+const short = `class Short {
+  run() {
+  }
+}`;
+function user(id) {
+  return id;
+}";
+        let lines: Vec<&str> = ts.lines().collect();
+        let expected = [
+            "L20-34| class Api",
+            "L22-24|   void main()",
+            "L31-33|   user(id)",
+            "L49-56| export class Store",
+            "L52-53|   user(id: string)",
+            "L54-55|   #hidden(id)",
+            "L59-60|   run()",
+            "L62-64| function user(id)",
+        ];
+        for lang in [Language::TypeScript, Language::JavaScript] {
+            let outline = extract_outline(&lines, lang);
+            let entries: Vec<_> = outline.iter().map(|entry| entry.trim_start()).collect();
+            assert_eq!(entries, expected);
+        }
+    }
+
+    #[test]
+    fn a_block_in_the_code_of_a_string_is_not_the_body() {
+        let cs = r#"class NotFound : Exception
+{
+    public NotFound(int[] ids) : base($$"""
+        {
+          "ids": [{{string.Join(",", ids.Select(i => { return i; }))}}]
+        }
+        """)
+    {
+        Id = ids[0];
+    }
+    public NotFound(string id) : base($$"""
+        id: {{Run(() => { return id; })}};
+        """, id)
+    {
+        Id = id;
+    }
+    public NotFound(long id) : base($$"""
+        {
+          {{Run(
+            () => { return id; })}}
+          {{Run(
+            () => { return id; })}}""") {
+        Id = id;
+    }
+    public NotFound(char id) : base($$"""
+        {
+        }
+        """
+            .Trim(),
+        id
+    )
+    {
+        Id = id;
+    }
+    public void Last()
+    {
+        X();
+    }
+}"#;
+        let lines: Vec<&str> = cs.lines().collect();
+        let expected = [
+            ("NotFound(int", (3, 10)),
+            ("NotFound(string", (11, 16)),
+            ("NotFound(long", (17, 24)),
+            ("NotFound(char", (25, 34)),
+            ("Last", (35, 38)),
+        ];
+        assert_symbols(&lines, Language::CSharp, &expected);
+        // A function that is itself in the code of a string ends there
+        let ts = "class Page extends Base(`
+  ${items.map((item) => {
+    return item;
+  })}
+`) {
+  run() {
+  }
+}
+const page = `${render(
+  function inner() {
+    return 1;
+  }
+)}`;
+const list = () => `${items.map((item) => {
+  return item;
+})}
+  ${items.map((item) => {
+    return item;
+  })}
+`;
+function last() {
+}";
+        let lines: Vec<&str> = ts.lines().collect();
+        let expected = [
+            ("Page", (1, 8)),
+            ("run", (6, 7)),
+            ("inner", (10, 12)),
+            ("list", (14, 20)),
+            ("last", (21, 22)),
+        ];
+        assert_symbols(&lines, Language::TypeScript, &expected);
+    }
+
+    #[test]
+    fn constructor_initializers_over_several_lines_are_read() {
+        let cpp = [
+            "struct Loader {",
+            "  Loader(int bits, int size)",
+            "      : scale(",
+            "            size > 8 ? 1 : 2),",
+            "        bits(bits) {",
+            "    load();",
+            "  }",
+            "};",
+            "class Text {",
+            "  Text(int size) : Base(",
+            "    size)",
+            "  {",
+            "  }",
+            "};",
+        ];
+        let expected = [("Loader(", (2, 7)), ("Text(", (10, 13))];
+        assert_symbols(&cpp, Language::CLike, &expected);
+    }
+
+    #[test]
+    fn a_function_in_a_string_that_opens_where_another_ends_is_whole() {
+        let cpp = [
+            "const char* two = R\"(void main() {",
+            "  a();",
+            "}",
+            "struct S {",
+            ")\" R\"(void third() {",
+            "  c();",
+            "}",
+            "void fourth() {",
+            "}",
+            ")\";",
+            "const char* three = f(\"{\", R\"(void fifth() {",
+            "}",
+            "void sixth() {",
+            "}",
+            ")\");",
+        ];
+        let expected = [
+            ("main", (1, 3)),
+            ("third", (5, 7)),
+            ("fourth", (8, 9)),
+            ("fifth", (11, 12)),
+            ("sixth", (13, 14)),
+        ];
+        assert_symbols(&cpp, Language::CLike, &expected);
+    }
+
+    #[test]
+    fn an_unclosed_bracket_in_a_csharp_string_hides_no_declarations() {
+        let cs = [
+            "class A {",
+            "    void One() {",
+            "        Log($\"Hello {name\");",
+            "    }",
+            "    void Two() {",
+            "        Y();",
+            "    }",
+            "}",
+        ];
+        let expected = [("One", (2, 4)), ("Two", (5, 7))];
+        assert_symbols(&cs, Language::CSharp, &expected);
+    }
+
+    #[test]
+    fn a_digit_separator_hides_no_declarations() {
+        let cpp = [
+            "void a() {",
+            "  run(10'000, R\"(",
+            "/* {",
+            ")\");",
+            "}",
+            "void b() {",
+            "  x();",
+            "}",
+        ];
+        let expected = [("a", (1, 5)), ("b", (6, 8))];
+        assert_symbols(&cpp, Language::CLike, &expected);
+    }
+
     #[test]
     fn a_decorator_keeps_brackets_in_its_multiline_strings_to_itself() {
         let ts = "import { Component } from 'x';

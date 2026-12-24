@@ -25,18 +25,32 @@ struct Quote {
     hashes: usize,
     escapes: bool,
     multiline: bool,
-    /// `$` that open code in it: two in a Kotlin `$$"…"`, where `${` is text.
+    /// `$` that open code in it: two in a Kotlin `$$"…"`, where `${` is text. In C#, the
+    /// `$` before it: none means that it holds no code.
     dollars: usize,
+    /// `""` in it is a quote: C# `@"…"`.
+    doubled: bool,
+    /// What a C++ `R"x(…)x"` has between its quote and its bracket.
+    delimiter: Option<Delimiter>,
 }
 
-/// Code inside a string: `${…}` in a JS template, `\(…)` in Swift.
+/// The first `len` of `bytes`: C++ allows no more than 16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Delimiter {
+    bytes: [u8; 16],
+    len: usize,
+}
+
+/// Code inside a string: `${…}` in a JS template, `\(…)` in Swift, `{…}` in C#.
 #[derive(Debug, Clone, Copy)]
 struct Interpolation {
     quote: Quote,
     open: u8,
     close: u8,
-    /// Brackets of the same kind opened inside it.
+    /// Brackets of the same kind opened inside it, or of any kind in C#.
     nested: usize,
+    /// `{` opened inside it.
+    blocks: usize,
 }
 
 /// What starts at a byte of code.
@@ -95,23 +109,70 @@ impl Scanner {
         !self.interpolations.is_empty()
     }
 
+    /// Between two lines: how many strings go on, each in the code of the one before it.
+    pub(crate) fn strings(&self) -> usize {
+        self.interpolations.len() + usize::from(self.in_text())
+    }
+
     /// Every part of the next line in order, leaving no gap. Parts of the same kind can
     /// follow each other.
     pub(crate) fn line(&mut self, line: &str, mut part: impl FnMut(Kind, Range<usize>)) {
+        self.line_in_strings(line, |kind, range, _| part(kind, range));
+    }
+
+    /// The same, with how many strings each part is in. Text is in its own string.
+    pub(crate) fn line_in_strings(
+        &mut self,
+        line: &str,
+        mut part: impl FnMut(Kind, Range<usize>, usize),
+    ) {
         self.unclosed_regexes = 0;
+        if self.lang == Language::CSharp && self.comment == 0 {
+            // A `}` that closes a string's code has the string's end after it. If it has
+            // not, it closes a block, and the string was left open in a line above
+            let stray = line.trim_start().starts_with('}') && !line.contains('"');
+            if stray && self.quote.is_none() {
+                self.leave_broken_strings();
+            }
+        }
         let mut at = 0;
         while at < line.len() {
+            let before = self.interpolations.len();
             let (kind, end) = self.next(line, at);
-            part(kind, at..end);
+            // The delimiters of code in a string belong to the string around it
+            let around = before.min(self.interpolations.len());
+            part(kind, at..end, around + usize::from(kind == Kind::Text));
             at = end;
         }
         // A string that cannot go on ends here, closed or not
         let ends = |quote: &Quote| !quote.multiline && !line.ends_with('\\');
+        let csharp = self.lang == Language::CSharp;
         if self.quote.as_ref().is_some_and(ends) {
             self.quote = None;
+            if csharp {
+                // Its quote was the end of the string around it: `$"Hello {name"`
+                self.interpolations.pop();
+            }
         }
-        if let Some(outermost) = self.interpolations.iter().position(|i| ends(&i.quote)) {
+        if csharp {
+            // Code in a string can go on even if the string cannot, but not in a directive
+            if self.quote.is_none() && line.trim_start().starts_with('#') {
+                self.leave_broken_strings();
+            }
+        } else if let Some(outermost) = self.interpolations.iter().position(|i| ends(&i.quote)) {
             self.interpolations.truncate(outermost);
+            self.quote = None;
+        }
+    }
+
+    /// Leaves the C# strings on one line that are known to have ended in a line above or
+    /// before a `;`, because their code cannot go on so: only a block in it could.
+    fn leave_broken_strings(&mut self) {
+        while let Some(inside) = self.interpolations.last()
+            && !inside.quote.multiline
+            && inside.blocks == 0
+        {
+            self.interpolations.pop();
             self.quote = None;
         }
     }
@@ -130,11 +191,20 @@ impl Scanner {
         let mut i = from;
         while i < b.len() {
             let Some(start) = self.start(line, i) else {
-                if let Some(inside) = self.interpolations.last_mut() {
-                    if b[i] == inside.open {
+                if b[i] == b';' && self.lang == Language::CSharp {
+                    self.leave_broken_strings();
+                } else if let Some(inside) = self.interpolations.last_mut() {
+                    // A `:` ends C# code unless it is in brackets of any kind
+                    let any = self.lang == Language::CSharp;
+                    match b[i] {
+                        b'{' => inside.blocks += 1,
+                        b'}' => inside.blocks = inside.blocks.saturating_sub(1),
+                        _ => {}
+                    }
+                    if b[i] == inside.open || any && matches!(b[i], b'(' | b'[') {
                         inside.nested += 1;
-                    } else if b[i] == inside.close {
-                        inside.nested -= 1;
+                    } else if b[i] == inside.close || any && matches!(b[i], b')' | b']') {
+                        inside.nested = inside.nested.saturating_sub(1);
                     }
                 }
                 i += 1;
@@ -175,8 +245,26 @@ impl Scanner {
             escapes,
             multiline,
             dollars: 1,
+            doubled: false,
+            delimiter: None,
         };
         match rest[0] {
+            b'"' if self.lang == Language::CSharp => {
+                let run = rest.iter().take_while(|c| **c == b'"').count();
+                let prefix = b[..i].iter().rev();
+                let prefix = prefix.take_while(|c| matches!(c, b'$' | b'@'));
+                let dollars = prefix.clone().filter(|c| **c == b'$').count();
+                let doubled = prefix.count() > dollars;
+                // As many quotes as open a raw string close it
+                let raw = !doubled && run >= 3;
+                let count = if raw { run } else { 1 };
+                let opened = Quote {
+                    dollars,
+                    doubled,
+                    ..quote(count, 0, !doubled && !raw, doubled || raw)
+                };
+                Some(Start::Quote(opened, count))
+            }
             b'"' => {
                 let triple = matches!(
                     self.lang,
@@ -200,7 +288,11 @@ impl Scanner {
                         .get(1)
                         .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
                     && rest.get(2) != Some(&b'\'');
-                (!lifetime).then(|| Start::Quote(quote(1, 0, true, false), 1))
+                // Nor does the `'` in the C++ number `10'000`
+                let separator = self.lang == Language::CLike
+                    && rest.get(1).is_some_and(u8::is_ascii_hexdigit)
+                    && ends_in_number(&b[..i]);
+                (!lifetime && !separator).then(|| Start::Quote(quote(1, 0, true, false), 1))
             }
             b'`' => {
                 let go = self.lang == Language::Go;
@@ -222,6 +314,34 @@ impl Scanner {
                     };
                     Start::Quote(raw, hashes + 2)
                 })
+            }
+            b'R' if self.lang == Language::CLike && rest.get(1) == Some(&b'"') => {
+                // `R"(…)"` and `R"x(…)x"`, also after `u8`, `u`, `U` or `L`, but not a
+                // macro with a name that ends in `R`
+                let ident = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80;
+                let start = b[..i]
+                    .iter()
+                    .rposition(|c| !ident(c))
+                    .map_or(0, |at| at + 1);
+                if !matches!(&b[start..i], b"" | b"u8" | b"u" | b"U" | b"L") {
+                    return None;
+                }
+                let len = rest[2..].iter().take(17).position(|c| *c == b'(')?;
+                let name = &rest[2..2 + len];
+                if !name
+                    .iter()
+                    .all(|c| c.is_ascii_graphic() && !b"\\)".contains(c))
+                {
+                    return None;
+                }
+                let mut bytes = [0; 16];
+                bytes[..len].copy_from_slice(name);
+                let raw = Quote {
+                    byte: b'"',
+                    delimiter: Some(Delimiter { bytes, len }),
+                    ..quote(1, 0, false, true)
+                };
+                Some(Start::Quote(raw, len + 3))
             }
             // Only the first of a run, so that a long one is counted once
             b'#' if self.lang == Language::Swift && !b[..i].ends_with(b"#") => {
@@ -257,7 +377,14 @@ impl Scanner {
             c => self
                 .interpolations
                 .last()
-                .is_some_and(|inside| c == inside.close && inside.nested == 0)
+                .is_some_and(|inside| {
+                    // After a `:` comes the format in C#, which is text: `{when:dd//MM}`
+                    let format = self.lang == Language::CSharp
+                        && c == b':'
+                        && rest.get(1) != Some(&b':')
+                        && !b[..i].ends_with(b":");
+                    (c == inside.close || format) && inside.nested == 0
+                })
                 .then_some(Start::InterpolationEnd),
         }
     }
@@ -289,11 +416,26 @@ impl Scanner {
             (Language::TypeScript | Language::JavaScript, b'`') => Some((b'{', b'}')),
             (Language::Swift, b'"') => Some((b'(', b')')),
             (Language::Kotlin, b'"') => Some((b'{', b'}')),
+            (Language::CSharp, b'"') if quote.dollars > 0 => Some((b'{', b'}')),
             _ => None,
         };
         // `${` opens code in a JS template and in any Kotlin string, `\(` in a Swift one
-        let dollar = brackets == Some((b'{', b'}'));
+        let dollar = brackets == Some((b'{', b'}')) && self.lang != Language::CSharp;
         while i < b.len() {
+            if let Some(Delimiter { bytes, len }) = &quote.delimiter {
+                let close = b[i..].strip_prefix(b")");
+                let close = close.and_then(|rest| rest.strip_prefix(&bytes[..*len]));
+                if close.is_some_and(|rest| rest.starts_with(b"\"")) {
+                    self.quote = None;
+                    return i + len + 2;
+                }
+                i += 1;
+                continue;
+            }
+            if quote.doubled && b[i..].starts_with(b"\"\"") {
+                i += 2;
+                continue;
+            }
             let mut opens = false;
             let mut next = i + 1;
             if dollar && b[i] == b'$' {
@@ -304,6 +446,20 @@ impl Scanner {
                 }
                 opens = true;
                 next = i + run;
+            }
+            if self.lang == Language::CSharp && brackets.is_some() && b[i] == b'{' {
+                // `{{` is a bracket in the text, but a raw string has as many `{` as `$`
+                let run = b[i..].iter().take_while(|c| **c == b'{').count();
+                opens = if quote.count >= 3 {
+                    run >= quote.dollars
+                } else {
+                    run % 2 == 1
+                };
+                if !opens {
+                    i += run;
+                    continue;
+                }
+                next = i + run - 1;
             }
             if quote.escapes && b[i] == b'\\' && count_hashes(&b[i + 1..]) >= quote.hashes {
                 next += quote.hashes;
@@ -320,8 +476,17 @@ impl Scanner {
                     open,
                     close,
                     nested: 0,
+                    blocks: 0,
                 });
                 return next + 1;
+            }
+            // Too few quotes to end a C# raw string are passed at once: there may be many
+            if self.lang == Language::CSharp && quote.count >= 3 && b[i] == b'"' {
+                let run = b[i..].iter().take_while(|c| **c == b'"').count();
+                if run < quote.count {
+                    i += run;
+                    continue;
+                }
             }
             // A Kotlin raw string ends at the last three of a run of quotes
             if self.lang == Language::Kotlin && quote.count == 3 && b[i] == b'"' {
@@ -343,6 +508,14 @@ impl Scanner {
         }
         i
     }
+}
+
+/// Whether the word at the end of `b` starts with a digit, with any `'` between its digits.
+fn ends_in_number(b: &[u8]) -> bool {
+    // No number is longer, and looking back further takes very long on a long line
+    let word = b.iter().rev().take(200);
+    let word = word.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\''));
+    b.last().is_some_and(u8::is_ascii_hexdigit) && word.last().is_some_and(u8::is_ascii_digit)
 }
 
 fn count_hashes(b: &[u8]) -> usize {
@@ -530,10 +703,108 @@ mod tests {
     }
 
     #[test]
+    fn cpp_raw_strings() {
+        check(
+            Language::CLike,
+            &[
+                "a = ‹R\"(x \" // no)\"› + u8‹R\"(\\)\"› + LR + L‹R\"()\"›; «// yes»",
+                "b = ‹R\"ab(one )\" )a\"›",
+                "‹/* no )abc\" \\›",
+                "‹)ab\"›; «// yes»",
+                // A name that ends in `R` is a macro, and these are no delimiters
+                "c = STR‹\"(\"› d «// yes»",
+                "e = xuR‹\"(\"› + R‹\"a b(\"› + R‹\"12345678901234567(\"› «// yes»",
+                "f = ‹R\"1234567890123456()1234567890123456\"› «// yes»",
+                // Objective-C strings have escapes and end with their line
+                "g = @‹\"say \\\"hi\\\" // no\"› «// yes»",
+                "h = @‹\"open›",
+                "i «// yes»",
+            ],
+        );
+    }
+
+    #[test]
+    fn csharp_strings_of_every_form() {
+        check(
+            Language::from_ext("cs"),
+            &[
+                "a = @‹\"C:\\\"› + @‹\"\"› + @‹\"\"\"q\"\" // no\"› + ‹\"\\\" // no\"› «// yes»",
+                "b = @‹\"one {›",
+                "‹// no \"\"›",
+                "‹\\\"›; @class = ‹'\"'› «// yes»",
+                "c = $‹\"{{ // no {›d[‹\"//\"›]‹:dd//MM} }} {›(e ? ‹\"}\"› : f)‹,3}\"› «// yes»"
+                    .replace("‹,3}", ",3‹}")
+                    .as_str(),
+                "g = $@‹\"{›h[‹\"k\"›]‹}›",
+                "‹// no {›new[] { global::I(‹\"\\\"\"›) }‹} \"\" \\\"› + @$‹\"\\{›j‹}\"› «// yes»",
+                "k = ‹\"\"\"say \"\"hi\"\" \\\"\"\"› + ‹\"\"\"\"›",
+                "‹\"\"\" // no›",
+                "‹\"\"\"\"› + ‹\"\"›; «// yes»",
+                "l = $$‹\"\"\"{ // no } {{{›m[‹\"k\"›]‹}} // no›",
+                "‹\"\"\"›; «// yes»",
+                // Code in a string on one line can go on over a line end
+                "n = $‹\"{›o switch {",
+                "  _ => ‹\"}\"› «// yes»",
+                "}‹} // no\"›; «// yes»",
+                "p = $‹\"open›",
+                "q «// yes»",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_unclosed_bracket_in_a_csharp_string_ends_with_its_statement() {
+        check(
+            Language::CSharp,
+            &[
+                "Log($‹\"Hello {›name‹\");›",
+                "} «// yes»",
+                "Log($@‹\"Hello {›name‹\");›",
+                "} «// yes»",
+                "Log($‹\"{›Name(‹\"a\"›); «// yes»",
+                "} «// yes»",
+                "#error $‹\"{› foo(",
+                "}} «// yes»",
+                "Log($‹\"Hello {›Name(x",
+                "} «// yes»",
+                "e = ‹'\"'›; «// yes»",
+                // These do go on: code in brackets, a block with statements, or neither
+                "f = $‹\"{›Join(‹\", \"›,",
+                "  items)‹} // no\"›; «// yes»",
+                "g = $‹\"{›items.Select(i => {",
+                "  var x = i; «// yes»",
+                "  return ‹\"}\"›; })‹} // no\"›; «// yes»",
+                "k = $‹\"{›F(@‹\"›",
+                "‹# // no›",
+                "‹} // no\"›)‹} // no\"›; «// yes»",
+                "h = $‹\"{›a",
+                "  + b",
+                "‹} // no\"›; «// yes»",
+            ],
+        );
+    }
+
+    #[test]
+    fn cpp_digit_separators_open_no_character() {
+        check(
+            Language::CLike,
+            &[
+                "run(10'000, ‹R\"(›",
+                "‹// no /* {›",
+                "‹)\"›); «// yes»",
+                "a = 0xdead'beef'cafe + 1'0.5'0f + 0b1'0; «// yes»",
+                "b = ‹'a'› + u‹'a'› + L‹'\"'› + u8‹'a'› + x1‹'a'›; «// yes»",
+            ],
+        );
+        // Java and Objective-C have none, but nothing else can follow a number either
+        check(Language::CLike, &["case 1: return ‹'\"'›; «// yes»"]);
+    }
+
+    #[test]
     fn any_text_is_read_whole_and_in_linear_time() {
         let bits = [
             "\"", "'", "`", "/", "*", "\\", "#", "r", "${", "}", "(", ")", "é", "🦀", " ", "a",
-            "\\(", "=/[",
+            "\\(", "=/[", "@", "$", "{", ":", "R", ")\"",
         ];
         let mut seed = 7u64;
         for lang in [
@@ -542,6 +813,7 @@ mod tests {
             Language::Rust,
             Language::Go,
             Language::CLike,
+            Language::from_ext("cs"),
             Language::Kotlin,
         ] {
             for _ in 0..2_000 {
@@ -561,5 +833,23 @@ mod tests {
                 assert!(start.elapsed().as_secs() < 5, "{lang:?} {bit}");
             }
         }
+        // A run of quotes that is one too short to close the string
+        let quotes = "\"".repeat(100_000);
+        let start = std::time::Instant::now();
+        marked(Language::CSharp, &[&quotes, &format!("{} x", &quotes[1..])]);
+        assert!(start.elapsed().as_secs() < 5, "raw string");
+        // Many strings that are left open, each in the code of the one before it
+        for open in ["$\"{", "$@\"{"] {
+            let open = open.repeat(100_000);
+            let mut lines = vec!["a;"; 20_000];
+            lines[0] = &open;
+            let start = std::time::Instant::now();
+            marked(Language::CSharp, &lines);
+            assert!(start.elapsed().as_secs() < 5, "open strings");
+        }
+        // A number with a separator after every digit
+        let start = std::time::Instant::now();
+        marked(Language::CLike, &[&"1'".repeat(100_000)]);
+        assert!(start.elapsed().as_secs() < 5, "digit separators");
     }
 }

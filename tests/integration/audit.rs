@@ -1359,7 +1359,7 @@ fn audit_does_not_count_claudes_own_find_as_a_bypass() {
     let json = audit(&["--json"]);
     for expected in [
         "\"find\":2,\"adopted\":0,\"bypasses\":2,\"total\":2",
-        "\"exact\":3,\"ls_exact\":0,\"find_own\":3,",
+        "\"exact\":3,\"ls_exact\":0,\"saved\":0,\"find_own\":3,",
     ] {
         assert!(json.contains(expected), "{expected}: {json}");
     }
