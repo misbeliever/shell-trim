@@ -319,7 +319,6 @@ pub(crate) const RECOMMENDED_RG_PER_FILE: usize = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigChange {
     Delta(bool),
-    EnableDeltaRanges,
     OutlineThreshold,
     SearchLimits { total: bool, per_file: bool },
     DisableAutoBlock,
@@ -329,7 +328,6 @@ impl ConfigChange {
     fn key(self) -> &'static str {
         match self {
             Self::Delta(_) => "delta",
-            Self::EnableDeltaRanges => "delta-ranges",
             Self::OutlineThreshold => "outline",
             Self::SearchLimits { .. } => "search-limits",
             Self::DisableAutoBlock => "auto-block",
@@ -339,9 +337,6 @@ impl ConfigChange {
     fn edit(self, content: &str) -> Result<String, &'static str> {
         match self {
             Self::Delta(enabled) => edit_delta(content, enabled),
-            Self::EnableDeltaRanges => {
-                edit_setting(content, "read", "delta_ranges", "delta_ranges", "true")
-            }
             Self::OutlineThreshold => {
                 edit_setting(content, "read", "outline_lines", "outline_lines", "260")
             }

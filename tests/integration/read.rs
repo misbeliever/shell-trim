@@ -1878,12 +1878,16 @@ fn delta_measures_and_applies_overlapping_ranges() {
         run("measure", &["read", "long.txt", "-r", "2-7"]),
         line.repeat(6)
     );
+    // Repeats are reported, but trm cannot see that an agent cut its output, so it never
+    // suggests leaving lines out
     let report = run("measure", &["stats", "--recommend"]);
     assert!(
-        report.contains("Try delta for overlapping range reads"),
+        report.contains("5 range reads printed unchanged lines again"),
         "{report}"
     );
-    assert!(report.contains("5 overlapping range reads"), "{report}");
+    for advice in ["overlapping range", "Range delta", "delta_ranges"] {
+        assert!(!report.contains(advice), "{advice}: {report}");
+    }
     fs::write(dir.join("config.toml"), "[read]\ndelta_ranges = true\n").unwrap();
     assert_eq!(run("fresh", &first), line.repeat(3));
     let copy = dir.join("copy.txt");

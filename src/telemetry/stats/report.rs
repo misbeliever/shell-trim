@@ -147,7 +147,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             theme.dim("Repeated lines:"),
             fmt_num(snap.repeated_line_tokens),
             theme.dim(&format!(
-                "({reads} range read{} resent unchanged lines the session already had)",
+                "({reads} range read{} printed unchanged lines again within 15m)",
                 if reads == 1 { "" } else { "s" }
             ))
         );
