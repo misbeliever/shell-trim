@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::json::JsonParser;
 use crate::telemetry;
 
-use super::imports::imported_files;
+use super::imports::{imported_files, is_blank};
 use super::{
     MIN_SHARED_BLOCK_BYTES, McpServerConfig, McpTransport, RuleItem, RuleOverlap, SkillItem,
 };
@@ -42,24 +42,33 @@ fn add_readers(readers: &mut Vec<&'static str>, more: &[&'static str]) {
 }
 
 /// The project instructions Claude Code loads, which it reads in place of `AGENTS.md`. They
-/// can be in any folder from the working directory up; your own `~/.claude/CLAUDE.md` is not
-/// one of them.
+/// can be in any folder from the working directory up; a blank file is not one of them.
 fn claude_instructions(home: &Path, ancestors: &[PathBuf]) -> Vec<PathBuf> {
-    // Compare real folders: either path can go through a link
-    let real = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let own = real(&home.join(".claude"));
     let mut files = Vec::new();
     for dir in folders_up(ancestors) {
         for file in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
             let path = dir.join(file);
-            let is_own =
-                file.ends_with("CLAUDE.md") && path.parent().map(real) == Some(own.clone());
-            if path.is_file() && !is_own {
+            if path.is_file() && !is_own_file(home, &path) && !is_blank_file(&path) {
                 files.push(path);
             }
         }
     }
     files
+}
+
+/// Whether this is your own `~/.claude/CLAUDE.md`, which is not a project file.
+fn is_own_file(home: &Path, path: &Path) -> bool {
+    // Compare real folders: either path can go through a link
+    path.ends_with("CLAUDE.md")
+        && path.parent().map(real_path) == Some(real_path(&home.join(".claude")))
+}
+
+fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_blank_file(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| is_blank(&text))
 }
 
 /// Every folder from the working directory up, past the repository. Claude Code skips the root
@@ -161,7 +170,7 @@ where
         ] {
             let path = dir.join(file);
             // Your own one is already listed
-            if file == ".claude/CLAUDE.md" && !claude_files.contains(&path) {
+            if file == ".claude/CLAUDE.md" && is_own_file(home, &path) {
                 continue;
             }
             let mut readers = instruction_readers(dir, file, claude_instructions);
@@ -187,6 +196,9 @@ where
     for candidate in &mut candidates {
         if fs::canonicalize(&candidate.path).is_ok_and(|path| imported.contains(&path)) {
             add_readers(&mut candidate.readers, &["claude"]);
+        }
+        if candidate.readers.contains(&"claude") && is_blank_file(&candidate.path) {
+            candidate.readers.retain(|&agent| agent != "claude");
         }
     }
     candidates.retain(|c| !c.readers.is_empty());

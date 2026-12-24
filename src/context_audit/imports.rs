@@ -106,6 +106,33 @@ fn without_frontmatter(content: &str) -> &str {
         .map_or(content, |(_, body)| body.trim_start())
 }
 
+/// Whether Claude Code passes over an instruction file because nothing is left of it without
+/// its frontmatter and comments.
+pub(super) fn is_blank(content: &str) -> bool {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut rest = match without_frontmatter(text) {
+        // A comment right behind a byte order mark is text
+        body if body.len() == text.len() => content,
+        body => body,
+    };
+    loop {
+        let text = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if text.is_empty() {
+            return true;
+        }
+        // An indented comment is a code block, and one that never closes is text
+        let before = &rest[..rest.len() - text.len()];
+        let indent = before.rsplit('\n').next().unwrap_or(before);
+        let comment = text.strip_prefix("<!--").and_then(|c| c.split_once("-->"));
+        match comment {
+            Some((_, after)) if indent.len() < 4 && !indent.contains(['\t', '\u{feff}']) => {
+                rest = after;
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// What a line of Markdown can be inside.
 enum Container {
     Quote,

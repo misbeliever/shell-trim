@@ -790,7 +790,7 @@ fn claude_is_charged_for_an_agents_md_its_instructions_import() {
         ("CLAUDE.md", "```\n@AGENTS.md\n```\n", false),
         ("CLAUDE.md", "- ~~~\n  @AGENTS.md\n  ~~~\n", false),
         ("CLAUDE.md", "text\n\n    @AGENTS.md\n", false),
-        ("CLAUDE.md", "<!-- open\n@AGENTS.md\n-->\n", false),
+        ("CLAUDE.md", "text\n<!-- open\n@AGENTS.md\n-->\n", false),
         ("CLAUDE.md", "---\nnote: @AGENTS.md\n---\ntext\n", false),
     ] {
         put(repo.join(file), text);
@@ -1002,5 +1002,48 @@ fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
         assert!(line.contains("\"read_by\": [\"claude\"]"), "{line}");
         fs::remove_file(repo.join(file)).unwrap();
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_blank_claude_md_leaves_claude_with_agents_md() {
+    let dir = temp_dir("context_blank");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    put(repo.join("AGENTS.md"), &"a ".repeat(4000));
+    put(home.join(".claude/CLAUDE.md"), "<!-- mine -->\n");
+    let agents = charged(&home, &repo, "claude", 0);
+    // Which of these count as blank was checked with `/context` in Claude Code 2.1.358
+    for (file, text, blank) in [
+        ("CLAUDE.md", "", true),
+        ("CLAUDE.md", " \n\u{a0}\n", true),
+        ("CLAUDE.md", "\u{feff}", true),
+        ("CLAUDE.md", "<!-- notes -->", true),
+        (
+            "CLAUDE.md",
+            "<!-- a -->\n\n  <!-- b\n c --> <!-- @d.md -->\n",
+            true,
+        ),
+        ("CLAUDE.md", "---\na: b\n---\n<!-- c -->\n", true),
+        ("CLAUDE.md", "\u{feff}---\na: b\n---\n", true),
+        (".claude/CLAUDE.md", "", true),
+        (".claude/CLAUDE.md", "<!-- n -->", true),
+        ("CLAUDE.local.md", "", true),
+        ("CLAUDE.local.md", "<!-- n -->", true),
+        ("CLAUDE.md", "<!-- open\ntext\n", false),
+        ("CLAUDE.md", "<!-- a -->\nx", false),
+        ("CLAUDE.md", "`<!-- a -->`", false),
+        ("CLAUDE.md", "    <!-- a -->\n", false),
+        ("CLAUDE.md", "\u{feff}<!-- a -->", false),
+        ("CLAUDE.md", "<!-->\n", false),
+    ] {
+        put(repo.join(file), text);
+        let rules = charged(&home, &repo, "claude", 0);
+        assert_eq!(rules == agents, blank, "{file}: {text:?} gives {rules}");
+        let json = context_json(&home, &repo, &["--agent", "claude"]);
+        assert_eq!(json.matches("\"has_trm\"").count(), 1, "{json}");
+        fs::remove_file(repo.join(file)).unwrap();
+    }
+    assert!(agents > 1000, "{agents}");
     let _ = fs::remove_dir_all(&dir);
 }
