@@ -70,7 +70,7 @@ pub struct Bucket {
 impl Bucket {
     pub fn outline_drilldown_pct(&self) -> Option<f64> {
         let total = self.drilldowns + self.outline_misses;
-        (total > 0).then(|| self.drilldowns as f64 * 100.0 / total as f64)
+        (total > 0).then_some(self.drilldowns as f64 * 100.0 / total as f64)
     }
 }
 

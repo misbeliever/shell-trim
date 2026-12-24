@@ -238,7 +238,7 @@ impl TurnSavings {
 }
 
 fn percent(part: i64, total: i64) -> Option<f64> {
-    (total > 0).then(|| part as f64 * 100.0 / total as f64)
+    (total > 0).then_some(part as f64 * 100.0 / total as f64)
 }
 
 pub(crate) fn render(summary: &crate::json::JsonValue) -> String {

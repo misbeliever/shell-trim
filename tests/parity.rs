@@ -969,6 +969,8 @@ fn find_reads_the_choices_of_a_regex_folder_name() {
         write(&dir, &format!("pkgs/p{i}/.git/HEAD"), "");
         write(&dir, &format!("pkgs/p{i}/.venv/lib/x.py"), "");
     }
+    // Only BSD find has `-E`
+    let runs_here = |args: &&[&str]| cfg!(target_os = "macos") || args[0] != "-E";
     for args in [
         &["pkgs", "-regex", ".*/node_mod.*"][..],
         &["pkgs", "-regex", ".*/node_[a-z]*/.*"],
@@ -991,7 +993,10 @@ fn find_reads_the_choices_of_a_regex_folder_name() {
             "-regex",
             ".*/[Nn][Oo][Dd][Ee]_[Mm][Oo][Dd][Uu][Ll][Ee][Ss]/.*",
         ],
-    ] {
+    ]
+    .into_iter()
+    .filter(runs_here)
+    {
         assert_find_shows_all(&dir, args);
     }
     for args in [
@@ -1000,7 +1005,10 @@ fn find_reads_the_choices_of_a_regex_folder_name() {
         &["-E", "pkgs", "-regex", r".*/[^/]+/[^/]+/[^/]+\.rlib"],
         &["-E", "pkgs", "-regex", r".*/([a-z]|[0-9])+\.(rlib|js)"],
         &["-E", "pkgs", "-regex", r".*/target(s|ed)/.*|.*rlib"],
-    ] {
+    ]
+    .into_iter()
+    .filter(runs_here)
+    {
         assert_find_hides(&dir, 7, args);
     }
     let _ = fs::remove_dir_all(&dir);
@@ -1385,11 +1393,13 @@ fn git_status_help_is_the_text_git_prints() {
         &["edit", "-h"],
     ] {
         let args = [&["git", "status"], options].concat();
-        // Older versions of git print the same text and exit with 129
+        // Older versions of git print the same text to stderr and exit with 129
         let native = run(&dir, "git", &args[1..]);
         let ours = trm(&dir, &args);
         assert!(
-            text(&native.stdout).starts_with("usage: git status"),
+            [&native.stdout, &native.stderr]
+                .iter()
+                .any(|out| text(out).starts_with("usage: git status")),
             "{options:?}"
         );
         assert_eq!(text(&ours.stdout), text(&native.stdout), "{options:?}");

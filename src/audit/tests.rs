@@ -402,7 +402,6 @@ fn redirects_send_output_where_bash_sends_it() {
         "$'\\'>f'",
         ">'f g'",
         ">f\\ g",
-        "><(:)",
         "$(echo >g)",
         "`echo >g`",
         "\"$(echo a >g)\"",
@@ -505,6 +504,8 @@ fn redirects_send_output_where_bash_sends_it() {
         wrong.len(),
         wrong[..wrong.len().min(40)].join("\n")
     );
+    // Bash writes into this pipe on Linux and refuses to on macOS. It is no file either way
+    assert_eq!(output_goes("f ><(:)"), (Goes::Out, Goes::Out));
     // A `case` would need its own scan, so everything after it is left as it was
     let case = "f \"$(case x in x) echo \"a > b\";; esac)\"";
     assert_eq!(output_goes(case), (Goes::Out, Goes::Out));
