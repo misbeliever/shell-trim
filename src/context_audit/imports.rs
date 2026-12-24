@@ -12,6 +12,13 @@ const MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// No system opens a longer path.
 const MAX_PATH_BYTES: usize = 4096;
 
+/// An instruction file as Claude Code and Codex read it: one in another encoding than UTF-8
+/// counts too.
+pub(super) fn read_lossy(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The real paths of the files that `files` import, directly or through each other.
 pub(super) fn imported_files<'a>(
     home: &Path,
@@ -25,7 +32,7 @@ pub(super) fn imported_files<'a>(
             if fs::metadata(&file).is_ok_and(|meta| meta.len() > MAX_BYTES) {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&file) else {
+            let Some(content) = read_lossy(&file) else {
                 continue;
             };
             // Relative to the file that holds the import, behind any link

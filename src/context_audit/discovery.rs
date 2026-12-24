@@ -6,7 +6,7 @@ use crate::json::JsonParser;
 use crate::repo_preferences::git_dir;
 use crate::telemetry;
 
-use super::imports::{imported_files, is_blank};
+use super::imports::{imported_files, is_blank, read_lossy};
 use super::{
     MIN_SHARED_BLOCK_BYTES, McpServerConfig, McpTransport, RuleItem, RuleOverlap, SkillItem,
 };
@@ -122,7 +122,7 @@ fn real_path(path: &Path) -> PathBuf {
 }
 
 fn is_blank_file(path: &Path) -> bool {
-    fs::read_to_string(path).is_ok_and(|text| is_blank(&text))
+    read_lossy(path).is_some_and(|text| is_blank(&text))
 }
 
 /// Every folder from the working directory up, past the repository. Claude Code skips the root
@@ -176,7 +176,7 @@ where
     F: Fn(&str) -> bool,
 {
     // Codex and Pi read one file in their home folder too. Codex passes over an empty override
-    let has_text = |path: &Path| fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty());
+    let has_text = |path: &Path| read_lossy(path).is_some_and(|text| !text.trim().is_empty());
     let codex_file = if has_text(&home.join(".codex/AGENTS.override.md")) {
         ".codex/AGENTS.override.md"
     } else {
@@ -275,10 +275,11 @@ where
         if !in_view(want_agent, candidate.agent, &candidate.readers) {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(raw) = fs::read(&path) else {
             continue;
         };
-        let bytes = content.len();
+        let bytes = raw.len();
+        let content = String::from_utf8_lossy(&raw);
         let tokens = telemetry::estimate_tokens_for_lang(bytes, "markdown");
         seen.insert(key, out.len());
         out.push(RuleItem {
@@ -378,7 +379,7 @@ fn collect_dir_files(
         let p = entry.path();
         if p.is_file()
             && p.extension().and_then(|e| e.to_str()) == Some(ext)
-            && let Ok(text) = fs::read_to_string(&p)
+            && let Some(text) = read_lossy(&p)
         {
             // Claude can still import one that its own agent does not load
             let at_startup = is_startup_rule(&text, reader);

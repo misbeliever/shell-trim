@@ -832,6 +832,46 @@ fn claude_is_charged_for_an_agents_md_its_instructions_import() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Claude Code 2.1.358 loads such a file, and follows its imports.
+#[test]
+fn claude_is_charged_for_instructions_that_are_not_utf8() {
+    let dir = temp_dir("context_encoding");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    put(repo.join("AGENTS.md"), &"a ".repeat(4000));
+    let latin1 = |text: &str| [b"R\xe9gles\n\n", text.as_bytes()].concat();
+    let long = "b ".repeat(2000);
+    let utf16 = long.encode_utf16().flat_map(u16::to_le_bytes);
+    let utf16 = [vec![0xff, 0xfe], utf16.collect()].concat();
+    let files = |text: &[u8]| {
+        fs::write(repo.join("CLAUDE.md"), text).unwrap();
+        charged(&home, &repo, "claude", 0);
+        let json = context_json(&home, &repo, &["--agent", "claude"]);
+        ["/CLAUDE.md\"", "/AGENTS.md\""].map(|name| json.contains(name))
+    };
+    assert_eq!(files(&latin1("@AGENTS.md\n")), [true, true]);
+    assert_eq!(files(&latin1("text\n")), [true, false]);
+    assert_eq!(files(&utf16), [true, false]);
+    // The size is that of the file, not of its replacement characters
+    let json = context_json(&home, &repo, &[]);
+    let line = json.lines().find(|l| l.contains("/CLAUDE.md\"")).unwrap();
+    assert_eq!(json_number(line, "bytes"), utf16.len());
+    // Codex reads such an override in its home folder instead of AGENTS.md
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(home.join(".codex/AGENTS.override.md"), latin1("text\n")).unwrap();
+    put(home.join(".codex/AGENTS.md"), "text\n");
+    let json = context_json(&home, &repo, &["--agent", "codex"]);
+    assert!(json.contains(".codex/AGENTS.override.md\""), "{json}");
+    // An imported rule can be in such an encoding too
+    fs::create_dir_all(repo.join(".agents/rules")).unwrap();
+    fs::write(repo.join(".agents/rules/style.md"), latin1("text\n")).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "@.agents/rules/style.md\n").unwrap();
+    let json = context_json(&home, &repo, &["--agent", "claude"]);
+    assert!(json.contains("/style.md\""), "{json}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn your_own_claude_md_is_not_a_project_file_behind_a_linked_home() {
