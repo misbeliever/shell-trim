@@ -23,6 +23,68 @@ pub(super) fn repo_ancestors(cwd: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Who reads the shared `.agents/skills` folders. Claude Code's documentation names only
+/// `.claude/skills`.
+const AGENTS_SKILLS_READERS: &[&str] = &["agy", "codex", "cursor", "copilot", "pi"];
+
+/// Whether a file with this label and these readers belongs in the requested view.
+fn in_view<F: Fn(&str) -> bool>(want_agent: &F, label: &str, readers: &[&str]) -> bool {
+    want_agent(label) || readers.iter().any(|agent| want_agent(agent))
+}
+
+fn add_readers(readers: &mut Vec<&'static str>, more: &[&'static str]) {
+    for agent in more {
+        if !readers.contains(agent) {
+            readers.push(agent);
+        }
+    }
+}
+
+/// Whether the project has instructions Claude Code reads in place of `AGENTS.md`. They can
+/// be in any folder from the working directory up; your own `~/.claude/CLAUDE.md` is not one.
+fn has_claude_instructions(home: &Path, ancestors: &[PathBuf]) -> bool {
+    let own = home.join(".claude/CLAUDE.md");
+    ancestors.first().is_some_and(|cwd| {
+        cwd.ancestors().any(|dir| {
+            ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"]
+                .iter()
+                .map(|file| dir.join(file))
+                .any(|path| path != own && path.is_file())
+        })
+    })
+}
+
+/// The agents that load an instruction file of this name when a session starts in or below
+/// `dir`, as their documentation says.
+fn instruction_readers(dir: &Path, file: &str, claude_instructions: bool) -> Vec<&'static str> {
+    let has = |name: &str| dir.join(name).is_file();
+    let mut readers = match file {
+        "AGENTS.override.md" => vec!["codex", "pi"],
+        "AGENTS.md" => vec!["agy", "cursor", "copilot"],
+        "CLAUDE.md" => vec!["claude", "cursor", "copilot"],
+        "GEMINI.md" => vec!["agy", "copilot"],
+        _ => Vec::new(),
+    };
+    // Codex and Pi read one file per folder
+    if file == "AGENTS.md" && !has("AGENTS.override.md") {
+        readers.extend(["codex", "pi"]);
+    }
+    if file == "CLAUDE.md" && !has("AGENTS.override.md") && !has("AGENTS.md") {
+        readers.push("pi");
+    }
+    if file == "AGENTS.md" && !claude_instructions {
+        readers.push("claude");
+    }
+    readers
+}
+
+struct RuleCandidate {
+    agent: &'static str,
+    readers: Vec<&'static str>,
+    path: PathBuf,
+    check_frontmatter: bool,
+}
+
 pub(super) fn scan_rules<F>(
     home: &Path,
     ancestors: &[PathBuf],
@@ -32,87 +94,74 @@ pub(super) fn scan_rules<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let mut candidates: Vec<(&str, PathBuf, bool)> = Vec::new();
-
-    if want_agent("codex") {
-        candidates.push(("codex", home.join(".codex/AGENTS.md"), false));
-    }
-    if want_agent("agy") {
-        candidates.push(("agy", home.join(".gemini/config/GEMINI.md"), false));
-    }
-    if want_agent("claude") {
-        candidates.push(("claude", home.join(".claude/CLAUDE.md"), false));
-    }
-    if want_agent("copilot") {
-        candidates.push((
-            "copilot",
-            home.join(".copilot/copilot-instructions.md"),
-            false,
-        ));
-    }
-    if want_agent("pi") {
-        candidates.push(("pi", home.join(".pi/agent/AGENTS.md"), false));
-    }
-    if want_agent("cursor") {
-        collect_dir_files(
-            &home.join(".cursor/rules"),
-            "mdc",
-            "cursor",
-            true,
-            &mut candidates,
-        );
-    }
-
-    if want_agent("repo") || include_blocks {
-        for dir in ancestors {
-            for file in ["AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
-                candidates.push(("repo", dir.join(file), false));
-            }
-            collect_dir_files(
-                &dir.join(".cursor/rules"),
-                "mdc",
-                "repo",
-                true,
-                &mut candidates,
-            );
-            collect_dir_files(
-                &dir.join(".agents/rules"),
-                "md",
-                "repo",
-                true,
-                &mut candidates,
-            );
+    let mut candidates: Vec<RuleCandidate> = [
+        ("codex", ".codex/AGENTS.md"),
+        ("agy", ".gemini/config/GEMINI.md"),
+        ("claude", ".claude/CLAUDE.md"),
+        ("copilot", ".copilot/copilot-instructions.md"),
+        ("pi", ".pi/agent/AGENTS.md"),
+    ]
+    .map(|(agent, file)| RuleCandidate {
+        agent,
+        readers: vec![agent],
+        path: home.join(file),
+        check_frontmatter: false,
+    })
+    .into();
+    collect_dir_files(
+        &home.join(".cursor/rules"),
+        "mdc",
+        "cursor",
+        "cursor",
+        &mut candidates,
+    );
+    let claude_instructions = has_claude_instructions(home, ancestors);
+    for dir in ancestors {
+        for file in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md"] {
+            candidates.push(RuleCandidate {
+                agent: "repo",
+                readers: instruction_readers(dir, file, claude_instructions),
+                path: dir.join(file),
+                check_frontmatter: false,
+            });
+        }
+        for (folder, ext, reader) in [
+            (".cursor/rules", "mdc", "cursor"),
+            (".agents/rules", "md", "agy"),
+        ] {
+            collect_dir_files(&dir.join(folder), ext, "repo", reader, &mut candidates);
         }
     }
+    // A file with two names keeps the one the requested agent knows
+    candidates.sort_by_key(|c| !in_view(want_agent, c.agent, &c.readers));
 
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (agent, path, check_frontmatter) in candidates {
-        if agent == "repo"
-            && !want_agent("repo")
-            && !repo_rule_agents(&path)
-                .iter()
-                .any(|agent| want_agent(agent))
-        {
-            continue;
-        }
+    let mut seen: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut out: Vec<RuleItem> = Vec::new();
+    for candidate in candidates {
+        let path = candidate.path;
         if !path.is_file() {
             continue;
         }
         let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !seen.insert(key) {
+        if let Some(&index) = seen.get(&key) {
+            add_readers(&mut out[index].readers, &candidate.readers);
+            continue;
+        }
+        if !in_view(want_agent, candidate.agent, &candidate.readers) {
             continue;
         }
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if check_frontmatter && is_opt_out_rule(&content) {
+        if candidate.check_frontmatter && is_opt_out_rule(&content) {
             continue;
         }
         let bytes = content.len();
         let tokens = telemetry::estimate_tokens_for_lang(bytes, "markdown");
+        seen.insert(key, out.len());
         out.push(RuleItem {
-            agent: agent.to_string(),
+            agent: candidate.agent.to_string(),
+            readers: candidate.readers,
             path: path.to_string_lossy().into_owned(),
             bytes,
             tokens,
@@ -127,16 +176,6 @@ where
 
     out.sort_by_key(|r| std::cmp::Reverse(r.tokens));
     out
-}
-
-fn repo_rule_agents(path: &Path) -> &'static [&'static str] {
-    match path.file_name().and_then(|name| name.to_str()) {
-        Some("AGENTS.md") => &["codex", "pi"],
-        Some("CLAUDE.md") => &["claude"],
-        Some("GEMINI.md") => &["agy"],
-        _ if path.extension().is_some_and(|ext| ext == "mdc") => &["cursor"],
-        _ => &[],
-    }
 }
 
 fn rule_blocks(content: &str) -> BTreeMap<String, usize> {
@@ -168,11 +207,9 @@ fn rule_blocks(content: &str) -> BTreeMap<String, usize> {
 pub(super) fn rule_overlaps(rules: &[RuleItem]) -> Vec<RuleOverlap<'_>> {
     let mut overlaps = Vec::new();
     for repo in rules.iter().filter(|rule| rule.agent == "repo") {
-        let agents = repo_rule_agents(Path::new(&repo.path));
-        for global in rules
-            .iter()
-            .filter(|rule| agents.contains(&rule.agent.as_str()))
-        {
+        for global in rules.iter().filter(|rule| {
+            rule.agent != "repo" && rule.readers.iter().any(|a| repo.readers.contains(a))
+        }) {
             for (block, &repo_line) in &repo.blocks {
                 if let Some(&global_line) = global.blocks.get(block) {
                     overlaps.push(RuleOverlap {
@@ -214,8 +251,8 @@ fn collect_dir_files(
     dir: &Path,
     ext: &str,
     agent: &'static str,
-    check_frontmatter: bool,
-    out: &mut Vec<(&'static str, PathBuf, bool)>,
+    reader: &'static str,
+    out: &mut Vec<RuleCandidate>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -223,7 +260,12 @@ fn collect_dir_files(
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some(ext) {
-            out.push((agent, p, check_frontmatter));
+            out.push(RuleCandidate {
+                agent,
+                readers: vec![reader],
+                path: p,
+                check_frontmatter: true,
+            });
         }
     }
 }
@@ -343,30 +385,29 @@ pub(super) fn scan_skills<F>(home: &Path, ancestors: &[PathBuf], want_agent: &F)
 where
     F: Fn(&str) -> bool,
 {
-    let mut dirs: Vec<(&str, String, PathBuf)> = Vec::new();
+    // Cursor also loads the Claude and Codex skill folders
+    let mut dirs: Vec<(&str, &[&'static str], String, PathBuf)> = [
+        ("agents", AGENTS_SKILLS_READERS, "~/.agents"),
+        ("codex", &["codex", "cursor"], "~/.codex"),
+        ("agy", &["agy"], "~/.gemini/config"),
+        ("agy", &["agy"], "~/.gemini"),
+        ("claude", &["claude", "cursor"], "~/.claude"),
+        ("cursor", &["cursor"], "~/.cursor"),
+        ("copilot", &["copilot"], "~/.copilot"),
+        ("pi", &["pi"], "~/.pi/agent"),
+    ]
+    .map(|(agent, readers, folder): (_, &[_], &str)| {
+        let root = home.join(&folder[2..]).join("skills");
+        let source = if folder == "~/.gemini" {
+            "~/.gemini/skills"
+        } else {
+            folder
+        };
+        (agent, readers, source.to_string(), root)
+    })
+    .into();
     let mut disabled_plugins = Vec::new();
-
-    if want_agent("codex") || want_agent("agy") {
-        dirs.push((
-            "agents",
-            "~/.agents".to_string(),
-            home.join(".agents/skills"),
-        ));
-    }
-    if want_agent("codex") {
-        dirs.push(("codex", "~/.codex".to_string(), home.join(".codex/skills")));
-    }
     if want_agent("agy") {
-        dirs.push((
-            "agy",
-            "~/.gemini/config".to_string(),
-            home.join(".gemini/config/skills"),
-        ));
-        dirs.push((
-            "agy",
-            "~/.gemini/skills".to_string(),
-            home.join(".gemini/skills"),
-        ));
         let overrides = load_agy_plugin_overrides(home);
         if let Ok(plugins) = fs::read_dir(home.join(".gemini/config/plugins")) {
             for p in plugins.flatten() {
@@ -376,56 +417,35 @@ where
                 }
                 let dir_name = p.file_name().to_string_lossy().into_owned();
                 if is_plugin_enabled(&path, &dir_name, &overrides) {
-                    dirs.push(("agy", format!("plugin:{dir_name}"), path.join("skills")));
+                    let source = format!("plugin:{dir_name}");
+                    dirs.push(("agy", &["agy"], source, path.join("skills")));
                 } else {
                     disabled_plugins.push(dir_name);
                 }
             }
         }
     }
-    if want_agent("claude") {
-        dirs.push((
-            "claude",
-            "~/.claude".to_string(),
-            home.join(".claude/skills"),
-        ));
-    }
-    if want_agent("cursor") {
-        dirs.push((
-            "cursor",
-            "~/.cursor".to_string(),
-            home.join(".cursor/skills"),
-        ));
-    }
-    if want_agent("copilot") {
-        dirs.push((
-            "copilot",
-            "~/.copilot".to_string(),
-            home.join(".copilot/skills"),
-        ));
-    }
-    if want_agent("pi") {
-        dirs.push((
-            "pi",
-            "~/.pi/agent".to_string(),
-            home.join(".pi/agent/skills"),
-        ));
-    }
-    if want_agent("repo") {
-        for a in ancestors {
-            dirs.push(("repo", "repo:.agents".to_string(), a.join(".agents/skills")));
-            dirs.push(("repo", "repo:.github".to_string(), a.join(".github/skills")));
+    for a in ancestors {
+        for (folder, readers) in [
+            (".agents", AGENTS_SKILLS_READERS),
+            (".github", &["copilot"]),
+        ] {
+            let root = a.join(folder).join("skills");
+            dirs.push(("repo", readers, format!("repo:{folder}"), root));
         }
     }
+    // As for rules: a skill in two folders keeps the one the requested agent knows
+    dirs.sort_by_key(|(agent, readers, ..)| !in_view(want_agent, agent, readers));
 
     let excludes = load_skills_json_excludes(home, ancestors);
-    let mut seen_paths = BTreeSet::new();
+    // Where each skill file is in `out`, or None for one that was skipped
+    let mut seen_paths: BTreeMap<PathBuf, Option<usize>> = BTreeMap::new();
     let mut seen_names: BTreeSet<(&str, String)> = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<SkillItem> = Vec::new();
     let mut skipped_manual = 0usize;
     let mut skipped_excluded = 0usize;
 
-    for (agent, source, root) in dirs {
+    for (agent, readers, source, root) in dirs {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
@@ -435,7 +455,13 @@ where
                 continue;
             }
             let key = fs::canonicalize(&skill_file).unwrap_or_else(|_| skill_file.clone());
-            if !seen_paths.insert(key) {
+            if let Some(&index) = seen_paths.get(&key) {
+                if let Some(index) = index {
+                    add_readers(&mut out[index].readers, readers);
+                }
+                continue;
+            }
+            if !in_view(want_agent, agent, readers) {
                 continue;
             }
             let Ok(content) = fs::read_to_string(&skill_file) else {
@@ -444,6 +470,7 @@ where
             let fallback_name = entry.file_name().to_string_lossy().into_owned();
             let (name, desc, model_invocable) = parse_skill_frontmatter(&content, &fallback_name);
             if !model_invocable {
+                seen_paths.insert(key, None);
                 skipped_manual += 1;
                 continue;
             }
@@ -451,6 +478,7 @@ where
                 .iter()
                 .any(|p| matches_pattern(&fallback_name, p) || matches_pattern(&name, p))
             {
+                seen_paths.insert(key, None);
                 skipped_excluded += 1;
                 continue;
             }
@@ -459,8 +487,10 @@ where
             }
             let meta_bytes = name.len() + desc.len() + 3;
             let tokens = telemetry::estimate_tokens_for_lang(meta_bytes, "markdown");
+            seen_paths.insert(key, Some(out.len()));
             out.push(SkillItem {
                 agent: agent.to_string(),
+                readers: readers.to_vec(),
                 source: source.clone(),
                 name,
                 bytes: meta_bytes,
@@ -570,47 +600,51 @@ pub(super) fn scan_mcp_configs<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let mut json_files: Vec<(&str, PathBuf)> = Vec::new();
-    if want_agent("agy") {
-        json_files.push(("agy", home.join(".gemini/config/mcp_config.json")));
-        json_files.push(("agy", home.join(".gemini/antigravity/mcp_config.json")));
+    let mut json_files: Vec<(&'static str, Vec<&'static str>, PathBuf)> = [
+        ("agy", ".gemini/config/mcp_config.json"),
+        ("agy", ".gemini/antigravity/mcp_config.json"),
+        ("claude", ".claude.json"),
+        ("claude", ".claude/settings.json"),
+        ("cursor", ".cursor/mcp.json"),
+        ("copilot", ".copilot/mcp-config.json"),
+        ("pi", ".pi/agent/mcp.json"),
+    ]
+    .map(|(agent, file)| (agent, vec![agent], home.join(file)))
+    .into();
+    for dir in ancestors {
+        json_files.push(("repo", vec!["claude", "copilot"], dir.join(".mcp.json")));
+        json_files.push(("repo", vec!["cursor"], dir.join(".cursor/mcp.json")));
     }
-    if want_agent("claude") {
-        json_files.push(("claude", home.join(".claude.json")));
-        json_files.push(("claude", home.join(".claude/settings.json")));
-    }
-    if want_agent("cursor") {
-        json_files.push(("cursor", home.join(".cursor/mcp.json")));
-    }
-    if want_agent("copilot") {
-        json_files.push(("copilot", home.join(".copilot/mcp-config.json")));
-    }
-    if want_agent("pi") {
-        json_files.push(("pi", home.join(".pi/agent/mcp.json")));
-    }
-    if want_agent("repo") {
-        for dir in ancestors {
-            json_files.push(("repo", dir.join(".mcp.json")));
-            json_files.push(("repo", dir.join(".cursor/mcp.json")));
-        }
-    }
+    json_files.sort_by_key(|(agent, readers, _)| !in_view(want_agent, agent, readers));
 
-    let mut out = Vec::new();
-    let mut seen_files = BTreeSet::new();
+    let mut out: Vec<McpServerConfig> = Vec::new();
+    // The servers in `out` that each file defines
+    let mut seen_files: BTreeMap<PathBuf, std::ops::Range<usize>> = BTreeMap::new();
 
-    for (agent, path) in json_files {
+    for (agent, readers, path) in json_files {
         if !path.is_file() {
             continue;
         }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         // One file, one owner: run from home, `~/.cursor/mcp.json` is also a project path
-        if !seen_files.insert(canon) {
+        if let Some(servers) = seen_files.get(&canon) {
+            for server in &mut out[servers.clone()] {
+                add_readers(&mut server.readers, &readers);
+            }
+            continue;
+        }
+        if !in_view(want_agent, agent, &readers) {
             continue;
         }
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
+        let first = out.len();
         parse_mcp_json(agent, &path.to_string_lossy(), &raw, &mut out);
+        for server in &mut out[first..] {
+            server.readers = readers.clone();
+        }
+        seen_files.insert(canon, first..out.len());
     }
 
     if want_agent("codex") {
@@ -658,6 +692,7 @@ pub(super) fn parse_mcp_json(agent: &str, source: &str, raw: &str, out: &mut Vec
                 .unwrap_or_default();
             out.push(McpServerConfig {
                 agent: agent.to_string(),
+                readers: Vec::new(),
                 name: name.clone(),
                 source: source.to_string(),
                 transport: McpTransport::Stdio {
@@ -673,6 +708,7 @@ pub(super) fn parse_mcp_json(agent: &str, source: &str, raw: &str, out: &mut Vec
         {
             out.push(McpServerConfig {
                 agent: agent.to_string(),
+                readers: Vec::new(),
                 name: name.clone(),
                 source: source.to_string(),
                 transport: McpTransport::Remote {
@@ -701,6 +737,7 @@ pub(super) fn parse_codex_mcp_toml(source: &str, raw: &str, out: &mut Vec<McpSer
             if let Some(c) = cmd.take() {
                 out.push(McpServerConfig {
                     agent: "codex".to_string(),
+                    readers: vec!["codex"],
                     name: srv_name,
                     source: source.to_string(),
                     transport: McpTransport::Stdio {
@@ -712,6 +749,7 @@ pub(super) fn parse_codex_mcp_toml(source: &str, raw: &str, out: &mut Vec<McpSer
             } else if let Some(u) = url.take() {
                 out.push(McpServerConfig {
                     agent: "codex".to_string(),
+                    readers: vec!["codex"],
                     name: srv_name,
                     source: source.to_string(),
                     transport: McpTransport::Remote { url: u },

@@ -268,8 +268,13 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         let rule_cap = if opts.all { rules.len() } else { 12 };
         for r in rules.iter().take(rule_cap) {
             let tag = if r.has_trm { " [trm]" } else { "" };
+            let readers = if r.agent == "repo" {
+                format!("  ({})", r.readers.join(", "))
+            } else {
+                String::new()
+            };
             outln!(
-                "  {:<12} {:>6} tok   {}{tag}",
+                "  {:<12} {:>6} tok   {}{readers}{tag}",
                 r.agent,
                 fmt_compact(r.tokens),
                 display_path(&r.path, &home)
@@ -476,6 +481,11 @@ fn display_path(path: &str, home: &Path) -> String {
     }
 }
 
+fn readers_json(readers: &[&str]) -> String {
+    let names: Vec<String> = readers.iter().map(|agent| json_string(agent)).collect();
+    format!("[{}]", names.join(", "))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn print_json(
     total_tokens: usize,
@@ -520,12 +530,13 @@ fn print_json(
     for (i, r) in rules.iter().enumerate() {
         let comma = if i + 1 < rules.len() { "," } else { "" };
         outln!(
-            "    {{\"agent\": {}, \"path\": {}, \"bytes\": {}, \"tokens_est\": {}, \"has_trm\": {}}}{comma}",
+            "    {{\"agent\": {}, \"path\": {}, \"bytes\": {}, \"tokens_est\": {}, \"has_trm\": {}, \"read_by\": {}}}{comma}",
             json_string(&r.agent),
             json_string(&r.path),
             r.bytes,
             r.tokens,
             r.has_trm,
+            readers_json(&r.readers),
         );
     }
     outln!("  ],");
@@ -541,12 +552,13 @@ fn print_json(
     for (i, s) in skills.iter().take(skill_limit).enumerate() {
         let comma = if i + 1 < skill_limit { "," } else { "" };
         outln!(
-            "    {{\"agent\": {}, \"source\": {}, \"name\": {}, \"bytes\": {}, \"tokens_est\": {}}}{comma}",
+            "    {{\"agent\": {}, \"source\": {}, \"name\": {}, \"bytes\": {}, \"tokens_est\": {}, \"read_by\": {}}}{comma}",
             json_string(&s.agent),
             json_string(&s.source),
             json_string(&s.name),
             s.bytes,
             s.tokens,
+            readers_json(&s.readers),
         );
     }
     outln!("  ],");
@@ -599,10 +611,11 @@ fn print_json(
             .as_ref()
             .map_or("null".into(), |p| json_string(&p.status));
         outln!(
-            "    {{\"agent\": {}, \"name\": {}, \"source\": {}, \"tools\": {tools_json}, \"schema_tokens_est\": {tok_json}, \"status\": {status_json}}}{comma}",
+            "    {{\"agent\": {}, \"name\": {}, \"source\": {}, \"tools\": {tools_json}, \"schema_tokens_est\": {tok_json}, \"status\": {status_json}, \"read_by\": {}}}{comma}",
             json_string(&srv.agent),
             json_string(&srv.name),
             json_string(&srv.source),
+            readers_json(&srv.readers),
         );
     }
     outln!("  ],");

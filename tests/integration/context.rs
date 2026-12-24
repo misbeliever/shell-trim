@@ -473,3 +473,228 @@ fn context_audit_never_prints_control_characters_from_project_files() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The value of a numeric field in a line of the `--json` report.
+fn json_number(line: &str, field: &str) -> usize {
+    let start = line.find(&format!("\"{field}\": ")).unwrap() + field.len() + 4;
+    let digits: String = line[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().unwrap()
+}
+
+/// The rules, skills and MCP tokens in one agent's row, and the row itself.
+fn agent_row(json: &str, agent: &str) -> ([usize; 3], String) {
+    let rows = json.split("\"by_agent\": [").nth(1).unwrap();
+    let rows = rows.split("\n  ],").next().unwrap();
+    let row = rows
+        .lines()
+        .find(|line| line.contains(&format!("\"agent\": \"{agent}\"")))
+        .unwrap_or_else(|| panic!("no row for {agent}: {json}"));
+    (
+        ["rules_tokens_est", "skills_tokens_est", "mcp_tokens_est"]
+            .map(|field| json_number(row, field)),
+        row.trim_end_matches(',').to_string(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn each_agent_is_charged_only_for_the_project_files_it_reads() {
+    const AGENTS: [&str; 6] = ["agy", "claude", "codex", "copilot", "cursor", "pi"];
+    let dir = temp_dir("context_readers");
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    for folder in [".gemini", ".claude", ".codex", ".copilot", ".cursor", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let write = |path: std::path::PathBuf, text: String| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let audit = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context", "--json"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Each agent, in the order of AGENTS, is charged for exactly the files it reads
+    let check = |expected: [&[&str]; 6], files: &[&str], column: usize| {
+        let all = audit(&[]);
+        let tokens = |name: &str| {
+            let line = all
+                .lines()
+                .find(|l| l.contains(name) && l.contains("\"bytes\""))
+                .unwrap_or_else(|| panic!("{name} not listed: {all}"));
+            json_number(line, "tokens_est")
+        };
+        for (agent, reads) in AGENTS.iter().zip(expected) {
+            let (row, line) = agent_row(&all, agent);
+            let charged: Vec<_> = files.iter().map(|f| (f, tokens(f))).collect();
+            let sum: usize = reads.iter().map(|f| tokens(f)).sum();
+            assert_eq!(row[column], sum, "{agent} reads {reads:?} of {charged:?}");
+            // The view of one agent agrees with its row in the full table
+            let own = audit(&["--agent", agent]);
+            assert_eq!(agent_row(&own, agent).1, line, "{own}");
+        }
+    };
+
+    let rules = [
+        "/AGENTS.md",
+        "/CLAUDE.md",
+        "/GEMINI.md",
+        "style.mdc",
+        "/rules/team.md",
+    ];
+    write(repo.join("AGENTS.md"), "a ".repeat(1000));
+    write(repo.join("CLAUDE.md"), "c ".repeat(2000));
+    write(repo.join("GEMINI.md"), "g ".repeat(4000));
+    write(repo.join(".cursor/rules/style.mdc"), "m ".repeat(8000));
+    write(
+        repo.join(".agents/rules/team.md"),
+        format!("---\ntrigger: always_on\n---\n{}", "t ".repeat(16000)),
+    );
+    let [agents, claude, gemini, mdc, team] = rules;
+    check(
+        [
+            &[agents, gemini, team],
+            &[claude],
+            &[agents],
+            &[agents, claude, gemini],
+            &[agents, claude, mdc],
+            &[agents],
+        ],
+        &rules,
+        0,
+    );
+
+    let skill = |name: &str, len: usize| {
+        format!(
+            "---\nname: {name}\ndescription: {}\n---\n",
+            "d ".repeat(len)
+        )
+    };
+    write(
+        repo.join(".agents/skills/s/SKILL.md"),
+        skill("shared-skill", 100),
+    );
+    write(
+        repo.join(".github/skills/h/SKILL.md"),
+        skill("github-skill", 300),
+    );
+    write(
+        home.join(".agents/skills/u/SKILL.md"),
+        skill("user-skill", 900),
+    );
+    let (shared, github, user) = ("shared-skill", "github-skill", "user-skill");
+    check(
+        [
+            &[shared, user],
+            &[],
+            &[shared, user],
+            &[shared, user, github],
+            &[shared, user],
+            &[shared, user],
+        ],
+        &[shared, github, user],
+        1,
+    );
+
+    // One file under two names counts once for whoever reads either name
+    fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+    check(
+        [
+            &[agents, gemini, team],
+            &[agents],
+            &[agents],
+            &[agents, gemini],
+            &[agents, mdc],
+            &[agents],
+        ],
+        &[agents, gemini, mdc, team],
+        0,
+    );
+    // Claude Code reads AGENTS.md when the project has no CLAUDE.md; Pi the reverse
+    fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+    assert!(agent_row(&audit(&[]), "claude").0[0] > 0);
+    fs::rename(repo.join("AGENTS.md"), repo.join("CLAUDE.md")).unwrap();
+    let json = audit(&[]);
+    assert!(agent_row(&json, "pi").0[0] > 0, "{json}");
+    assert_eq!(agent_row(&json, "codex").0[0], 0, "{json}");
+
+    // Each measured project server is charged to the agents that start it
+    let server = |name: &str, description: usize| {
+        let reply = format!(
+            r#"read a; read b; read c; echo '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"t","description":"{}"}}]}}}}'"#,
+            "x".repeat(description)
+        );
+        format!(
+            r#"{{"mcpServers":{{"{name}":{{"command":"/bin/sh","args":["-c","{}"]}}}}}}"#,
+            reply.replace('"', "\\\"")
+        )
+    };
+    write(repo.join(".mcp.json"), server("general", 400));
+    write(repo.join(".cursor/mcp.json"), server("cursor-only", 4000));
+    let all = audit(&["--approve-mcp", "general", "--approve-mcp", "cursor-only"]);
+    let measured = |name: &str| {
+        let line = all
+            .lines()
+            .find(|l| l.contains(&format!("\"name\": \"{name}\"")))
+            .unwrap();
+        json_number(line, "schema_tokens_est")
+    };
+    let (general, cursor) = (measured("general"), measured("cursor-only"));
+    assert!(general > 0 && cursor > general, "{all}");
+    let charged = AGENTS.map(|agent| agent_row(&all, agent).0[2]);
+    assert_eq!(charged, [0, general, 0, general, cursor, 0], "{all}");
+    for (agent, name) in [("claude", "general"), ("cursor", "cursor-only")] {
+        let own = audit(&["--agent", agent, "--approve-mcp", name]);
+        assert_eq!(agent_row(&own, agent), agent_row(&all, agent), "{own}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn instructions_shared_by_two_agents_count_for_both() {
+    let dir = temp_dir("context_shared_home");
+    let home = dir.join("home");
+    for folder in [".codex", ".claude"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(dir.join("repo/.git")).unwrap();
+    fs::write(home.join(".codex/AGENTS.md"), "shared rule ".repeat(100)).unwrap();
+    std::os::unix::fs::symlink("../.codex/AGENTS.md", home.join(".claude/CLAUDE.md")).unwrap();
+    let audit = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context", "--json"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(dir.join("repo"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let all = audit(&[]);
+    let codex = agent_row(&all, "codex").0[0];
+    assert!(codex > 0, "{all}");
+    assert_eq!(agent_row(&all, "claude").0[0], codex, "{all}");
+    assert_eq!(all.matches("\"has_trm\"").count(), 1, "{all}");
+    let own = audit(&["--agent", "claude"]);
+    assert_eq!(agent_row(&own, "claude"), agent_row(&all, "claude"));
+    assert!(own.contains(".claude/CLAUDE.md"), "{own}");
+    let _ = fs::remove_dir_all(&dir);
+}
