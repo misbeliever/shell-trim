@@ -68,6 +68,8 @@ trm read logs/app.log --tail 30
 trm read src/a.rs src/b.rs
 # Choose one explicit mode
 trm read src/big.ts --outline
+# Outline only the symbols that overlap lines 400-600, with the file's line numbers
+trm read src/big.ts --outline -r 400-600
 # Or use --minimal, --aggressive, or --raw
 ```
 

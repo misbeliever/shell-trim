@@ -155,7 +155,7 @@ fn run_single(
             let scan = if range_cache.is_some() {
                 RangeScan::Fingerprint
             } else if mode == ReadMode::Outline {
-                RangeScan::Count
+                RangeScan::Whole
             } else {
                 RangeScan::Selected
             };
@@ -292,7 +292,18 @@ fn run_single(
     }
 
     let slice_start_1based = range.map_or(1, |r| r.start);
-    let slice_lines: &[&str] = &all_lines;
+    // An outline of a range is read from the whole file, so its symbols keep their own
+    // line numbers and extents; every other range read holds only its own lines
+    let outline_range = range.filter(|_| mode == ReadMode::Outline).map(|r| {
+        (
+            r.start,
+            r.end.unwrap_or(all_lines.len()).min(all_lines.len()),
+        )
+    });
+    let slice_lines: &[&str] = match outline_range {
+        Some((start, end)) => &all_lines[start - 1..end],
+        None => &all_lines,
+    };
 
     // Baseline raw byte count for fair telemetry (the slice if ranged, else whole file)
     let baseline_bytes = if range.is_some() {
@@ -419,15 +430,28 @@ fn run_single(
             ReadMode::Minimal => filtered(FilterStrength::Minimal, &mut eff_mode),
             ReadMode::Aggressive => filtered(FilterStrength::Aggressive, &mut eff_mode),
             ReadMode::Outline => {
-                let outlined = byte_outline.unwrap_or_else(|| {
-                    outline::extract_outline(&strip_cr_lines(slice_lines), lang)
-                });
+                let outlined = match outline_range {
+                    Some((start, end)) => {
+                        outline::outline_overlapping(&strip_cr_lines(&all_lines), lang, start, end)
+                    }
+                    None => byte_outline.unwrap_or_else(|| {
+                        outline::extract_outline(&strip_cr_lines(slice_lines), lang)
+                    }),
+                };
+                let scope = match outline_range {
+                    Some((start, end)) => format!("lines {start}-{end} of {total_lines}"),
+                    None => format!("{total_lines} lines"),
+                };
                 if outlined.len() < 3 && mode == ReadMode::Auto {
                     eff_mode = ReadMode::Minimal;
                     filtered(FilterStrength::Minimal, &mut eff_mode)
                 } else if outlined.is_empty() {
+                    let place = match outline_range {
+                        Some((start, end)) => format!("lines {start}-{end} of {path}"),
+                        None => path.to_string(),
+                    };
                     vec![format!(
-                        "[trm: no outline symbols found in {path} ({total_lines} lines) — use --minimal or --raw]"
+                        "[trm: no outline symbols found in {place} ({total_lines} lines) — use --minimal or --raw]"
                     )]
                 } else {
                     let mut v = outlined;
@@ -437,7 +461,7 @@ fn run_single(
                         _ => ("symbol", "raw code"),
                     };
                     v.push(format!(
-                        "[trm: outline of {total_lines} lines ({}) — 'trm read {path} -r START-END' or '-s <{target}>' for {result}]",
+                        "[trm: outline of {scope} ({}) — 'trm read {path} -r START-END' or '-s <{target}>' for {result}]",
                         lang.name()
                     ));
                     if mode == ReadMode::Auto
@@ -594,12 +618,15 @@ fn skip_binary(file_bytes: Option<usize>) -> Result<(), String> {
 }
 
 enum RangeScan {
+    /// Keep the range's lines, and stop reading after them
     Selected,
-    Count,
+    /// Keep every line: an outline needs the symbols around the range
+    Whole,
+    /// Keep the range's lines, and fingerprint the whole file
     Fingerprint,
 }
 
-/// Scan the file once, keeping only the lines in `range`.
+/// Scan the file once, keeping the lines `scan` asks for.
 fn read_range(path: &str, range: LineRange, scan: RangeScan) -> Result<Input, String> {
     open_input(path)
         .and_then(|input| scan_range(BufReader::with_capacity(CHUNK_BYTES, input), range, scan))
@@ -629,8 +656,9 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
         if binary {
             break None;
         }
+        let whole = matches!(scan, RangeScan::Whole);
         for piece in chunk.split_inclusive(|&b| b == b'\n') {
-            if (range.start..=end).contains(&(newlines + 1)) {
+            if whole || (range.start..=end).contains(&(newlines + 1)) {
                 bytes.extend_from_slice(piece);
             }
             mid_line = !piece.ends_with(b"\n");
@@ -1539,11 +1567,13 @@ mod tests {
         assert_eq!(input.total_lines, None);
         assert_eq!(reader.into_inner().position(), 9);
 
-        for scan in [RangeScan::Count, RangeScan::Fingerprint] {
-            let input = scan_range(Cursor::new(data), range, scan).unwrap();
-            assert_eq!(input.total_lines, Some(3));
-            assert_eq!(input.bytes, b"two\r\n");
-        }
+        let input = scan_range(Cursor::new(data), range, RangeScan::Fingerprint).unwrap();
+        assert_eq!(input.total_lines, Some(3));
+        assert_eq!(input.bytes, b"two\r\n");
+        assert!(input.hash.is_some());
+        let input = scan_range(Cursor::new(data), range, RangeScan::Whole).unwrap();
+        assert_eq!(input.total_lines, Some(3));
+        assert_eq!(input.bytes, data);
     }
 
     #[test]
@@ -1555,7 +1585,7 @@ mod tests {
         };
         for scan in [
             RangeScan::Selected,
-            RangeScan::Count,
+            RangeScan::Whole,
             RangeScan::Fingerprint,
         ] {
             let input = scan_range(Cursor::new(&zeros), range, scan).unwrap();

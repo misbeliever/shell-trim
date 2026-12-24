@@ -21,6 +21,24 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
     }
 }
 
+/// The outline entries of the whole file whose lines overlap `start..=end` (1-based), so
+/// each keeps its own line numbers and extent, and a container stays with its members.
+pub fn outline_overlapping(
+    lines: &[&str],
+    lang: Language,
+    start: usize,
+    end: usize,
+) -> Vec<String> {
+    let mut entries = extract_outline(lines, lang);
+    entries.retain(|entry| {
+        entry
+            .split_once('|')
+            .and_then(|(range, _)| parse_outline_range(range.trim()))
+            .is_some_and(|(first, last)| first <= end && start <= last)
+    });
+    entries
+}
+
 /// Find 1-based inclusive `(start, end)` line ranges for declarations matching `symbol`.
 /// Prefers declarations that define the name, then ones that mention it as a whole word;
 /// falls back to case-insensitive substring matches.

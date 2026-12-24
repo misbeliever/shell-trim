@@ -101,6 +101,110 @@ fn swift_outline_extracts_types_marks_and_line_ranges() {
 }
 
 #[test]
+fn outline_of_a_range_uses_file_line_numbers_and_whole_symbols() {
+    let dir = temp_dir("outline_range");
+    let read = |path: &std::path::Path, args: &[&str]| {
+        let out = trm_command()
+            .args(["read", path.to_str().unwrap()])
+            .args(args)
+            .arg("--no-stats")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // fn fN spans lines 4N-3..4N-1, then a blank line
+    let rust = dir.join("many.rs");
+    let src: String = (1..=59)
+        .map(|i| format!("fn f{i}() {{\n    let x = {i};\n}}\n\n"))
+        .collect();
+    fs::write(&rust, &src).unwrap();
+
+    let outline = read(&rust, &["-r", "101-112", "--outline"]);
+    let entries: Vec<&str> = outline
+        .lines()
+        .filter(|l| !l.starts_with("[trm:"))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            "   L101-103| fn f26()",
+            "   L105-107| fn f27()",
+            "   L109-111| fn f28()"
+        ],
+        "{outline}"
+    );
+    assert!(
+        outline.contains("outline of lines 101-112 of 236 (rust)"),
+        "{outline}"
+    );
+    // A range starting or ending inside a symbol shows the whole symbol, with its real lines
+    let partial = read(&rust, &["-r", "102-106", "--outline"]);
+    assert!(partial.contains("L101-103| fn f26()"), "{partial}");
+    assert!(partial.contains("L105-107| fn f27()"), "{partial}");
+    assert!(
+        !partial.contains("f25") && !partial.contains("f28"),
+        "{partial}"
+    );
+    // The lines an entry names are the symbol's own
+    assert_eq!(
+        read(&rust, &["-r", "105-107"]),
+        "fn f27() {\n    let x = 27;\n}\n"
+    );
+    // An open-ended range runs to the end of the file
+    let tail = read(&rust, &["-r", "229-", "--outline"]);
+    assert!(
+        tail.contains("L229-231| fn f58()") && tail.contains("L233-235| fn f59()"),
+        "{tail}"
+    );
+    assert!(!tail.contains("f57"), "{tail}");
+
+    // A container stays when the range touches it; members outside the range do not
+    let nested = dir.join("nested.rs");
+    let mut src = String::from("struct S;\n\nimpl S {\n");
+    for i in 1..=5 {
+        src.push_str(&format!(
+            "    fn m{i}(&self) {{\n        let _ = {i};\n    }}\n"
+        ));
+    }
+    src.push_str("}\n");
+    fs::write(&nested, &src).unwrap();
+    let outline = read(&nested, &["-r", "7-9", "--outline"]);
+    assert!(outline.contains("L3-19| impl S"), "{outline}");
+    assert!(outline.contains("L7-9|   fn m2(&self)"), "{outline}");
+    for absent in ["struct S", "m1", "m3"] {
+        assert!(!outline.contains(absent), "{absent}: {outline}");
+    }
+
+    // Headings keep the file's numbers too
+    let md = dir.join("doc.md");
+    fs::write(&md, "# A\ntext\n## B\nmore\n# C\nx\n## D\ny\n").unwrap();
+    let outline = read(&md, &["-r", "5-8", "--outline"]);
+    let entries: Vec<&str> = outline
+        .lines()
+        .filter(|l| !l.starts_with("[trm:"))
+        .collect();
+    assert_eq!(
+        entries,
+        ["       L5-8| # C", "       L7-8| ## D"],
+        "{outline}"
+    );
+
+    // No symbol in the range says so, and names the range
+    let gap = read(&rust, &["-r", "104-104", "--outline"]);
+    assert!(
+        gap.contains("no outline symbols found in lines 104-104 of"),
+        "{gap}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn python_comments_docstrings_and_outline() {
     let dir = temp_dir("py_test");
     let file = dir.join("worker.py");

@@ -7,6 +7,10 @@
 - **Show as many matches as `--max` asks for.** `trm rg --max 30 x` still stopped at six matches per file, so it could show far fewer than 30. `--max N` now shows the first N matches and says how many it left out. `--per-file`, and a `per_file` you changed in the config, still apply. In a replay of 1,174 real `trm rg … | head -N` searches, `trm rg --max N` prints about 21% less than `head` does. Plain `trm rg` keeps its limits of 6 per file and 50 in total.
 - **Stop recommending `delta_ranges`.** `trm stats --recommend` and the dashboard suggested leaving out lines a session had already read, but `trm` cannot see when an agent cut its output. In a replay of 14 days of Codex sessions, 12% of the lines it would leave out had never reached the agent. The setting still works if you turn it on. The "Repeated lines" total in `trm stats` stays, and no longer says the session already had those lines.
 
+### Fixes
+
+- **Give an outline of a range the file's own line numbers.** `trm read big.rs -r 101-112 --outline` counted lines from the start of the range, so `fn f26()` at line 101 showed as `L1-3`, and reading `-r 1-3` next gave the wrong code. The outline now lists the symbols that overlap the range with their real lines, including a symbol that starts before the range or ends after it, and the classes or `impl` blocks that hold them. The note says which lines it covers: `outline of lines 101-112 of 236`.
+
 ## v0.3.39 — Exact Output for Pipes
 
 ### Fixes
