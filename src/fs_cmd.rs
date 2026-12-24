@@ -376,7 +376,7 @@ fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String], Vec<Token<'_>
 struct Noise<'a> {
     roots: &'a [String],
     /// The tests on a name or path that results were asked to pass.
-    named: Vec<(&'a str, &'a str)>,
+    named: Vec<(&'a str, String)>,
 }
 
 impl Noise<'_> {
@@ -400,7 +400,8 @@ impl Noise<'_> {
     /// `-name` asks for the folder itself, `-path` and `-regex` for what is in it too.
     fn names_folder_in(&self, below: &str, root: &str) -> bool {
         let name = below.rsplit('/').next().unwrap_or_default();
-        self.named.iter().any(|&(test, pattern)| {
+        self.named.iter().any(|(test, pattern)| {
+            let (test, pattern) = (*test, pattern.as_str());
             let named = |pattern: &str, dir: &str| {
                 NOISY_DIRS.contains(&dir) && names_folder(test, pattern, dir)
             };
@@ -415,8 +416,9 @@ impl Noise<'_> {
 }
 
 /// The name and path tests that are not negated and not there to `-prune` a folder from
-/// a search for something else, as in `-name target -prune -o -name '*.rs'`.
-fn named_tests<'a>(tokens: &[Token<'a>]) -> Vec<(&'a str, &'a str)> {
+/// a search for something else, as in `-name target -prune -o -name '*.rs'`. A regular
+/// expression is given as the path patterns it stands for.
+fn named_tests<'a>(tokens: &[Token<'a>]) -> Vec<(&'a str, String)> {
     let mut named = Vec::new();
     let mut outer = Vec::new();
     let (mut group_negated, mut negate) = (false, false);
@@ -439,7 +441,17 @@ fn named_tests<'a>(tokens: &[Token<'a>]) -> Vec<(&'a str, &'a str)> {
                     )
                     && !is_pruned_away(tokens, i)
                 {
-                    named.push((token, value));
+                    let test = match token {
+                        "-regex" => "-path",
+                        "-iregex" => "-ipath",
+                        _ => {
+                            named.push((token, value.to_string()));
+                            continue;
+                        }
+                    };
+                    let mut globs = regex_globs(value);
+                    globs.retain(|glob| NOISY_DIRS.iter().any(|dir| names_folder(test, glob, dir)));
+                    named.extend(globs.into_iter().map(|glob| (test, glob)));
                 }
             }
         }
@@ -502,9 +514,6 @@ fn names_folder(test: &str, pattern: &str, dir: &str) -> bool {
     } else {
         (pattern.to_string(), dir.to_string())
     };
-    if test.ends_with("regex") {
-        return regex_spells(&pattern, &dir);
-    }
     let pattern = mark_wildcards(&pattern);
     if test.ends_with("name") && !test.ends_with("wholename") {
         return glob_spells(&pattern, &dir);
@@ -521,36 +530,127 @@ fn names_folder(test: &str, pattern: &str, dir: &str) -> bool {
     })
 }
 
-/// Whether a regular expression has this folder's name as a word of its own. A character
-/// can be escaped or in a class, as in `\.git` and `[Tt]arget`.
-fn regex_spells(pattern: &str, dir: &str) -> bool {
-    let in_word = |c: char| c.is_alphanumeric() || "_-".contains(c);
-    pattern.char_indices().any(|(at, _)| {
-        let Some(after) = dir
-            .chars()
-            .try_fold(&pattern[at..], |rest, c| strip_regex_char(rest, c))
-        else {
-            return false;
-        };
-        // A dot goes on with the name, as in `dist.js`, unless it is repeated: `dist.*`
-        let extended = [".", "\\.", "[.]"].iter().any(|dot| {
-            after
-                .strip_prefix(dot)
-                .is_some_and(|a| a.starts_with(in_word))
-        });
-        !pattern[..at].ends_with(in_word) && !after.starts_with(in_word) && !extended
-    })
+/// More alternatives than this of a part of a regular expression are read as a wildcard.
+const MAX_REGEX_GLOBS: usize = 256;
+
+/// The path patterns a regular expression stands for, one for each choice it leaves:
+/// `.*/\.(git|venv)/.*` is `*/.git/*` or `*/.venv/*`. Read loosely, because `find` has
+/// several dialects: operators count with and without a backslash.
+fn regex_globs(regex: &str) -> Vec<String> {
+    let mut chars = regex.chars();
+    let mut globs = regex_choices(&mut chars);
+    while !chars.as_str().is_empty() {
+        globs.append(&mut regex_choices(&mut chars));
+    }
+    globs
 }
 
-/// The rest of the pattern after a character that is written as `c`, `\c` or `[c…]`.
-fn strip_regex_char(pattern: &str, c: char) -> Option<&str> {
-    if let Some((class, rest)) = pattern.strip_prefix('[').and_then(|p| p.split_once(']')) {
-        return (class.contains(c) && !class.starts_with('^')).then_some(rest);
+/// Reads up to the end of a group or of the expression.
+fn regex_choices(chars: &mut std::str::Chars) -> Vec<String> {
+    let wild = || vec!["*".to_string()];
+    let nothing = || vec![String::new()];
+    let mut done = Vec::new();
+    let mut branch = nothing();
+    // The last item, which a quantifier can still change
+    let mut item = nothing();
+    while let Some(mut c) = chars.next() {
+        let escaped = c == '\\';
+        if escaped {
+            c = chars.next().unwrap_or(c);
+        }
+        let next = match c {
+            ')' => break,
+            '|' => {
+                done.append(&mut join_choices(branch, &item));
+                (branch, item) = (nothing(), nothing());
+                continue;
+            }
+            '?' | '+' | '{' => {
+                let optional = match c {
+                    '{' => {
+                        let count = chars.as_str();
+                        chars.by_ref().find(|c| *c == '}');
+                        count.starts_with(['0', ','])
+                    }
+                    _ => c == '?',
+                };
+                item = repeat_choices(&item, optional, c != '?');
+                continue;
+            }
+            '*' if !escaped => {
+                item = repeat_choices(&item, true, true);
+                continue;
+            }
+            '(' => regex_choices(chars),
+            '[' if !escaped => regex_class(chars),
+            // A lone dot mostly stands for itself, as in `.*/.git/.*`
+            '.' if !escaped
+                && ["*", "+", "?", "{", "\\+", "\\?", "\\{"]
+                    .iter()
+                    .any(|repeat| chars.as_str().starts_with(repeat)) =>
+            {
+                wild()
+            }
+            '^' | '$' if !escaped => nothing(),
+            'b' | 'B' | '<' | '>' | '`' | '\'' if escaped => nothing(),
+            'w' | 'W' | 's' | 'S' | 'd' | 'D' | '1'..='9' if escaped => wild(),
+            _ => vec![glob_char(c)],
+        };
+        branch = join_choices(branch, &item);
+        item = next;
     }
-    pattern
-        .strip_prefix('\\')
-        .unwrap_or(pattern)
-        .strip_prefix(c)
+    done.append(&mut join_choices(branch, &item));
+    done
+}
+
+fn join_choices(branch: Vec<String>, item: &[String]) -> Vec<String> {
+    if branch.len() * item.len() > MAX_REGEX_GLOBS {
+        return branch.into_iter().map(|glob| glob + "*").collect();
+    }
+    branch
+        .iter()
+        .flat_map(|glob| item.iter().map(move |end| format!("{glob}{end}")))
+        .collect()
+}
+
+fn repeat_choices(item: &[String], optional: bool, repeats: bool) -> Vec<String> {
+    if item == ["*"] {
+        return item.to_vec();
+    }
+    let more = if repeats { "*" } else { "" };
+    let mut choices: Vec<String> = item.iter().map(|glob| format!("{glob}{more}")).collect();
+    if optional {
+        choices.push(String::new());
+    }
+    choices
+}
+
+/// The characters of a class, whose `[` is read already. A range, a named class or a
+/// negated one is a wildcard.
+fn regex_class(chars: &mut std::str::Chars) -> Vec<String> {
+    let mut class = String::new();
+    while let Some(c) = chars.next() {
+        if c == ']' && !matches!(class.as_str(), "" | "^") {
+            break;
+        }
+        class.push(c);
+        if c == '[' && chars.as_str().starts_with([':', '.', '=']) {
+            class.extend(chars.by_ref().take_while(|c| *c != ']'));
+        }
+    }
+    if class.starts_with('^') || class.contains('[') || class.trim_matches('-').contains('-') {
+        return vec!["*".to_string()];
+    }
+    class.chars().map(glob_char).collect()
+}
+
+/// A glob that matches just this character.
+fn glob_char(c: char) -> String {
+    if "*?[\\".contains(c) {
+        format!("\\{c}")
+    } else {
+        c.to_string()
+    }
 }
 
 /// Stands for any wildcard of a glob.

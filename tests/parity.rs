@@ -945,8 +945,8 @@ fn find_reads_a_bracket_class_in_a_regex_folder_name() {
         assert_find_shows_all(&dir, args);
     }
     for args in [
-        &["pkgs", "-regex", ".*/[^x]arget/.*rlib"][..],
-        &["pkgs", "-regex", ".*/[a-z]*/debug/.*"],
+        &["pkgs", "-regex", ".*/[a-z]*/debug/.*"][..],
+        &["pkgs", "-regex", ".*/[^/]*/debug/.*"],
         // The class goes on with the name: this asks for a file
         &[
             "pkgs",
@@ -956,6 +956,50 @@ fn find_reads_a_bracket_class_in_a_regex_folder_name() {
             "-name",
             "*.rlib",
         ],
+    ] {
+        assert_find_hides(&dir, 7, args);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_reads_the_choices_of_a_regex_folder_name() {
+    let dir = build_folders_fixture("find_regex_choices");
+    for i in 0..7 {
+        write(&dir, &format!("pkgs/p{i}/.git/HEAD"), "");
+        write(&dir, &format!("pkgs/p{i}/.venv/lib/x.py"), "");
+    }
+    for args in [
+        &["pkgs", "-regex", ".*/node_mod.*"][..],
+        &["pkgs", "-regex", ".*/node_[a-z]*/.*"],
+        &["pkgs", "-regex", r".*/node_[^/]*/dep"],
+        &["pkgs", "-regex", ".*/.*_modules/.*"],
+        &["pkgs", "-regex", ".*/[^x]arget/.*"],
+        &["pkgs", "-regex", r".*/target\(/.*\)*"],
+        &["-E", "pkgs", "-regex", ".*/targets?/.*"],
+        &["-E", "pkgs", "-regex", ".*/targets*/.*"],
+        &["-E", "pkgs", "-regex", ".*/targets{0,1}/.*"],
+        &["-E", "pkgs", "-regex", ".*/node_modules+/.*"],
+        &["-E", "pkgs", "-regex", r".*/\.(git|venv)/.*"],
+        &["-E", "pkgs", "-regex", r".*/(\.(git|venv)|target)(/.*)?"],
+        &["-E", "pkgs", "-regex", ".*/(node_)?modules/.*"],
+        &["-E", "pkgs", "-regex", "^pkgs/p[0-9]+/target(/.*)?$"],
+        &["-E", "pkgs", "-iregex", ".*/[N]ODE_MOD(ULE)?S?/.*"],
+        &[
+            "-E",
+            "pkgs",
+            "-regex",
+            ".*/[Nn][Oo][Dd][Ee]_[Mm][Oo][Dd][Uu][Ll][Ee][Ss]/.*",
+        ],
+    ] {
+        assert_find_shows_all(&dir, args);
+    }
+    for args in [
+        &["-E", "pkgs", "-regex", r".*\.(rlib|toml)"][..],
+        &["-E", "pkgs", "-regex", r".*/(debug|release)/.*"],
+        &["-E", "pkgs", "-regex", r".*/[^/]+/[^/]+/[^/]+\.rlib"],
+        &["-E", "pkgs", "-regex", r".*/([a-z]|[0-9])+\.(rlib|js)"],
+        &["-E", "pkgs", "-regex", r".*/target(s|ed)/.*|.*rlib"],
     ] {
         assert_find_hides(&dir, 7, args);
     }
