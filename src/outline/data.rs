@@ -1,15 +1,79 @@
+/// A line that can open or close a Markdown code block.
+struct Fence {
+    line: usize,
+    mark: char,
+    length: usize,
+    /// Nothing follows the marks, as after a closing fence.
+    bare: bool,
+}
+
+fn fence(line: usize, text: &str) -> Option<Fence> {
+    let text = text.trim();
+    let mark = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = text.trim_start_matches(mark);
+    let length = text.len() - rest.len();
+    // Backticks after the opening ones make it inline code
+    (length >= 3 && (mark == '~' || !rest.contains('`'))).then_some(Fence {
+        line,
+        mark,
+        length,
+        bare: rest.is_empty(),
+    })
+}
+
+/// Whether each line is in a fenced code block. As in CommonMark, a block ends at a bare
+/// fence of the same mark that is at least as long, except where the fences do not pair
+/// up that way: there, more is shown rather than hide the headings after a block.
+fn code_lines(lines: &[&str]) -> Vec<bool> {
+    let fences: Vec<Fence> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| fence(i, line))
+        .collect();
+    let mut code = vec![false; lines.len()];
+    let mut at = 0;
+    while let Some(open) = fences.get(at) {
+        let mut closing = (at + 1..fences.len())
+            .filter(|&k| fences[k].mark == open.mark && fences[k].length >= open.length);
+        let mut start = open.line;
+        let mut close = closing.next();
+        if let Some(inner) = close.filter(|&k| !fences[k].bare) {
+            // A fence with a language in this block. If two bare fences follow, it starts
+            // a block in this one. If one does, this block was never closed: that fence
+            // closes the other, and the text between the two may hold headings.
+            // Otherwise it can only be meant to close this one.
+            let mut next_bare = || closing.next().filter(|&k| fences[k].bare);
+            if let Some(bare) = next_bare() {
+                close = next_bare().or_else(|| {
+                    start = fences[inner].line;
+                    Some(bare)
+                });
+            }
+        }
+        let Some(close) = close else {
+            // Open to the end of the file, so some fences may have been paired wrong:
+            // only what is code by plain alternation too stays hidden
+            code[open.line..].fill(true);
+            let mut inside = false;
+            for (line, code) in lines.iter().zip(&mut code) {
+                let line = line.trim_start();
+                let fence = line.starts_with("```") || line.starts_with("~~~");
+                *code &= inside || fence;
+                inside ^= fence;
+            }
+            break;
+        };
+        code[start..=fences[close].line].fill(true);
+        at = close + 1;
+    }
+    code
+}
+
 pub(super) fn outline_markdown(lines: &[&str]) -> Vec<String> {
     let mut headings: Vec<(usize, usize, &str)> = Vec::new();
-    let mut in_fence = false;
-    for (i, raw) in lines.iter().enumerate() {
+    let code = code_lines(lines);
+    for (i, raw) in lines.iter().enumerate().filter(|&(i, _)| !code[i]) {
         let t = raw.trim_start();
-        if t.starts_with("```") || t.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
         if t.starts_with('#') {
             let level = t.bytes().take_while(|&b| b == b'#').count();
             if level <= 4 && t.as_bytes().get(level) == Some(&b' ') {

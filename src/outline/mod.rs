@@ -1369,6 +1369,88 @@ export class DataService {
         assert_symbols(&go, Language::Go, &[("Add", (1, 1)), ("Sub", (3, 4))]);
     }
 
+    fn markdown_headings(lines: &[&str]) -> Vec<String> {
+        extract_outline(lines, Language::Markdown)
+            .iter()
+            .map(|entry| entry.trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn markdown_fences_hold_other_fences_as_text() {
+        let nested = [
+            "## Setup",       // 1
+            "````markdown",   // 2
+            "```bash",        // 3
+            "# install",      // 4
+            "```",            // 5
+            "````",           // 6
+            "more",           // 7
+            "~~~text",        // 8
+            "```",            // 9
+            "# text",         // 10
+            "~~~~",           // 11
+            "```one line```", // 12
+            "## Deploy",      // 13
+            "```sh",          // 14
+            "```one line```", // 15
+            "# comment",      // 16
+            "```",            // 17
+            "## End",         // 18
+        ];
+        assert_eq!(
+            markdown_headings(&nested),
+            ["L1-12| ## Setup", "L13-17| ## Deploy", "L18-18| ## End"]
+        );
+    }
+
+    #[test]
+    fn badly_written_markdown_fences_hide_no_headings() {
+        // An example written with fences as long as the ones around it
+        let same_length = [
+            "```markdown",
+            "```bash",
+            "# comment",
+            "```",
+            "```",
+            "# After",
+        ];
+        assert_eq!(markdown_headings(&same_length), ["L6-6| # After"]);
+        // A closing fence is missing
+        let missing = [
+            "```bash", "ls", "# Before", "```bash", "# x", "```", "# After", "```bash", "# x",
+            "```",
+        ];
+        assert_eq!(
+            markdown_headings(&missing),
+            ["L3-6| # Before", "L7-10| # After"]
+        );
+        // A closing fence is shorter than the opening one, or of the other kind
+        for close in ["```", "~~~"] {
+            let shorter = ["````bash", "ls", close, "# After", "```", "# x", "```"];
+            assert_eq!(markdown_headings(&shorter), ["L4-7| # After"], "{close}");
+        }
+        // The same around an example that also holds a bare fence, so that pairing them
+        // leaves the last one open
+        let bare = [
+            "```markdown",
+            "```",
+            "x",
+            "```",
+            "```sh",
+            "ls",
+            "```",
+            "```",
+            "# After",
+        ];
+        assert_eq!(markdown_headings(&bare), ["L9-9| # After"]);
+        // Text after every closing fence
+        let text = [
+            "```bash", "ls", "``` done", "# After", "```sh", "ls", "``` done",
+        ];
+        assert_eq!(markdown_headings(&text), ["L4-7| # After"]);
+    }
+
     #[test]
     fn js_regexes_and_nested_templates_do_not_shift_depth() {
         let js = [
