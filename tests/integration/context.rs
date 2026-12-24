@@ -402,3 +402,74 @@ fn audit_context_offline_and_export_anon() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn context_audit_never_prints_control_characters_from_project_files() {
+    let dir = temp_dir("context_controls");
+    let home = dir.join("home");
+    let repo = dir.join("repo\u{1b}[8m");
+    let evil = "\u{1b}[2K\u{1b}]0;pwned\u{7}\u{9b}2J";
+    let skill = repo.join(".agents/skills/sk");
+    let plugin = home.join(format!(".gemini/config/plugins/plug{evil}"));
+    for folder in [
+        &skill,
+        &plugin,
+        &repo.join(".git"),
+        &repo.join(".cursor/rules"),
+    ] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(
+        skill.join("SKILL.md"),
+        format!("---\nname: sk{evil}\n---\n{}", "body text ".repeat(1000)),
+    )
+    .unwrap();
+    fs::write(plugin.join("plugin.json"), r#"{"disabled":true}"#).unwrap();
+    fs::write(
+        repo.join(format!(".cursor/rules/rule{evil}.mdc")),
+        "Always use the documented commands. ".repeat(300),
+    )
+    .unwrap();
+    // JSON escapes reach trm as real control characters
+    let escaped = r"\u001b[2K\u001b]0;pwned\u0007\u009b2J";
+    fs::write(
+        repo.join(".mcp.json"),
+        format!(
+            r#"{{"mcpServers":{{"srv{escaped}":{{"command":"sh{escaped}\nMCP servers (0 configured):"}},"far":{{"url":"https://x{escaped}"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let audit = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context", "--all"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for extra in [&[][..], &["--probe-mcp"], &["--json"]] {
+        let report = audit(extra);
+        // JSON must escape only the ASCII ones
+        let json = extra.contains(&"--json");
+        let bad = report
+            .chars()
+            .find(|c| c.is_control() && *c != '\n' && (c.is_ascii() || !json));
+        assert_eq!(bad, None, "{extra:?}: {report:?}");
+        assert_eq!(
+            report.matches("\nMCP servers (").count(),
+            usize::from(!json),
+            "{extra:?}: {report}"
+        );
+        for name in ["sk", "plug", "rule", "srv"] {
+            assert!(
+                report.contains(&format!(r"{name}\u")),
+                "{extra:?} {name}: {report}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

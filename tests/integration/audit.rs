@@ -931,3 +931,27 @@ fn audit_reports_what_codex_read_and_what_it_cut() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bypassed_commands_print_without_control_characters() {
+    let dir = temp_dir("audit_controls");
+    fs::write(
+        dir.join("s.jsonl"),
+        concat!(
+            r#"{"timestamp":"2020-01-01T00:00:01Z","message":{"model":"m\u001b[8m","content":[{"type":"tool_use","name":"Bash","input":{"command":"rg \"a\u001b]0;pwned\u0007\nb\" src"}}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let out = telemetry_command(&dir.join("events.jsonl"))
+        .env("TRM_AUDIT_DIR", format!("claude:{}", dir.display()))
+        .args(["audit", "--since", "all", "--bypasses", "--by-model"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let bad = text.chars().find(|c| c.is_control() && *c != '\n');
+    assert_eq!(bad, None, "{text:?}");
+    assert!(text.contains(r"a\u{1b}]0;pwned\u{7}"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}

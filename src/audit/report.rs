@@ -455,9 +455,9 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
                 outln!(
                     "  - {age}[{}/{}] ({}) {}",
                     s.agent,
-                    s.model,
+                    style::escape_controls(&s.model),
                     s.kind,
-                    preview
+                    style::escape_controls(&preview)
                 );
             }
         }

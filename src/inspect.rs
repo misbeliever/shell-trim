@@ -4,7 +4,7 @@ use std::io::{self, Read};
 
 use crate::cli::InspectOptions;
 use crate::json::{JsonParser, JsonValue};
-use crate::style::{Theme, fmt_compact, fmt_compact_signed};
+use crate::style::{Theme, escape_controls, fmt_compact, fmt_compact_signed};
 
 pub fn run(opts: &InspectOptions) -> Result<(), String> {
     let raw = if opts.path == "-" {
@@ -23,7 +23,8 @@ pub fn run(opts: &InspectOptions) -> Result<(), String> {
 }
 
 fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
-    let root = JsonParser::parse(raw).map_err(|e| format!("invalid JSON report: {e}"))?;
+    let mut root = JsonParser::parse(raw).map_err(|e| format!("invalid JSON report: {e}"))?;
+    escape_strings(&mut root);
     if root.as_object().is_none()
         || (root.get("stats").is_none() && root.get("trm_version").is_none())
     {
@@ -346,6 +347,21 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
     Ok(out)
 }
 
+/// A report can come from someone else: none of its names or values may drive the terminal.
+fn escape_strings(value: &mut JsonValue) {
+    match value {
+        JsonValue::Str(text) => *text = escape_controls(text),
+        JsonValue::Array(items) => items.iter_mut().for_each(escape_strings),
+        JsonValue::Object(entries) => {
+            for (key, value) in entries {
+                *key = escape_controls(key);
+                escape_strings(value);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn render_bucket_section(out: &mut String, title: &str, val: Option<&JsonValue>, theme: &Theme) {
     let Some(entries) = val.and_then(|v| v.as_object()) else {
         return;
@@ -466,6 +482,33 @@ mod tests {
         assert!(out.contains("~/app/foo.rs"));
         assert!(out.contains("Bypasses (1 total) (cat:1)"));
         assert!(out.contains("Top large passthroughs (1 total)"));
+    }
+
+    #[test]
+    fn control_characters_in_a_report_are_escaped() {
+        let evil = r"a\u001b[2K\u001b]0;pwned\u0007\n\u009b2J";
+        let report = r#"{"trm_version": "EVIL", "os": "EVIL", "arch": "EVIL",
+            "installed_agents": {"EVIL": "installed"},
+            "stats": {
+                "by_mode": {"EVIL": {"reads": 1}}, "by_agent": {"EVIL": {"reads": 1}},
+                "by_lang": {"EVIL": {"reads": 1, "outline_drilldown_pct": 50.0}}},
+            "runner_candidates": {"EVIL": 1},
+            "misses": [{"agent": "EVIL", "model": "EVIL", "first_mode": "EVIL", "followup_mode": "EVIL", "followup_range": "EVIL", "path": "EVIL"}],
+            "bypasses": [{"agent": "EVIL", "kind": "EVIL", "cmd": "EVIL"}],
+            "repeated_operations": [{"path": "EVIL", "match_kind": "EVIL", "suggestion": "EVIL"}],
+            "large_passthroughs": [{"lang": "EVIL", "path": "EVIL"}]
+        }"#;
+        let theme = Theme { color: false };
+        let out = render_report(&report.replace("EVIL", evil), &theme).unwrap();
+        let bad: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with('\u{9b}') || line.chars().any(char::is_control))
+            .collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+        assert!(
+            out.contains(r"a\u{1b}[2K\u{1b}]0;pwned\u{7}\n\u{9b}2J"),
+            "{out}"
+        );
     }
 
     #[test]
