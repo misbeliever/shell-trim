@@ -877,6 +877,33 @@ fn git_status_options_that_ask_for_the_long_form_print_it() {
 }
 
 #[test]
+fn git_status_help_is_the_text_git_prints() {
+    let dir = repository("git_status_help");
+    write(&dir, "edit", "changed\n");
+    for options in [
+        &["-h"][..],
+        &["--help-all"],
+        &["-bh"],
+        &["-bh1"],
+        &["-uno", "-h"],
+        &["edit", "-h"],
+    ] {
+        let args = [&["git", "status"], options].concat();
+        // Older versions of git print the same text and exit with 129
+        let native = run(&dir, "git", &args[1..]);
+        let ours = trm(&dir, &args);
+        assert!(
+            text(&native.stdout).starts_with("usage: git status"),
+            "{options:?}"
+        );
+        assert_eq!(text(&ours.stdout), text(&native.stdout), "{options:?}");
+        assert_eq!(text(&ours.stderr), text(&native.stderr), "{options:?}");
+        assert_eq!(ours.status.code(), native.status.code(), "{options:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn git_status_says_how_to_see_a_cut_list_and_all_shows_it() {
     let dir = repository("git_status_all");
     let many = |kind: &str, body: &str| {

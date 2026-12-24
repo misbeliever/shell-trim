@@ -130,7 +130,8 @@ fn has_short_status_flag(args: &[String]) -> bool {
             break;
         }
         // A format of the caller's own, or output that does not parse as the short form
-        // (long form, `!!` entries). Git takes unique prefixes of long names
+        // (long form, `!!` entries, usage text, manual). Git takes unique prefixes of long
+        // names
         let name = a.split('=').next().unwrap_or(a);
         if name.len() > 2
             && [
@@ -142,19 +143,17 @@ fn has_short_status_flag(args: &[String]) -> bool {
                 "--no-long",
                 "--no-porcelain",
                 "--no-short",
+                "--help-all",
             ]
             .iter()
             .any(|full| full.starts_with(name))
         {
             return true;
         }
-        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
-            let rest = &a[1..];
-            if rest.bytes().all(|b| b.is_ascii_alphabetic())
-                && (rest.contains('s') || rest.contains('z'))
-            {
-                return true;
-            }
+        // No value of `-u` or `-M` that git takes holds one of these letters, except
+        // `-ufalse`, and running git as it is stays right for that one
+        if a.starts_with('-') && !a.starts_with("--") && a.contains(['s', 'z', 'h']) {
+            return true;
         }
     }
     false
@@ -874,6 +873,12 @@ index 333..444 100644
         assert!(has_short_status_flag(&s(&["--porc=v2"])));
         assert!(has_short_status_flag(&s(&["--sho"])));
         assert!(has_short_status_flag(&s(&["--nul"])));
+        for help in ["-h", "-bh", "-bh1", "-h=1", "--help", "--help-all"] {
+            assert!(has_short_status_flag(&s(&[help])), "{help}");
+        }
+        assert!(has_short_status_flag(&s(&["-uno", "-h"])));
+        assert!(!has_short_status_flag(&s(&["--", "-h"])));
+        assert!(!has_short_status_flag(&s(&["-unormal", "-M50%"])));
         assert!(!has_short_status_flag(&s(&["--ignore-submodules"])));
         assert!(!has_short_status_flag(&s(&["--untracked-files=no"])));
     }
