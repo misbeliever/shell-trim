@@ -660,6 +660,166 @@ function after() {
     }
 
     #[test]
+    fn a_body_after_a_string_that_opens_with_a_bracket_is_kept() {
+        let kotlin = r#"class Json(val body: String = """{
+}""") : Base(body) {
+}
+class ParserTest {
+    fun parsesObject() = check("""{
+        "a": 1
+    }""") { result ->
+        assertEquals(1, result.a)
+    }
+    fun parse(body: String = """{
+        "a": 1
+    }""", other: String = """{
+    }""") {
+        use(decode(body))
+    }
+    fun String.chained() = """{
+        "a": ${items.map { it }}
+    }"""
+        .let {
+            use(it)
+        }
+    fun json() = """{
+        "a": ${items.map { it }}
+    }"""
+    fun last() {
+        x()
+    }
+}"#;
+        let lines: Vec<&str> = kotlin.lines().collect();
+        let expected = [
+            ("Json", (1, 3)),
+            ("ParserTest", (4, 28)),
+            ("parsesObject", (5, 9)),
+            ("parse", (10, 15)),
+            ("chained", (16, 21)),
+            ("json", (22, 24)),
+            ("last", (25, 27)),
+        ];
+        assert_symbols(&lines, Language::Kotlin, &expected);
+        let cpp = r#"struct A {
+  void parse(std::string body = R"({
+    "a": 1
+  })") {
+    decode(body);
+  }
+  void below(std::string body = R"({
+  })")
+  {
+    decode(body);
+  }
+  A(int b) : json(R"({
+    "a": 1
+  })"),
+    b(b) {
+    decode(json);
+  }
+  void last() {
+    x();
+  }
+};
+auto program = compile(R"(void first() {
+}
+void second() {
+}
+)", [] {
+  x();
+});"#;
+        let lines: Vec<&str> = cpp.lines().collect();
+        let expected = [
+            ("parse", (2, 6)),
+            ("below", (7, 11)),
+            ("A(int", (12, 17)),
+            ("last", (18, 20)),
+            ("first", (22, 23)),
+            ("second", (24, 25)),
+        ];
+        assert_symbols(&lines, Language::CLike, &expected);
+    }
+
+    #[test]
+    fn a_declaration_goes_on_after_a_string_in_it() {
+        let kotlin = r#"class A {
+    fun page(): String = """function a() {
+    }
+    function b() {
+    }"""
+        .trimIndent()
+    fun last() {
+        x()
+    }
+}"#;
+        let lines: Vec<&str> = kotlin.lines().collect();
+        let expected = [("page", (2, 6)), ("last", (7, 9))];
+        assert_symbols(&lines, Language::Kotlin, &expected);
+        let cs = r#"class A {
+    string Page() => """function a() {
+    }
+    function b() {
+    }
+    """;
+    void Last() {
+        X();
+    }
+}"#;
+        let lines: Vec<&str> = cs.lines().collect();
+        let expected = [("Page", (2, 6)), ("Last", (7, 9))];
+        assert_symbols(&lines, Language::CSharp, &expected);
+        // Nor does a declaration without a body end with a string in its parameters
+        let kotlin = r#"data class Json(val n: Int = one(), val text: String = """{
+    }""",
+    val other: Int
+)
+interface Reader {
+    fun read(text: String = """{
+    }""",
+        other: Int)
+    fun last() {
+    }
+}"#;
+        let lines: Vec<&str> = kotlin.lines().collect();
+        let expected = [
+            ("Json", (1, 4)),
+            ("Reader", (5, 11)),
+            ("read", (6, 8)),
+            ("last", (9, 10)),
+        ];
+        assert_symbols(&lines, Language::Kotlin, &expected);
+    }
+
+    #[test]
+    fn a_function_in_a_string_that_opens_where_another_ends_is_whole() {
+        let cpp = [
+            "const char* two = R\"(void main() {",
+            "  a();",
+            "}",
+            "struct S {",
+            ")\" R\"(void third() {",
+            "  c();",
+            "}",
+            "void fourth() {",
+            "}",
+            ")\";",
+            "const char* three = f(\"{\", R\"(void fifth() {",
+            "}",
+            "void sixth() {",
+            "}",
+            ")\");",
+        ];
+        let expected = [
+            ("main", (1, 3)),
+            ("third", (5, 7)),
+            ("fourth", (8, 9)),
+            ("fifth", (11, 12)),
+            ("sixth", (13, 14)),
+        ];
+        assert_symbols(&cpp, Language::CLike, &expected);
+    }
+
+    #[test]
     fn an_unclosed_bracket_in_a_csharp_string_hides_no_declarations() {
         let cs = [
             "class A {",
