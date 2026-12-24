@@ -906,10 +906,16 @@ fn git_status_says_how_to_see_a_cut_list_and_all_shows_it() {
     let native = native_status_groups(&git(&dir, &["status"]));
     assert_eq!(native.len(), 4);
 
-    let all = status(&["git", "--all", "status"]);
-    let groups: Vec<&str> = all.lines().filter(|l| l.contains("): ")).collect();
-    assert_eq!(groups, native);
-    assert!(!all.contains("[trm:"), "{all}");
+    for args in [
+        &["git", "--all", "status"][..],
+        &["git", "status", "--all"],
+        &["git", "status", "--all", "."],
+    ] {
+        let all = status(args);
+        let groups: Vec<&str> = all.lines().filter(|l| l.contains("): ")).collect();
+        assert_eq!(groups, native, "{args:?}");
+        assert!(!all.contains("[trm:"), "{all}");
+    }
 
     let cut = status(&["git", "status"]);
     assert_eq!(cut.matches(" more)").count(), 4, "{cut}");

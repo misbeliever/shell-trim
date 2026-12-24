@@ -393,7 +393,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             AllFlagMode::LeadingOnly,
             Command::Cargo,
         ),
-        "git" => parse_exec_trim("git", &args[1..], AllFlagMode::GitDiff, Command::Git),
+        "git" => parse_exec_trim("git", &args[1..], AllFlagMode::GitDiffStatus, Command::Git),
         "ls" => parse_exec_trim_allow_empty("ls", &args[1..], AllFlagMode::Anywhere, Command::Ls),
         "find" => {
             parse_exec_trim_allow_empty("find", &args[1..], AllFlagMode::Anywhere, Command::Find)
@@ -566,7 +566,7 @@ fn validate_install_target(s: &str) -> Result<(), String> {
 #[derive(Clone, Copy)]
 enum AllFlagMode {
     LeadingOnly,
-    GitDiff,
+    GitDiffStatus,
     Anywhere,
 }
 
@@ -619,8 +619,9 @@ where
             "--all" => {
                 let consume = match all_mode {
                     AllFlagMode::LeadingOnly => forwarded.is_empty(),
-                    AllFlagMode::GitDiff => {
-                        forwarded.is_empty() || git_subcommand(&forwarded) == Some("diff")
+                    AllFlagMode::GitDiffStatus => {
+                        forwarded.is_empty()
+                            || matches!(git_subcommand(&forwarded), Some("diff" | "status"))
                     }
                     AllFlagMode::Anywhere => true,
                 };
@@ -1188,6 +1189,13 @@ mod tests {
         };
         assert!(g_raw.raw);
         assert_eq!(g_raw.args, vec!["diff"]);
+
+        // Git status has no --all of its own, but a file may have that name
+        let Ok(Command::Git(status)) = parse(&s(&["git", "status", "--all", "--", "--all"])) else {
+            panic!("expected Git");
+        };
+        assert!(status.all);
+        assert_eq!(status.args, vec!["status", "--", "--all"]);
 
         // trm git log --all preserves git's own --all flag
         let Ok(Command::Git(g_log)) = parse(&s(&["git", "log", "--all"])) else {
