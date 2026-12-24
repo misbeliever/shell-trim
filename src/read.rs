@@ -155,7 +155,12 @@ fn run_single(
             let scan = if range_cache.is_some() {
                 RangeScan::Fingerprint
             } else if mode == ReadMode::Outline {
-                RangeScan::Whole
+                // Without an outline for the language, only the line count is needed
+                if Language::detect(path, opts.lang_override.as_deref()).supports_outline() {
+                    RangeScan::Whole
+                } else {
+                    RangeScan::Count
+                }
             } else {
                 RangeScan::Selected
             };
@@ -294,12 +299,14 @@ fn run_single(
     let slice_start_1based = range.map_or(1, |r| r.start);
     // An outline of a range is read from the whole file, so its symbols keep their own
     // line numbers and extents; every other range read holds only its own lines
-    let outline_range = range.filter(|_| mode == ReadMode::Outline).map(|r| {
-        (
-            r.start,
-            r.end.unwrap_or(all_lines.len()).min(all_lines.len()),
-        )
-    });
+    let outline_range = range
+        .filter(|_| mode == ReadMode::Outline && lang.supports_outline())
+        .map(|r| {
+            (
+                r.start,
+                r.end.unwrap_or(all_lines.len()).min(all_lines.len()),
+            )
+        });
     let slice_lines: &[&str] = match outline_range {
         Some((start, end)) => &all_lines[start - 1..end],
         None => &all_lines,
@@ -446,8 +453,11 @@ fn run_single(
                     eff_mode = ReadMode::Minimal;
                     filtered(FilterStrength::Minimal, &mut eff_mode)
                 } else if outlined.is_empty() {
-                    let place = match outline_range {
-                        Some((start, end)) => format!("lines {start}-{end} of {path}"),
+                    let place = match range {
+                        Some(r) => {
+                            let end = r.end.unwrap_or(total_lines).min(total_lines);
+                            format!("lines {}-{end} of {path}", r.start)
+                        }
                         None => path.to_string(),
                     };
                     vec![format!(
@@ -622,6 +632,8 @@ enum RangeScan {
     Selected,
     /// Keep every line: an outline needs the symbols around the range
     Whole,
+    /// Keep the range's lines, and count the file's
+    Count,
     /// Keep the range's lines, and fingerprint the whole file
     Fingerprint,
 }

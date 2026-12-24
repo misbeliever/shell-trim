@@ -23,20 +23,93 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
 
 /// The outline entries of the whole file whose lines overlap `start..=end` (1-based), so
 /// each keeps its own line numbers and extent, and a container stays with its members.
+/// A range inside a function also lists what is declared in it, which a whole-file
+/// outline steps over, and every YAML child key in the range is listed.
 pub fn outline_overlapping(
     lines: &[&str],
     lang: Language,
     start: usize,
     end: usize,
 ) -> Vec<String> {
-    let mut entries = extract_outline(lines, lang);
-    entries.retain(|entry| {
-        entry
-            .split_once('|')
-            .and_then(|(range, _)| parse_outline_range(range.trim()))
-            .is_some_and(|(first, last)| first <= end && start <= last)
-    });
-    entries
+    let overlaps = |(first, last): (usize, usize)| first <= end && start <= last;
+    let outlined = match lang {
+        Language::Yaml => data::outline_yaml_children(lines, usize::MAX),
+        _ => extract_outline(lines, lang),
+    };
+    let mut entries: Vec<(usize, usize, String)> = outlined
+        .into_iter()
+        .filter_map(|entry| {
+            let range = entry_range(&entry)?;
+            overlaps(range).then_some((range.0, range.1, entry))
+        })
+        .collect();
+    let brace = matches!(
+        lang,
+        Language::Swift
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Rust
+            | Language::Go
+            | Language::CLike
+    );
+    // Look inside the innermost symbol that holds the whole range, then inside what it
+    // holds, for as long as that finds more
+    let mut opened = Vec::new();
+    while let Some((first, last, indent)) = entries
+        .iter()
+        .filter(|(first, last, _)| {
+            brace
+                && *first <= start
+                && end <= *last
+                && last - first >= 2
+                && !opened.contains(&(*first, *last))
+        })
+        .min_by_key(|(first, last, _)| last - first)
+        .map(|(first, last, entry)| (*first, *last, entry_indent(entry)))
+    {
+        opened.push((first, last));
+        // The body: after the line that opens it, which follows any attributes and a
+        // signature over several lines, up to the symbol's last line
+        let Some(open) = (first - 1..last - 1).find(|&idx| lines[idx].contains('{')) else {
+            continue;
+        };
+        let body = &lines[open + 1..last - 1];
+        let known: Vec<usize> = entries.iter().map(|(first, ..)| *first).collect();
+        for entry in extract_outline(body, lang) {
+            let Some((sub_first, sub_last)) = entry_range(&entry) else {
+                continue;
+            };
+            let range = (sub_first + open + 1, sub_last + open + 1);
+            if !overlaps(range) || known.contains(&range.0) {
+                continue;
+            }
+            let text = entry.split_once("| ").map_or("", |(_, text)| text);
+            let label = if range.0 == range.1 {
+                format!("L{}", range.0)
+            } else {
+                format!("L{}-{}", range.0, range.1)
+            };
+            let indent = " ".repeat(indent + 2);
+            entries.push((range.0, range.1, format!("{label:>11}| {indent}{text}")));
+        }
+        // Document order; a container before what it holds
+        entries.sort_by_key(|(first, last, _)| (*first, std::cmp::Reverse(*last)));
+    }
+    entries.into_iter().map(|(.., entry)| entry).collect()
+}
+
+/// The lines an outline entry names, as `L5` or `L5-9` before its `|`
+fn entry_range(entry: &str) -> Option<(usize, usize)> {
+    entry
+        .split_once('|')
+        .and_then(|(range, _)| parse_outline_range(range.trim()))
+}
+
+/// How far an outline entry's text is indented
+fn entry_indent(entry: &str) -> usize {
+    entry
+        .split_once("| ")
+        .map_or(0, |(_, text)| text.len() - text.trim_start().len())
 }
 
 /// Find 1-based inclusive `(start, end)` line ranges for declarations matching `symbol`.

@@ -192,6 +192,11 @@ pub(super) fn yaml_entries(lines: &[&str]) -> Vec<YamlEntry> {
 }
 
 pub(super) fn outline_yaml(lines: &[&str]) -> Vec<String> {
+    outline_yaml_children(lines, YAML_CHILD_LIMIT)
+}
+
+/// The YAML outline, listing up to `child_limit` child paths of each large root key.
+pub(super) fn outline_yaml_children(lines: &[&str], child_limit: usize) -> Vec<String> {
     let entries = yaml_entries(lines);
     let mut out = Vec::new();
     let mut idx = 0;
@@ -222,7 +227,7 @@ pub(super) fn outline_yaml(lines: &[&str]) -> Vec<String> {
             .get(idx)
             .filter(|child| child.parent_start == Some(entry.start))
         {
-            if show_children && shown < YAML_CHILD_LIMIT {
+            if show_children && shown < child_limit {
                 out.push(format!(
                     "{:>11}|   {}",
                     yaml_range(child.start, child.end),

@@ -194,6 +194,71 @@ fn outline_of_a_range_uses_file_line_numbers_and_whole_symbols() {
         "{outline}"
     );
 
+    // Inside a function, what is declared in it, which a whole-file outline steps over
+    let inner = dir.join("inner.rs");
+    let mut src = String::from("#[test]\nfn main() {\n");
+    src.extend((0..30).map(|i| format!("    let a{i} = {i};\n")));
+    src.push_str("    fn helper() -> u32 {\n        1\n    }\n    struct Local;\n");
+    src.push_str("    impl Local {\n        fn get(&self) {}\n    }\n");
+    src.extend((0..30).map(|i| format!("    let b{i} = {i};\n")));
+    src.push_str("}\n");
+    fs::write(&inner, &src).unwrap();
+    let outline = read(&inner, &["-r", "33-41", "--outline"]);
+    let entries: Vec<&str> = outline
+        .lines()
+        .filter(|l| !l.starts_with("[trm:"))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            "      L1-70| fn main()",
+            "     L33-35|   fn helper() -> u32",
+            "        L36|   struct Local;",
+            "     L37-39|   impl Local",
+            "        L38|     fn get(&self) {}",
+        ],
+        "{outline}"
+    );
+    assert_eq!(
+        read(&inner, &["-r", "33-35"]),
+        "    fn helper() -> u32 {\n        1\n    }\n"
+    );
+    // … and deeper than the whole-file outline goes
+    let deep = dir.join("deep.rs");
+    fs::write(
+        &deep,
+        "mod a {\n    mod b {\n        impl X {\n            fn f() {}\n            fn g() {\n                let x = 1;\n            }\n        }\n    }\n}\n",
+    )
+    .unwrap();
+    let outline = read(&deep, &["-r", "5-7", "--outline"]);
+    assert!(outline.contains("L5-7|       fn g()"), "{outline}");
+    assert!(!outline.contains("fn f()"), "{outline}");
+
+    // Every YAML child key in the range, not only the first few of the file
+    let yaml = dir.join("big.yaml");
+    let mut src = String::from("root:\n");
+    src.extend((1..=30).map(|i| format!("  k{i}:\n    a: 1\n    b: 2\n")));
+    src.push_str("other: 1\n");
+    fs::write(&yaml, &src).unwrap();
+    let outline = read(&yaml, &["-r", "50-60", "--outline"]);
+    for key in ["root.k17", "root.k18", "root.k19", "root.k20"] {
+        assert!(outline.contains(key), "{key}: {outline}");
+    }
+    assert!(
+        !outline.contains("root.k16") && !outline.contains("root.k21"),
+        "{outline}"
+    );
+
+    // A language without an outline names the range too
+    let text = dir.join("notes.txt");
+    fs::write(&text, "a\nb\nc\nd\n").unwrap();
+    let none = read(&text, &["-r", "2-3", "--outline"]);
+    assert!(
+        none.contains("no outline symbols found in lines 2-3 of"),
+        "{none}"
+    );
+    assert!(none.contains("(4 lines)"), "{none}");
+
     // No symbol in the range says so, and names the range
     let gap = read(&rust, &["-r", "104-104", "--outline"]);
     assert!(
