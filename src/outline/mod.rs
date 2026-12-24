@@ -1323,6 +1323,66 @@ export class DataService {
     }
 
     #[test]
+    fn swift_conditional_lines_do_not_end_a_signature() {
+        let swift = [
+            "class Player:",                      // 1
+            "#if os(iOS)",                        // 2
+            "    UIView",                         // 3
+            "#else",                              // 4
+            "    NSView",                         // 5
+            "#endif",                             // 6
+            "{",                                  // 7
+            "    func play() {}",                 // 8
+            "}",                                  // 9
+            "func a() -> Int",                    // 10
+            "#if swift(>=6)",                     // 11
+            "where Int: Sendable",                // 12
+            "#elseif DEBUG",                      // 13
+            "#endif",                             // 14
+            "{ 1 }",                              // 15
+            "protocol P {",                       // 16
+            "    func b()",                       // 17
+            "    #if DEBUG",                      // 18
+            "    func c()",                       // 19
+            "    #else",                          // 20
+            "    func d(",                        // 21
+            "        #if os(iOS)",                // 22
+            "        x: Int",                     // 23
+            "        #endif",                     // 24
+            "    )",                              // 25
+            "    #endif",                         // 26
+            "}",                                  // 27
+            "#if os(iOS)",                        // 28
+            "class E: UIView",                    // 29
+            "#else",                              // 30
+            "class F: NSView",                    // 31
+            "#endif",                             // 32
+            "{",                                  // 33
+            "    func e() {}",                    // 34
+            "}",                                  // 35
+            "@_silgen_name(\"x\") func linked()", // 36
+            "#Preview {",                         // 37
+            "}",                                  // 38
+        ];
+        assert_symbols(
+            &swift,
+            Language::Swift,
+            &[
+                ("Player", (1, 9)),
+                ("play", (8, 8)),
+                ("a", (10, 15)),
+                ("P", (16, 27)),
+                ("b", (17, 17)),
+                ("c", (19, 19)),
+                ("d", (21, 25)),
+                ("F", (31, 35)),
+                ("e", (34, 34)),
+                ("linked", (36, 36)),
+            ],
+        );
+    }
+
+    #[test]
     fn a_signature_of_any_length_keeps_its_body() {
         let params = |line: &'static str| std::iter::repeat_n(line, 60);
         let check = |lang, before: &[&'static str], param, after: &[&'static str], name| {

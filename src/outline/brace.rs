@@ -234,7 +234,8 @@ fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, b
             _ => {}
         });
         let code = code.trim();
-        if code.is_empty() {
+        // Conditions stand between the parts of a signature as well as between members
+        if code.is_empty() || lang == Language::Swift && is_swift_condition(code) {
             continue;
         }
         if let Some((end, true)) = last
@@ -274,6 +275,12 @@ fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, b
     // The file ends with it
     last.filter(|&(_, complete)| complete && idx + SIGNATURE_SCAN_LINES >= lines.len())
         .map(|(end, _)| (end, false))
+}
+
+fn is_swift_condition(code: &str) -> bool {
+    ["#if", "#elseif", "#else", "#endif"]
+        .iter()
+        .any(|word| starts_with_kw(code, word))
 }
 
 /// Whether a line of Swift starts another declaration, or ends the type around it,
