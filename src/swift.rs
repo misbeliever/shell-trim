@@ -76,7 +76,7 @@ fn is_build_noise(trimmed: &str) -> bool {
     {
         return !mode.is_empty() && !mode.contains(' ');
     }
-    is_resolution_line(trimmed)
+    false
 }
 
 /// SwiftPM fetching and resolving a dependency: `Fetching <url>`, `Fetched <url> from
@@ -109,6 +109,9 @@ fn is_resolution_line(trimmed: &str) -> bool {
 #[derive(Default)]
 struct SwiftFilter {
     test: bool,
+    /// SwiftPM resolves dependencies before it builds: after that a `Fetching <path>`
+    /// line is the program's own
+    building: bool,
     passed: usize,
     xctest_summary: Option<String>,
 }
@@ -166,13 +169,15 @@ impl Filter for SwiftFilter {
             {
                 return Keep::Hide;
             }
-            // `Test Case '-[T testA]' passed (0.001 seconds).`, and `started.`
+            // `Test Case '-[T testA]' passed (0.001 seconds).` and `started.`; on Linux
+            // `Test Case 'T.testA' passed (0.001 seconds)` and `started at <date>`
             if let Some(rest) = trimmed.strip_prefix("Test Case '") {
-                if rest.contains("' passed (") && rest.ends_with(" seconds).") {
+                let took = rest.ends_with(" seconds).") || rest.ends_with(" seconds)");
+                if rest.contains("' passed (") && took {
                     self.passed += 1;
                     return Keep::Hide;
                 }
-                if rest.ends_with("' started.") {
+                if rest.ends_with("' started.") || rest.contains("' started at ") {
                     return Keep::Progress;
                 }
             }
@@ -183,8 +188,11 @@ impl Filter for SwiftFilter {
                 .strip_prefix("Build complete! (")
                 .is_some_and(|rest| rest.ends_with(')'));
         // Progress starts at the margin; indented text belongs to a diagnostic
-        let noise = !line.starts_with(char::is_whitespace)
-            && (is_build_noise(trimmed) || self.test && complete);
+        let margin = !line.starts_with(char::is_whitespace);
+        let progress = margin && is_build_noise(trimmed);
+        self.building |= progress;
+        let resolving = margin && !self.building && is_resolution_line(trimmed);
+        let noise = progress || resolving || margin && self.test && complete;
         if noise { Keep::Progress } else { Keep::Show }
     }
 
@@ -300,6 +308,8 @@ Test Suite 'T' passed at 2026-12-24 17:41:35.664.
 \u{25C7} Test example() started.
 \u{2714} Test example() passed after 0.001 seconds.
 \u{2714} Suite Things passed after 0.002 seconds.
+Test Case 'DemoTests.testLinux' started at 2026-12-24 17:41:35.583
+Test Case 'DemoTests.testLinux' passed (0.001 seconds)
 ";
         // What a build plugin or a test prints can start with the same words
         let theirs = "\
@@ -314,6 +324,8 @@ Building for production failed
 \u{2714} migrated 3 rows
 \u{25C7} waiting for the server
 Test Suite 'Helpers' is not a real suite
+Updating /var/lib/app/cache.db
+Fetching /api/v1/users/42
 ";
         for test in [false, true] {
             for stderr in [false, true] {
