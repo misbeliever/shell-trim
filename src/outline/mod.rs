@@ -660,6 +660,22 @@ function after() {
     }
 
     #[test]
+    fn an_unclosed_bracket_in_a_csharp_string_hides_no_declarations() {
+        let cs = [
+            "class A {",
+            "    void One() {",
+            "        Log($\"Hello {name\");",
+            "    }",
+            "    void Two() {",
+            "        Y();",
+            "    }",
+            "}",
+        ];
+        let expected = [("One", (2, 4)), ("Two", (5, 7))];
+        assert_symbols(&cs, Language::CSharp, &expected);
+    }
+
+    #[test]
     fn a_decorator_keeps_brackets_in_its_multiline_strings_to_itself() {
         let ts = "import { Component } from 'x';
 

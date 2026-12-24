@@ -47,8 +47,12 @@ struct Interpolation {
     quote: Quote,
     open: u8,
     close: u8,
-    /// Brackets of the same kind opened inside it.
+    /// Brackets of the same kind opened inside it, or of any kind in C#.
     nested: usize,
+    /// `{` opened inside it.
+    blocks: usize,
+    /// It cannot go on: a `;` came outside a block.
+    broken: bool,
 }
 
 /// What starts at a byte of code.
@@ -125,6 +129,15 @@ impl Scanner {
         mut part: impl FnMut(Kind, Range<usize>, usize),
     ) {
         self.unclosed_regexes = 0;
+        if self.lang == Language::CSharp && self.comment == 0 {
+            // A `}` that closes a string's code has the string's end after it. If it has
+            // not, it closes a block, and the string was left open in a line above
+            let closes = line.trim_start().starts_with('}') && !line.contains('"');
+            let stray = |i: &Interpolation| closes && i.blocks == 0 && !i.quote.multiline;
+            if self.quote.is_none() && self.interpolations.last().is_some_and(stray) {
+                self.drop_interpolations(|_| true);
+            }
+        }
         let mut at = 0;
         while at < line.len() {
             let before = self.interpolations.len();
@@ -136,13 +149,23 @@ impl Scanner {
         }
         // A string that cannot go on ends here, closed or not
         let ends = |quote: &Quote| !quote.multiline && !line.ends_with('\\');
+        let csharp = self.lang == Language::CSharp;
         if self.quote.as_ref().is_some_and(ends) {
             self.quote = None;
+            if csharp {
+                // Its quote was the end of the string around it: `$"Hello {name"`
+                self.interpolations.pop();
+            }
         }
-        // Code in a C# string can go on even if the string cannot
-        if self.lang != Language::CSharp
-            && let Some(outermost) = self.interpolations.iter().position(|i| ends(&i.quote))
-        {
+        // Code in a C# string can go on even if the string cannot, but not in a directive
+        let goes_on = csharp && !line.trim_start().starts_with('#');
+        self.drop_interpolations(|i| ends(&i.quote) && !(goes_on && !i.broken));
+    }
+
+    /// Leaves the outermost string on one line whose code has ended, and all in it.
+    fn drop_interpolations(&mut self, ended: impl Fn(&Interpolation) -> bool) {
+        let ended = |i: &Interpolation| !i.quote.multiline && ended(i);
+        if let Some(outermost) = self.interpolations.iter().position(ended) {
             self.interpolations.truncate(outermost);
             self.quote = None;
         }
@@ -165,6 +188,12 @@ impl Scanner {
                 if let Some(inside) = self.interpolations.last_mut() {
                     // A `:` ends C# code unless it is in brackets of any kind
                     let any = self.lang == Language::CSharp;
+                    match b[i] {
+                        b'{' => inside.blocks += 1,
+                        b'}' => inside.blocks = inside.blocks.saturating_sub(1),
+                        b';' if inside.blocks == 0 => inside.broken = true,
+                        _ => {}
+                    }
                     if b[i] == inside.open || any && matches!(b[i], b'(' | b'[') {
                         inside.nested += 1;
                     } else if b[i] == inside.close || any && matches!(b[i], b')' | b']') {
@@ -436,8 +465,18 @@ impl Scanner {
                     open,
                     close,
                     nested: 0,
+                    blocks: 0,
+                    broken: false,
                 });
                 return next + 1;
+            }
+            // Too few quotes to end a C# raw string are passed at once: there may be many
+            if self.lang == Language::CSharp && quote.count >= 3 && b[i] == b'"' {
+                let run = b[i..].iter().take_while(|c| **c == b'"').count();
+                if run < quote.count {
+                    i += run;
+                    continue;
+                }
             }
             // A Kotlin raw string ends at the last three of a run of quotes
             if self.lang == Language::Kotlin && quote.count == 3 && b[i] == b'"' {
@@ -696,6 +735,35 @@ mod tests {
     }
 
     #[test]
+    fn an_unclosed_bracket_in_a_csharp_string_ends_with_its_statement() {
+        check(
+            Language::CSharp,
+            &[
+                "Log($‹\"Hello {›name‹\");›",
+                "} «// yes»",
+                "Log($@‹\"Hello {›name‹\");›",
+                "} «// yes»",
+                "Log($‹\"{›Name(‹\"a\"›); «// yes»",
+                "} «// yes»",
+                "#error $‹\"{› foo(",
+                "}} «// yes»",
+                "Log($‹\"Hello {›Name(x",
+                "} «// yes»",
+                "e = ‹'\"'›; «// yes»",
+                // These do go on: code in brackets, a block with statements, or neither
+                "f = $‹\"{›Join(‹\", \"›,",
+                "  items)‹} // no\"›; «// yes»",
+                "g = $‹\"{›items.Select(i => {",
+                "  var x = i; «// yes»",
+                "  return ‹\"}\"›; })‹} // no\"›; «// yes»",
+                "h = $‹\"{›a",
+                "  + b",
+                "‹} // no\"›; «// yes»",
+            ],
+        );
+    }
+
+    #[test]
     fn any_text_is_read_whole_and_in_linear_time() {
         let bits = [
             "\"", "'", "`", "/", "*", "\\", "#", "r", "${", "}", "(", ")", "é", "🦀", " ", "a",
@@ -728,5 +796,10 @@ mod tests {
                 assert!(start.elapsed().as_secs() < 5, "{lang:?} {bit}");
             }
         }
+        // A run of quotes that is one too short to close the string
+        let quotes = "\"".repeat(100_000);
+        let start = std::time::Instant::now();
+        marked(Language::CSharp, &[&quotes, &format!("{} x", &quotes[1..])]);
+        assert!(start.elapsed().as_secs() < 5, "raw string");
     }
 }
