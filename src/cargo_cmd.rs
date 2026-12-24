@@ -112,6 +112,19 @@ fn is_status_line(line: &str) -> bool {
             && version.is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
             && words.next().is_none_or(|more| more.starts_with('('))
     };
+    // `serde v1.0.100 -> v1.0.200`, as a lockfile change, then nothing or ` (…)`
+    let changed = || {
+        let mut words = rest.splitn(5, ' ');
+        let name = words.next().unwrap_or_default();
+        let mut version = || words.next().and_then(|v| v.strip_prefix('v'));
+        let numbered =
+            |v: Option<&str>| v.is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
+        !name.is_empty()
+            && numbered(version())
+            && words.next() == Some("->")
+            && numbered(words.next().and_then(|v| v.strip_prefix('v')))
+            && words.next().is_none_or(|more| more.starts_with('('))
+    };
     // `1 crate` or `3 crates`, then more
     let counted = || {
         rest.split_once(' ').is_some_and(|(n, more)| {
@@ -121,16 +134,29 @@ fn is_status_line(line: &str) -> bool {
     };
     line.len() - text.len() + verb.len() == 12
         && match verb {
-            "Compiling" | "Checking" | "Fresh" | "Adding" => versioned(),
+            "Compiling" | "Checking" | "Fresh" | "Adding" | "Removing" | "Unchanged" => versioned(),
+            "Downgrading" => changed(),
             // `serde v1.0.219`, or `3 crates (1.2 MB) in 0.52s`
             "Downloaded" => versioned() || counted(),
-            "Finished" => rest.starts_with('`') && rest.contains("` profile ["),
+            // `` `dev` profile [unoptimized] target(s) in 0.4s``, before Cargo 1.77
+            // `dev [unoptimized] target(s) in 0.4s`
+            "Finished" => {
+                rest.starts_with('`') && rest.contains("` profile [")
+                    || rest.split_once(" [").is_some_and(|(profile, more)| {
+                        !profile.is_empty()
+                            && profile
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                            && more.contains("] target(s) in ")
+                    })
+            }
             "Running" => ["unittests ", "tests/", "benches/", "`"]
                 .iter()
                 .any(|p| rest.starts_with(p)),
             "Doc-tests" => !rest.is_empty() && !rest.contains(' '),
             "Updating" => {
-                rest.ends_with(" index")
+                changed()
+                    || rest.ends_with(" index")
                     || ["git repository `", "git submodule `"]
                         .iter()
                         .any(|p| rest.starts_with(p))
@@ -182,9 +208,12 @@ impl Filter for CargoFilter {
     fn line(&mut self, stderr: bool, line: &str) -> Keep {
         let trimmed = line.trim();
         if stderr || self.merged {
-            // Every line of a build script's output is its own, however it looks. It
-            // ends at Cargo's next line that is not indented.
-            if self.in_build_output && !line.is_empty() && !line.starts_with(' ') {
+            // Every line of a build script's output is its own. It ends at Cargo's next
+            // line that is not indented, or at its next status line, as with
+            // `--keep-going`; a script line laid out just as that is taken for one.
+            if self.in_build_output
+                && (!line.is_empty() && !line.starts_with(' ') || is_status_line(line))
+            {
                 self.in_build_output = false;
             }
             self.in_build_output |= matches!(trimmed, "--- stdout" | "--- stderr");
@@ -378,6 +407,15 @@ test result: FAILED. 1 passed; 1 failed
             " Downloading crates ...",
             "  Downloaded serde v1.0.219",
             "    Blocking waiting for file lock on build directory",
+            // Lockfile changes
+            "    Updating serde v1.0.100 -> v1.0.200",
+            " Downgrading serde v1.0.200 -> v1.0.100",
+            "    Removing serde v1.0.100",
+            "   Unchanged serde v1.0.100 (available: v1.0.200)",
+            "      Adding serde v1.0.219 (available: v1.0.220)",
+            // Cargo before 1.77
+            "    Finished test [unoptimized + debuginfo] target(s) in 1.00s",
+            "    Finished release [optimized] target(s) in 2.30s",
         ] {
             assert!(is_status_line(line), "{line:?}");
         }
@@ -390,6 +428,10 @@ test result: FAILED. 1 passed; 1 failed
             "     Running the payment job",
             "   Doc-tests demo and more",
             "     Warning something",
+            "    Updating serde from v1 to v2",
+            "    Updating serde v1.0.100 -> soon",
+            "    Finished the job [now] target(s) in 1s",
+            "    Finished test [unoptimized]",
             "",
         ] {
             assert!(!is_status_line(line), "{line:?}");
@@ -404,7 +446,6 @@ Caused by:
   process didn't exit successfully: `/w/target/debug/build/bs-1/build-script-build` (exit status: 101)
   --- stdout
   Running `cc -c foo.c`
-   Compiling demo v0.1.0 (/w)
 
   --- stderr
   Checking for libfoo... not found
@@ -441,6 +482,26 @@ warning: build failed, waiting for other jobs to finish...
                 };
                 assert_eq!(out, expected, "test={test} merged={merged}");
             }
+        }
+    }
+
+    #[test]
+    fn a_build_script_block_ends_at_cargos_next_status_line() {
+        // With `--keep-going`, Cargo goes on building with no unindented line between
+        let raw = "  --- stderr
+  Checking for libfoo... not found
+   Compiling b v0.1.0 (/w/b)
+  Checking for libbar... found
+   Compiling c v0.1.0 (/w/c)
+";
+        for (merged, stderr) in [(false, true), (true, false)] {
+            let mut filter = CargoFilter::new(false);
+            filter.merged = merged;
+            assert_eq!(
+                filtered(&mut filter, &[(stderr, raw)], false),
+                "  --- stderr\n  Checking for libfoo... not found\n  Checking for libbar... found\n",
+                "merged={merged}"
+            );
         }
     }
 

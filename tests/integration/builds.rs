@@ -211,7 +211,6 @@ fn a_failing_build_script_shows_all_its_output_live() {
     // Lines a configure step prints, each starting with a word Cargo uses
     let printed = [
         "Running `cc -c foo.c`",
-        " Compiling demo v0.1.0 (/w)",
         "Checking for libfoo... not found",
         "Compiling native code failed",
         "Updating config",
@@ -220,7 +219,7 @@ fn a_failing_build_script_shows_all_its_output_live() {
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            let print = if i < 2 { "println" } else { "eprintln" };
+            let print = if i < 1 { "println" } else { "eprintln" };
             format!("    {print}!({line:?});\n")
         })
         .collect();
