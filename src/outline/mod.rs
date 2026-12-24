@@ -791,6 +791,90 @@ interface Reader {
     }
 
     #[test]
+    fn fields_in_a_js_string_are_not_methods() {
+        let ts = "const USER = gql`
+  query User($id: ID!) {
+    user(id: $id) {
+      posts(first: 10) {
+        id
+      }
+    }
+    viewer(role: ADMIN) {
+      id
+    }
+  }
+`;
+const LOAD = gql`{
+  user(
+    id: $id
+  ) {
+    id
+  }
+}`;
+class Api {
+  static shader = `
+void main() {
+  run();
+}
+`;
+  static schema = gql`
+    type Query {
+      user(id: ID!): User
+    }
+  `;
+  user(id) {
+    return id;
+  }
+}
+const css = `
+  &:hover {
+    @include breakpoint(md) {
+    }
+    @supports not (x: y) {
+    }
+  }
+`;
+const code = `
+  const a = {};
+  {
+    describe('a', () => {
+    });
+  }
+  export class Store
+    extends Base
+  {
+    user(id: string) {
+    }
+    #hidden(id) {
+    }
+  }
+`;
+const short = `class Short {
+  run() {
+  }
+}`;
+function user(id) {
+  return id;
+}";
+        let lines: Vec<&str> = ts.lines().collect();
+        let expected = [
+            "L20-34| class Api",
+            "L22-24|   void main()",
+            "L31-33|   user(id)",
+            "L49-56| export class Store",
+            "L52-53|   user(id: string)",
+            "L54-55|   #hidden(id)",
+            "L59-60|   run()",
+            "L62-64| function user(id)",
+        ];
+        for lang in [Language::TypeScript, Language::JavaScript] {
+            let outline = extract_outline(&lines, lang);
+            let entries: Vec<_> = outline.iter().map(|entry| entry.trim_start()).collect();
+            assert_eq!(entries, expected);
+        }
+    }
+
+    #[test]
     fn a_function_in_a_string_that_opens_where_another_ends_is_whole() {
         let cpp = [
             "const char* two = R\"(void main() {",

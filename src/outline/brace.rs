@@ -23,11 +23,60 @@ struct LineInfo {
     strings: usize,
     /// `{` minus `}` in that string before this line, but never less than 0.
     text_depth: i32,
+    /// The outermost block open in that string before this line.
+    text_block: Option<TextBlock>,
     /// Each `{` and `}` in strings, with the string it is in.
     text_braces: Vec<(usize, u8)>,
     /// The string that opens on it and goes on after it: its byte and how many
     /// `text_braces` come before it.
     opened: Option<(usize, usize)>,
+}
+
+/// A block in a string: the line and byte of its `{`, and of where the string starts.
+#[derive(Clone, Copy)]
+struct TextBlock {
+    open: (usize, usize),
+    string: (usize, usize),
+}
+
+impl TextBlock {
+    /// Whether a JS class opens it, whose `{` may be some lines below its name.
+    fn is_class(&self, lines: &[&str]) -> bool {
+        let (mut idx, end) = self.open;
+        let mut head = &lines[idx][..end];
+        for _ in 0..SIGNATURE_MAX_LINES {
+            if idx == self.string.0 {
+                head = &head[self.string.1..];
+            }
+            // The name is near, and a line may be long
+            let mut from = head.len().saturating_sub(200);
+            while !head.is_char_boundary(from) {
+                from += 1;
+            }
+            head = &head[from..];
+            if head.match_indices("class").any(|(at, word)| {
+                let (before, after) = (head[..at].trim_end(), &head[at + word.len()..]);
+                let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+                // `the class {` in a comment is none, nor is `.class {`
+                let last = before.rsplit(|c| !part(c)).next().unwrap_or("");
+                (last.is_empty() || JS_MODIFIERS.contains(&last) || last == "return")
+                    && !head[..at].ends_with(|c| part(c) || matches!(c, '.' | '#' | '@' | '-'))
+                    && (after.is_empty() || after.starts_with(char::is_whitespace))
+            }) {
+                return true;
+            }
+            let start = head.trim();
+            let goes_on = start.is_empty()
+                || starts_with_kw(start, "extends")
+                || starts_with_kw(start, "implements");
+            if !goes_on || idx == self.string.0 {
+                return false;
+            }
+            idx -= 1;
+            head = lines[idx];
+        }
+        false
+    }
 }
 
 impl LineInfo {
@@ -51,7 +100,8 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
     let mut scanner = Scanner::new(lang);
     // For each open string
     let mut text_depths: Vec<i32> = Vec::new();
-    let scan = |line: &&str| {
+    let mut text_blocks: Vec<TextBlock> = Vec::new();
+    let scan = |(idx, line): (usize, &&str)| {
         let in_comment = scanner.in_comment();
         let string = if scanner.in_text() {
             scanner.strings()
@@ -59,6 +109,7 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
             0
         };
         let text_depth = text_depths.last().map_or(0, |depth| *depth);
+        let text_block = text_blocks.last().copied();
         let mut strings = scanner.strings();
         let mut text_braces = Vec::new();
         // For each open string, where it opened on this line
@@ -69,10 +120,22 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
             strings = strings.min(inside);
             text_depths.resize(inside, 0);
             openings.resize(inside, (start, text_braces.len()));
+            let string = (idx, start);
+            text_blocks.resize(
+                inside,
+                TextBlock {
+                    open: string,
+                    string,
+                },
+            );
             if kind == Kind::Text {
-                for brace in text.bytes().filter(|c| matches!(c, b'{' | b'}')) {
+                let bytes = text.bytes().enumerate();
+                for (at, brace) in bytes.filter(|(_, c)| matches!(c, b'{' | b'}')) {
                     text_braces.push((inside, brace));
                     let depth = &mut text_depths[inside - 1];
+                    if brace == b'{' && *depth == 0 {
+                        text_blocks[inside - 1].open = (idx, start + at);
+                    }
                     *depth = (*depth + if brace == b'{' { 1 } else { -1 }).max(0);
                 }
             }
@@ -98,6 +161,7 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
             }
         });
         text_depths.resize(scanner.strings(), 0);
+        text_blocks.truncate(scanner.strings());
         let strings = strings.min(scanner.strings());
         let opened = openings.last().copied();
         LineInfo {
@@ -110,11 +174,12 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
             string,
             strings,
             text_depth: if string > 0 { text_depth } else { 0 },
+            text_block: text_block.filter(|_| string > 0 && text_depth > 0),
             text_braces,
             opened: opened.filter(|_| scanner.in_text() && strings < scanner.strings()),
         }
     };
-    lines.iter().map(scan).collect()
+    lines.iter().enumerate().map(scan).collect()
 }
 
 /// Where the parameter list whose `(` is at byte `open` of line `idx` closes: that line,
@@ -865,16 +930,28 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             continue;
         }
 
+        // Directly in a block of a JS string, `name(…) {` is a method only if that block is
+        // a class: a field in a GraphQL query looks the same. One level deeper, the rules
+        // leave out methods and nothing else.
+        let js = matches!(lang, Language::TypeScript | Language::JavaScript);
+        let block = info[i]
+            .text_block
+            .filter(|_| js && string.0 > 0 && level == 1);
+        let rules = match block {
+            Some(block) if !block.is_class(lines) => 2,
+            _ => level,
+        };
+
         let declares = level <= 2 && !in_comment;
         let mut kind = if declares {
-            classify_brace_line(trimmed, lang, level)
+            classify_brace_line(trimmed, lang, rules)
         } else {
             DeclKind::None
         };
         let mut sig_end = i;
         if declares && matches!(kind, DeclKind::None | DeclKind::Callable) {
             let found = match lang {
-                Language::TypeScript | Language::JavaScript => js_signature_end(lines, i, level)
+                Language::TypeScript | Language::JavaScript => js_signature_end(lines, i, rules)
                     .or_else(|| {
                         let open = lines[i].find('(').filter(|_| kind == DeclKind::Callable)?;
                         let (end, rest) = params_end(lines, lang, i, open)?;
