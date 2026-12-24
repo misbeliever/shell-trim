@@ -101,9 +101,12 @@ fn log_identity(path: &str) -> (String, Language) {
     (path, lang)
 }
 
-pub fn run(opts: &ReadOptions) -> Result<(), String> {
+/// Reads every file, as `cat` does: one that fails is reported and does not stop the
+/// others.
+pub fn run(opts: &ReadOptions) -> Result<ExitCode, String> {
     let config = OnceCell::new();
     let multi = opts.paths.len() > 1;
+    let mut code = ExitCode::SUCCESS;
     for (idx, path) in opts.paths.iter().enumerate() {
         if multi {
             let header = if idx == 0 {
@@ -113,9 +116,19 @@ pub fn run(opts: &ReadOptions) -> Result<(), String> {
             };
             crate::output::write(header.as_bytes())?;
         }
-        run_single(path, opts, &config)?;
+        let Err(error) = run_single(path, opts, &config) else {
+            continue;
+        };
+        // Output that cannot be written ends the read
+        if !multi || crate::output::write_failed() {
+            return Err(error);
+        }
+        // What was printed for the file comes before its error
+        crate::output::write_flush(b"")?;
+        eprintln!("trm read: {error}");
+        code = ExitCode::FAILURE;
     }
-    Ok(())
+    Ok(code)
 }
 
 fn run_single(

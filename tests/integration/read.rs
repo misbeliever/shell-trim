@@ -2423,3 +2423,92 @@ fn kotlin_string_templates_hold_code_not_comments() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_failed_file_does_not_stop_a_read_of_several() {
+    let dir = temp_dir("read_several");
+    fs::write(dir.join("a.rs"), "fn alpha() {}\n").unwrap();
+    fs::write(dir.join("b.rs"), "fn beta() {}\nfn end() {}\n").unwrap();
+    fs::write(dir.join("c.rs"), "fn gamma() {}\n").unwrap();
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .arg("read")
+            .args(args)
+            .arg("--no-stats")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
+    let (code, stdout, stderr) = run(&["a.rs", "missing.rs", "b.rs", "gone.rs"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stdout,
+        "==> a.rs <==\nfn alpha() {}\n\n==> missing.rs <==\n\n==> b.rs <==\nfn beta() {}\nfn end() {}\n\n==> gone.rs <==\n"
+    );
+    let errors: Vec<&str> = stderr.lines().collect();
+    assert_eq!(errors.len(), 2, "{stderr}");
+    assert!(errors[0].starts_with("trm read: cannot read 'missing.rs'"));
+    assert!(errors[1].starts_with("trm read: cannot read 'gone.rs'"));
+
+    let (code, stdout, stderr) = run(&["a.rs", "b.rs", "c.rs", "-s", "beta"]);
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains("fn beta() {}"), "{stdout}");
+    assert!(stdout.contains("==> c.rs <=="), "{stdout}");
+    for file in ["a.rs", "c.rs"] {
+        assert!(
+            stderr.contains(&format!("symbol 'beta' not found in '{file}'")),
+            "{stderr}"
+        );
+    }
+
+    let (code, _, stderr) = run(&["a.rs", "b.rs"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_of_several_files_stops_when_its_output_is_closed() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let dir = temp_dir("read_several_closed");
+    let big = dir.join("big.txt");
+    // Every chunk ends with a line, so that no text waits in a buffer to fail once more
+    fs::write(&big, "7 bytes\n".repeat(100_000)).unwrap();
+    // Opening it blocks until someone writes, so a read that goes on never ends
+    let fifo = dir.join("fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let mut child = trm_command()
+        .args(["read", "--raw", "--no-stats"])
+        .args([&big, &fifo])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The first file is being printed when the reader goes away
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 1000]).unwrap();
+    drop(stdout);
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed().as_secs() > 20 {
+            child.kill().unwrap();
+            panic!("went on after its output was closed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty(), "{out:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

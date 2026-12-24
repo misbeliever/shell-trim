@@ -1252,6 +1252,576 @@ export class DataService {
     }
 
     #[test]
+    fn swift_requirements_without_a_body_end_where_they_end() {
+        let swift = [
+            "protocol P: AnyObject {",                    // 1
+            "    func a()",                               // 2
+            "    var b: Int { get }",                     // 3
+            "    func c() // {",                          // 4
+            "    @discardableResult",                     // 5
+            "    func d(_ x: [Int]) async throws -> Int", // 6
+            "",                                           // 7
+            "    /// Doc {",                              // 8
+            "    func many(",                             // 9
+            "        x: Int,",                            // 10
+            "        var y: Int,",                        // 11
+            "        z: @escaping (Int) -> Void",         // 12
+            "    ) async throws -> [String]",             // 13
+            "    // note",                                // 14
+            "    static func make<T>(_ t: T) ->",         // 15
+            "        @Sendable () -> T",                  // 16
+            "        where T: Sendable,",                 // 17
+            "              T: Hashable",                  // 18
+            "    init(id: Int)",                          // 19
+            "    subscript(i: Int) -> Int { get }",       // 20
+            "    func last()",                            // 21
+            "}",                                          // 22
+            "struct S {",                                 // 23
+            "    var body: Data?",                        // 24
+            "    func open(",                             // 25
+            "        f: () -> Void = {",                  // 26
+            "        },",                                 // 27
+            "        g: Int",                             // 28
+            "    )",                                      // 29
+            "        async throws",                       // 30
+            "        -> Int",                             // 31
+            "        where Int: Sendable",                // 32
+            "    {",                                      // 33
+            "        1",                                  // 34
+            "    }",                                      // 35
+            "    func next()",                            // 36
+            "",                                           // 37
+            "    // the body",                            // 38
+            "    {",                                      // 39
+            "    }",                                      // 40
+            "}",                                          // 41
+            "@_silgen_name(\"x\") func linked() -> Int",  // 42
+            "func after() {",                             // 43
+            "}",                                          // 44
+        ];
+        assert_symbols(
+            &swift,
+            Language::Swift,
+            &[
+                ("P", (1, 22)),
+                ("a", (2, 2)),
+                ("c", (4, 4)),
+                ("d", (5, 6)),
+                ("many", (8, 13)),
+                ("make", (15, 18)),
+                ("init", (19, 19)),
+                ("subscript", (20, 20)),
+                ("last", (21, 21)),
+                ("S", (23, 41)),
+                ("body", (24, 24)),
+                ("open", (25, 35)),
+                ("next", (36, 40)),
+                ("linked", (42, 42)),
+                ("after", (43, 44)),
+            ],
+        );
+    }
+
+    #[test]
+    fn swift_conditional_lines_do_not_end_a_signature() {
+        let swift = [
+            "class Player:",                      // 1
+            "#if os(iOS)",                        // 2
+            "    UIView",                         // 3
+            "#else",                              // 4
+            "    NSView",                         // 5
+            "#endif",                             // 6
+            "{",                                  // 7
+            "    func play() {}",                 // 8
+            "}",                                  // 9
+            "func a() -> Int",                    // 10
+            "#if swift(>=6)",                     // 11
+            "where Int: Sendable",                // 12
+            "#elseif DEBUG",                      // 13
+            "#endif",                             // 14
+            "{ 1 }",                              // 15
+            "protocol P {",                       // 16
+            "    func b()",                       // 17
+            "    #if DEBUG",                      // 18
+            "    func c()",                       // 19
+            "    #else",                          // 20
+            "    func d(",                        // 21
+            "        #if os(iOS)",                // 22
+            "        x: Int",                     // 23
+            "        #endif",                     // 24
+            "    )",                              // 25
+            "    #endif",                         // 26
+            "}",                                  // 27
+            "#if os(iOS)",                        // 28
+            "class E: UIView",                    // 29
+            "#else",                              // 30
+            "class F: NSView",                    // 31
+            "#endif",                             // 32
+            "{",                                  // 33
+            "    func e() {}",                    // 34
+            "}",                                  // 35
+            "@_silgen_name(\"x\") func linked()", // 36
+            "#Preview {",                         // 37
+            "}",                                  // 38
+        ];
+        assert_symbols(
+            &swift,
+            Language::Swift,
+            &[
+                ("Player", (1, 9)),
+                ("play", (8, 8)),
+                ("a", (10, 15)),
+                ("P", (16, 27)),
+                ("b", (17, 17)),
+                ("c", (19, 19)),
+                ("d", (21, 25)),
+                ("F", (31, 35)),
+                ("e", (34, 34)),
+                ("linked", (36, 36)),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_signature_of_any_length_keeps_its_body() {
+        let params = |line: &'static str| std::iter::repeat_n(line, 60);
+        let check = |lang, before: &[&'static str], param, after: &[&'static str], name| {
+            let mut lines = before.to_vec();
+            lines.extend(params(param));
+            lines.extend(after);
+            let end = lines.len();
+            assert_symbols(&lines, lang, &[(name, (1, end))]);
+        };
+        let rust_end = [") -> u32", "where", "    u8: Copy,", "{", "    1", "}"];
+        check(
+            Language::Rust,
+            &["pub fn many("],
+            "    a: [u8; 2],",
+            &rust_end,
+            "many",
+        );
+        check(
+            Language::Rust,
+            &["struct Wide("],
+            "    u8,",
+            &[");"],
+            "Wide",
+        );
+        check(
+            Language::Rust,
+            &["impl<T> Tr for Big<T>", "where"],
+            "    T: Copy,",
+            &["{", "}"],
+            "Big",
+        );
+        let swift_end = [") -> Int {", "    1", "}"];
+        check(
+            Language::Swift,
+            &["func many("],
+            "    a: Int,",
+            &swift_end,
+            "many",
+        );
+        let go_end = [") (x interface{}, err error) {", "\treturn", "}"];
+        check(Language::Go, &["func many("], "\ta int,", &go_end, "many");
+        // Go functions written in assembly have no body
+        let go = ["func Add(a, b int) int", "", "func Sub() {", "}"];
+        assert_symbols(&go, Language::Go, &[("Add", (1, 1)), ("Sub", (3, 4))]);
+    }
+
+    #[test]
+    fn rust_macros_in_parentheses_list_the_items_in_them() {
+        for (open, close) in [("(", ");"), ("[", "];")] {
+            let first = format!("macro_rules! ops {open}");
+            let lines = [
+                &first,                       // 1
+                "    ($($t:ident),*) => {$(", // 2
+                "        impl Op for $t {",   // 3
+                "            fn run(self) {", // 4
+                "                self.0",     // 5
+                "            }",              // 6
+                "        }",                  // 7
+                "    )*}",                    // 8
+                close,                        // 9
+                "fn after() {}",              // 10
+            ];
+            assert_symbols(
+                &lines,
+                Language::Rust,
+                &[("ops", (1, 9)), ("Op", (3, 7)), ("after", (10, 10))],
+            );
+            let lines = [
+                &first,
+                "    ($t:ident) => (",
+                "        impl $t {",
+                "            fn run(self) {",
+                "                self.0",
+                "            }",
+                "        }",
+                "    )",
+                close,
+            ];
+            assert_symbols(&lines, Language::Rust, &[("ops", (1, 9)), ("run", (4, 6))]);
+        }
+    }
+
+    #[test]
+    fn rust_signatures_that_never_end_are_read_quickly() {
+        let table = "fn op<i>(a: u8, b: Vec<u8>) -> u8,\n".repeat(20_000);
+        let unclosed = "impl f<i> < < (\n)\n".repeat(20_000);
+        let open = "pub fn op(\n".repeat(20_000);
+        let types = "impl Foo<u8>,\n".repeat(20_000);
+        for text in [table, unclosed, open, types] {
+            let text = format!("m! {{\n{text}}}\n");
+            let lines: Vec<&str> = text.lines().collect();
+            let start = std::time::Instant::now();
+            assert_eq!(extract_outline(&lines, Language::Rust).len(), 20_000);
+            let took = start.elapsed();
+            assert!(took.as_secs() < 5, "{} took {took:?}", lines[1]);
+        }
+        // An `impl` or a `fn` in a type starts no item
+        let lines = [
+            "fn a() ->",                             // 1
+            "    impl Fn(u8) -> Result<",            // 2
+            "        impl Copy,",                    // 3
+            "        Foo<{ 1 }>,",                   // 4
+            "    >",                                 // 5
+            "where",                                 // 6
+            "    fn(u8) -> u8: Copy,",               // 7
+            "    unsafe extern \"C\" fn(u8): Copy,", // 8
+            "{",                                     // 9
+            "}",                                     // 10
+            "struct S(",                             // 11
+            "    pub fn(u8),",                       // 12
+            "    pub u8,",                           // 13
+            ");",                                    // 14
+        ];
+        assert_symbols(&lines, Language::Rust, &[("a", (1, 10)), ("S", (11, 14))]);
+    }
+
+    #[test]
+    fn rust_braces_in_const_arguments_open_no_body() {
+        let lines = [
+            "impl<T, const N: usize> Tr for Foo<T, { N }>", // 1
+            "where",                                        // 2
+            "    T: Copy,",                                 // 3
+            "{",                                            // 4
+            "    fn push<const M: usize>(self) -> Matrix<{ M + 1 }>", // 5
+            "    where",                                    // 6
+            "        [(); M + 1]: Sized,",                  // 7
+            "        Is<{ (M < 3) && M << 1 > 2 }>: Yes,",  // 8
+            "    {",                                        // 9
+            "        body();",                              // 10
+            "    }",                                        // 11
+            "    fn wide(",                                 // 12
+            "        f: impl Fn(u8) -> Foo<",               // 13
+            "            u8,",                              // 14
+            "            { 1 + 1 },",                       // 15
+            "        >,",                                   // 16
+            "    ) -> [u8; { 1 << 2 }] {",                  // 17
+            "        body();",                              // 18
+            "    }",                                        // 19
+            "    fn required() -> Foo<u8, { 1 }>;",         // 20
+            "    fn last() where u8: Copy, {",              // 21
+            "        body();",                              // 22
+            "    }",                                        // 23
+            "}",                                            // 24
+            "struct Def<const N: usize = { 1 }>",           // 25
+            "where",                                        // 26
+            "    u8: Copy,",                                // 27
+            "{",                                            // 28
+            "    a: u8,",                                   // 29
+            "}",                                            // 30
+        ];
+        assert_symbols(
+            &lines,
+            Language::Rust,
+            &[
+                ("Tr", (1, 24)),
+                ("push", (5, 11)),
+                ("wide", (12, 19)),
+                ("required", (20, 20)),
+                ("last", (21, 23)),
+                ("Def", (25, 30)),
+            ],
+        );
+    }
+
+    fn markdown_headings(lines: &[&str]) -> Vec<String> {
+        extract_outline(lines, Language::Markdown)
+            .iter()
+            .map(|entry| entry.trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn markdown_fences_hold_other_fences_as_text() {
+        let nested = [
+            "## Setup",       // 1
+            "````markdown",   // 2
+            "```bash",        // 3
+            "# install",      // 4
+            "```",            // 5
+            "````",           // 6
+            "more",           // 7
+            "~~~text",        // 8
+            "```",            // 9
+            "# text",         // 10
+            "~~~~",           // 11
+            "```one line```", // 12
+            "## Deploy",      // 13
+            "```sh",          // 14
+            "```one line```", // 15
+            "# comment",      // 16
+            "```",            // 17
+            "## End",         // 18
+        ];
+        assert_eq!(
+            markdown_headings(&nested),
+            ["L1-12| ## Setup", "L13-17| ## Deploy", "L18-18| ## End"]
+        );
+    }
+
+    #[test]
+    fn badly_written_markdown_fences_hide_no_headings() {
+        // An example written with fences as long as the ones around it
+        let same_length = [
+            "```markdown",
+            "```bash",
+            "# comment",
+            "```",
+            "```",
+            "# After",
+        ];
+        assert_eq!(markdown_headings(&same_length), ["L6-6| # After"]);
+        // A closing fence is missing. The second one may also be meant to close the first
+        // block, so what follows it stays visible, but not the text of the first block
+        let missing = [
+            "```bash", "ls", "# Before", "```bash", "# x", "```", "# After", "```bash", "# x",
+            "```",
+        ];
+        assert_eq!(
+            markdown_headings(&missing),
+            ["L5-6| # x", "L7-8| # After", "L9-10| # x"]
+        );
+        // A closing fence is shorter than the opening one, or of the other kind
+        for close in ["```", "~~~"] {
+            let shorter = ["````bash", "ls", close, "# After", "```", "# x", "```"];
+            assert_eq!(markdown_headings(&shorter), ["L4-7| # After"], "{close}");
+        }
+        // The same around an example that also holds a bare fence, so that pairing them
+        // leaves the last one open
+        let bare = [
+            "```markdown",
+            "```",
+            "x",
+            "```",
+            "```sh",
+            "ls",
+            "```",
+            "```",
+            "# After",
+        ];
+        assert_eq!(markdown_headings(&bare), ["L9-9| # After"]);
+        // Text after every closing fence
+        let text = [
+            "```bash", "ls", "``` done", "# After", "```sh", "ls", "``` done",
+        ];
+        assert_eq!(markdown_headings(&text), ["L4-7| # After"]);
+    }
+
+    #[test]
+    fn markdown_examples_hold_any_number_of_code_blocks() {
+        let blocks = [
+            "# Doc",       // 1
+            "## Example",  // 2
+            "```markdown", // 3
+            "# Title",     // 4
+            "```bash",     // 5
+            "# list",      // 6
+            "```",         // 7
+            "## Usage",    // 8
+            "```[lang]",   // 9
+            "# run",       // 10
+            "```",         // 11
+            "## Notes",    // 12
+            "```bash",     // 13
+            "run",         // 14
+            "```",         // 15
+            "end",         // 16
+            "```",         // 17
+            "## After",    // 18
+            "text",        // 19
+        ];
+        assert_eq!(
+            markdown_headings(&blocks),
+            ["L1-19| # Doc", "L2-17| ## Example", "L18-19| ## After"]
+        );
+        // Without a fence left over, the example was never closed
+        let mut open = blocks;
+        open[16] = "";
+        assert_eq!(
+            markdown_headings(&open),
+            [
+                "L1-5| # Doc",
+                "L2-5| ## Example",
+                "L6-9| # list",
+                "L8-9| ## Usage",
+                "L10-19| # run",
+                "L12-17| ## Notes",
+                "L18-19| ## After",
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_examples_open_with_any_name_of_the_language_or_none() {
+        let example = |open: &'static str| {
+            vec![
+                "# Doc",       // 1
+                "## Template", // 2
+                open,          // 3
+                "# Title",     // 4
+                "```bash",     // 5
+                "ls",          // 6
+                "```",         // 7
+                "## Usage",    // 8
+                "```bash",     // 9
+                "run",         // 10
+                "```",         // 11
+                "end",         // 12
+                "```",         // 13
+                "## After",    // 14
+                "```sh",       // 15
+                "plain",       // 16
+                "```",         // 17
+            ]
+        };
+        for open in [
+            "```Markdown",
+            "``` MD",
+            "```{.markdown}",
+            "```{.md .numberLines}",
+            "```",
+            "```text",
+            "```Text",
+        ] {
+            assert_eq!(
+                markdown_headings(&example(open)),
+                ["L1-17| # Doc", "L2-13| ## Template", "L14-17| ## After"],
+                "{open}"
+            );
+        }
+        // Without a fence left over, or with several, the first block may never have been
+        // closed, so what may be a real heading is shown
+        for open in ["```", "```text"] {
+            let mut lines = example(open);
+            lines[14] = "```";
+            assert!(
+                markdown_headings(&lines).contains(&"L8-13| ## Usage".to_string()),
+                "{open}"
+            );
+            lines[12] = "";
+            assert!(
+                markdown_headings(&lines).contains(&"L8-13| ## Usage".to_string()),
+                "{open}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_of_an_unclosed_markdown_code_block_is_no_heading() {
+        let unclosed = [
+            "## Code",
+            "```python",
+            "def a():",
+            "    # one",
+            "    pass",
+            "",
+            "```python",
+            "# two",
+            "b()",
+            "```",
+            "## After",
+        ];
+        // The second block may be the text after the first
+        assert_eq!(
+            markdown_headings(&unclosed),
+            ["L1-7| ## Code", "L8-11| # two", "L11-11| ## After"]
+        );
+        // A language after the marks does not close a block, however many bare fences follow
+        let language = [
+            "```sh",
+            "ls",
+            "```sh",
+            "ls",
+            "```",
+            "```python",
+            "x",
+            "```sh",
+            "# a",
+            "```",
+            "# Text",
+            "```",
+            "x",
+            "```",
+        ];
+        assert_eq!(markdown_headings(&language), ["L11-14| # Text"]);
+    }
+
+    #[test]
+    fn text_after_a_markdown_closing_fence_hides_no_later_heading() {
+        // The next block starts with a bare fence, so two bare ones follow
+        for close in ["```bash", "``` <!-- end -->", "``` done"] {
+            let bare = [
+                "# Setup", "```bash", "ls", close, "# Usage", "```", "plain", "```", "# API",
+            ];
+            assert_eq!(
+                markdown_headings(&bare),
+                ["L1-4| # Setup", "L5-8| # Usage", "L9-9| # API"],
+                "{close}"
+            );
+            // The bare block's closing fence has text too, before another bare block
+            let again = [
+                "```bash", "ls", close, "# Usage", "```", "plain", close, "# API", "```", "x",
+                "```", "# End",
+            ];
+            assert_eq!(
+                markdown_headings(&again),
+                ["L4-7| # Usage", "L8-11| # API", "L12-12| # End"],
+                "{close}"
+            );
+        }
+        // Closing marks at the end of a line of text
+        let inline = [
+            "```x = 1", "y = 2```", "text", "```x = 1", "y = 2```", "# Two", "```", "plain", "```",
+            "# End",
+        ];
+        assert_eq!(markdown_headings(&inline), ["L6-9| # Two", "L10-10| # End"]);
+    }
+
+    #[test]
+    fn a_stray_markdown_fence_hides_no_later_heading() {
+        // A template in a shorter fence than the example in it, closed after its end
+        let template = [
+            "```markdown",
+            "# Template",
+            "```",
+            "````",
+            "```sh",
+            "````",
+            "## Changes",
+            "```",
+            "## Guidelines",
+            "```",
+        ];
+        assert_eq!(
+            markdown_headings(&template),
+            ["L7-8| ## Changes", "L9-10| ## Guidelines"]
+        );
+    }
+
+    #[test]
     fn js_regexes_and_nested_templates_do_not_shift_depth() {
         let js = [
             "export function isUrl(s) {",
