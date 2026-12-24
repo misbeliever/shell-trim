@@ -197,6 +197,71 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
     assert!(!stderr.contains("fixture_passes"), "{diagnostics}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_failing_build_script_shows_all_its_output_live() {
+    let project = temp_dir("cargo_build_script_fixture");
+    fs::create_dir(project.join("src")).unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"bs-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    // Lines a configure step prints, each starting with a word Cargo uses
+    let printed = [
+        "Running `cc -c foo.c`",
+        " Compiling demo v0.1.0 (/w)",
+        "Checking for libfoo... not found",
+        "Compiling native code failed",
+        "Updating config",
+    ];
+    let body: String = printed
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let print = if i < 2 { "println" } else { "eprintln" };
+            format!("    {print}!({line:?});\n")
+        })
+        .collect();
+    fs::write(
+        project.join("build.rs"),
+        format!("fn main() {{\n{body}    panic!(\"missing libfoo\");\n}}\n"),
+    )
+    .unwrap();
+    let target = project.join("target");
+    let separate = trm_command()
+        .current_dir(&project)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["cargo", "build", "--offline"])
+        .output()
+        .unwrap();
+    // Both streams through one pipe, as in an agent's capture
+    let merged = common::test_command("sh")
+        .current_dir(&project)
+        .env("CARGO_TARGET_DIR", &target)
+        .args(["-c", &format!("'{}' cargo build --offline 2>&1", trm_bin())])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&project).unwrap();
+
+    for (label, out, text) in [
+        ("stderr", &separate, &separate.stderr),
+        ("merged", &merged, &merged.stdout),
+    ] {
+        let text = String::from_utf8_lossy(text);
+        assert_eq!(out.status.code(), Some(101), "{label}:\n{text}");
+        for line in printed {
+            assert!(
+                text.contains(&format!("  {line}\n")),
+                "{label}: {line}\n{text}"
+            );
+        }
+        assert!(text.contains("missing libfoo"), "{label}:\n{text}");
+        assert!(!text.contains("Compiling bs-fixture"), "{label}:\n{text}");
+    }
+}
+
 /// A stand-in `cargo` and `swift`, run by `sh`, and the `PATH` that finds them.
 #[cfg(unix)]
 fn fake_build_tools(label: &str, script: &str) -> (PathBuf, String) {

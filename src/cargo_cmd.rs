@@ -95,22 +95,6 @@ fn trim_cargo_fmt(raw: &str) -> String {
     summary
 }
 
-fn is_cargo_progress(trimmed: &str) -> bool {
-    trimmed.starts_with("Compiling ")
-        || trimmed.starts_with("Checking ")
-        || trimmed.starts_with("Downloading ")
-        || trimmed.starts_with("Downloaded ")
-        || trimmed.starts_with("Updating ")
-        || trimmed.starts_with("Locking ")
-        || trimmed.starts_with("Adding ")
-        || trimmed.starts_with("Fresh ")
-        || trimmed.starts_with("Blocking waiting for file lock")
-        || trimmed.starts_with("Running unittests ")
-        || trimmed.starts_with("Running tests/")
-        || trimmed.starts_with("Running `")
-        || trimmed.starts_with("Doc-tests ")
-}
-
 /// Whether this is one of Cargo's progress lines exactly as Cargo prints them: its verb
 /// right-aligned to 12 columns and followed by what Cargo writes after that verb, as in
 /// `   Compiling demo v0.1.0 (/w)`.
@@ -128,19 +112,33 @@ fn is_status_line(line: &str) -> bool {
             && version.is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
             && words.next().is_none_or(|more| more.starts_with('('))
     };
+    // `1 crate` or `3 crates`, then more
+    let counted = || {
+        rest.split_once(' ').is_some_and(|(n, more)| {
+            n.parse::<usize>().is_ok()
+                && (more.starts_with("crate ") || more.starts_with("crates "))
+        })
+    };
     line.len() - text.len() + verb.len() == 12
         && match verb {
-            "Compiling" | "Checking" | "Fresh" | "Downloaded" | "Adding" => versioned(),
+            "Compiling" | "Checking" | "Fresh" | "Adding" => versioned(),
+            // `serde v1.0.219`, or `3 crates (1.2 MB) in 0.52s`
+            "Downloaded" => versioned() || counted(),
             "Finished" => rest.starts_with('`') && rest.contains("` profile ["),
             "Running" => ["unittests ", "tests/", "benches/", "`"]
                 .iter()
                 .any(|p| rest.starts_with(p)),
             "Doc-tests" => !rest.is_empty() && !rest.contains(' '),
-            "Updating" => rest.ends_with(" index"),
+            "Updating" => {
+                rest.ends_with(" index")
+                    || ["git repository `", "git submodule `"]
+                        .iter()
+                        .any(|p| rest.starts_with(p))
+            }
             "Locking" => {
                 rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains(" package")
             }
-            "Downloading" => rest.starts_with("crates"),
+            "Downloading" => rest.starts_with("crates") || counted(),
             "Blocking" => rest.starts_with("waiting for file lock"),
             _ => false,
         }
@@ -162,6 +160,9 @@ struct CargoFilter {
     /// Both streams come through one pipe
     merged: bool,
     in_failures: bool,
+    /// In a failing build script's output, which Cargo prints indented under
+    /// `--- stdout` and `--- stderr`
+    in_build_output: bool,
     saw_result: bool,
     passed: usize,
     failed: usize,
@@ -180,16 +181,27 @@ impl CargoFilter {
 impl Filter for CargoFilter {
     fn line(&mut self, stderr: bool, line: &str) -> Keep {
         let trimmed = line.trim();
-        // From one pipe, only a line laid out as Cargo's status, outside a failure, is
-        // taken for progress
-        let status = self.merged && !self.in_failures && is_status_line(line);
+        if stderr || self.merged {
+            // Every line of a build script's output is its own, however it looks. It
+            // ends at Cargo's next line that is not indented.
+            if self.in_build_output && !line.is_empty() && !line.starts_with(' ') {
+                self.in_build_output = false;
+            }
+            self.in_build_output |= matches!(trimmed, "--- stdout" | "--- stderr");
+            if self.in_build_output {
+                return Keep::Show;
+            }
+        }
+        // Only a line laid out as Cargo's status is progress: a program a test or a build
+        // runs can write to stderr too. From one pipe, a failing test's own lines stay.
+        let status = is_status_line(line) && (stderr || self.merged && !self.in_failures);
         if stderr || status {
             if crate::stream::diagnostic(line) {
                 return Keep::Show;
             }
-            // Cargo reports progress on stderr only
-            let finished = self.test && trimmed.starts_with("Finished ");
-            return if is_cargo_progress(trimmed) || finished {
+            // `Finished` ends a build's output, but `cargo test` goes on to its tests
+            let finished = trimmed.starts_with("Finished ");
+            return if status && (self.test || !finished) {
                 Keep::Progress
             } else {
                 Keep::Show
@@ -289,9 +301,9 @@ mod tests {
 
     #[test]
     fn cargo_build_hides_progress_and_keeps_warnings() {
-        let raw = "\
-   Compiling serde v1.0.0
-   Checking trm v0.1.0 (/tmp/trm)
+        // No `\` after the opening quote: it would also remove the alignment
+        let raw = "   Compiling serde v1.0.0
+    Checking trm v0.1.0 (/tmp/trm)
 warning: unused variable: `x`
  --> src/main.rs:10:9
   |
@@ -384,6 +396,78 @@ test result: FAILED. 1 passed; 1 failed
         }
     }
 
+    /// What Cargo prints when a build script fails: its own output, indented
+    const BUILD_SCRIPT_FAILURE: &str = "   Compiling bs v0.1.0 (/w)
+error: failed to run custom build command for `bs v0.1.0 (/w)`
+
+Caused by:
+  process didn't exit successfully: `/w/target/debug/build/bs-1/build-script-build` (exit status: 101)
+  --- stdout
+  Running `cc -c foo.c`
+   Compiling demo v0.1.0 (/w)
+
+  --- stderr
+  Checking for libfoo... not found
+  Compiling native code failed
+  Updating config
+  Downloading crates ...
+  no libfoo
+
+  thread 'main' panicked at build.rs:8:5:
+  missing libfoo
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+warning: build failed, waiting for other jobs to finish...
+   Compiling other v0.1.0 (/w/other)
+";
+
+    #[test]
+    fn a_failing_build_script_shows_all_its_output() {
+        let expected = BUILD_SCRIPT_FAILURE
+            .strip_prefix("   Compiling bs v0.1.0 (/w)\n")
+            .and_then(|rest| rest.strip_suffix("   Compiling other v0.1.0 (/w/other)\n"))
+            .unwrap();
+        for test in [false, true] {
+            // On stderr, and from one pipe after `2>&1`
+            for (merged, stderr) in [(false, true), (true, false)] {
+                let mut filter = CargoFilter::new(test);
+                filter.merged = merged;
+                let pieces = [(stderr, BUILD_SCRIPT_FAILURE)];
+                let out = filtered(&mut filter, &pieces, false);
+                // From one pipe, `cargo test` hides blank lines outside a failure
+                let expected = if test && merged {
+                    expected.replacen("`\n\nCaused", "`\nCaused", 1)
+                } else {
+                    expected.to_string()
+                };
+                assert_eq!(out, expected, "test={test} merged={merged}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_lines_laid_out_as_cargos_status_are_progress_on_stderr() {
+        // A test's child process writes to stderr itself, past the test harness
+        let stderr = "   Compiling demo v0.1.0 (/w)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s
+     Running tests/cli.rs (target/debug/deps/cli-2)
+Compiling the template failed
+Updating cache at /tmp/x
+Checking permissions... denied
+   Compiling payment details
+    Updating git repository `https://example.com/dep`
+  Downloaded 3 crates (1.2 MB) in 0.52s
+";
+        let out = filtered(&mut CargoFilter::new(true), &[(true, stderr)], true);
+        assert_eq!(
+            out,
+            "Compiling the template failed
+Updating cache at /tmp/x
+Checking permissions... denied
+   Compiling payment details
+"
+        );
+    }
+
     #[test]
     fn only_libtest_summaries_end_a_failure_and_are_counted() {
         for (line, counts) in [
@@ -433,9 +517,8 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 
     #[test]
     fn cargo_test_aggregates_passing_and_keeps_failures() {
-        let progress = "\
-   Compiling trm v0.1.0
-    Finished `test` profile
+        let progress = "   Compiling trm v0.1.0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s
      Running unittests src/main.rs
 ";
         let passing = "\
