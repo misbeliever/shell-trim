@@ -135,6 +135,22 @@ pub struct RecommendationReport {
     pub completed: Vec<String>,
 }
 
+impl RecommendationReport {
+    /// The texts name agents, models and languages from the log.
+    fn escape_controls(mut self) -> Self {
+        let mut texts: Vec<&mut String> = Vec::new();
+        texts.extend(self.collecting.iter_mut().chain(&mut self.completed));
+        for item in self.actions.iter_mut().chain(&mut self.working_well) {
+            texts.extend([&mut item.title, &mut item.evidence]);
+            texts.extend(&mut item.next_step);
+        }
+        for text in texts {
+            *text = crate::style::escape_controls(text);
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recommendation {
     pub title: String,
@@ -768,14 +784,7 @@ fn compute_stats_with_cache(
                         }
                     },
                     |location| {
-                        let mut label = String::new();
-                        for ch in short_path(location).chars() {
-                            if ch.is_control() {
-                                label.extend(ch.escape_default());
-                            } else {
-                                label.push(ch);
-                            }
-                        }
+                        let label = short_path(location);
                         if e.cmd == "rg" {
                             label
                         } else {
@@ -791,7 +800,8 @@ fn compute_stats_with_cache(
 
     if recommend {
         let (config, trials) = crate::config::ConfigSnapshot::for_report();
-        snap.recommendations = collect_recommendations(&events, &snap, &config, &trials);
+        snap.recommendations =
+            collect_recommendations(&events, &snap, &config, &trials).escape_controls();
     }
 
     StatsLoad::Ready {
@@ -1269,11 +1279,12 @@ pub(crate) fn format_agent_model(agent: &str, model_key: &str) -> String {
     }
 }
 
+/// A logged path or command as reports show it.
 fn short_path(p: &str) -> String {
-    env::var("HOME")
+    let short = env::var("HOME")
         .ok()
-        .and_then(|home| home_relative(p, &home))
-        .unwrap_or_else(|| p.to_string())
+        .and_then(|home| home_relative(p, &home));
+    crate::style::escape_controls(short.as_deref().unwrap_or(p))
 }
 
 fn home_relative(path: &str, home: &str) -> Option<String> {
@@ -1283,6 +1294,27 @@ fn home_relative(path: &str, home: &str) -> Option<String> {
     let home = home.trim_end_matches('/');
     let rest = path.strip_prefix(home)?;
     (rest.is_empty() || rest.starts_with('/')).then(|| format!("~{rest}"))
+}
+
+#[test]
+fn recommendation_texts_escape_control_characters() {
+    let evil = || "m\u{1b}[8m\n".to_string();
+    let item = || Recommendation {
+        title: evil(),
+        evidence: evil(),
+        next_step: Some(evil()),
+        action: None,
+    };
+    let report = RecommendationReport {
+        actions: vec![item()],
+        working_well: vec![item()],
+        collecting: vec![evil()],
+        completed: vec![evil()],
+    }
+    .escape_controls();
+    let text = format!("{report:?}");
+    // Debug output doubles the backslash of text that is already escaped
+    assert_eq!(text.matches(r"m\\u{1b}[8m\\n").count(), 8, "{text}");
 }
 
 #[test]

@@ -231,6 +231,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         print_bucket_table(&theme, "By language", "lang", &snap.by_lang)?;
         for (lang, bucket) in &snap.by_lang {
             if let Some(rate) = bucket.outline_drilldown_pct() {
+                let lang = style::escape_controls(lang);
                 outln!(
                     "  {lang} outline drill-down rate: {rate:.1}% (targeted {}, possible misses {})",
                     bucket.drilldowns,
@@ -259,7 +260,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                 outln!(
                     "  - {:>7} [{}] {} [{} -> {followup} after {}s, -{} tok]",
                     fmt_age(m.ts, now),
-                    who,
+                    style::escape_controls(&who),
                     short_path(&m.path),
                     m.first_mode,
                     m.delta_secs,
@@ -505,15 +506,6 @@ fn print_item(theme: &Theme, mark: &str, text: &str) -> Result<(), String> {
 /// A path or command label. Cut only on a terminal: a pipe may need all of it.
 fn path_cell(theme: &Theme, label: &str) -> Cell {
     let label = short_path(label);
-    // A control character in a logged name must not break the table or drive the terminal
-    let label: String = label.chars().fold(String::new(), |mut out, ch| {
-        if ch.is_control() {
-            out.extend(ch.escape_default());
-        } else {
-            out.push(ch);
-        }
-        out
-    });
     Cell::left(if !theme.color {
         label
     } else if label.starts_with(['/', '~']) {

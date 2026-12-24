@@ -175,6 +175,47 @@ fn telemetry_tracks_gross_net_drilldowns_and_misses() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn stats_never_prints_control_characters_from_the_log() {
+    let dir = temp_dir("stats_controls");
+    let log = dir.join("events.jsonl");
+    // An agent reads this file, then reads it again in full
+    let file = dir.join("evil\u{1b}]0;PWNED\u{7}\n\u{9b}2Jname.rs");
+    let lines: String = (0..200)
+        .map(|n| format!("// note {n}\npub fn f{n}() {{}}\n"))
+        .collect();
+    fs::write(&file, lines).unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_MODEL", "m\u{1b}[8m")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let path = file.to_str().unwrap();
+    run(&["read", path, "--minimal"]);
+    run(&["read", path, "--raw"]);
+    for args in [
+        &["stats", "--misses", "--by-agent", "--by-model", "--by-lang"][..],
+        &["stats", "--recommend"],
+    ] {
+        let text = run(args);
+        let bad = text.chars().find(|c| c.is_control() && *c != '\n');
+        assert_eq!(bad, None, "{args:?}: {text:?}");
+        if args.contains(&"--misses") {
+            assert!(
+                text.contains(r"evil\u{1b}]0;PWNED\u{7}\n\u{9b}2Jname.rs [minimal -> raw"),
+                "{text}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn stats_explains_estimated_reduction_and_ripgrep_all_concentration() {
     let dir = temp_dir("output_reduction");
