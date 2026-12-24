@@ -3,8 +3,8 @@ use std::hash::Hash;
 use std::path::Path;
 
 use super::shell::{
-    classify_shell_command, explicit_trm_telemetry_cmd, ls_prints_the_same, piped_kind, runs_exact,
-    shell_words,
+    classify_shell_command, explicit_trm_telemetry_cmd, ls_prints_the_same, piped_kind,
+    runs_by_name, runs_exact, shell_words,
 };
 use super::{AuditBucket, BypassSample, Call, ReadCmdKind};
 
@@ -41,7 +41,8 @@ fn event_matches_sub_cmd(
             break;
         }
     }
-    if words.get(idx).map(|s| s.rsplit('/').next().unwrap_or(s)) == Some("trm") {
+    let program = |at: usize| words.get(at).and_then(|word| word.rsplit('/').next());
+    if matches!(program(idx), Some("trm" | "strm")) {
         idx += 1;
     }
     let args = words.get(idx + 1..).unwrap_or(&[]);
@@ -52,6 +53,8 @@ fn event_matches_sub_cmd(
         "git" | "cargo" | "swift" => identity
             .split_once(':')
             .is_none_or(|(_, sub)| sub.is_empty() || args.iter().any(|a| a == sub)),
+        // `ls` or `find`, then its arguments
+        "fs" => identity.split(':').next() == program(idx),
         _ => true,
     }
 }
@@ -152,8 +155,10 @@ pub(super) fn has_hook(agent: &str) -> bool {
 /// The `(call, segment)` pairs the hook turned into `trm` runs. All calls take part,
 /// counted or not, so that none is credited with another's event.
 pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(usize, usize)> {
-    // (whether it needs the hook, its last moment, when, which segment) and the events it could be
+    // (whether it needs the hook, whether only an older hook rewrote it, its last moment,
+    // when, which segment) and the events it could be
     let mut wanting = Vec::new();
+    let claude_functions = crate::hook::claude_functions();
     for (index, call) in calls.iter().enumerate() {
         let (true, Some(call_ts)) = (has_hook(&call.agent), call.ts) else {
             continue;
@@ -191,8 +196,15 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
                 latest,
             );
             if !found.is_empty() {
+                // The hook leaves Claude's own `find` alone, so it claims last: the event may
+                // be that of `/usr/bin/find` after it
+                let older_hook =
+                    needs_hook && call.agent == "claude" && runs_by_name(sub_cmd, claude_functions);
                 // A quick call inside a slow one is served first: it has fewer to take
-                wanting.push(((needs_hook, latest, call_ts, index, part), found));
+                wanting.push((
+                    (needs_hook, older_hook, latest, call_ts, index, part),
+                    found,
+                ));
             }
         }
     }
@@ -215,6 +227,7 @@ pub(super) fn count_calls(
     runner_candidates: &mut BTreeMap<&'static str, usize>,
 ) {
     let hooked = hooked_segments(calls, hook_events);
+    let claude_functions = crate::hook::claude_functions();
     for (index, call) in calls.iter().enumerate() {
         if !call.counted {
             continue;
@@ -262,6 +275,12 @@ pub(super) fn count_calls(
                     }
                     ReadCmdKind::TrmRead | ReadCmdKind::TrmRg => runs_exact(&sub_cmd),
                     ReadCmdKind::Ls | ReadCmdKind::TrmFs => ls_prints_the_same(&sub_cmd),
+                    // The hook leaves it alone too; an older one that did not is credited
+                    ReadCmdKind::Find | ReadCmdKind::Rg => {
+                        agent == "claude"
+                            && kind == raw_kind
+                            && runs_by_name(&sub_cmd, claude_functions)
+                    }
                     _ => false,
                 };
             if exact {
@@ -277,7 +296,13 @@ pub(super) fn count_calls(
                         | ReadCmdKind::Git
                         | ReadCmdKind::Swift
                         | ReadCmdKind::Cargo
-                        | ReadCmdKind::Find => bucket.saved += 1,
+                        | ReadCmdKind::Find
+                            if segment.unread =>
+                        {
+                            bucket.saved += 1
+                        }
+                        ReadCmdKind::Find => bucket.find_own += 1,
+                        ReadCmdKind::Rg => bucket.rg_own += 1,
                         _ => bucket.trm_exact += 1,
                     }
                 }

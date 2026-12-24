@@ -281,6 +281,8 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         total.ls_exact += b.ls_exact;
         total.find += b.find;
         total.saved += b.saved;
+        total.find_own += b.find_own;
+        total.rg_own += b.rg_own;
         total.piped.merge(&b.piped);
     }
     let output = by_agent
@@ -291,7 +293,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
         outln!(
-            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{},\"ls_exact\":{},\"saved\":{},\"codex_output\":{{\"calls\":{},\"tokens\":{},\"cut_calls\":{},\"hidden_tokens\":{}}}}}",
+            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{},\"ls_exact\":{},\"saved\":{},\"find_own\":{},\"rg_own\":{},\"codex_output\":{{\"calls\":{},\"tokens\":{},\"cut_calls\":{},\"hidden_tokens\":{}}}}}",
             files_scanned,
             total.trm_read,
             total.cat,
@@ -318,6 +320,8 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.exact(),
             total.ls_exact,
             total.saved,
+            total.find_own,
+            total.rg_own,
             output.calls,
             output.tokens(),
             output.cut_calls,
@@ -375,8 +379,13 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     );
 
     if total.exact() > 0 {
+        let own: String = [("find", total.find_own), ("rg", total.rg_own)]
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(name, count)| format!(", Claude's own {name} {count}"))
+            .collect();
         outln!(
-            "  Exact output (outside adoption): {} (cat {}, head {}, tail {}, sed -n {}, grep {}, ls {}, through trm {}, saved or discarded {})",
+            "  Exact output (outside adoption): {} (cat {}, head {}, tail {}, sed -n {}, grep {}, ls {}, through trm {}, saved or discarded {}{})",
             total.exact(),
             total.cat,
             total.head,
@@ -385,7 +394,8 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             total.grep,
             total.ls_exact,
             total.trm_exact,
-            total.saved
+            total.saved,
+            own
         );
     }
 

@@ -160,11 +160,15 @@ struct AuditBucket {
     find: usize,
     /// Other native calls whose output went to a file or nowhere
     saved: usize,
+    /// Claude Code's `find`, a function of its shell that runs another tool than `trm find`
+    find_own: usize,
+    /// Its `rg` where none is installed, which is such a function too
+    rg_own: usize,
 }
 
 impl AuditBucket {
-    /// Calls whose output is what the command alone prints, with or without `trm`: nothing
-    /// to save, so they are neither adoption nor bypasses
+    /// Calls whose output is what the command alone prints, with or without `trm`, and the
+    /// ones `trm` cannot stand in for: they are neither adoption nor bypasses
     fn exact(&self) -> usize {
         self.cat
             + self.head
@@ -172,6 +176,8 @@ impl AuditBucket {
             + self.sed_read
             + self.grep
             + self.ls_exact
+            + self.find_own
+            + self.rg_own
             + self.trm_exact
             + self.saved
     }

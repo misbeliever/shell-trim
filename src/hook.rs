@@ -65,7 +65,7 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
                 .and_then(|v| v.get("command"))
                 .and_then(JsonValue::as_str);
             let rewritten = cmd
-                .and_then(rewrite_parts)
+                .and_then(|c| rewrite_parts_with(c, true, claude_functions()))
                 .filter(|(_, changed)| !auto || changed.iter().any(|c| shortens_a_lot(c)))
                 .map(|(rewritten, _)| rewritten);
             match rewritten {
@@ -85,7 +85,7 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
             // Agy prepends a notice whenever a hook overwrites arguments, so leave
             // zero-savings passthrough commands alone.
             match cmd
-                .and_then(|c| rewrite_parts_with(c, false))
+                .and_then(|c| rewrite_parts_with(c, false, &[]))
                 .map(|(r, _)| r)
             {
                 Some(rewritten) => format!(
@@ -98,8 +98,21 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
     }
 }
 
+/// The names Claude Code's shell defines as functions, which run its own tools: `grep` skips
+/// ignored files and binaries, and `find` takes other options than the system's. `rg` is one
+/// only where none is installed. `trm` cannot run a function, so through it these would
+/// search other files, or fail.
+pub(crate) fn claude_functions() -> &'static [&'static str] {
+    if crate::install::ripgrep_available() {
+        &["grep", "find"]
+    } else {
+        &["grep", "find", "rg"]
+    }
+}
+
+/// What the hooks make of a command where every name runs the program on `PATH`.
 pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
-    rewrite_parts(cmd).map(|(rewritten, _)| rewritten)
+    rewrite_parts_with(cmd, true, &[]).map(|(rewritten, _)| rewritten)
 }
 
 /// Whether `trm` shortens this rewritten command enough to be worth a turn in Claude Code's
@@ -127,12 +140,13 @@ fn shortens_a_lot(command: &str) -> bool {
     }
 }
 
-/// The rewritten command, and each command in it that was changed.
-fn rewrite_parts(cmd: &str) -> Option<(String, Vec<String>)> {
-    rewrite_parts_with(cmd, true)
-}
-
-fn rewrite_parts_with(cmd: &str, wrap_passthrough: bool) -> Option<(String, Vec<String>)> {
+/// The rewritten command, and each command in it that was changed. The names in `functions`
+/// stay as written: the agent's shell runs something of its own for them.
+fn rewrite_parts_with(
+    cmd: &str,
+    wrap_passthrough: bool,
+    functions: &[&str],
+) -> Option<(String, Vec<String>)> {
     if cmd.is_empty() || cmd.contains('\n') || cmd.contains('`') || cmd.contains("$(") {
         return None;
     }
@@ -145,7 +159,8 @@ fn rewrite_parts_with(cmd: &str, wrap_passthrough: bool) -> Option<(String, Vec<
     }
     // A chain, and a full path, are rewritten only on a line of commands known to leave
     // the shell as it was, so a name still runs the tool `trm` runs. Anything else could
-    // change that: `PATH`, a function, `eval`, `source` and so on
+    // change that: `PATH`, a function, `eval`, `source` and so on. `functions` are the names
+    // that never ran it
     let plain = !cmd.contains("${")
         && !cmd.contains("$[")
         && parts
@@ -162,9 +177,22 @@ fn rewrite_parts_with(cmd: &str, wrap_passthrough: bool) -> Option<(String, Vec<
         // `2>&1` stays after the command, as written
         let s = merged_streams(&part).0.trim_matches([' ', '\t']);
         let direct = plain.then(|| by_name(s)).flatten().unwrap_or(s);
-        let wrapped = should_wrap(direct, wrap_passthrough).then(|| format!("trm {direct}"));
+        // A full path runs the program itself, whatever functions there are
+        let function = s
+            .split([' ', '\t'])
+            .next()
+            .is_some_and(|name| functions.contains(&name));
+        let wrapped =
+            (!function && should_wrap(direct, wrap_passthrough)).then(|| format!("trm {direct}"));
         let command = wrapped.as_deref().unwrap_or(s);
-        match limit_grep(command).or(wrapped) {
+        // Where `grep` is the agent's own, `trm grep` also searches the files that one
+        // skips, and a limit could cut the real match behind theirs
+        let limited = if functions.contains(&"grep") && s.starts_with("trm ") {
+            None
+        } else {
+            limit_grep(command)
+        };
+        match limited.or(wrapped) {
             // The blanks around the command stay as written
             Some(new) => {
                 let start = part.len() - part.trim_start_matches([' ', '\t']).len();
@@ -1040,10 +1068,10 @@ mod tests {
 
     #[test]
     fn renders_claude_and_agy_hook_contracts() {
-        let claude_in = r#"{"tool_input":{"command":"rg foo src/"}}"#;
+        let claude_in = r#"{"tool_input":{"command":"ls -la src/"}}"#;
         let claude_out = render_hook_output(HookTarget::Claude, claude_in);
         assert!(claude_out.contains("updatedInput"));
-        assert!(claude_out.contains("trm rg foo src/"));
+        assert!(claude_out.contains("trm ls -la src/"));
 
         let agy_in = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git diff"}}}"#;
         let agy_out = render_hook_output(HookTarget::Agy, agy_in);
@@ -1082,6 +1110,12 @@ mod tests {
             agy("rg foo src/"),
             r#"{"decision":"allow","overwrite":{"CommandLine":"trm rg foo src/"}}"#
         );
+        // Unlike Claude Code's shell, this one runs the system's `find`
+        assert_eq!(
+            agy("find . -name x"),
+            r#"{"decision":"allow","overwrite":{"CommandLine":"trm find . -name x"}}"#
+        );
+        assert!(agy("grep -rn foo .").contains("trm grep --max "));
         assert_eq!(
             agy("git diff"),
             r#"{"decision":"allow","overwrite":{"CommandLine":"trm git diff"}}"#
@@ -1121,7 +1155,6 @@ mod tests {
             // Returned exactly or close to it: not worth the turn other calls would cost
             ("sed -n 1,5p a.rs", None),
             ("cat a.rs", None),
-            ("rg foo src/", None),
             ("git status", None),
             ("ls -la", None),
             // Only `cat` would change here
@@ -1175,13 +1208,7 @@ mod tests {
             );
         }
         // Each of these is rewritten outside auto mode, so auto mode is what leaves them
-        for cmd in [
-            "sed -n 1,5p a.rs",
-            "cat a.rs",
-            "rg foo src/",
-            "git status",
-            "ls -la",
-        ] {
+        for cmd in ["sed -n 1,5p a.rs", "cat a.rs", "git status", "ls -la"] {
             assert!(!claude("plan", cmd).is_empty(), "{cmd}");
         }
     }

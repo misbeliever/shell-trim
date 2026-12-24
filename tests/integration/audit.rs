@@ -1323,3 +1323,211 @@ fn audit_counts_output_no_one_reads_apart_from_adoption() {
     assert!(report.contains("\"adopted\":1,\"bypasses\":0,"), "{report}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_does_not_count_claudes_own_find_as_a_bypass() {
+    let dir = temp_dir("audit_claude_find");
+    let commands = [
+        // Claude Code's shell runs its own tool for these, so `trm find` is no stand-in
+        "find . -name x",
+        "cd src && find . -name x",
+        "time find . -name x",
+        // The system's
+        "/usr/bin/find . -name x",
+        "command find . -name x",
+    ];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(dir.join("s.jsonl"), rows).unwrap();
+    let audit = |args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("claude:{}", dir.display()))
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = audit(&["--json"]);
+    for expected in [
+        "\"find\":2,\"adopted\":0,\"bypasses\":2,\"total\":2",
+        "\"exact\":3,\"ls_exact\":0,\"find_own\":3,",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    let text = audit(&["--bypasses"]);
+    assert!(text.contains("Claude's own find 3"), "{text}");
+    assert!(!text.contains("(find) find"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_does_not_count_claudes_own_rg_as_a_bypass_where_none_is_installed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("audit_claude_rg");
+    let (none, tools) = (dir.join("none"), dir.join("tools"));
+    for path in [&none, &tools] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(tools.join("rg"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(tools.join("rg"), fs::Permissions::from_mode(0o755)).unwrap();
+    // The last one asks for a program, which no function stands for
+    let commands = ["rg foo src", "cd src && rg --files", "command rg foo"];
+    let rows: String = commands
+        .iter()
+        .map(|command| {
+            format!(
+                "{{\"timestamp\":\"2020-01-01T00:00:01Z\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                json_quote(command)
+            )
+        })
+        .collect();
+    fs::write(dir.join("s.jsonl"), rows).unwrap();
+    let audit = |agent: &str, path: &std::path::Path, args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("{agent}:{}", dir.display()))
+            .env("PATH", path)
+            .args(["audit", "--since", "all"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // `trm rg` could not run there; with `rg` installed it stands in for each of them
+    for (path, bypasses, own) in [(&none, 1, 2), (&tools, 3, 0)] {
+        let json = audit("claude", path, &["--json"]);
+        for expected in [
+            format!("\"rg\":{bypasses},"),
+            format!("\"bypasses\":{bypasses},"),
+            format!("\"rg_own\":{own},"),
+        ] {
+            assert!(json.contains(&expected), "{expected}: {json}");
+        }
+    }
+    let text = audit("claude", &none, &["--bypasses"]);
+    assert!(text.contains("Claude's own rg 2"), "{text}");
+    assert!(!text.contains("(rg) rg"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_gives_claudes_own_find_no_event_another_command_made() {
+    let dir = temp_dir("audit_claude_find_event");
+    let transcripts = dir.join("transcripts");
+    fs::create_dir_all(&transcripts).unwrap();
+    let log = dir.join("events.jsonl");
+    fs::write(dir.join("x"), "").unwrap();
+    // One real record of each program, to be moved to any time
+    let [ran_find, ran_ls] = [&["find", ".", "-name", "x"][..], &["ls", "-la", "."]].map(|args| {
+        let _ = fs::remove_file(&log);
+        let made = telemetry_command(&log)
+            .env("TRM_AGENT", "claude")
+            .env("TRM_SESSION", "s1")
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let record = fs::read_to_string(&log).unwrap();
+        let (_, rest) = record.trim_end().split_once(",\"cmd\"").unwrap();
+        rest.to_string()
+    });
+    let (ran_find, ran_ls) = (ran_find.as_str(), ran_ls.as_str());
+    // 2020-01-01T00:00:00Z
+    let start = 1_577_836_800u64;
+    let (find, ls) = ("find . -name x", "ls -la .");
+    let (find_ls, ls_find) = (&format!("{find}; {ls}"), &format!("{ls}; {find}"));
+    type Case<'a> = (&'a [(u64, &'a str)], &'a [(u64, &'a str)], [usize; 3]);
+    // Calls and events by second, then adopted, bypasses and Claude's own finds
+    let cases: [Case; 12] = [
+        // The hook leaves `find` alone, so the one event is from the `ls`
+        (&[(0, find_ls)], &[(0, ran_ls)], [1, 0, 1]),
+        (&[(0, find), (1, ls)], &[(1, ran_ls)], [1, 0, 1]),
+        (&[(0, ls_find)], &[(0, ran_ls)], [1, 0, 1]),
+        // The audit does not classify these, so nothing else wants their event
+        (
+            &[(0, find), (1, "(trm ls -la .)")],
+            &[(1, ran_ls)],
+            [0, 0, 1],
+        ),
+        (
+            &[(0, find), (1, "for d in .; do trm ls -la $d; done")],
+            &[(1, ran_ls)],
+            [0, 0, 1],
+        ),
+        (
+            &[(0, find), (1, "if true; then trm ls -la .; fi")],
+            &[(1, ran_ls)],
+            [0, 0, 1],
+        ),
+        // An `ls` is known by its name in any folder, and after trm's short name
+        (
+            &[(0, find), (1, "/bin/ls -la .")],
+            &[(1, ran_ls)],
+            [1, 0, 1],
+        ),
+        (&[(0, "strm ls -la ."), (0, ls)], &[(0, ran_ls)], [1, 1, 0]),
+        // The system's `find` is rewritten, and comes first too
+        (
+            &[(0, find), (1, "/usr/bin/find . -name x")],
+            &[(1, ran_find)],
+            [1, 0, 1],
+        ),
+        // An older hook rewrote both
+        (&[(0, find_ls)], &[(0, ran_find), (0, ran_ls)], [2, 0, 0]),
+        (
+            &[(0, find), (1, ls)],
+            &[(0, ran_find), (1, ran_ls)],
+            [2, 0, 0],
+        ),
+        // An `ls` that `trm` did not run is still a bypass
+        (&[(0, find_ls)], &[], [0, 1, 1]),
+    ];
+    let mut wrong = Vec::new();
+    for (calls, events, [adopted, bypasses, own]) in cases {
+        let rows: String = calls
+            .iter()
+            .map(|(second, command)| {
+                format!(
+                    "{{\"timestamp\":\"{}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":{}}}}}]}}}}\n",
+                    iso_utc(start + second),
+                    json_quote(command)
+                )
+            })
+            .collect();
+        fs::write(transcripts.join("s1.jsonl"), rows).unwrap();
+        let events: String = events
+            .iter()
+            .map(|(second, ran)| format!("{{\"ts\":{},\"cmd\"{ran}\n", start + second))
+            .collect();
+        fs::write(&log, &events).unwrap();
+        let out = telemetry_command(&log)
+            .env("TRM_AUDIT_DIR", format!("claude:{}", transcripts.display()))
+            .args(["audit", "--since", "all", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let json = String::from_utf8(out.stdout).unwrap();
+        for expected in [
+            format!("\"adopted\":{adopted},\"bypasses\":{bypasses},"),
+            format!("\"find_own\":{own},"),
+        ] {
+            if !json.contains(&expected) {
+                wrong.push(format!("{calls:?} {expected} {json}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = fs::remove_dir_all(&dir);
+}

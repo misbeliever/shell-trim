@@ -765,10 +765,10 @@ fn hooks_rewrite_agy_and_claude_and_install_merges_hooks_json() {
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(br#"{"tool_input":{"command":"rg foo src/"}}"#)
+        .write_all(br#"{"tool_input":{"command":"ls -la src/"}}"#)
         .unwrap();
     let claude_out = String::from_utf8(claude.wait_with_output().unwrap().stdout).unwrap();
-    assert!(claude_out.contains("trm rg foo src/"), "got: {claude_out}");
+    assert!(claude_out.contains("trm ls -la src/"), "got: {claude_out}");
 
     let _ = fs::remove_dir_all(&fake_home);
 }
@@ -1205,7 +1205,7 @@ fn install_and_uninstall_finish_all_agents_when_stdout_closed() {
 #[test]
 fn hooks_leave_a_command_alone_when_input_nests_too_deeply() {
     for (target, command, expected) in [
-        ("claude", r#""tool_input":{"command":"rg foo src/"}"#, ""),
+        ("claude", r#""tool_input":{"command":"ls -la src/"}"#, ""),
         (
             "agy",
             r#""toolCall":{"args":{"CommandLine":"rg foo src/"}}"#,
