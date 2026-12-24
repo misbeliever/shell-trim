@@ -218,6 +218,12 @@ fn run_single(
                     _ => runs.push(vec![(first, last, since)]),
                 }
             }
+            // The lines of the request the session was already shown
+            let repeated: usize = runs
+                .iter()
+                .map(|run| line_span(&input.bytes, r.start, run[0].0, run[run.len() - 1].1).len())
+                .sum();
+            let mut replaced = 0;
             // Nothing new in the request: the agent lost those lines, or its own limit on
             // output hid them, so they are printed again
             if matches!(&runs[..], [run] if run[0].0 == r.start && run[run.len() - 1].1 == end) {
@@ -233,6 +239,7 @@ fn run_single(
                 };
                 saved += span.len() - marker.len();
                 if replace {
+                    replaced += span.len();
                     crate::output::write(&input.bytes[printed..span.start])?;
                     crate::output::write(marker.as_bytes())?;
                     printed = span.end;
@@ -257,7 +264,8 @@ fn run_single(
                     total_lines,
                     raw_bytes: input.bytes.len(),
                     out_bytes,
-                    overlap_bytes: if replace { 0 } else { saved },
+                    // Shown lines printed again, whatever delta left out
+                    overlap_bytes: repeated - replaced,
                     config: (!opts.delta).then_some(snapshot),
                 }
                 .log();
@@ -705,12 +713,18 @@ fn overlap_marker(
     if first > last {
         return None;
     }
+    let span = line_span(bytes, start, first, last);
+    let marker =
+        format!("[trm: lines {first}-{last} unchanged; use -r {first}-{last} to reprint]\n");
+    (marker.len() < span.len()).then_some((span, marker))
+}
+
+/// Where lines `first..=last` are in `bytes`, which start at line `start`.
+fn line_span(bytes: &[u8], start: usize, first: usize, last: usize) -> std::ops::Range<usize> {
     let mut lines = bytes.split_inclusive(|&byte| byte == b'\n');
     let offset: usize = lines.by_ref().take(first - start).map(<[u8]>::len).sum();
     let length: usize = lines.take(last - first + 1).map(<[u8]>::len).sum();
-    let marker =
-        format!("[trm: lines {first}-{last} unchanged; use -r {first}-{last} to reprint]\n");
-    (marker.len() < length).then_some((offset..offset + length, marker))
+    offset..offset + length
 }
 
 /// Whether nothing was asked for that edits the selected lines.

@@ -2113,6 +2113,46 @@ fn ranges_are_compared_with_every_range_the_session_saw() {
 }
 
 #[test]
+fn delta_off_and_status_cover_range_delta() {
+    let dir = temp_dir("delta_ranges_status");
+    let config = dir.join("config.toml");
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_CONFIG", &config)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::write(
+        &config,
+        "[read]\ndelta_ranges = true\noutline_lines = 300\n",
+    )
+    .unwrap();
+    let status = run(&["delta", "status"]);
+    assert!(status.contains("Delta: off"), "{status}");
+    assert!(
+        status.contains("Range delta: on (delta_ranges = true). Not recommended"),
+        "{status}"
+    );
+    // Turning delta on keeps the range setting, and still says so
+    assert!(run(&["delta", "on"]).contains("Range delta: on"));
+    let off = run(&["delta", "off"]);
+    assert!(!off.contains("Range delta"), "{off}");
+    let content = fs::read_to_string(&config).unwrap();
+    assert!(content.contains("delta_ranges = false"), "{content}");
+    assert!(content.contains("delta = false"), "{content}");
+    assert!(content.contains("outline_lines = 300"), "{content}");
+    assert!(!run(&["delta", "status"]).contains("Range delta"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn delta_measures_and_applies_overlapping_ranges() {
     let dir = temp_dir("range_overlap");
     let file = dir.join("lines.txt");
@@ -2152,10 +2192,13 @@ fn delta_measures_and_applies_overlapping_ranges() {
     // Repeats are reported, but trm cannot see that an agent cut its output, so it never
     // suggests leaving lines out
     let report = run("measure", &["stats", "--recommend"]);
+    // Five reads repeat two lines each, and 2-7 repeats all six of its lines
     assert!(
-        report.contains("5 range reads printed unchanged lines again"),
+        report.contains("6 range reads printed unchanged lines again"),
         "{report}"
     );
+    let json = run("measure", &["stats", "--json"]);
+    assert!(json.contains("\"repeated_line_reads\":6"), "{json}");
     for advice in ["overlapping range", "Range delta", "delta_ranges"] {
         assert!(!report.contains(advice), "{advice}: {report}");
     }

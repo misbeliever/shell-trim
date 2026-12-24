@@ -96,7 +96,8 @@ pub struct StatsSnapshot {
     pub delta_stubs: usize,
     pub stub_tokens_avoided: usize,
     pub delta_raw_followups: usize,
-    /// Range reads that resent lines the session already saw from the same file content
+    /// Range reads that printed lines again that the session was shown from the same
+    /// file content within 15 minutes, whether or not they reached the agent
     pub repeated_line_reads: usize,
     pub repeated_line_tokens: usize,
     pub delta_retries: Vec<(u64, Option<String>)>,

@@ -288,18 +288,28 @@ impl Config {
 
 pub fn run_delta(enabled: Option<bool>) -> Result<(), String> {
     let path = Config::path();
-    let state = edit_config(&path, "delta", None, |content| {
-        let active = Config::parse(content).delta;
-        let updated = enabled
-            .map(|value| edit_delta(content, value))
-            .transpose()?;
-        Ok((enabled.unwrap_or(active), updated))
+    let (state, ranges) = edit_config(&path, "delta", None, |content| {
+        let active = Config::parse(content);
+        let Some(value) = enabled else {
+            return Ok(((active.delta, active.delta_ranges), None));
+        };
+        let mut updated = edit_delta(content, value)?;
+        // Off means no lines left out at all, ranges included
+        if !value && active.delta_ranges {
+            updated = edit_setting(&updated, "read", "delta_ranges", "delta_ranges", "false")?;
+        }
+        Ok(((value, active.delta_ranges && value), Some(updated)))
     })?;
     outln!(
         "Delta: {} ({})",
         if state { "on" } else { "off" },
         path.display()
     );
+    if ranges {
+        outln!(
+            "Range delta: on (delta_ranges = true). Not recommended: an agent can cut long output, so a reminder can stand for lines it never got. Run 'trm delta off' to turn both off."
+        );
+    }
     Ok(())
 }
 
