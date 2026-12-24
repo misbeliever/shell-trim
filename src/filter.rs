@@ -337,6 +337,7 @@ fn strip_hash_comments(
         // Where the last shell `\\x` ended: that character cannot end a word
         let mut escaped_end = None;
         let mut commented = false;
+        let mut unsure = false; // a line this reader cannot take apart: kept whole
         if !shell && !yaml {
             in_double = false;
             in_single = false;
@@ -468,6 +469,21 @@ fn strip_hash_comments(
                         None | Some(b':' | b'-' | b'[' | b'{' | b',' | b'?')
                     )
                     || matches!(if starts_word { previous_word } else { word }, b'!' | b'&'));
+            // Since Python 3.12 the `{…}` fields of an f-string are code, whose strings
+            // can use the same quote: read the whole literal at once
+            if opens_string && python_docstrings && f_string_prefix(bytes, i) {
+                match f_string_end(bytes, i) {
+                    Some(end) => {
+                        out.push_str(&raw_line[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    None => {
+                        unsure = true;
+                        break;
+                    }
+                }
+            }
             if opens_string && bytes[i] == b'"' {
                 in_double = true;
                 out.push('"');
@@ -536,7 +552,7 @@ fn strip_hash_comments(
         if shell && !heredocs.is_empty() && (continues || open_quote) {
             lost = true;
         }
-        if started_in_quote || open_quote || triple_quote.is_some() || lost || in_chain {
+        if started_in_quote || open_quote || triple_quote.is_some() || lost || in_chain || unsure {
             verbatim.insert(line_num);
             results.push((line_num, Some(raw_line.to_string())));
             continue;
@@ -551,6 +567,75 @@ fn strip_hash_comments(
     }
 
     results
+}
+
+/// Whether the quote at `at` opens a Python f-string or t-string: `f"`, `rf'`, `Tr"`…
+fn f_string_prefix(b: &[u8], at: usize) -> bool {
+    let ident = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+    let start = at - b[..at].iter().rev().take_while(|c| ident(c)).count();
+    let prefix = &b[start..at];
+    matches!(prefix.len(), 1 | 2)
+        && prefix.iter().all(|c| b"fFrRtT".contains(c))
+        && prefix.iter().any(|c| b"fFtT".contains(c))
+}
+
+/// The byte after the one-line f-string whose quote is at `at`, reading its `{…}` fields
+/// as code. `None` if it does not end on this line, or holds what this reader does not
+/// know, such as a triple quote or a comment.
+fn f_string_end(b: &[u8], at: usize) -> Option<usize> {
+    let quote = b[at];
+    if b[at..].starts_with(&[quote; 3]) {
+        return None;
+    }
+    let mut i = at + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            c if c == quote => return Some(i + 1),
+            b'{' if b.get(i + 1) == Some(&b'{') => i += 2,
+            b'{' => i = f_string_field_end(b, i + 1)?,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The byte after the `}` that closes an f-string field whose code starts at `i`.
+fn f_string_field_end(b: &[u8], mut i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' if b[i..].starts_with(&[b[i]; 3]) => return None,
+            b'"' | b'\'' if f_string_prefix(b, i) => i = f_string_end(b, i)?,
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                loop {
+                    match b.get(i)? {
+                        b'\\' => i += 2,
+                        c if *c == quote => break,
+                        _ => i += 1,
+                    }
+                }
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                depth = depth.checked_sub(1)?;
+                i += 1;
+            }
+            b'}' if depth == 0 => return Some(i + 1),
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'#' => return None,
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Parses `<<WORD`, `<<-'WORD'`, `<<~WORD` or `<<\\WORD` at the start of `text`:
@@ -1404,6 +1489,54 @@ mod tests {
         assert!(min_text.contains("# not a comment inside triple single quotes"));
         assert!(min_text.contains("x = 1"));
         assert!(!min_text.contains("trailing comment"));
+    }
+
+    #[test]
+    fn python_f_string_fields_are_code_that_can_hold_strings() {
+        let lines = [
+            "x = f\"{\"#\"} keep\"  # DROP",
+            "y = f'{d['k']} #1'  # DROP",
+            "z = rf\"{a!r:>{w}} {{#}}\" + F'{f\"{'#'}\"}'",
+            "t = f\"{x:'#'}\"",
+            "u = 1  # DROP",
+            "elif_ = \"#\"  # DROP",
+        ];
+        let kept = |strength| kept_lines(&filter_lines(&lines, 1, Language::Python, strength));
+        for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
+            assert_eq!(
+                kept(strength),
+                [
+                    "x = f\"{\"#\"} keep\"",
+                    "y = f'{d['k']} #1'",
+                    "z = rf\"{a!r:>{w}} {{#}}\" + F'{f\"{'#'}\"}'",
+                    // A quote in a format spec is beyond the reader: kept whole
+                    "t = f\"{x:'#'}\"",
+                    "u = 1",
+                    "elif_ = \"#\"",
+                ],
+                "{strength:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_fragments_never_panic_or_hide_the_last_line() {
+        let bits = [
+            "f\"", "\"", "'", "{", "}", "{{", "#", "\\", "rf'", "\"\"\"", "x", "é", "(", "]",
+        ];
+        for a in bits {
+            for b in bits {
+                for c in bits {
+                    let line = format!("v = {a}{b}{c}");
+                    let lines = [line.as_str(), "keep = 1"];
+                    for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
+                        let items = filter_lines(&lines, 1, Language::Python, strength);
+                        let kept = kept_lines(&items);
+                        assert!(kept.iter().any(|l| l == "keep = 1"), "{line:?}: {kept:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// Every body line must come through untouched, comments around it must not.
