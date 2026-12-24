@@ -447,25 +447,50 @@ fn named_tests<'a>(tokens: &[Token<'a>]) -> Vec<(&'a str, &'a str)> {
     named
 }
 
-/// Whether what passed the test before `rest` is pruned and something else is listed.
+/// Whether what passed the test before `rest` is pruned and an `-o` branch without a
+/// `-prune` lists something else. If every branch prunes, all the folders were asked for.
 fn is_pruned_away(rest: &[Token]) -> bool {
-    let mut depth = 0usize;
     let mut pruned = false;
-    // In an `-o` branch the test does not belong to
-    let mut other_branch = false;
+    // Whether the other branches read so far all prune, and whether the current one does,
+    // if it is not the branch the test belongs to
+    let mut others_prune = true;
+    let mut other: Option<bool> = None;
+    // The same for the branches of each group opened since
+    let mut groups: Vec<(bool, bool)> = Vec::new();
     for &(token, _) in rest {
-        match token {
-            "(" => depth += 1,
-            ")" if depth > 0 => depth -= 1,
-            ")" => other_branch = false,
-            _ if depth > 0 => {}
-            "-prune" => pruned |= !other_branch,
-            "-o" | "-or" if pruned => return true,
-            "-o" | "-or" => other_branch = true,
-            _ => {}
+        let prunes = match token {
+            "(" => {
+                groups.push((true, false));
+                false
+            }
+            ")" => match groups.pop() {
+                Some((all, last)) => all && last,
+                None => {
+                    others_prune &= other.take().unwrap_or(true);
+                    false
+                }
+            },
+            "-o" | "-or" => {
+                if let Some((all, last)) = groups.last_mut() {
+                    *all &= std::mem::take(last);
+                } else {
+                    others_prune &= other.replace(false).unwrap_or(true);
+                }
+                false
+            }
+            _ => token == "-prune",
+        };
+        if !prunes {
+            continue;
+        }
+        match (groups.last_mut(), &mut other) {
+            (Some((_, last)), _) => *last = true,
+            (None, Some(other)) => *other = true,
+            // Also applies to the other branches of a group that ended before it
+            (None, None) => (pruned, others_prune) = (true, true),
         }
     }
-    false
+    pruned && !(others_prune && other.unwrap_or(true))
 }
 
 /// Whether the pattern of a `find` test spells out this folder, as `*/target/*` and

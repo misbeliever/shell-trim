@@ -873,6 +873,45 @@ fn find_shows_a_folder_named_before_a_wildcard_that_spans_slashes() {
 }
 
 #[test]
+fn find_shows_every_folder_when_all_are_pruned() {
+    let dir = build_folders_fixture("find_all_pruned");
+    let (nm, target) = ("node_modules", "target");
+    for args in [
+        &[
+            "pkgs", "-name", nm, "-prune", "-o", "-name", target, "-prune",
+        ][..],
+        &[
+            "pkgs", "-type", "d", "(", "-name", nm, "-prune", "-o", "-name", target, "-prune", ")",
+        ],
+        &[
+            "pkgs", "-name", nm, "-prune", "-o", "(", "-name", target, "-prune", ")",
+        ],
+        &[
+            "pkgs", "(", "-name", nm, "-prune", "-o", "-name", target, ")", "-prune",
+        ],
+    ] {
+        assert_find_shows_all(&dir, args);
+    }
+    // One branch lists something else, so the pruned folders are left out
+    for args in [
+        &[
+            "pkgs", "-name", nm, "-prune", "-o", "-name", target, "-prune", "-o", "-name", "*.rs",
+        ][..],
+        &[
+            "pkgs", "(", "-name", nm, "-prune", "-o", "-name", target, "-prune", ")", "-o",
+            "-name", "*.rs",
+        ],
+        &[
+            "pkgs", "-name", nm, "-prune", "-o", "(", "-name", target, "-prune", "-o", "-name",
+            "*.rs", ")",
+        ],
+    ] {
+        assert_find_hides(&dir, 14, args);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn find_reads_a_bracket_class_in_a_regex_folder_name() {
     let dir = build_folders_fixture("find_regex_class");
     for i in 0..7 {
