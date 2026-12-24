@@ -258,11 +258,12 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                 }
                 let who = super::format_agent_model(&m.agent, &m.model_key);
                 outln!(
-                    "  - {:>7} [{}] {} [{} -> {followup} after {}s, -{} tok]",
+                    "  - {:>7} [{}] {} [{} -> {} after {}s, -{} tok]",
                     fmt_age(m.ts, now),
                     style::escape_controls(&who),
                     short_path(&m.path),
-                    m.first_mode,
+                    style::escape_controls(&m.first_mode),
+                    style::escape_controls(&followup),
                     m.delta_secs,
                     m.wasted_tokens
                 );

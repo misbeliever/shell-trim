@@ -199,6 +199,19 @@ fn stats_never_prints_control_characters_from_the_log() {
     let path = file.to_str().unwrap();
     run(&["read", path, "--minimal"]);
     run(&["read", path, "--raw"]);
+    // A mode that trm itself never writes
+    let mode = r"M\u001b]0;P\u0007\n\u009b2J";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut events = fs::read_to_string(&log).unwrap();
+    for (ts, mode) in [(now - 2, mode), (now - 1, "all")] {
+        events.push_str(&format!(
+            "{{\"ts\":{ts},\"cmd\":\"rg\",\"path\":\"rg\",\"lang\":\"text\",\"req_mode\":\"{mode}\",\"eff_mode\":\"{mode}\",\"fp\":\"same\",\"total_lines\":10,\"raw_bytes\":9000,\"out_bytes\":900,\"raw_tokens\":3000,\"out_tokens\":300}}\n"
+        ));
+    }
+    fs::write(&log, events).unwrap();
     for args in [
         &["stats", "--misses", "--by-agent", "--by-model", "--by-lang"][..],
         &["stats", "--recommend"],
@@ -209,6 +222,10 @@ fn stats_never_prints_control_characters_from_the_log() {
         if args.contains(&"--misses") {
             assert!(
                 text.contains(r"evil\u{1b}]0;PWNED\u{7}\n\u{9b}2Jname.rs [minimal -> raw"),
+                "{text}"
+            );
+            assert!(
+                text.contains(r"[M\u{1b}]0;P\u{7}\n\u{9b}2J -> all"),
                 "{text}"
             );
         }
