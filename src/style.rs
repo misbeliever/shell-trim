@@ -190,6 +190,20 @@ pub fn visible_width(s: &str) -> usize {
     width
 }
 
+/// Show control characters as `\u{1b}` or `\n`. A name from a file or a log must not break a
+/// report or drive the terminal.
+pub(crate) fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Apply a plain-text character limit, returning None when the original fits.
 pub(crate) fn truncate_chars(text: &str, limit: usize) -> Option<String> {
     if text.len() <= limit {
@@ -251,8 +265,9 @@ pub struct Cell {
 }
 
 impl Cell {
+    /// Plain text; use [`Cell::styled`] for text with colors.
     pub fn left(s: impl Into<String>) -> Self {
-        let text = s.into();
+        let text = escape_controls(&s.into());
         let width = text.chars().count();
         Self {
             text,

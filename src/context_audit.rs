@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
 mod discovery;
+mod imports;
 mod mcp_probe;
 mod report;
 
@@ -16,7 +17,10 @@ const LARGE_SKILL_BODY_TOKENS: usize = 2_000;
 const MIN_SHARED_BLOCK_BYTES: usize = 160;
 
 struct RuleItem {
+    /// Whose folder the file is in, or `repo`
     agent: String,
+    /// The agents that load it when a session starts
+    readers: Vec<&'static str>,
     path: String,
     bytes: usize,
     tokens: usize,
@@ -26,6 +30,7 @@ struct RuleItem {
 
 struct SkillItem {
     agent: String,
+    readers: Vec<&'static str>,
     source: String,
     name: String,
     bytes: usize,
@@ -57,6 +62,7 @@ enum McpTransport {
 #[derive(Clone)]
 struct McpServerConfig {
     agent: String,
+    readers: Vec<&'static str>,
     name: String,
     source: String,
     transport: McpTransport,
@@ -181,23 +187,17 @@ fn compute_agent_taxes(
 
         let rules_tok = rules
             .iter()
-            .filter(|r| r.agent == agent || r.agent == "repo")
+            .filter(|r| r.readers.contains(&agent))
             .map(|r| r.tokens)
             .sum();
-        let mut seen_skill_names = BTreeSet::new();
         let skills_tok = skills
             .iter()
-            .filter(|s| {
-                s.agent == agent
-                    || s.agent == "repo"
-                    || (s.agent == "agents" && matches!(agent, "agy" | "codex"))
-            })
-            .filter(|s| seen_skill_names.insert(s.name.to_lowercase()))
+            .filter(|s| s.readers.contains(&agent))
             .map(|s| s.tokens)
             .sum();
         let mcp_tok = probed
             .iter()
-            .filter(|(srv, _)| srv.agent == agent || srv.agent == "repo")
+            .filter(|(srv, _)| srv.readers.contains(&agent))
             .filter_map(|(_, p)| p.as_ref().and_then(|res| res.schema_tokens))
             .sum();
         rows.push(AgentTax {
@@ -394,6 +394,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
         let rules = vec![
             RuleItem {
                 agent: "agy".into(),
+                readers: vec!["agy"],
                 path: "GEMINI.md".into(),
                 bytes: 400,
                 tokens: 100,
@@ -402,6 +403,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
             },
             RuleItem {
                 agent: "codex".into(),
+                readers: vec!["codex"],
                 path: "AGENTS.md".into(),
                 bytes: 400,
                 tokens: 100,
@@ -410,6 +412,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
             },
             RuleItem {
                 agent: "claude".into(),
+                readers: vec!["claude"],
                 path: "CLAUDE.md".into(),
                 bytes: 400,
                 tokens: 100,
@@ -420,6 +423,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
         let skills = vec![
             SkillItem {
                 agent: "agents".into(),
+                readers: vec!["agy", "codex"],
                 source: "~/.agents".into(),
                 name: "shared".into(),
                 bytes: 800,
@@ -429,6 +433,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
             },
             SkillItem {
                 agent: "agy".into(),
+                readers: vec!["agy"],
                 source: "plugin:demo".into(),
                 name: "agy-only".into(),
                 bytes: 2000,
@@ -438,6 +443,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
             },
             SkillItem {
                 agent: "claude".into(),
+                readers: vec!["claude"],
                 source: "~/.claude".into(),
                 name: "claude-only".into(),
                 bytes: 80,

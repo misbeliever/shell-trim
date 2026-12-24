@@ -402,3 +402,809 @@ fn audit_context_offline_and_export_anon() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn context_audit_never_prints_control_characters_from_project_files() {
+    let dir = temp_dir("context_controls");
+    let home = dir.join("home");
+    let repo = dir.join("repo\u{1b}[8m");
+    let evil = "\u{1b}[2K\u{1b}]0;pwned\u{7}\u{9b}2J";
+    let skill = repo.join(".agents/skills/sk");
+    let plugin = home.join(format!(".gemini/config/plugins/plug{evil}"));
+    for folder in [
+        &skill,
+        &plugin,
+        &repo.join(".git"),
+        &repo.join(".cursor/rules"),
+    ] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(
+        skill.join("SKILL.md"),
+        format!("---\nname: sk{evil}\n---\n{}", "body text ".repeat(1000)),
+    )
+    .unwrap();
+    fs::write(plugin.join("plugin.json"), r#"{"disabled":true}"#).unwrap();
+    fs::write(
+        repo.join(format!(".cursor/rules/rule{evil}.mdc")),
+        "Always use the documented commands. ".repeat(300),
+    )
+    .unwrap();
+    // JSON escapes reach trm as real control characters
+    let escaped = r"\u001b[2K\u001b]0;pwned\u0007\u009b2J";
+    fs::write(
+        repo.join(".mcp.json"),
+        format!(
+            r#"{{"mcpServers":{{"srv{escaped}":{{"command":"sh{escaped}\nMCP servers (0 configured):"}},"far":{{"url":"https://x{escaped}"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let audit = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context", "--all"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for extra in [&[][..], &["--probe-mcp"], &["--json"]] {
+        let report = audit(extra);
+        // JSON must escape only the ASCII ones
+        let json = extra.contains(&"--json");
+        let bad = report
+            .chars()
+            .find(|c| c.is_control() && *c != '\n' && (c.is_ascii() || !json));
+        assert_eq!(bad, None, "{extra:?}: {report:?}");
+        assert_eq!(
+            report.matches("\nMCP servers (").count(),
+            usize::from(!json),
+            "{extra:?}: {report}"
+        );
+        for name in ["sk", "plug", "rule", "srv"] {
+            assert!(
+                report.contains(&format!(r"{name}\u")),
+                "{extra:?} {name}: {report}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The value of a numeric field in a line of the `--json` report.
+fn json_number(line: &str, field: &str) -> usize {
+    let start = line.find(&format!("\"{field}\": ")).unwrap() + field.len() + 4;
+    let digits: String = line[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().unwrap()
+}
+
+/// The rules, skills and MCP tokens in one agent's row, and the row itself.
+fn agent_row(json: &str, agent: &str) -> ([usize; 3], String) {
+    let rows = json.split("\"by_agent\": [").nth(1).unwrap();
+    let rows = rows.split("\n  ],").next().unwrap();
+    let row = rows
+        .lines()
+        .find(|line| line.contains(&format!("\"agent\": \"{agent}\"")))
+        .unwrap_or_else(|| panic!("no row for {agent}: {json}"));
+    (
+        ["rules_tokens_est", "skills_tokens_est", "mcp_tokens_est"]
+            .map(|field| json_number(row, field)),
+        row.trim_end_matches(',').to_string(),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn each_agent_is_charged_only_for_the_project_files_it_reads() {
+    const AGENTS: [&str; 6] = ["agy", "claude", "codex", "copilot", "cursor", "pi"];
+    let dir = temp_dir("context_readers");
+    let home = dir.join("home");
+    let repo = dir.join("repo");
+    for folder in [".gemini", ".claude", ".codex", ".copilot", ".cursor", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let write = |path: std::path::PathBuf, text: String| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let audit = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context", "--json"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // Each agent, in the order of AGENTS, is charged for exactly the files it reads
+    let check = |expected: [&[&str]; 6], files: &[&str], column: usize| {
+        let all = audit(&[]);
+        let tokens = |name: &str| {
+            let line = all
+                .lines()
+                .find(|l| l.contains(name) && l.contains("\"bytes\""))
+                .unwrap_or_else(|| panic!("{name} not listed: {all}"));
+            json_number(line, "tokens_est")
+        };
+        for (agent, reads) in AGENTS.iter().zip(expected) {
+            let (row, line) = agent_row(&all, agent);
+            let charged: Vec<_> = files.iter().map(|f| (f, tokens(f))).collect();
+            let sum: usize = reads.iter().map(|f| tokens(f)).sum();
+            assert_eq!(row[column], sum, "{agent} reads {reads:?} of {charged:?}");
+            // The view of one agent agrees with its row in the full table
+            let own = audit(&["--agent", agent]);
+            assert_eq!(agent_row(&own, agent).1, line, "{own}");
+        }
+    };
+
+    let rules = [
+        "/AGENTS.md",
+        "/CLAUDE.md",
+        "/GEMINI.md",
+        "style.mdc",
+        "/rules/team.md",
+    ];
+    write(repo.join("AGENTS.md"), "a ".repeat(1000));
+    write(repo.join("CLAUDE.md"), "c ".repeat(2000));
+    write(repo.join("GEMINI.md"), "g ".repeat(4000));
+    write(repo.join(".cursor/rules/style.mdc"), "m ".repeat(8000));
+    write(
+        repo.join(".agents/rules/team.md"),
+        format!("---\ntrigger: always_on\n---\n{}", "t ".repeat(16000)),
+    );
+    let [agents, claude, gemini, mdc, team] = rules;
+    check(
+        [
+            &[agents, gemini, team],
+            &[claude],
+            &[agents],
+            &[agents, claude, gemini],
+            &[agents, claude, mdc],
+            &[agents],
+        ],
+        &rules,
+        0,
+    );
+
+    let skill = |name: &str, len: usize| {
+        format!(
+            "---\nname: {name}\ndescription: {}\n---\n",
+            "d ".repeat(len)
+        )
+    };
+    write(
+        repo.join(".agents/skills/s/SKILL.md"),
+        skill("shared-skill", 100),
+    );
+    write(
+        repo.join(".github/skills/h/SKILL.md"),
+        skill("github-skill", 300),
+    );
+    write(
+        home.join(".agents/skills/u/SKILL.md"),
+        skill("user-skill", 900),
+    );
+    let (shared, github, user) = ("shared-skill", "github-skill", "user-skill");
+    check(
+        [
+            &[shared, user],
+            &[],
+            &[shared, user],
+            &[shared, user, github],
+            &[shared, user],
+            &[shared, user],
+        ],
+        &[shared, github, user],
+        1,
+    );
+
+    // One file under two names counts once for whoever reads either name
+    fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+    check(
+        [
+            &[agents, gemini, team],
+            &[agents],
+            &[agents],
+            &[agents, gemini],
+            &[agents, mdc],
+            &[agents],
+        ],
+        &[agents, gemini, mdc, team],
+        0,
+    );
+    // Claude Code reads AGENTS.md when the project has no CLAUDE.md; Pi the reverse
+    fs::remove_file(repo.join("CLAUDE.md")).unwrap();
+    assert!(agent_row(&audit(&[]), "claude").0[0] > 0);
+    fs::rename(repo.join("AGENTS.md"), repo.join("CLAUDE.md")).unwrap();
+    let json = audit(&[]);
+    assert!(agent_row(&json, "pi").0[0] > 0, "{json}");
+    assert_eq!(agent_row(&json, "codex").0[0], 0, "{json}");
+
+    // Each measured project server is charged to the agents that start it
+    let server = |name: &str, description: usize| {
+        let reply = format!(
+            r#"read a; read b; read c; echo '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"t","description":"{}"}}]}}}}'"#,
+            "x".repeat(description)
+        );
+        format!(
+            r#"{{"mcpServers":{{"{name}":{{"command":"/bin/sh","args":["-c","{}"]}}}}}}"#,
+            reply.replace('"', "\\\"")
+        )
+    };
+    write(repo.join(".mcp.json"), server("general", 400));
+    write(repo.join(".cursor/mcp.json"), server("cursor-only", 4000));
+    let all = audit(&["--approve-mcp", "general", "--approve-mcp", "cursor-only"]);
+    let measured = |name: &str| {
+        let line = all
+            .lines()
+            .find(|l| l.contains(&format!("\"name\": \"{name}\"")))
+            .unwrap();
+        json_number(line, "schema_tokens_est")
+    };
+    let (general, cursor) = (measured("general"), measured("cursor-only"));
+    assert!(general > 0 && cursor > general, "{all}");
+    let charged = AGENTS.map(|agent| agent_row(&all, agent).0[2]);
+    assert_eq!(charged, [0, general, 0, general, cursor, 0], "{all}");
+    for (agent, name) in [("claude", "general"), ("cursor", "cursor-only")] {
+        let own = audit(&["--agent", agent, "--approve-mcp", name]);
+        assert_eq!(agent_row(&own, agent), agent_row(&all, agent), "{own}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn instructions_shared_by_two_agents_count_for_both() {
+    let dir = temp_dir("context_shared_home");
+    let home = dir.join("home");
+    for folder in [".codex", ".claude"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(dir.join("repo/.git")).unwrap();
+    fs::write(home.join(".codex/AGENTS.md"), "shared rule ".repeat(100)).unwrap();
+    std::os::unix::fs::symlink("../.codex/AGENTS.md", home.join(".claude/CLAUDE.md")).unwrap();
+    let audit = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context", "--json"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .current_dir(dir.join("repo"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let all = audit(&[]);
+    let codex = agent_row(&all, "codex").0[0];
+    assert!(codex > 0, "{all}");
+    assert_eq!(agent_row(&all, "claude").0[0], codex, "{all}");
+    assert_eq!(all.matches("\"has_trm\"").count(), 1, "{all}");
+    let own = audit(&["--agent", "claude"]);
+    assert_eq!(agent_row(&own, "claude"), agent_row(&all, "claude"));
+    assert!(own.contains(".claude/CLAUDE.md"), "{own}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn put(path: std::path::PathBuf, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// The `--json` context report for `cwd`.
+fn context_json(home: &std::path::Path, cwd: &std::path::Path, extra: &[&str]) -> String {
+    let out = trm_command()
+        .args(["audit", "--context", "--json"])
+        .args(extra)
+        .env("TRM_HOME", home)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The rules (0) or skills (1) an agent is charged for, which `--agent` must agree with.
+fn charged(home: &std::path::Path, cwd: &std::path::Path, agent: &str, column: usize) -> usize {
+    let all = agent_row(&context_json(home, cwd, &[]), agent);
+    let own = context_json(home, cwd, &["--agent", agent]);
+    assert_eq!(agent_row(&own, agent), all, "{own}");
+    all.0[column]
+}
+
+#[test]
+fn claude_is_charged_for_the_instructions_that_replace_agents_md() {
+    let dir = temp_dir("context_claude_files");
+    let (home, top) = (dir.join("home"), dir.join("top"));
+    let repo = top.join("repo");
+    for folder in [".claude", ".copilot", ".cursor", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let rules = |agent: &str| charged(&home, &repo, agent, 0);
+    let tokens = |bytes: usize| {
+        put(dir.join("size/.git/x"), "");
+        put(dir.join("size/AGENTS.md"), &"a".repeat(bytes));
+        charged(&home, &dir.join("size"), "cursor", 0)
+    };
+    let (agents, small, large) = (tokens(7000), tokens(700), tokens(2100));
+
+    put(repo.join("AGENTS.md"), &"a".repeat(7000));
+    assert_eq!(rules("claude"), agents);
+    // Each file that switches AGENTS.md off is itself listed and charged
+    for (file, copilot) in [(".claude/CLAUDE.md", small), ("CLAUDE.local.md", 0)] {
+        put(repo.join(file), &"d".repeat(700));
+        assert_eq!(rules("claude"), small, "{file}");
+        assert_eq!(rules("copilot"), agents + copilot, "{file}");
+        assert_eq!(rules("cursor"), agents, "{file}");
+        fs::remove_file(repo.join(file)).unwrap();
+    }
+    // Claude Code and Pi also read the folders above the repository
+    put(top.join("CLAUDE.md"), &"u".repeat(2100));
+    assert_eq!(rules("claude"), large);
+    assert_eq!(rules("pi"), agents + large);
+    assert_eq!(rules("copilot"), agents);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_is_charged_for_an_agents_md_its_instructions_import() {
+    let dir = temp_dir("context_imports");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    put(repo.join("AGENTS.md"), &"a ".repeat(4000));
+    // Which of these load was checked with `/context` in Claude Code 2.1.358
+    for (file, text, imported) in [
+        ("CLAUDE.md", "@AGENTS.md\n", true),
+        ("CLAUDE.md", "See @./AGENTS.md, then\n", true),
+        ("CLAUDE.md", "- **@AGENTS.md**\n", true),
+        ("CLAUDE.md", "| a |\n|---|\n| @AGENTS.md#style |\n", true),
+        ("CLAUDE.md", "a stray ` tick\n\n@AGENTS.md\n", true),
+        ("CLAUDE.md", "- item\n\t@AGENTS.md\n", true),
+        (".claude/CLAUDE.md", "@../AGENTS.md\n", true),
+        ("CLAUDE.local.md", "@AGENTS.md\n", true),
+        ("CLAUDE.md", "Read @AGENTS.md\\\nand obey\n", true),
+        ("CLAUDE.md", "Read @AGENTS.md.\\\nand obey\n", true),
+        ("CLAUDE.md", "@AGENTS.md\\ \nand obey\n", true),
+        ("CLAUDE.md", "@AGENTS.md/\n", true),
+        ("CLAUDE.md", "@AGENTS.md}.\n", true),
+        ("CLAUDE.md", "@docs/../AGENTS.md\n", true),
+        ("CLAUDE.md", "@AGENTS.md/.\n", false),
+        (".claude/CLAUDE.md", "@AGENTS.md\n", false),
+        ("CLAUDE.md", "Read AGENTS.md\n", false),
+        ("CLAUDE.md", "mail@AGENTS.md (@AGENTS.md)\n", false),
+        ("CLAUDE.md", "use `@AGENTS.md` here\n", false),
+        ("CLAUDE.md", "``a ` @AGENTS.md``\n", false),
+        ("CLAUDE.md", "`split\n@AGENTS.md`\n", false),
+        ("CLAUDE.md", "```\n@AGENTS.md\n```\n", false),
+        ("CLAUDE.md", "- ~~~\n  @AGENTS.md\n  ~~~\n", false),
+        ("CLAUDE.md", "text\n\n    @AGENTS.md\n", false),
+        ("CLAUDE.md", "text\n<!-- open\n@AGENTS.md\n-->\n", false),
+        ("CLAUDE.md", "---\nnote: @AGENTS.md\n---\ntext\n", false),
+    ] {
+        put(repo.join(file), text);
+        let rules = charged(&home, &repo, "claude", 0);
+        assert_eq!(rules > 1000, imported, "{file}: {text:?} gives {rules}");
+        fs::remove_file(repo.join(file)).unwrap();
+    }
+    // Imports are followed for four files, and a loop ends
+    put(repo.join("CLAUDE.md"), "@my\\ docs/1.md\n");
+    put(repo.join("my docs/1.md"), "@2.md @1.md\n");
+    put(repo.join("my docs/2.md"), "@3.md @1.md\n");
+    put(repo.join("my docs/3.md"), "@../AGENTS.md\n");
+    assert!(charged(&home, &repo, "claude", 0) > 1000);
+    put(repo.join("my docs/3.md"), "@4.md\n");
+    put(repo.join("my docs/4.md"), "@../AGENTS.md\n");
+    assert!(charged(&home, &repo, "claude", 0) < 1000);
+    // Only files with an extension that Claude Code takes for text are read
+    for (name, loaded) in [
+        ("notes.txt", true),
+        ("NOTES.MD", true),
+        ("notes", true),
+        ("style.mdc", false),
+        ("style.mdx", false),
+        ("style.markdown", false),
+        ("notes.unknown", false),
+    ] {
+        put(repo.join("CLAUDE.md"), &format!("@docs/{name}\n"));
+        put(repo.join("docs").join(name), "@../AGENTS.md\n");
+        let rules = charged(&home, &repo, "claude", 0);
+        assert_eq!(rules > 1000, loaded, "{name} gives {rules}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Claude Code 2.1.358 loads such a file, and follows its imports.
+#[test]
+fn claude_is_charged_for_instructions_that_are_not_utf8() {
+    let dir = temp_dir("context_encoding");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    put(repo.join("AGENTS.md"), &"a ".repeat(4000));
+    let latin1 = |text: &str| [b"R\xe9gles\n\n", text.as_bytes()].concat();
+    let long = "b ".repeat(2000);
+    let utf16 = long.encode_utf16().flat_map(u16::to_le_bytes);
+    let utf16 = [vec![0xff, 0xfe], utf16.collect()].concat();
+    let files = |text: &[u8]| {
+        fs::write(repo.join("CLAUDE.md"), text).unwrap();
+        charged(&home, &repo, "claude", 0);
+        let json = context_json(&home, &repo, &["--agent", "claude"]);
+        ["/CLAUDE.md\"", "/AGENTS.md\""].map(|name| json.contains(name))
+    };
+    assert_eq!(files(&latin1("@AGENTS.md\n")), [true, true]);
+    assert_eq!(files(&latin1("text\n")), [true, false]);
+    assert_eq!(files(&utf16), [true, false]);
+    // The size is that of the file, not of its replacement characters
+    let json = context_json(&home, &repo, &[]);
+    let line = json.lines().find(|l| l.contains("/CLAUDE.md\"")).unwrap();
+    assert_eq!(json_number(line, "bytes"), utf16.len());
+    // Codex reads such an override in its home folder instead of AGENTS.md
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::write(home.join(".codex/AGENTS.override.md"), latin1("text\n")).unwrap();
+    put(home.join(".codex/AGENTS.md"), "text\n");
+    let json = context_json(&home, &repo, &["--agent", "codex"]);
+    assert!(json.contains(".codex/AGENTS.override.md\""), "{json}");
+    // An imported rule can be in such an encoding too
+    fs::create_dir_all(repo.join(".agents/rules")).unwrap();
+    fs::write(repo.join(".agents/rules/style.md"), latin1("text\n")).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "@.agents/rules/style.md\n").unwrap();
+    let json = context_json(&home, &repo, &["--agent", "claude"]);
+    assert!(json.contains("/style.md\""), "{json}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn your_own_claude_md_is_not_a_project_file_behind_a_linked_home() {
+    let dir = fs::canonicalize(temp_dir("context_linked_home")).unwrap();
+    let home = dir.join("home");
+    put(home.join(".claude/CLAUDE.md"), "own words\n");
+    fs::create_dir_all(home.join("proj/.git")).unwrap();
+    put(home.join("proj/AGENTS.md"), &"a ".repeat(4000));
+    std::os::unix::fs::symlink("home", dir.join("link")).unwrap();
+    let real = charged(&home, &home.join("proj"), "claude", 0);
+    assert!(real > 1000, "{real}");
+    let linked = charged(&dir.join("link"), &home.join("proj"), "claude", 0);
+    assert_eq!(linked, real);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_skill_name_hides_another_only_for_agents_that_read_both() {
+    let dir = temp_dir("context_skill_names");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    for folder in [".gemini", ".claude", ".codex", ".copilot", ".cursor", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skill = |words: usize| {
+        format!(
+            "---\nname: deploy\ndescription: {}\n---\n",
+            "d ".repeat(words)
+        )
+    };
+    let (short, long) = (skill(1), skill(400));
+    let skills = |cwd: &std::path::Path| {
+        ["agy", "codex", "cursor", "pi", "copilot", "claude"]
+            .map(|agent| charged(&home, cwd, agent, 1))
+    };
+
+    put(repo.join("sub/.github/skills/deploy/SKILL.md"), &short);
+    put(repo.join(".agents/skills/deploy/SKILL.md"), &long);
+    let row = skills(&repo.join("sub"));
+    let (big, small) = (row[0], row[4]);
+    assert!(big > 100 && small > 0 && small < 20, "{row:?}");
+    assert_eq!(row, [big, big, big, big, small, 0]);
+    let json = context_json(&home, &repo.join("sub"), &[]);
+    assert!(json.contains("\"skills_count\": 2"), "{json}");
+    // Both views name the same readers
+    for agent in ["codex", "copilot"] {
+        let own = context_json(&home, &repo.join("sub"), &["--agent", agent]);
+        let line = own.lines().find(|l| l.contains("\"name\": \"deploy\""));
+        assert!(
+            json.contains(line.unwrap().trim_end_matches(',')),
+            "{own}\n{json}"
+        );
+    }
+
+    // A skill linked into a home folder is also the copilot-only one of the project
+    put(repo.join(".agents/skills/deploy/SKILL.md"), &short);
+    put(repo.join(".github/skills/deploy/SKILL.md"), &long);
+    fs::create_dir_all(home.join(".claude/skills/deploy")).unwrap();
+    std::os::unix::fs::symlink(
+        repo.join(".github/skills/deploy/SKILL.md"),
+        home.join(".claude/skills/deploy/SKILL.md"),
+    )
+    .unwrap();
+    // Copilot CLI looks in .github/skills first
+    assert_eq!(skills(&repo), [small, small, big, small, big, big]);
+
+    // One that every reader has from an earlier folder is not listed in any view
+    let own = dir.join("own/.git");
+    fs::create_dir_all(&own).unwrap();
+    put(home.join(".agents/skills/deploy/SKILL.md"), &long);
+    put(home.join(".codex/skills/deploy/SKILL.md"), &short);
+    for (view, count) in [
+        (&["--agent", "codex"][..], 1),
+        (&["--agent", "agents"], 1),
+        (&[], 2),
+    ] {
+        let json = context_json(&home, own.parent().unwrap(), view);
+        let field = format!("\"skills_count\": {count},");
+        assert!(json.contains(&field), "{view:?}: {json}");
+        assert!(!json.contains("\"source\": \"~/.codex\""), "{json}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_override_replaces_agents_md_in_the_home_folders_too() {
+    let dir = temp_dir("context_override");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for folder in [".codex", ".pi/agent"] {
+        put(home.join(folder).join("AGENTS.md"), &"base ".repeat(100));
+    }
+    let rules = |agent: &str| charged(&home, &repo, agent, 0);
+    let base = rules("codex");
+    assert!(base > 0 && rules("pi") == base);
+    for folder in [".codex", ".pi/agent"] {
+        put(
+            home.join(folder).join("AGENTS.override.md"),
+            &"over ".repeat(1000),
+        );
+    }
+    for agent in ["codex", "pi"] {
+        assert!(rules(agent) > base * 9, "{agent}: {}", rules(agent));
+    }
+    let json = context_json(&home, &repo, &[]);
+    assert_eq!(json.matches("AGENTS.override.md\", \"bytes\"").count(), 2);
+    assert!(!json.contains("AGENTS.md\", \"bytes\""), "{json}");
+    // Codex skips an empty one in its home folder; Pi takes it
+    for folder in [".codex", ".pi/agent"] {
+        put(home.join(folder).join("AGENTS.override.md"), " \n");
+    }
+    assert_eq!(rules("codex"), base);
+    assert!(rules("pi") < base);
+    // In a project, codex-cli 0.180.0 reads neither file when the override is empty
+    // (`codex debug prompt-input`), although its documentation says it skips empty files
+    put(repo.join("AGENTS.md"), &"project ".repeat(500));
+    assert!(rules("codex") > base * 2);
+    put(repo.join("AGENTS.override.md"), "");
+    assert_eq!(rules("codex"), base);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_is_charged_only_for_rules_that_are_always_on() {
+    let dir = temp_dir("context_agy_rules");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let body = "rule ".repeat(200);
+    for (text, always) in [
+        (format!("---\ntrigger: always_on\n---\n{body}"), true),
+        (
+            format!("---\ntrigger: \"always_on\" # all\n---\n{body}"),
+            true,
+        ),
+        (format!("---\ntrigger: manual\n---\n{body}"), false),
+        (
+            format!("---\ntrigger: glob\nglobs: \"*.rs\"\n---\n{body}"),
+            false,
+        ),
+        (format!("---\ntrigger: model_decision\n---\n{body}"), false),
+        (format!("---\ntrigger: alwaysOn\n---\n{body}"), false),
+        (format!("---\ndescription: d\n---\n{body}"), false),
+        (body.clone(), false),
+    ] {
+        put(repo.join(".agents/rules/team.md"), &text);
+        let rules = charged(&home, &repo, "agy", 0);
+        assert_eq!(rules > 0, always, "{:?}", &text[..40]);
+    }
+    // Nor does a link there make agy a reader of a file it discards
+    put(repo.join("CLAUDE.md"), &body);
+    fs::remove_file(repo.join(".agents/rules/team.md")).unwrap();
+    std::os::unix::fs::symlink("../../CLAUDE.md", repo.join(".agents/rules/team.md")).unwrap();
+    assert_eq!(charged(&home, &repo, "agy", 0), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_blank_claude_md_leaves_claude_with_agents_md() {
+    let dir = temp_dir("context_blank");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    put(repo.join("AGENTS.md"), &"a ".repeat(4000));
+    put(home.join(".claude/CLAUDE.md"), "<!-- mine -->\n");
+    let agents = charged(&home, &repo, "claude", 0);
+    // Which of these count as blank was checked with `/context` in Claude Code 2.1.358
+    for (file, text, blank) in [
+        ("CLAUDE.md", "", true),
+        ("CLAUDE.md", " \n\u{a0}\n", true),
+        ("CLAUDE.md", "\u{feff}", true),
+        ("CLAUDE.md", "<!-- notes -->", true),
+        (
+            "CLAUDE.md",
+            "<!-- a -->\n\n  <!-- b\n c --> <!-- @d.md -->\n",
+            true,
+        ),
+        ("CLAUDE.md", "---\na: b\n---\n<!-- c -->\n", true),
+        ("CLAUDE.md", "\u{feff}---\na: b\n---\n", true),
+        (".claude/CLAUDE.md", "", true),
+        (".claude/CLAUDE.md", "<!-- n -->", true),
+        ("CLAUDE.local.md", "", true),
+        ("CLAUDE.local.md", "<!-- n -->", true),
+        ("CLAUDE.md", "<!-- open\ntext\n", false),
+        ("CLAUDE.md", "<!-- a -->\nx", false),
+        ("CLAUDE.md", "`<!-- a -->`", false),
+        ("CLAUDE.md", "    <!-- a -->\n", false),
+        ("CLAUDE.md", "\u{feff}<!-- a -->", false),
+        ("CLAUDE.md", "<!-->\n", false),
+    ] {
+        put(repo.join(file), text);
+        let rules = charged(&home, &repo, "claude", 0);
+        assert_eq!(rules == agents, blank, "{file}: {text:?} gives {rules}");
+        let json = context_json(&home, &repo, &["--agent", "claude"]);
+        assert_eq!(json.matches("\"has_trm\"").count(), 1, "{json}");
+        fs::remove_file(repo.join(file)).unwrap();
+    }
+    assert!(agents > 1000, "{agents}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_nested_worktree_does_not_count_the_main_checkout_too() {
+    let dir = fs::canonicalize(temp_dir("context_worktree")).unwrap();
+    let (home, main) = (dir.join("home"), dir.join("top/main"));
+    for folder in [".claude", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(&main).unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {error}");
+    };
+    // The files an agent is charged for, without the folder of the test
+    let files = |cwd: &std::path::Path, agent: &str| {
+        charged(&home, cwd, agent, 0);
+        let json = context_json(&home, cwd, &["--agent", agent]);
+        let mut files: Vec<String> = json
+            .lines()
+            .filter(|l| l.contains("\"has_trm\""))
+            .map(|l| l.split("\"path\": \"").nth(1).unwrap())
+            .map(|l| l.split('"').next().unwrap())
+            .map(|path| {
+                path.trim_start_matches(&format!("{}/top/", dir.display()))
+                    .into()
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    git(&main, &["init", "-q"]);
+    put(main.join("CLAUDE.md"), "main words");
+    put(main.join(".claude/CLAUDE.md"), "more words");
+    put(main.join("sub/file"), "");
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-q", "-m", "one"]);
+    let tree = main.join(".claude/worktrees/x");
+    git(&main, &["worktree", "add", "-q", ".claude/worktrees/x"]);
+    git(&main, &["worktree", "add", "-q", "../beside"]);
+    put(main.join("CLAUDE.local.md"), "local words");
+    put(main.join(".claude/worktrees/CLAUDE.md"), "between");
+    put(dir.join("top/CLAUDE.md"), "above");
+
+    // Claude Code 2.1.358 lists these files with `/context`
+    let own = [
+        "main/.claude/worktrees/x/.claude/CLAUDE.md",
+        "main/.claude/worktrees/x/CLAUDE.md",
+    ];
+    assert_eq!(
+        files(&tree, "claude"),
+        ["CLAUDE.md", own[0], own[1], "main/CLAUDE.local.md"]
+    );
+    assert_eq!(files(&tree.join("sub"), "claude").len(), 4);
+    // Pi leaves out only the file of the same name at the top of the main checkout
+    let above = "main/.claude/CLAUDE.md";
+    let between = "main/.claude/worktrees/CLAUDE.md";
+    assert_eq!(files(&tree, "pi"), ["CLAUDE.md", above, between, own[1]]);
+    // The main checkout itself and a worktree beside it are read as before
+    assert_eq!(files(&main, "claude").len(), 4);
+    assert_eq!(files(&dir.join("top/beside"), "claude").len(), 3);
+
+    // An instruction file only the main checkout has does not replace AGENTS.md
+    fs::remove_file(dir.join("top/CLAUDE.md")).unwrap();
+    fs::remove_file(main.join("CLAUDE.local.md")).unwrap();
+    fs::remove_file(tree.join("CLAUDE.md")).unwrap();
+    fs::remove_file(tree.join(".claude/CLAUDE.md")).unwrap();
+    put(main.join("AGENTS.md"), "main agents");
+    put(tree.join("AGENTS.md"), "tree agents");
+    let agents = "main/.claude/worktrees/x/AGENTS.md";
+    assert_eq!(files(&tree, "claude"), [agents]);
+    assert_eq!(files(&tree, "pi"), [above, between, agents]);
+    // Pi reads the main checkout's file when the worktree has none of that name
+    fs::remove_file(tree.join("AGENTS.md")).unwrap();
+    assert!(files(&tree, "claude").is_empty());
+    assert_eq!(files(&tree, "pi"), [above, between, "main/AGENTS.md"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
+    let dir = temp_dir("context_imported_rules");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    for folder in [".claude", ".gemini", ".cursor"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for (file, text, reader) in [
+        (".agents/rules/style.md", "", Some("agy")),
+        (
+            ".agents/rules/style.md",
+            "---\ntrigger: manual\n---\n",
+            Some("agy"),
+        ),
+        // Claude Code 2.1.358 does not follow an import of a `.mdc` file
+        (
+            ".cursor/rules/style.mdc",
+            "---\nalwaysApply: false\n---\n@../../AGENTS.md\n",
+            None,
+        ),
+    ] {
+        put(repo.join(file), &format!("{text}{}", "a ".repeat(4000)));
+        // Nobody loads it, so it is not listed
+        fs::write(repo.join("CLAUDE.md"), "text\n").unwrap();
+        assert!(!context_json(&home, &repo, &[]).contains(file), "{file}");
+        fs::write(repo.join("CLAUDE.md"), format!("@{file}\n")).unwrap();
+        put(repo.join("AGENTS.md"), &"b ".repeat(4000));
+        let rules = charged(&home, &repo, "claude", 0);
+        assert_eq!(rules > 1000, reader.is_some(), "{file} gives {rules}");
+        let json = context_json(&home, &repo, &[]);
+        let line = json.lines().find(|l| l.contains(file));
+        if let Some(reader) = reader {
+            let line = line.unwrap();
+            assert!(line.contains("\"read_by\": [\"claude\"]"), "{line}");
+            fs::remove_file(repo.join("AGENTS.md")).unwrap();
+            assert!(charged(&home, &repo, reader, 0) < 1000, "{file}");
+        } else {
+            assert_eq!(line, None, "{file}");
+        }
+        fs::remove_file(repo.join(file)).unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

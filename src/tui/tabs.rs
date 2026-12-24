@@ -1,6 +1,6 @@
 use crate::audit::AuditSummary;
 use crate::context_audit::ContextSnapshot;
-use crate::style::{self, Cell, Theme};
+use crate::style::{self, Cell, Theme, escape_controls};
 use crate::telemetry::{self, StatsSnapshot};
 
 use super::render::{join_columns, truncate};
@@ -252,7 +252,7 @@ pub(super) fn render_misses_tab(
             body.push(format!(
                 "  {} {}",
                 t.dim("?"),
-                truncate(m, w.saturating_sub(6))
+                truncate(&escape_controls(m), w.saturating_sub(6))
             ));
         }
         if let Some(note) = unlisted {
@@ -268,7 +268,7 @@ pub(super) fn render_misses_tab(
             body.push(format!(
                 "  {} {}",
                 t.amber("!"),
-                truncate(b, w.saturating_sub(6))
+                truncate(&escape_controls(b), w.saturating_sub(6))
             ));
         }
     }
@@ -288,11 +288,11 @@ pub(super) fn render_misses_tab(
                 "{:>7} {:>6} tok  [{}:{}]  ",
                 age,
                 style::fmt_compact(lp.raw_tokens),
-                lp.cmd,
-                lp.lang
+                escape_controls(&lp.cmd),
+                escape_controls(&lp.lang)
             );
             let path_budget = max_line.saturating_sub(prefix.chars().count()).max(16);
-            let target = compact_target(&lp.path, path_budget);
+            let target = compact_target(&escape_controls(&lp.path), path_budget);
             let line = format!("{prefix}{target}");
             body.push(format!("  {} {}", t.amber("·"), truncate(&line, max_line)));
         }
@@ -326,6 +326,8 @@ pub(super) fn render_live_tab(
         let fixed_w = 35 + agent_w + mode_w;
         let target_w = w.saturating_sub(fixed_w).max(16);
         for (ts, agent, mode, path, rtok, otok) in &stats.recent_events {
+            let [agent, mode, path] = [agent, mode, path].map(|text| escape_controls(text));
+            let path = path.as_str();
             let saved = *rtok as isize - *otok as isize;
             let p = if *rtok == 0 {
                 0.0
@@ -352,8 +354,8 @@ pub(super) fn render_live_tab(
             body.push(format!(
                 "  {} {:<agent_w$} {:<mode_w$} {:>6}->{:<6} {}  {}",
                 t.dim(&format!("{age:>7}")),
-                truncate(agent, agent_w),
-                truncate(mode, mode_w),
+                truncate(&agent, agent_w),
+                truncate(&mode, mode_w),
                 style::fmt_compact(*rtok),
                 style::fmt_compact(*otok),
                 t.pct_color(p, &format!("{p:>5.1}%")),
@@ -409,7 +411,7 @@ pub(super) fn render_context_tab(t: &Theme, ctx: &ContextSnapshot, body: &mut Ve
         body.push(t.dim(&format!(
             "  skipped {} disabled plugins: {}",
             ctx.disabled_plugins.len(),
-            ctx.disabled_plugins.join(", ")
+            escape_controls(&ctx.disabled_plugins.join(", "))
         )));
     }
     if ctx.skipped_manual > 0 {

@@ -290,6 +290,25 @@ Exported reports include a repeated-operations ranking that `trm inspect` can di
 
 **MCP probing runs commands.** `--probe-mcp` starts the stdio MCP servers in your own agent configuration, with your home folder as their working directory; they still inherit your environment, `PATH` included. Servers defined by project files (`.mcp.json`, `.cursor/mcp.json` in the repository or its parents) are **not** started: their command, arguments and environment variable names are listed. `--approve-mcp <name>` starts only that project server, for that run; add `--probe-mcp` to start your own as well. A name that matches no project server, or more than one, is an error and nothing starts. When some servers are not measured, MCP and total figures are marked partial, with how many were not started, are remote (never measured) or failed; `--json` reports the same counts.
 
+**Who is charged for a project file.** The turn-0 table charges each agent only for the project files it reads at startup, as its documentation says. `--agent <name>` shows the same row and lists the files behind it; `--json` names the readers of every file in `read_by`.
+
+| Project file | Charged to |
+| :-- | :-- |
+| `AGENTS.md` | Codex, Pi, Antigravity, Cursor, Copilot CLI; Claude Code when there is no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` with text in the folder or above it, or when one it loads imports the file with `@AGENTS.md` |
+| `AGENTS.override.md` | Codex and Pi, in place of the `AGENTS.md` beside it, also in `~/.codex` and `~/.pi/agent`; Codex passes over an empty one in `~/.codex` only |
+| `CLAUDE.md` | Claude Code, Cursor, Copilot CLI; Pi when the same folder has no `AGENTS.md` |
+| `.claude/CLAUDE.md` | Claude Code, Copilot CLI |
+| `CLAUDE.local.md` | Claude Code |
+| `GEMINI.md` | Antigravity, Copilot CLI |
+| `.cursor/rules/*.mdc` | Cursor, except files with `alwaysApply: false` |
+| `.agents/rules/*.md` | Antigravity, only files with `trigger: always_on` |
+| `.agents/skills` | all but Claude Code |
+| `.github/skills` | Copilot CLI |
+| `.mcp.json` | Claude Code, Copilot CLI |
+| `.cursor/mcp.json` | Cursor |
+
+Claude Code ignores a file that is empty or holds only HTML comments. Claude Code and Pi also read their instruction files in the folders above the repository. In a git worktree inside its main checkout, such as `.claude/worktrees/<name>`, Claude Code reads only `CLAUDE.local.md` from the main checkout, and Pi leaves out the main checkout's file when the worktree has its own of that name. Any instruction file or `.agents/rules` file in this table that Claude Code imports with `@path` is charged to it too, also a rule Antigravity does not load at startup. Claude Code does not follow an import of a `.mdc`, `.mdx` or `.markdown` file, so `.cursor/rules` are never charged to it. Settings that change what an agent reads are not taken into account, and other project files, such as `.claude/skills`, `.github/copilot-instructions.md` or a file outside this table that an instruction file imports, are not scanned.
+
 The context audit flags always-on rule files of about 1,000 estimated tokens or more and skill bodies of about 2,000 tokens or more. Skill bodies are loaded on demand and are reported separately from startup metadata. The audit also lists repeated global and repo rule blocks for the same agent. It matches text after normalizing whitespace and shows file paths and line numbers. Review the matches before consolidating instructions. Use `--all` for the full list or `--json` for structured findings.
 
 **Reports are anonymous by default.** Paths are hashed (only common extensions such as `.rs` or `.md` are kept), and commands are reduced to known command names and subcommands; flags and operands are omitted. `--with-text` includes real paths and command text; only some secret forms (common token prefixes, `*_KEY=`/`*_TOKEN=`/`*_SECRET=`/password assignments, `Bearer`) are masked, so database addresses and other keys can remain. `--no-redact` masks nothing. With either, a regular file selected with `-o` is written to a new owner-only (`0600`) file that replaces any existing one (hard links and already open handles keep the old contents); a shell redirect (`> report.json`) or explicit descriptor such as `-o /dev/stdout` uses the destination's permissions. Review either before sharing. Path hashes are not keyed, so a guessed path can be confirmed.

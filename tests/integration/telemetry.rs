@@ -175,6 +175,64 @@ fn telemetry_tracks_gross_net_drilldowns_and_misses() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn stats_never_prints_control_characters_from_the_log() {
+    let dir = temp_dir("stats_controls");
+    let log = dir.join("events.jsonl");
+    // An agent reads this file, then reads it again in full
+    let file = dir.join("evil\u{1b}]0;PWNED\u{7}\n\u{9b}2Jname.rs");
+    let lines: String = (0..200)
+        .map(|n| format!("// note {n}\npub fn f{n}() {{}}\n"))
+        .collect();
+    fs::write(&file, lines).unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_AGENT", "codex")
+            .env("TRM_MODEL", "m\u{1b}[8m")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let path = file.to_str().unwrap();
+    run(&["read", path, "--minimal"]);
+    run(&["read", path, "--raw"]);
+    // A mode that trm itself never writes
+    let mode = r"M\u001b]0;P\u0007\n\u009b2J";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut events = fs::read_to_string(&log).unwrap();
+    for (ts, mode) in [(now - 2, mode), (now - 1, "all")] {
+        events.push_str(&format!(
+            "{{\"ts\":{ts},\"cmd\":\"rg\",\"path\":\"rg\",\"lang\":\"text\",\"req_mode\":\"{mode}\",\"eff_mode\":\"{mode}\",\"fp\":\"same\",\"total_lines\":10,\"raw_bytes\":9000,\"out_bytes\":900,\"raw_tokens\":3000,\"out_tokens\":300}}\n"
+        ));
+    }
+    fs::write(&log, events).unwrap();
+    for args in [
+        &["stats", "--misses", "--by-agent", "--by-model", "--by-lang"][..],
+        &["stats", "--recommend"],
+    ] {
+        let text = run(args);
+        let bad = text.chars().find(|c| c.is_control() && *c != '\n');
+        assert_eq!(bad, None, "{args:?}: {text:?}");
+        if args.contains(&"--misses") {
+            assert!(
+                text.contains(r"evil\u{1b}]0;PWNED\u{7}\n\u{9b}2Jname.rs [minimal -> raw"),
+                "{text}"
+            );
+            assert!(
+                text.contains(r"[M\u{1b}]0;P\u{7}\n\u{9b}2J -> all"),
+                "{text}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn stats_explains_estimated_reduction_and_ripgrep_all_concentration() {
     let dir = temp_dir("output_reduction");

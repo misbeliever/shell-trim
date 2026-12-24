@@ -650,6 +650,68 @@ mod tests {
     }
 
     #[test]
+    fn no_tab_prints_control_characters_from_logs_or_project_files() {
+        let evil = || "a\u{1b}]0;PWNED\u{7}\n\u{9b}2Jz".to_string();
+        let now = telemetry::now_secs();
+        let mut stats = StatsSnapshot::default();
+        stats.misses_count = 1;
+        stats.recent_misses = vec![evil()];
+        stats.recent_events = vec![(now, evil(), evil(), evil(), 4, 3)];
+        stats.large_passthroughs.push(telemetry::LargePassthrough {
+            ts: now,
+            cmd: evil(),
+            lang: evil(),
+            path: evil(),
+            agent: evil(),
+            model_key: evil(),
+            total_lines: 9,
+            raw_tokens: 999,
+        });
+        for map in [&mut stats.by_cmd, &mut stats.by_agent, &mut stats.by_model] {
+            map.insert(evil(), telemetry::Bucket::default());
+        }
+        let aud = AuditSummary {
+            by_model: vec![(evil(), 1, 2, 50.0)],
+            recent_bypasses: vec![evil()],
+            ..AuditSummary::default()
+        };
+        let ctx = ContextSnapshot {
+            by_agent: vec![("agy".into(), 1, 2, 3)],
+            skills_by_source: vec![(evil(), 1, 2)],
+            enabled_skills: 1,
+            disabled_plugins: vec![evil()],
+            skipped_manual: 0,
+            mcp_servers: vec![("repo".into(), evil(), evil())],
+        };
+        let mut found = Vec::new();
+        for tab in 0..6 {
+            for cols in [200, 90] {
+                let frame = render_frame(
+                    &Theme { color: false },
+                    tab,
+                    "24h",
+                    None,
+                    0,
+                    0,
+                    false,
+                    false,
+                    cols,
+                    80,
+                    &stats,
+                    &aud,
+                    &ctx,
+                );
+                for line in frame.lines() {
+                    if line.chars().any(char::is_control) || line.starts_with("\u{9b}") {
+                        found.push(format!("tab {tab}: {line:?}"));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    #[test]
     fn the_overview_shows_piped_commands_by_form() {
         let t = Theme { color: false };
         let mut piped = audit::Piped::default();

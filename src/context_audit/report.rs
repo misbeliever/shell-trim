@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::AuditOptions;
 use crate::json::json_string;
-use crate::style::{Theme, fmt_compact};
+use crate::style::{Theme, escape_controls, fmt_compact};
 
 use super::discovery::{repo_ancestors, rule_overlaps, scan_mcp_configs, scan_rules, scan_skills};
 use super::mcp_probe::{McpProbeResult, probe_mcp_server};
@@ -268,8 +268,13 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         let rule_cap = if opts.all { rules.len() } else { 12 };
         for r in rules.iter().take(rule_cap) {
             let tag = if r.has_trm { " [trm]" } else { "" };
+            let readers = if r.agent == "repo" {
+                format!("  ({})", r.readers.join(", "))
+            } else {
+                String::new()
+            };
             outln!(
-                "  {:<12} {:>6} tok   {}{tag}",
+                "  {:<12} {:>6} tok   {}{readers}{tag}",
                 r.agent,
                 fmt_compact(r.tokens),
                 display_path(&r.path, &home)
@@ -338,7 +343,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         outln!(
             "  (skipped {} disabled plugins: {})",
             disabled_plugins.len(),
-            disabled_plugins.join(", ")
+            escape_controls(&disabled_plugins.join(", "))
         );
     }
     if skill_scan.skipped_manual > 0 || skill_scan.skipped_excluded > 0 {
@@ -376,7 +381,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         for (src, cnt, tok) in src_rows {
             outln!(
                 "    {:<28} {:>3} skills  {:>6} tok",
-                src,
+                escape_controls(src),
                 cnt,
                 fmt_compact(tok)
             );
@@ -387,9 +392,9 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         for s in skills.iter().take(skill_cap) {
             outln!(
                 "    {:<28} {:>6} tok   {}",
-                s.source,
+                escape_controls(&s.source),
                 fmt_compact(s.tokens),
-                s.name
+                escape_controls(&s.name)
             );
         }
         if !opts.all && skills.len() > 8 {
@@ -409,6 +414,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
     } else {
         for (srv, probe) in &probed {
             let src = display_path(&srv.source, &home);
+            let name = escape_controls(&srv.name);
             match probe {
                 Some(p) => {
                     let tools = p
@@ -420,10 +426,10 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                     outln!(
                         "  {:<12} {:<20} {:>9}  {:>9}  [{}]  ({src})",
                         srv.agent,
-                        srv.name,
+                        name,
                         tools,
                         tok,
-                        p.status
+                        escape_controls(&p.status)
                     );
                 }
                 None => {
@@ -431,7 +437,8 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                         McpTransport::Stdio { command, .. } => format!("stdio: {command}"),
                         McpTransport::Remote { .. } => "remote".to_string(),
                     };
-                    outln!("  {:<12} {:<20} {:<22} ({src})", srv.agent, srv.name, kind);
+                    let kind = escape_controls(&kind);
+                    outln!("  {:<12} {name:<20} {kind:<22} ({src})", srv.agent);
                 }
             }
         }
@@ -457,20 +464,26 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         outln!("\n{}", t.bold("Top heaviest MCP tools:"));
         let tool_cap = if opts.all { top_tools.len() } else { 10 };
         for (name, tok) in top_tools.iter().take(tool_cap) {
-            outln!("  {:>6} tok   {name}", fmt_compact(*tok));
+            outln!("  {:>6} tok   {}", fmt_compact(*tok), escape_controls(name));
         }
     }
 
     Ok(())
 }
 
+/// A path as the text report shows it.
 fn display_path(path: &str, home: &Path) -> String {
     let h = home.to_string_lossy();
     if !h.is_empty() && path.starts_with(h.as_ref()) {
-        format!("~{}", &path[h.len()..])
+        escape_controls(&format!("~{}", &path[h.len()..]))
     } else {
-        path.to_string()
+        escape_controls(path)
     }
+}
+
+fn readers_json(readers: &[&str]) -> String {
+    let names: Vec<String> = readers.iter().map(|agent| json_string(agent)).collect();
+    format!("[{}]", names.join(", "))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,12 +530,13 @@ fn print_json(
     for (i, r) in rules.iter().enumerate() {
         let comma = if i + 1 < rules.len() { "," } else { "" };
         outln!(
-            "    {{\"agent\": {}, \"path\": {}, \"bytes\": {}, \"tokens_est\": {}, \"has_trm\": {}}}{comma}",
+            "    {{\"agent\": {}, \"path\": {}, \"bytes\": {}, \"tokens_est\": {}, \"has_trm\": {}, \"read_by\": {}}}{comma}",
             json_string(&r.agent),
             json_string(&r.path),
             r.bytes,
             r.tokens,
             r.has_trm,
+            readers_json(&r.readers),
         );
     }
     outln!("  ],");
@@ -538,12 +552,13 @@ fn print_json(
     for (i, s) in skills.iter().take(skill_limit).enumerate() {
         let comma = if i + 1 < skill_limit { "," } else { "" };
         outln!(
-            "    {{\"agent\": {}, \"source\": {}, \"name\": {}, \"bytes\": {}, \"tokens_est\": {}}}{comma}",
+            "    {{\"agent\": {}, \"source\": {}, \"name\": {}, \"bytes\": {}, \"tokens_est\": {}, \"read_by\": {}}}{comma}",
             json_string(&s.agent),
             json_string(&s.source),
             json_string(&s.name),
             s.bytes,
             s.tokens,
+            readers_json(&s.readers),
         );
     }
     outln!("  ],");
@@ -596,10 +611,11 @@ fn print_json(
             .as_ref()
             .map_or("null".into(), |p| json_string(&p.status));
         outln!(
-            "    {{\"agent\": {}, \"name\": {}, \"source\": {}, \"tools\": {tools_json}, \"schema_tokens_est\": {tok_json}, \"status\": {status_json}}}{comma}",
+            "    {{\"agent\": {}, \"name\": {}, \"source\": {}, \"tools\": {tools_json}, \"schema_tokens_est\": {tok_json}, \"status\": {status_json}, \"read_by\": {}}}{comma}",
             json_string(&srv.agent),
             json_string(&srv.name),
             json_string(&srv.source),
+            readers_json(&srv.readers),
         );
     }
     outln!("  ],");
