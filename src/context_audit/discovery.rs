@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -428,12 +428,26 @@ fn matches_pattern(name: &str, pat: &str) -> bool {
     false
 }
 
+/// A `SKILL.md`, before same-named ones are sorted out.
+struct FoundSkill<'a> {
+    agent: &'a str,
+    readers: &'static [&'static str],
+    source: &'a str,
+    path: PathBuf,
+    real_path: PathBuf,
+    content: String,
+    name: String,
+    desc: String,
+    model_invocable: bool,
+    excluded: bool,
+}
+
 pub(super) fn scan_skills<F>(home: &Path, ancestors: &[PathBuf], want_agent: &F) -> SkillScanResult
 where
     F: Fn(&str) -> bool,
 {
     // Cursor also loads the Claude and Codex skill folders
-    let mut dirs: Vec<(&str, &[&'static str], String, PathBuf)> = [
+    let mut dirs: Vec<(&str, &'static [&'static str], String, PathBuf)> = [
         ("agents", AGENTS_SKILLS_READERS, "~/.agents"),
         ("codex", &["codex", "cursor"], "~/.codex"),
         ("agy", &["agy"], "~/.gemini/config"),
@@ -473,85 +487,116 @@ where
         }
     }
     for a in ancestors {
+        // Copilot CLI prefers `.github/skills`
         for (folder, readers) in [
+            (".github", &["copilot"][..]),
             (".agents", AGENTS_SKILLS_READERS),
-            (".github", &["copilot"]),
         ] {
             let root = a.join(folder).join("skills");
             dirs.push(("repo", readers, format!("repo:{folder}"), root));
         }
     }
-    // As for rules: a skill in two folders keeps the one the requested agent knows
-    dirs.sort_by_key(|(agent, readers, ..)| !in_view(want_agent, agent, readers));
-
     let excludes = load_skills_json_excludes(home, ancestors);
+    let mut found: Vec<FoundSkill> = Vec::new();
+    // The file each agent takes a name from: the first in the order of its folders
+    let mut names: BTreeMap<(&str, String), PathBuf> = BTreeMap::new();
+    for (agent, readers, source, root) in &dirs {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path().join("SKILL.md");
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let folder = entry.file_name().to_string_lossy().into_owned();
+            let (name, desc, model_invocable) = parse_skill_frontmatter(&content, &folder);
+            let excluded = excludes
+                .iter()
+                .any(|p| matches_pattern(&folder, p) || matches_pattern(&name, p));
+            let real_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if model_invocable && !excluded {
+                for &reader in *readers {
+                    names
+                        .entry((reader, name.to_lowercase()))
+                        .or_insert_with(|| real_path.clone());
+                }
+            }
+            found.push(FoundSkill {
+                agent,
+                readers,
+                source,
+                path,
+                real_path,
+                content,
+                name,
+                desc,
+                model_invocable,
+                excluded,
+            });
+        }
+    }
+    // As for rules: a skill in two folders keeps the one the requested agent knows
+    found.sort_by_key(|skill| !in_view(want_agent, skill.agent, skill.readers));
+
     // Where each skill file is in `out`, or None for one that was skipped
     let mut seen_paths: BTreeMap<PathBuf, Option<usize>> = BTreeMap::new();
-    let mut seen_names: BTreeSet<(&str, String)> = BTreeSet::new();
     let mut out: Vec<SkillItem> = Vec::new();
     let mut skipped_manual = 0usize;
     let mut skipped_excluded = 0usize;
 
-    for (agent, readers, source, root) in dirs {
-        let Ok(entries) = fs::read_dir(&root) else {
+    for skill in found {
+        let name = skill.name.to_lowercase();
+        let readers: Vec<&'static str> = skill
+            .readers
+            .iter()
+            .copied()
+            .filter(|&reader| names.get(&(reader, name.clone())) == Some(&skill.real_path))
+            .collect();
+        if let Some(&index) = seen_paths.get(&skill.real_path) {
+            if let Some(index) = index {
+                add_readers(&mut out[index].readers, &readers);
+            }
             continue;
-        };
-        for entry in entries.flatten() {
-            let skill_file = entry.path().join("SKILL.md");
-            if !skill_file.is_file() {
-                continue;
-            }
-            let key = fs::canonicalize(&skill_file).unwrap_or_else(|_| skill_file.clone());
-            if let Some(&index) = seen_paths.get(&key) {
-                if let Some(index) = index {
-                    add_readers(&mut out[index].readers, readers);
-                }
-                continue;
-            }
-            if !in_view(want_agent, agent, readers) {
-                continue;
-            }
-            let Ok(content) = fs::read_to_string(&skill_file) else {
-                continue;
-            };
-            let fallback_name = entry.file_name().to_string_lossy().into_owned();
-            let (name, desc, model_invocable) = parse_skill_frontmatter(&content, &fallback_name);
-            if !model_invocable {
-                seen_paths.insert(key, None);
-                skipped_manual += 1;
-                continue;
-            }
-            if excludes
-                .iter()
-                .any(|p| matches_pattern(&fallback_name, p) || matches_pattern(&name, p))
-            {
-                seen_paths.insert(key, None);
-                skipped_excluded += 1;
-                continue;
-            }
-            if !seen_names.insert((agent, name.to_lowercase())) {
-                continue;
-            }
-            let meta_bytes = name.len() + desc.len() + 3;
-            let tokens = telemetry::estimate_tokens_for_lang(meta_bytes, "markdown");
-            seen_paths.insert(key, Some(out.len()));
-            out.push(SkillItem {
-                agent: agent.to_string(),
-                readers: readers.to_vec(),
-                source: source.clone(),
-                name,
-                bytes: meta_bytes,
-                tokens,
-                path: skill_file.to_string_lossy().into_owned(),
-                body_tokens: telemetry::estimate_tokens_for_lang(
-                    skill_parts(&content)
-                        .map_or(content.as_str(), |(_, body)| body)
-                        .trim()
-                        .len(),
-                    "markdown",
-                ),
-            });
         }
+        if !in_view(want_agent, skill.agent, skill.readers) {
+            continue;
+        }
+        if !skill.model_invocable || skill.excluded {
+            seen_paths.insert(skill.real_path, None);
+            if skill.model_invocable {
+                skipped_excluded += 1;
+            } else {
+                skipped_manual += 1;
+            }
+            continue;
+        }
+        // The agents asked for that read this folder have the name from an earlier one
+        let reads = |agents: &[&str]| agents.iter().any(|agent| want_agent(agent));
+        if readers.is_empty() || (reads(skill.readers) && !reads(&readers)) {
+            continue;
+        }
+        let meta_bytes = skill.name.len() + skill.desc.len() + 3;
+        seen_paths.insert(skill.real_path, Some(out.len()));
+        out.push(SkillItem {
+            agent: skill.agent.to_string(),
+            readers,
+            source: skill.source.to_string(),
+            name: skill.name,
+            bytes: meta_bytes,
+            tokens: telemetry::estimate_tokens_for_lang(meta_bytes, "markdown"),
+            path: skill.path.to_string_lossy().into_owned(),
+            body_tokens: telemetry::estimate_tokens_for_lang(
+                skill_parts(&skill.content)
+                    .map_or(skill.content.as_str(), |(_, body)| body)
+                    .trim()
+                    .len(),
+                "markdown",
+            ),
+        });
     }
 
     out.sort_by_key(|s| std::cmp::Reverse(s.tokens));

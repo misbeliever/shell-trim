@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -190,11 +190,9 @@ fn compute_agent_taxes(
             .filter(|r| r.readers.contains(&agent))
             .map(|r| r.tokens)
             .sum();
-        let mut seen_skill_names = BTreeSet::new();
         let skills_tok = skills
             .iter()
             .filter(|s| s.readers.contains(&agent))
-            .filter(|s| seen_skill_names.insert(s.name.to_lowercase()))
             .map(|s| s.tokens)
             .sum();
         let mcp_tok = probed

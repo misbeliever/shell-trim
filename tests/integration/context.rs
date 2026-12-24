@@ -825,3 +825,72 @@ fn your_own_claude_md_is_not_a_project_file_behind_a_linked_home() {
     assert_eq!(linked, real);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_skill_name_hides_another_only_for_agents_that_read_both() {
+    let dir = temp_dir("context_skill_names");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    for folder in [".gemini", ".claude", ".codex", ".copilot", ".cursor", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let skill = |words: usize| {
+        format!(
+            "---\nname: deploy\ndescription: {}\n---\n",
+            "d ".repeat(words)
+        )
+    };
+    let (short, long) = (skill(1), skill(400));
+    let skills = |cwd: &std::path::Path| {
+        ["agy", "codex", "cursor", "pi", "copilot", "claude"]
+            .map(|agent| charged(&home, cwd, agent, 1))
+    };
+
+    put(repo.join("sub/.github/skills/deploy/SKILL.md"), &short);
+    put(repo.join(".agents/skills/deploy/SKILL.md"), &long);
+    let row = skills(&repo.join("sub"));
+    let (big, small) = (row[0], row[4]);
+    assert!(big > 100 && small > 0 && small < 20, "{row:?}");
+    assert_eq!(row, [big, big, big, big, small, 0]);
+    let json = context_json(&home, &repo.join("sub"), &[]);
+    assert!(json.contains("\"skills_count\": 2"), "{json}");
+    // Both views name the same readers
+    for agent in ["codex", "copilot"] {
+        let own = context_json(&home, &repo.join("sub"), &["--agent", agent]);
+        let line = own.lines().find(|l| l.contains("\"name\": \"deploy\""));
+        assert!(
+            json.contains(line.unwrap().trim_end_matches(',')),
+            "{own}\n{json}"
+        );
+    }
+
+    // A skill linked into a home folder is also the copilot-only one of the project
+    put(repo.join(".agents/skills/deploy/SKILL.md"), &short);
+    put(repo.join(".github/skills/deploy/SKILL.md"), &long);
+    fs::create_dir_all(home.join(".claude/skills/deploy")).unwrap();
+    std::os::unix::fs::symlink(
+        repo.join(".github/skills/deploy/SKILL.md"),
+        home.join(".claude/skills/deploy/SKILL.md"),
+    )
+    .unwrap();
+    // Copilot CLI looks in .github/skills first
+    assert_eq!(skills(&repo), [small, small, big, small, big, big]);
+
+    // One that every reader has from an earlier folder is not listed in any view
+    let own = dir.join("own/.git");
+    fs::create_dir_all(&own).unwrap();
+    put(home.join(".agents/skills/deploy/SKILL.md"), &long);
+    put(home.join(".codex/skills/deploy/SKILL.md"), &short);
+    for (view, count) in [
+        (&["--agent", "codex"][..], 1),
+        (&["--agent", "agents"], 1),
+        (&[], 2),
+    ] {
+        let json = context_json(&home, own.parent().unwrap(), view);
+        let field = format!("\"skills_count\": {count},");
+        assert!(json.contains(&field), "{view:?}: {json}");
+        assert!(!json.contains("\"source\": \"~/.codex\""), "{json}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
