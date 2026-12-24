@@ -1675,6 +1675,61 @@ export class DataService {
     }
 
     #[test]
+    fn markdown_examples_open_with_any_name_of_the_language_or_none() {
+        let example = |open: &'static str| {
+            vec![
+                "# Doc",       // 1
+                "## Template", // 2
+                open,          // 3
+                "# Title",     // 4
+                "```bash",     // 5
+                "ls",          // 6
+                "```",         // 7
+                "## Usage",    // 8
+                "```bash",     // 9
+                "run",         // 10
+                "```",         // 11
+                "end",         // 12
+                "```",         // 13
+                "## After",    // 14
+                "```sh",       // 15
+                "plain",       // 16
+                "```",         // 17
+            ]
+        };
+        for open in [
+            "```Markdown",
+            "``` MD",
+            "```{.markdown}",
+            "```{.md .numberLines}",
+            "```",
+            "```text",
+            "```Text",
+        ] {
+            assert_eq!(
+                markdown_headings(&example(open)),
+                ["L1-17| # Doc", "L2-13| ## Template", "L14-17| ## After"],
+                "{open}"
+            );
+        }
+        // Without a fence left over, or with several, the first block may never have been
+        // closed, so what may be a real heading is shown
+        for open in ["```", "```text"] {
+            let mut lines = example(open);
+            lines[14] = "```";
+            assert!(
+                markdown_headings(&lines).contains(&"L8-13| ## Usage".to_string()),
+                "{open}"
+            );
+            lines[12] = "";
+            assert!(
+                markdown_headings(&lines).contains(&"L8-13| ## Usage".to_string()),
+                "{open}"
+            );
+        }
+    }
+
+    #[test]
     fn text_of_an_unclosed_markdown_code_block_is_no_heading() {
         let unclosed = [
             "## Code",

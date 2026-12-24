@@ -13,6 +13,13 @@ impl Fence<'_> {
         self.info
             .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '{' | '['))
     }
+
+    /// The language in lower case, also when written as in "```{.sh}". Empty without one.
+    fn language(&self) -> String {
+        let info = self.info.trim_start_matches([' ', '{', '.']);
+        let end = info.find(|c: char| c.is_whitespace() || c == '}');
+        info[..end.unwrap_or(info.len())].to_lowercase()
+    }
 }
 
 fn fence(line: usize, text: &str) -> Option<Fence<'_>> {
@@ -40,6 +47,16 @@ fn code_lines(lines: &[&str]) -> Vec<bool> {
         .enumerate()
         .filter_map(|(i, line)| fence(i, line))
         .collect();
+    // Whether plain alternation of the fences hides each line
+    let mut inside = false;
+    let hide = |line: &&str| {
+        let line = line.trim_start();
+        let fence = line.starts_with("```") || line.starts_with("~~~");
+        let hidden = inside || fence;
+        inside ^= fence;
+        hidden
+    };
+    let plain: Vec<bool> = lines.iter().map(hide).collect();
     let mut code = vec![false; lines.len()];
     // Blocks that may be the text between two others, and where the fences stop pairing up
     let mut doubtful = vec![false; lines.len()];
@@ -48,7 +65,7 @@ fn code_lines(lines: &[&str]) -> Vec<bool> {
     while let Some(open) = fences.get(at) {
         let mut closing = (at + 1..fences.len())
             .filter(|&k| fences[k].mark == open.mark && fences[k].length >= open.length);
-        let close = example_end(lines, &fences, open, closing.clone()).or_else(|| {
+        let close = example_end(lines, &fences, &plain, at, closing.clone()).or_else(|| {
             doubt = doubt.min(open.line);
             let inner = closing.next()?;
             let bare = |k: &usize| fences[*k].info.is_empty();
@@ -76,12 +93,8 @@ fn code_lines(lines: &[&str]) -> Vec<bool> {
         code[block].fill(true);
         at = close + 1;
     }
-    let mut inside = false;
-    for (i, line) in lines.iter().enumerate() {
-        let line = line.trim_start();
-        let fence = line.starts_with("```") || line.starts_with("~~~");
-        code[i] &= inside || fence || !(doubtful[i] || i >= doubt);
-        inside ^= fence;
+    for (i, code) in code.iter_mut().enumerate() {
+        *code &= plain[i] || !(doubtful[i] || i >= doubt);
     }
     code
 }
@@ -89,24 +102,38 @@ fn code_lines(lines: &[&str]) -> Vec<bool> {
 /// The fence that ends a block whose inner fences pair up: the first bare one left when
 /// each fence with text is paired with the next bare one. A Markdown example can hold any
 /// number of blocks in other languages. Any other block may instead have lost its closing
-/// fence, so it can hold only one, and none with a heading.
+/// fence, so it can hold only one, and none with a heading. One without a language, or
+/// with plain text, can hold several if the pairing leaves no other bare fence over up to
+/// the end of the file, and plain alternation hides the headings in it too.
 fn example_end(
     lines: &[&str],
     fences: &[Fence],
-    open: &Fence,
+    plain: &[bool],
+    open: usize,
     closing: impl Iterator<Item = usize>,
 ) -> Option<usize> {
-    let language = open.info.split_whitespace().next();
-    let markdown = matches!(language, Some("markdown" | "md" | "mdx"));
+    let language = fences[open].language();
+    let markdown = matches!(language.as_str(), "markdown" | "md" | "mdx");
+    let text = matches!(language.as_str(), "" | "text" | "txt" | "plaintext");
+    let hidden = |i: usize| plain[i] || heading(lines[i]).is_none();
+    let paired = |pair: &[Fence]| match pair {
+        [start, end] => !start.info.is_empty() && end.info.is_empty(),
+        _ => false,
+    };
     let mut inner: Option<&Fence> = None;
-    let mut last = false;
+    let mut blocks = 0;
     for k in closing {
         let fence = &fences[k];
         match (inner.take(), fence.info.is_empty()) {
-            (None, true) => return Some(k),
-            (None, false) if !last => inner = Some(fence),
+            (None, true) => {
+                let body = fences[open].line..fence.line;
+                let sure = blocks < 2
+                    || body.into_iter().all(hidden) && fences[k + 1..].chunks(2).all(paired);
+                return sure.then_some(k);
+            }
+            (None, false) if blocks == 0 || text && fence.has_language() => inner = Some(fence),
             (Some(start), true) => {
-                let example = markdown && language != start.info.split_whitespace().next();
+                let example = markdown && language != start.language();
                 if !(example && start.has_language())
                     && lines[start.line..fence.line]
                         .iter()
@@ -114,7 +141,7 @@ fn example_end(
                 {
                     return None;
                 }
-                last = !example;
+                blocks += usize::from(!example);
             }
             _ => return None,
         }
