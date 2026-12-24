@@ -51,8 +51,6 @@ struct Interpolation {
     nested: usize,
     /// `{` opened inside it.
     blocks: usize,
-    /// It cannot go on: a `;` came outside a block.
-    broken: bool,
 }
 
 /// What starts at a byte of code.
@@ -132,10 +130,9 @@ impl Scanner {
         if self.lang == Language::CSharp && self.comment == 0 {
             // A `}` that closes a string's code has the string's end after it. If it has
             // not, it closes a block, and the string was left open in a line above
-            let closes = line.trim_start().starts_with('}') && !line.contains('"');
-            let stray = |i: &Interpolation| closes && i.blocks == 0 && !i.quote.multiline;
-            if self.quote.is_none() && self.interpolations.last().is_some_and(stray) {
-                self.drop_interpolations(|_| true);
+            let stray = line.trim_start().starts_with('}') && !line.contains('"');
+            if stray && self.quote.is_none() {
+                self.leave_broken_strings();
             }
         }
         let mut at = 0;
@@ -157,16 +154,25 @@ impl Scanner {
                 self.interpolations.pop();
             }
         }
-        // Code in a C# string can go on even if the string cannot, but not in a directive
-        let goes_on = csharp && !line.trim_start().starts_with('#');
-        self.drop_interpolations(|i| ends(&i.quote) && !(goes_on && !i.broken));
+        if csharp {
+            // Code in a string can go on even if the string cannot, but not in a directive
+            if self.quote.is_none() && line.trim_start().starts_with('#') {
+                self.leave_broken_strings();
+            }
+        } else if let Some(outermost) = self.interpolations.iter().position(|i| ends(&i.quote)) {
+            self.interpolations.truncate(outermost);
+            self.quote = None;
+        }
     }
 
-    /// Leaves the outermost string on one line whose code has ended, and all in it.
-    fn drop_interpolations(&mut self, ended: impl Fn(&Interpolation) -> bool) {
-        let ended = |i: &Interpolation| !i.quote.multiline && ended(i);
-        if let Some(outermost) = self.interpolations.iter().position(ended) {
-            self.interpolations.truncate(outermost);
+    /// Leaves the C# strings on one line that are known to have ended in a line above or
+    /// before a `;`, because their code cannot go on so: only a block in it could.
+    fn leave_broken_strings(&mut self) {
+        while let Some(inside) = self.interpolations.last()
+            && !inside.quote.multiline
+            && inside.blocks == 0
+        {
+            self.interpolations.pop();
             self.quote = None;
         }
     }
@@ -185,13 +191,14 @@ impl Scanner {
         let mut i = from;
         while i < b.len() {
             let Some(start) = self.start(line, i) else {
-                if let Some(inside) = self.interpolations.last_mut() {
+                if b[i] == b';' && self.lang == Language::CSharp {
+                    self.leave_broken_strings();
+                } else if let Some(inside) = self.interpolations.last_mut() {
                     // A `:` ends C# code unless it is in brackets of any kind
                     let any = self.lang == Language::CSharp;
                     match b[i] {
                         b'{' => inside.blocks += 1,
                         b'}' => inside.blocks = inside.blocks.saturating_sub(1),
-                        b';' if inside.blocks == 0 => inside.broken = true,
                         _ => {}
                     }
                     if b[i] == inside.open || any && matches!(b[i], b'(' | b'[') {
@@ -470,7 +477,6 @@ impl Scanner {
                     close,
                     nested: 0,
                     blocks: 0,
-                    broken: false,
                 });
                 return next + 1;
             }
@@ -768,6 +774,9 @@ mod tests {
                 "g = $‹\"{›items.Select(i => {",
                 "  var x = i; «// yes»",
                 "  return ‹\"}\"›; })‹} // no\"›; «// yes»",
+                "k = $‹\"{›F(@‹\"›",
+                "‹# // no›",
+                "‹} // no\"›)‹} // no\"›; «// yes»",
                 "h = $‹\"{›a",
                 "  + b",
                 "‹} // no\"›; «// yes»",
@@ -829,6 +838,15 @@ mod tests {
         let start = std::time::Instant::now();
         marked(Language::CSharp, &[&quotes, &format!("{} x", &quotes[1..])]);
         assert!(start.elapsed().as_secs() < 5, "raw string");
+        // Many strings that are left open, each in the code of the one before it
+        for open in ["$\"{", "$@\"{"] {
+            let open = open.repeat(100_000);
+            let mut lines = vec!["a;"; 20_000];
+            lines[0] = &open;
+            let start = std::time::Instant::now();
+            marked(Language::CSharp, &lines);
+            assert!(start.elapsed().as_secs() < 5, "open strings");
+        }
         // A number with a separator after every digit
         let start = std::time::Instant::now();
         marked(Language::CLike, &[&"1'".repeat(100_000)]);
