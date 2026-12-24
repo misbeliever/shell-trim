@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
@@ -547,9 +546,9 @@ fn is_in_packages(root: &str) -> bool {
 }
 
 fn compact_find_output(raw: &str, noise: &Noise, show_all: bool) -> String {
-    let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Folder, name and number of build folders on the path
+    let mut kept: Vec<(String, String, usize)> = Vec::new();
     let mut skipped_noisy = 0usize;
-    let mut total_kept = 0usize;
 
     for line in raw.split_terminator('\0') {
         if line.is_empty() {
@@ -564,41 +563,48 @@ fn compact_find_output(raw: &str, noise: &Noise, show_all: bool) -> String {
             Some((dir, name)) if !name.is_empty() => (dir, name),
             _ => (".", line),
         };
-        by_dir
-            .entry(quote_name(dir))
-            .or_default()
-            .push(quote_name(name));
-        total_kept += 1;
+        let build_dirs = line.split('/').filter(|d| NOISY_DIRS.contains(d)).count();
+        kept.push((quote_name(dir), quote_name(name), build_dirs));
     }
 
-    if total_kept == 0 && skipped_noisy == 0 {
+    if kept.is_empty() && skipped_noisy == 0 {
         return raw.to_string();
     }
 
     let cap = if show_all { usize::MAX } else { MAX_FIND_ITEMS };
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    // Build output that was asked for must not push the project's own files over the cap
+    let mut by_priority: Vec<usize> = (0..kept.len()).collect();
+    by_priority.sort_by_key(|&i| kept[i].2);
+    let mut shown = vec![false; kept.len()];
+    for i in by_priority.into_iter().take(cap) {
+        shown[i] = true;
+    }
+
     let mut out = String::new();
-    let mut shown = 0usize;
     let mut hidden_files = 0usize;
     let mut hidden_dirs = 0usize;
+    let mut shown = shown.into_iter();
 
-    for (dir, names) in by_dir {
-        if shown >= cap {
-            hidden_files += names.len();
+    for group in kept.chunk_by(|a, b| a.0 == b.0) {
+        let names: Vec<&str> = group
+            .iter()
+            .zip(shown.by_ref())
+            .filter_map(|((_, name, _), shown)| shown.then_some(name.as_str()))
+            .collect();
+        let rem = group.len() - names.len();
+        hidden_files += rem;
+        if names.is_empty() {
             hidden_dirs += 1;
             continue;
         }
-        let budget = cap - shown;
-        let take = names.len().min(budget);
-        out.push_str(&dir);
+        out.push_str(&group[0].0);
         out.push_str("/ ");
-        out.push_str(&names[..take].join(", "));
-        if names.len() > take {
-            let rem = names.len() - take;
+        out.push_str(&names.join(", "));
+        if rem > 0 {
             out.push_str(&format!(" (+{rem} more)"));
-            hidden_files += rem;
         }
         out.push('\n');
-        shown += take;
     }
 
     if hidden_files > 0 || skipped_noisy > 0 {

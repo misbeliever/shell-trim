@@ -764,6 +764,66 @@ fn find_shows_the_noisy_folders_a_test_names() {
 }
 
 #[test]
+fn find_lists_paths_outside_build_folders_first_when_capped() {
+    let dir = workspace("find_cap_order");
+    // `ci/dist/app` is a project below a build folder: its own files come first too
+    for top in ["big", "ci/dist/app"] {
+        for i in 0..120 {
+            write(&dir, &format!("{top}/node_modules/pkg/dist/f{i}.js"), "");
+            write(&dir, &format!("{top}/dist/c{i}.js"), "");
+            write(&dir, &format!("{top}/target/debug/x{i}.d"), "");
+        }
+        for file in ["src/a.js", "src/dist_util.js", "src/target.rs"] {
+            write(&dir, &format!("{top}/{file}"), "");
+        }
+        write(&dir, &format!("{top}/tests/target_test.rs"), "");
+        let (pkg, dist) = (format!("{top}/node_modules/pkg"), format!("{top}/dist"));
+        let (target, src) = (format!("{top}/target"), format!("{top}/src"));
+        let tests = format!("{top}/tests");
+        for (args, own) in [
+            (
+                &[pkg.as_str(), &src, "-name", "*.js"][..],
+                &["a.js", "dist_util.js"][..],
+            ),
+            (&[&dist, &src, "-name", "*.js"], &["a.js", "dist_util.js"]),
+            (&[&target, &tests, "-type", "f"], &["target_test.rs"]),
+            (
+                &[top, "-path", "*target*"],
+                &["target.rs", "target_test.rs"],
+            ),
+            (
+                &[top, "-path", "*dist_util*", "-o", "-path", "*/dist/*"],
+                &["dist_util.js"],
+            ),
+            (
+                &[top, "-regex", ".*/target.*"],
+                &["target.rs", "target_test.rs"],
+            ),
+        ] {
+            let native = text(&run(&dir, "find", args).stdout).lines().count();
+            let mut ours = vec!["find"];
+            ours.extend_from_slice(args);
+            let ours = text(&trm(&dir, &ours).stdout);
+            let shown: Vec<&str> = ours
+                .lines()
+                .filter(|line| !line.starts_with("[trm:"))
+                .flat_map(|line| line.split_once("/ ").unwrap().1.split(", "))
+                .map(|name| name.split(" (+").next().unwrap())
+                .collect();
+            for name in own {
+                assert!(shown.contains(name), "{args:?}: {name} is cut\n{ours}");
+            }
+            assert_eq!(shown.len(), 80, "{args:?}: {ours}");
+            let cut = number_after(&ours, "[trm: +").unwrap();
+            // `*/dist/*` matches all of ci/dist/app, and does not ask for node_modules
+            let noisy = number_after(&ours, "dirs, ").unwrap_or(0);
+            assert_eq!(shown.len() + cut + noisy, native, "{args:?}: {ours}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn find_counts_hidden_paths_when_grouping() {
     let dir = workspace("find_grouped_notice");
     write(&dir, "d/top", "");
