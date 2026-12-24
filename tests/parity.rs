@@ -857,6 +857,26 @@ fn native_status_groups(long: &str) -> Vec<String> {
 }
 
 #[test]
+fn git_status_options_that_ask_for_the_long_form_print_it() {
+    let dir = repository("git_status_long");
+    write(&dir, "edit", "changed\n");
+    write(&dir, "new", "");
+    for option in [
+        "--long",
+        "--no-long",
+        "--no-lon",
+        "--no-short",
+        "--no-porcelain",
+    ] {
+        let args = ["git", "status", option];
+        let native = git(&dir, &args[1..]);
+        assert!(native.contains("Untracked files:"), "{option}: {native}");
+        assert_eq!(text(&trm(&dir, &args).stdout), native, "{option}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn git_status_says_how_to_see_a_cut_list_and_all_shows_it() {
     let dir = repository("git_status_all");
     let many = |kind: &str, body: &str| {

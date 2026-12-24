@@ -139,6 +139,7 @@ fn has_short_status_flag(args: &[String]) -> bool {
                 "--porcelain",
                 "--ignored",
                 "--long",
+                "--no-long",
                 "--no-porcelain",
                 "--no-short",
             ]
@@ -868,6 +869,8 @@ index 333..444 100644
         assert!(has_short_status_flag(&s(&["--long"])));
         assert!(has_short_status_flag(&s(&["--no-porcelain"])));
         assert!(has_short_status_flag(&s(&["--no-short"])));
+        assert!(has_short_status_flag(&s(&["--no-long"])));
+        assert!(has_short_status_flag(&s(&["--no-lon"])));
         assert!(has_short_status_flag(&s(&["--porc=v2"])));
         assert!(has_short_status_flag(&s(&["--sho"])));
         assert!(has_short_status_flag(&s(&["--nul"])));
