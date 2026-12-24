@@ -906,6 +906,22 @@ fn find_shows_every_folder_when_all_are_pruned() {
             "pkgs", "-name", nm, "-prune", "-o", "(", "-name", target, "-prune", "-o", "-name",
             "*.rs", ")",
         ],
+        // The same when the other search comes first
+        &[
+            "pkgs", "-name", "*.rs", "-o", "-name", nm, "-prune", "-o", "-name", target, "-prune",
+        ],
+        &[
+            "pkgs", "-type", "f", "-o", "-type", "d", "(", "-name", nm, "-o", "-name", target, ")",
+            "-prune",
+        ],
+        &[
+            "pkgs", "(", "-name", "*.rs", "-o", "-name", nm, "-prune", ")", "-o", "-name", target,
+            "-prune",
+        ],
+        &[
+            "pkgs", "-type", "f", "-o", "(", "-name", nm, "-prune", "-o", "-name", target,
+            "-prune", ")",
+        ],
     ] {
         assert_find_hides(&dir, 14, args);
     }

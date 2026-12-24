@@ -437,7 +437,7 @@ fn named_tests<'a>(tokens: &[Token<'a>]) -> Vec<(&'a str, &'a str)> {
                         token.trim_start_matches("-i").trim_start_matches('-'),
                         "name" | "path" | "wholename" | "regex"
                     )
-                    && !is_pruned_away(&tokens[i + 1..])
+                    && !is_pruned_away(tokens, i)
                 {
                     named.push((token, value));
                 }
@@ -447,50 +447,51 @@ fn named_tests<'a>(tokens: &[Token<'a>]) -> Vec<(&'a str, &'a str)> {
     named
 }
 
-/// Whether what passed the test before `rest` is pruned and an `-o` branch without a
+/// The `-o` branches of a group, or of the whole search, as far as they are read.
+struct Branches {
+    /// The finished ones all have a `-prune`.
+    all_prune: bool,
+    /// The current one has a `-prune`.
+    prunes: bool,
+    /// The current one has the test in question.
+    has_test: bool,
+}
+
+/// Whether what passes the test at `index` is pruned and an `-o` branch without a
 /// `-prune` lists something else. If every branch prunes, all the folders were asked for.
-fn is_pruned_away(rest: &[Token]) -> bool {
+fn is_pruned_away(tokens: &[Token], index: usize) -> bool {
+    let open = || Branches {
+        all_prune: true,
+        prunes: false,
+        has_test: false,
+    };
+    let mut search = open();
+    let mut groups: Vec<Branches> = Vec::new();
     let mut pruned = false;
-    // Whether the other branches read so far all prune, and whether the current one does,
-    // if it is not the branch the test belongs to
-    let mut others_prune = true;
-    let mut other: Option<bool> = None;
-    // The same for the branches of each group opened since
-    let mut groups: Vec<(bool, bool)> = Vec::new();
-    for &(token, _) in rest {
+    for (i, &(token, _)) in tokens.iter().enumerate() {
+        if i == index {
+            search.has_test = true;
+            groups.iter_mut().for_each(|group| group.has_test = true);
+        }
         let prunes = match token {
             "(" => {
-                groups.push((true, false));
+                groups.push(open());
                 false
             }
-            ")" => match groups.pop() {
-                Some((all, last)) => all && last,
-                None => {
-                    others_prune &= other.take().unwrap_or(true);
-                    false
-                }
-            },
-            "-o" | "-or" => {
-                if let Some((all, last)) = groups.last_mut() {
-                    *all &= std::mem::take(last);
-                } else {
-                    others_prune &= other.replace(false).unwrap_or(true);
-                }
-                false
-            }
+            // A group prunes if all its branches do
+            ")" => groups.pop().is_some_and(|g| g.all_prune && g.prunes),
             _ => token == "-prune",
         };
-        if !prunes {
-            continue;
-        }
-        match (groups.last_mut(), &mut other) {
-            (Some((_, last)), _) => *last = true,
-            (None, Some(other)) => *other = true,
-            // Also applies to the other branches of a group that ended before it
-            (None, None) => (pruned, others_prune) = (true, true),
+        let current = groups.last_mut().unwrap_or(&mut search);
+        if matches!(token, "-o" | "-or") {
+            current.all_prune &= current.prunes;
+            (current.prunes, current.has_test) = (false, false);
+        } else if prunes {
+            current.prunes = true;
+            pruned |= current.has_test;
         }
     }
-    pruned && !(others_prune && other.unwrap_or(true))
+    pruned && !(search.all_prune && search.prunes)
 }
 
 /// Whether the pattern of a `find` test spells out this folder, as `*/target/*` and
