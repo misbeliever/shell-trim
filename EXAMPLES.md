@@ -102,7 +102,7 @@ src/swift.rs (3)
   171: pub fn trim_swift_test(raw: &str, success: bool) -> String {
 ```
 
-> **Focused search bonus (1–3 hits):** When `trm rg` matches 1–3 locations, it automatically expands each hit into its enclosing function body (`src/Calc.swift [L4-L7] (match L5): ...`) so the agent can edit in **1 tool call** instead of running `rg` followed by `read`.
+> **Focused searches (`--block`):** `trm rg --block` expands up to three matches into their enclosing function bodies (`src/Calc.swift [L4-L7] (match L5): ...`) so the agent can edit in **1 tool call** instead of running `rg` followed by `read`. This is off by default; `rg_auto_block = true` turns it on for searches with 1–3 hits.
 
 ---
 
