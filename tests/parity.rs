@@ -857,6 +857,51 @@ fn native_status_groups(long: &str) -> Vec<String> {
 }
 
 #[test]
+fn git_status_says_how_to_see_a_cut_list_and_all_shows_it() {
+    let dir = repository("git_status_all");
+    let many = |kind: &str, body: &str| {
+        for i in 0..30 {
+            write(&dir, &format!("{kind}{i:02}"), body);
+        }
+    };
+    let commit = |body: &str| {
+        many("conflict", body);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", body]);
+    };
+    many("modified", "base\n");
+    commit("base\n");
+    git(&dir, &["checkout", "-qb", "side"]);
+    commit("side\n");
+    git(&dir, &["checkout", "-q", "-"]);
+    commit("main\n");
+    run(&dir, "git", &["merge", "side"]);
+    many("modified", "changed\n");
+    many("staged", "new\n");
+    git(&dir, &["add", "staged*"]);
+    many("untracked", "new\n");
+
+    let status = |args: &[&str]| text(&trm(&dir, args).stdout);
+    let notice = |command: &str| format!("[trm: lists cut — '{command}' for all files]\n");
+    let native = native_status_groups(&git(&dir, &["status"]));
+    assert_eq!(native.len(), 4);
+
+    let all = status(&["git", "--all", "status"]);
+    let groups: Vec<&str> = all.lines().filter(|l| l.contains("): ")).collect();
+    assert_eq!(groups, native);
+    assert!(!all.contains("[trm:"), "{all}");
+
+    let cut = status(&["git", "status"]);
+    assert_eq!(cut.matches(" more)").count(), 4, "{cut}");
+    assert!(cut.contains(&notice("trm git --all status")), "{cut}");
+    let cut = status(&["git", "status", "."]);
+    assert!(cut.contains(&notice("trm git --all status …")), "{cut}");
+    let whole = status(&["git", "status", "edit", "modified0*"]);
+    assert!(!whole.contains("[trm:"), "{whole}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn git_status_paths_are_the_ones_git_prints_in_that_folder() {
     let top = workspace("git_status_paths");
     let library = top.join("library");

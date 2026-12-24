@@ -233,7 +233,13 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let event = Some(("git", "git:status".to_string(), "git"));
     // The full output is never produced, so no savings are claimed
     git_tool(command, opts, event).run(Mode::Summary, |output, _| {
-        let mut compact = format_short_status(&String::from_utf8_lossy(&output.stdout));
+        let see_all = match opts.args.len() {
+            _ if opts.all => None,
+            1 => Some("trm git --all status"),
+            _ => Some("trm git --all status …"),
+        };
+        let short = String::from_utf8_lossy(&output.stdout);
+        let mut compact = format_short_status(&short, see_all);
         for state in operations_in_progress() {
             compact.push_str(&format!("state: {state} in progress\n"));
         }
@@ -288,7 +294,9 @@ fn status_git_dir() -> Option<PathBuf> {
     (out.status.success() && !dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
-pub fn format_short_status(short: &str) -> String {
+/// The groups, with long lists cut and `see_all` named as the command that shows them
+/// whole. Without it every entry is shown.
+pub fn format_short_status(short: &str, see_all: Option<&str>) -> String {
     let mut branch = String::new();
     let mut staged: Vec<String> = Vec::new();
     let mut modified: Vec<String> = Vec::new();
@@ -351,17 +359,21 @@ pub fn format_short_status(short: &str) -> String {
         out.push("clean".to_string());
     }
 
-    if !conflicts.is_empty() {
-        out.push(format_group("conflicts", &conflicts, 20));
+    let mut cut = false;
+    for (label, items, cap) in [
+        ("conflicts", &conflicts, 20),
+        ("staged", &staged, 25),
+        ("modified", &modified, 25),
+        ("untracked", &untracked, 20),
+    ] {
+        let cap = if see_all.is_some() { cap } else { usize::MAX };
+        cut |= items.len() > cap;
+        if !items.is_empty() {
+            out.push(format_group(label, items, cap));
+        }
     }
-    if !staged.is_empty() {
-        out.push(format_group("staged", &staged, 25));
-    }
-    if !modified.is_empty() {
-        out.push(format_group("modified", &modified, 25));
-    }
-    if !untracked.is_empty() {
-        out.push(format_group("untracked", &untracked, 20));
+    if let Some(command) = see_all.filter(|_| cut) {
+        out.push(format!("[trm: lists cut — '{command}' for all files]"));
     }
 
     let mut s = out.join("\n");
@@ -776,7 +788,7 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
     #[test]
     fn compacts_short_status() {
         let p = "## main...origin/main [ahead 1]\nM  src/main.rs\n M src/cli.rs\n?? notes.txt\n";
-        let s = format_short_status(p);
+        let s = format_short_status(p, None);
         assert!(s.contains("branch: main...origin/main [ahead 1]"));
         assert!(s.contains("staged (1): M src/main.rs"));
         assert!(s.contains("modified (1): M src/cli.rs"));
@@ -790,14 +802,14 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
             (r#""a -> b" -> "c -> ""#, r#""c -> ""#),
             (r#""q\" -> x" -> c"#, "c"),
         ] {
-            let s = format_short_status(&format!("RM {entry}\n"));
+            let s = format_short_status(&format!("RM {entry}\n"), None);
             assert_eq!(
                 s,
                 format!("staged (1): R {entry}\nmodified (1): M {name}\n")
             );
         }
         // An `add -N` file found to be a rename has nothing staged
-        let s = format_short_status(" R old -> new\n");
+        let s = format_short_status(" R old -> new\n", None);
         assert_eq!(s, "modified (1): R old -> new\n");
     }
 
@@ -865,7 +877,7 @@ index 333..444 100644
 
     #[test]
     fn ignored_entries_are_not_reported_as_changes() {
-        let out = format_short_status("## main\n!! target/\n");
+        let out = format_short_status("## main\n!! target/\n", None);
         assert!(!out.contains("target/"), "{out}");
     }
 }
