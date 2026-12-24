@@ -22,7 +22,9 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
         }
     };
 
-    let in_text = starts_in_triple_quotes(lines);
+    let scan = scan_python(lines);
+    let in_text: Vec<bool> = scan.iter().map(|(text, _)| *text).collect();
+    let parens: Vec<i32> = scan.iter().map(|(_, parens)| *parens).collect();
     while i < lines.len() {
         if in_text[i] {
             i += 1;
@@ -48,13 +50,13 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
             || trimmed.starts_with("def ")
             || trimmed.starts_with("async def ")
         {
-            let start = find_python_decorator_start(lines, i, indent);
+            let start = find_python_decorator_start(lines, &parens, i, indent);
             // A signature split over lines ends where its brackets close
             let mut end = i;
-            let mut open = -python_reverse_paren_delta(trimmed);
+            let mut open = -parens[i];
             while open > 0 && end + 1 < lines.len() {
                 end += 1;
-                open -= python_reverse_paren_delta(lines[end].trim());
+                open -= parens[end];
             }
             // Find end of indented block
             let mut j = end + 1;
@@ -92,13 +94,14 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
     out
 }
 
-/// Whether each line starts inside a triple-quoted string, where indentation and
-/// keywords are text.
-fn starts_in_triple_quotes(lines: &[&str]) -> Vec<bool> {
+/// For each line: whether it starts inside a triple-quoted string, where indentation and
+/// keywords are text, and its closing minus opening brackets outside strings and comments.
+fn scan_python(lines: &[&str]) -> Vec<(bool, i32)> {
     let mut open: Option<&[u8]> = None;
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        out.push(open.is_some());
+        let starts_in_text = open.is_some();
+        let mut parens = 0;
         let b = line.as_bytes();
         let mut quote = None;
         let mut i = 0;
@@ -125,17 +128,29 @@ fn starts_in_triple_quotes(lines: &[&str]) -> Vec<bool> {
                         continue;
                     }
                     quote = Some(b[i]);
+                } else {
+                    match b[i] {
+                        b')' | b']' | b'}' => parens += 1,
+                        b'(' | b'[' | b'{' => parens -= 1,
+                        _ => {}
+                    }
                 }
                 i += 1;
             }
         }
+        out.push((starts_in_text, parens));
     }
     out
 }
 
 /// Walk backward from a Python `class`/`def`/`async def` line to include any
 /// immediately preceding `@decorator` lines (including stacked and multi-line decorators).
-fn find_python_decorator_start(lines: &[&str], decl_idx: usize, decl_indent: usize) -> usize {
+fn find_python_decorator_start(
+    lines: &[&str],
+    parens: &[i32],
+    decl_idx: usize,
+    decl_indent: usize,
+) -> usize {
     let mut start = decl_idx;
     let mut k = decl_idx;
     let mut paren_depth: i32 = 0;
@@ -147,7 +162,8 @@ fn find_python_decorator_start(lines: &[&str], decl_idx: usize, decl_indent: usi
         let line_indent = line.len() - line.trim_start().len();
 
         if paren_depth > 0 {
-            paren_depth += python_reverse_paren_delta(trimmed);
+            // Read with the whole file, so brackets in a triple-quoted string are not
+            paren_depth += parens[k];
             if paren_depth <= 0 {
                 paren_depth = 0;
                 if trimmed.starts_with('@') && line_indent == decl_indent {
@@ -168,7 +184,7 @@ fn find_python_decorator_start(lines: &[&str], decl_idx: usize, decl_indent: usi
             continue;
         }
 
-        let delta = python_reverse_paren_delta(trimmed);
+        let delta = parens[k];
         if delta > 0 && line_indent >= decl_indent {
             paren_depth = delta;
             continue;
@@ -178,42 +194,4 @@ fn find_python_decorator_start(lines: &[&str], decl_idx: usize, decl_indent: usi
     }
 
     start
-}
-
-/// Net `(closing - opening)` paren/bracket/brace count on a Python line (ignoring `#` comments).
-fn python_reverse_paren_delta(trimmed: &str) -> i32 {
-    let mut delta = 0i32;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in trimmed.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if (in_single || in_double) && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if !in_double && ch == '\'' {
-            in_single = !in_single;
-            continue;
-        }
-        if !in_single && ch == '"' {
-            in_double = !in_double;
-            continue;
-        }
-        if in_single || in_double {
-            continue;
-        }
-        if ch == '#' {
-            break;
-        }
-        match ch {
-            ')' | ']' | '}' => delta += 1,
-            '(' | '[' | '{' => delta -= 1,
-            _ => {}
-        }
-    }
-    delta
 }

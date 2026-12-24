@@ -530,6 +530,51 @@ pub(super) fn compact_signature(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_decorator_keeps_brackets_in_its_multiline_strings_to_itself() {
+        let ts = "import { Component } from 'x';
+
+@Component({
+  template: `<p>
+  )</p>`,
+})
+export class Widget {
+  run() {
+    return 1;
+  }
+}";
+        let lines: Vec<&str> = ts.lines().collect();
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::TypeScript, "Widget"),
+            [(3, 11)]
+        );
+        let py = "import app
+
+
+@app.route(
+    doc=\"\"\"
+    ) see
+    \"\"\",
+)
+def handler():
+    return 1
+
+def after(a=\"\"\"
+) (
+\"\"\"):
+    return 2
+";
+        let lines: Vec<&str> = py.lines().collect();
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Python, "handler"),
+            [(4, 10)]
+        );
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::Python, "after"),
+            [(12, 15)]
+        );
+    }
+
+    #[test]
     fn a_ranged_outline_lists_declarations_in_a_body_only_once() {
         let outline = |src: &str, lang, start, end| {
             let lines: Vec<&str> = src.lines().collect();

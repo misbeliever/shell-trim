@@ -9,6 +9,9 @@ struct LineInfo {
     in_comment: bool,
     /// `{` minus `}`, leaving out strings and comments.
     delta: i32,
+    /// Closing minus opening brackets of every kind, leaving out strings and comments,
+    /// for walking back over an attribute.
+    parens: i32,
     opens: bool,
     /// Where its last code or string ends: before a closing comment and blanks.
     code_end: usize,
@@ -20,7 +23,7 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
     let mut scanner = Scanner::new(lang);
     let scan = |line: &&str| {
         let in_comment = scanner.in_comment();
-        let (mut delta, mut opens, mut code_end) = (0, false, 0);
+        let (mut delta, mut opens, mut code_end, mut parens) = (0, false, 0, 0);
         scanner.line(line, |kind, part| {
             let (start, text) = (part.start, &line[part]);
             if kind == Kind::Code {
@@ -33,6 +36,11 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
                         b'}' => delta -= 1,
                         _ => {}
                     }
+                    match c {
+                        b')' | b']' | b'}' => parens += 1,
+                        b'(' | b'[' | b'{' => parens -= 1,
+                        _ => {}
+                    }
                 }
             }
             if matches!(kind, Kind::Code | Kind::Text) && !text.trim().is_empty() {
@@ -42,6 +50,7 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
         LineInfo {
             in_comment,
             delta,
+            parens,
             opens,
             code_end,
             in_text: scanner.in_text(),
@@ -783,7 +792,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                 i += 1;
             }
             DeclKind::Container => {
-                let start_idx = find_brace_decorator_start(lines, i, lang);
+                let start_idx = find_brace_decorator_start(lines, &info, i, lang);
                 let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
@@ -799,7 +808,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                 i += 1;
             }
             DeclKind::Callable => {
-                let start_idx = find_brace_decorator_start(lines, i, lang);
+                let start_idx = find_brace_decorator_start(lines, &info, i, lang);
                 let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
@@ -855,7 +864,12 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
 /// Swift `@MainActor`, Rust `#[derive(...)]`, Java/Kotlin `@Override`),
 /// stopping if a line has code after the attribute (e.g. `@Input() a = 1;` or
 /// `@Published var x = 1`).
-fn find_brace_decorator_start(lines: &[&str], decl_idx: usize, lang: Language) -> usize {
+fn find_brace_decorator_start(
+    lines: &[&str],
+    info: &[LineInfo],
+    decl_idx: usize,
+    lang: Language,
+) -> usize {
     let decl_line = lines[decl_idx];
     let decl_indent = decl_line.len() - decl_line.trim_start().len();
 
@@ -887,7 +901,9 @@ fn find_brace_decorator_start(lines: &[&str], decl_idx: usize, lang: Language) -
         let line_indent = line.len() - line.trim_start().len();
 
         if paren_depth > 0 {
-            paren_depth += brace_reverse_paren_delta(trimmed);
+            // Read with the whole file, so brackets in a string over several lines,
+            // such as a template, are not counted
+            paren_depth += info[k].parens;
             if paren_depth <= 0 {
                 paren_depth = 0;
                 if is_multiline_attr_open(trimmed, lang) && line_indent == decl_indent {
@@ -964,7 +980,7 @@ fn find_brace_decorator_start(lines: &[&str], decl_idx: usize, lang: Language) -
             _ => code.ends_with(')'),
         };
         if closes_attr && line_indent >= decl_indent {
-            let delta = brace_reverse_paren_delta(code);
+            let delta = info[k].parens;
             if delta > 0 {
                 paren_depth = delta;
                 continue;
@@ -1118,53 +1134,6 @@ fn skip_balanced_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Optio
         i += 1;
     }
     if depth == 0 { Some(i) } else { None }
-}
-
-/// Net `(closing - opening)` bracket count on a brace-language line (ignoring `//` comments and strings).
-fn brace_reverse_paren_delta(trimmed: &str) -> i32 {
-    let bytes = trimmed.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut delta = 0i32;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
-
-    while i < len {
-        if (in_single || in_double || in_backtick) && bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
-            continue;
-        }
-        if !in_double && !in_backtick && bytes[i] == b'\'' {
-            in_single = !in_single;
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_backtick && bytes[i] == b'"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if !in_single && !in_double && bytes[i] == b'`' {
-            in_backtick = !in_backtick;
-            i += 1;
-            continue;
-        }
-        if in_single || in_double || in_backtick {
-            i += 1;
-            continue;
-        }
-        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        match bytes[i] {
-            b')' | b']' | b'}' => delta += 1,
-            b'(' | b'[' | b'{' => delta -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    delta
 }
 
 fn extract_import_name(trimmed: &str) -> String {
