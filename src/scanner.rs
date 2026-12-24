@@ -25,6 +25,8 @@ struct Quote {
     hashes: usize,
     escapes: bool,
     multiline: bool,
+    /// `$` that open code in it: two in a Kotlin `$$"…"`, where `${` is text.
+    dollars: usize,
 }
 
 /// Code inside a string: `${…}` in a JS template, `\(…)` in Swift.
@@ -172,6 +174,7 @@ impl Scanner {
             hashes,
             escapes,
             multiline,
+            dollars: 1,
         };
         match rest[0] {
             b'"' => {
@@ -183,7 +186,12 @@ impl Scanner {
                 let multiline = triple || self.lang == Language::Rust;
                 // A Kotlin `"""` string is raw: a backslash escapes nothing
                 let escapes = !(triple && self.lang == Language::Kotlin);
-                Some(Start::Quote(quote(count, 0, escapes, multiline), count))
+                let dollars = b[..i].iter().rev().take_while(|c| **c == b'$').count();
+                let opened = Quote {
+                    dollars: dollars.max(1),
+                    ..quote(count, 0, escapes, multiline)
+                };
+                Some(Start::Quote(opened, count))
             }
             b'\'' => {
                 // A Rust lifetime such as `'a` opens no character literal
@@ -286,8 +294,17 @@ impl Scanner {
         // `${` opens code in a JS template and in any Kotlin string, `\(` in a Swift one
         let dollar = brackets == Some((b'{', b'}'));
         while i < b.len() {
-            let mut opens = dollar && b[i] == b'$' && b.get(i + 1) == Some(&b'{');
+            let mut opens = false;
             let mut next = i + 1;
+            if dollar && b[i] == b'$' {
+                let run = b[i..].iter().take_while(|c| **c == b'$').count();
+                if run < quote.dollars || b.get(i + run) != Some(&b'{') {
+                    i += run;
+                    continue;
+                }
+                opens = true;
+                next = i + run;
+            }
             if quote.escapes && b[i] == b'\\' && count_hashes(&b[i + 1..]) >= quote.hashes {
                 next += quote.hashes;
                 opens = self.lang == Language::Swift && b.get(next) == Some(&b'(');
@@ -305,6 +322,14 @@ impl Scanner {
                     nested: 0,
                 });
                 return next + 1;
+            }
+            // A Kotlin raw string ends at the last three of a run of quotes
+            if self.lang == Language::Kotlin && quote.count == 3 && b[i] == b'"' {
+                let run = b[i..].iter().take_while(|c| **c == b'"').count();
+                if run >= 3 {
+                    self.quote = None;
+                    return i + run;
+                }
             }
             if b[i] == quote.byte
                 && b[i..].iter().take(quote.count).all(|c| *c == quote.byte)
@@ -496,6 +521,9 @@ mod tests {
                 "val t = ‹\"\"\"${›x‹} // no›",
                 "‹\"\"\"›; «// yes»",
                 "val u = ‹\"\\${not // no\"›",
+                "val q = ‹\"\"\"say \"hi\"\"\"\"› + ‹\"//\"› + x «// c1»",
+                "val m = $$‹\"\"\"Use ${ to start\"\"\"› «// c2»",
+                "val n = $$‹\"\"\"a $${›x‹} b\"\"\"› «// c3»",
             ],
         );
         check(Language::CLike, &["@Value(‹\"${url:http://x}\"›) «// yes»"]);
