@@ -257,10 +257,7 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         {
             return None;
         }
-        let noise = Noise {
-            roots,
-            named: named_tests(&tests),
-        };
+        let noise = Noise::new(roots, &tests);
         let compact = compact_find_output(records, &noise, opts.all);
         if compact.len() < output.stdout.len() || opts.all {
             Some(compact)
@@ -374,12 +371,61 @@ fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String], Vec<Token<'_>
 
 /// Which results of a search are build or git noise.
 struct Noise<'a> {
-    roots: &'a [String],
-    /// The tests on a name or path that results were asked to pass.
-    named: Vec<(&'a str, String)>,
+    roots: Vec<Root<'a>>,
 }
 
-impl Noise<'_> {
+/// A starting path, and the noisy folders below it that results were asked to be in.
+struct Root<'a> {
+    path: &'a str,
+    in_packages: bool,
+    /// `-name` asks for the folder itself.
+    by_name: Vec<&'static str>,
+    /// `-path` and `-regex` ask for what is in the folder too.
+    by_path: Vec<&'static str>,
+}
+
+impl<'a> Noise<'a> {
+    /// Reads each pattern here, once: a search can have hundreds of patterns, and
+    /// thousands of results to judge.
+    fn new(roots: &'a [String], tests: &[Token]) -> Self {
+        let spelled = |test: &str, pattern: &str| -> Vec<&'static str> {
+            let dirs = NOISY_DIRS.iter().copied();
+            dirs.filter(|dir| names_folder(test, pattern, dir))
+                .collect()
+        };
+        let named: Vec<_> = named_tests(tests)
+            .into_iter()
+            .map(|(test, pattern)| (test, spelled(test, &pattern), pattern))
+            .collect();
+        let read_root = |path: &'a String| {
+            let (mut by_name, mut by_path) = (Vec::new(), Vec::new());
+            for (test, dirs, pattern) in &named {
+                if matches!(*test, "-name" | "-iname") {
+                    by_name.extend(dirs);
+                } else if let Some(below) = path_below(pattern, path) {
+                    // The starting path, repeated in the pattern, names nothing below it
+                    by_path.extend(spelled(test, below));
+                } else {
+                    by_path.extend(dirs);
+                }
+            }
+            // Many patterns can name the same few folders
+            for dirs in [&mut by_name, &mut by_path] {
+                dirs.sort_unstable();
+                dirs.dedup();
+            }
+            Root {
+                path,
+                in_packages: is_in_packages(path),
+                by_name,
+                by_path,
+            }
+        };
+        Noise {
+            roots: roots.iter().map(read_root).collect(),
+        }
+    }
+
     /// Judges only what is below the starting path: its own folders were asked for. A
     /// path that several starting paths reach is hidden only if it is noise for each.
     fn hides(&self, path: &str) -> bool {
@@ -387,31 +433,17 @@ impl Noise<'_> {
             && self
                 .roots
                 .iter()
-                .filter_map(|root| Some((root, path_below(path, root)?)))
+                .filter_map(|root| Some((root, path_below(path, root.path)?)))
                 .all(|(root, below)| {
-                    let in_packages = is_in_packages(root);
-                    let is_noise = |dir: &&str| {
-                        NOISY_DIRS.contains(dir) && !(in_packages && PACKAGE_DIRS.contains(dir))
+                    let is_noise = |dir: &str| {
+                        NOISY_DIRS.contains(&dir)
+                            && !(root.in_packages && PACKAGE_DIRS.contains(&dir))
                     };
-                    below.split('/').any(|dir| is_noise(&dir)) && !self.names_folder_in(below, root)
+                    let name = below.rsplit('/').next().unwrap_or_default();
+                    below.split('/').any(is_noise)
+                        && !root.by_name.contains(&name)
+                        && !below.split('/').any(|dir| root.by_path.contains(&dir))
                 })
-    }
-
-    /// `-name` asks for the folder itself, `-path` and `-regex` for what is in it too.
-    fn names_folder_in(&self, below: &str, root: &str) -> bool {
-        let name = below.rsplit('/').next().unwrap_or_default();
-        self.named.iter().any(|(test, pattern)| {
-            let (test, pattern) = (*test, pattern.as_str());
-            let named = |pattern: &str, dir: &str| {
-                NOISY_DIRS.contains(&dir) && names_folder(test, pattern, dir)
-            };
-            if matches!(test, "-name" | "-iname") {
-                return named(pattern, name);
-            }
-            // The pattern can repeat the starting path, which names nothing below it
-            let pattern = path_below(pattern, root).unwrap_or(pattern);
-            below.split('/').any(|dir| named(pattern, dir))
-        })
     }
 }
 
@@ -898,10 +930,7 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
 ./tests/integration.rs
 ";
         let roots = [".".to_string()];
-        let noise = Noise {
-            roots: &roots,
-            named: Vec::new(),
-        };
+        let noise = Noise::new(&roots, &[]);
         let out = compact_find_output(&raw.replace('\n', "\0"), &noise, false);
         assert!(out.contains("./src/ main.rs, cli.rs"), "got: {out}");
         assert!(out.contains("./tests/ integration.rs"), "got: {out}");

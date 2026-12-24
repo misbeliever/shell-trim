@@ -1006,6 +1006,48 @@ fn find_reads_the_choices_of_a_regex_folder_name() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A regex can stand for hundreds of path patterns. They are read once, not again for
+/// every result, so spelling a name in classes costs next to nothing.
+#[test]
+fn find_reads_the_patterns_of_a_regex_once() {
+    let dir = workspace("find_regex_patterns_once");
+    // Stands in for `find` over 20,000 files
+    write(
+        &dir,
+        "bin/find",
+        "#!/bin/sh\nexec awk 'BEGIN { for (i = 0; i < 20000; i++) \
+         printf \"./dist/d%d/node_modules%d.js%c\", i / 100, i, 0 }'\n",
+    );
+    let stub = dir.join("bin/find");
+    fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}/bin:{}", dir.display(), std::env::var("PATH").unwrap());
+    let search = |regex: &str| {
+        let args = ["find", ".", "-iregex", regex];
+        let start = std::time::Instant::now();
+        let ours = text(&trm_with_path(&dir, &args, path.clone()).stdout);
+        let took = start.elapsed();
+        assert_eq!(
+            ours,
+            "[trm: 20000 noisy build/git paths hidden — pass --all to show all paths]\n"
+        );
+        took
+    };
+    // The fastest of three, as other tests run at the same time
+    let fastest = |regex: &str| (0..3).map(|_| search(regex)).min().unwrap();
+    let plain = fastest(".*/node_modules.*");
+    for regex in [
+        ".*/[Nn][Oo][Dd][Ee]_[Mm][Oo][Dd][Uu][Ll][Ee][Ss].*",
+        r".*/[Tt][Aa][Rr][Gg][Ee][Tt]/.*\|.*[.]js",
+    ] {
+        let classes = fastest(regex);
+        assert!(
+            classes < plain * 5,
+            "{regex}: {classes:?}, against {plain:?} for a plain name"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn find_counts_hidden_paths_when_grouping() {
     let dir = workspace("find_grouped_notice");
