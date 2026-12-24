@@ -17,6 +17,8 @@ pub enum Language {
     Markdown,
     Toml,
     Sql,
+    /// Code or config trm has no lexer for: shown as written, blank lines aside
+    Code,
     Generic,
 }
 
@@ -44,7 +46,7 @@ impl Language {
                 "makefile" | "dockerfile" => return Language::Shell,
                 // Ruby, whose `#` can be inside `%w[]`, a regex or a heredoc, which the
                 // shell lexer does not know, so its comments are left alone
-                "podfile" | "gemfile" | "vagrantfile" => return Language::Generic,
+                "podfile" | "gemfile" | "vagrantfile" => return Language::Code,
                 "package.swift" => return Language::Swift,
                 "cargo.toml" => return Language::Toml,
                 _ => {}
@@ -70,6 +72,7 @@ impl Language {
             "sh" | "bash" | "zsh" | "fish" | "shell" => Language::Shell,
             // Ruby, Perl and config files are not shell: a `#` can be inside `qw()`,
             // `%w[]`, a regex, POD or a value. With no lexer for them, nothing is cut.
+            "rb" | "pl" | "pm" | "conf" | "env" => Language::Code,
             "yml" | "yaml" => Language::Yaml,
             "json" | "jsonc" => Language::Json,
             "md" | "mdx" | "markdown" => Language::Markdown,
@@ -95,6 +98,7 @@ impl Language {
             Language::Markdown => "markdown",
             Language::Toml => "toml",
             Language::Sql => "sql",
+            Language::Code => "code",
             Language::Generic => "text",
         }
     }
@@ -115,7 +119,9 @@ impl Language {
                 python_docstrings: false,
             },
             Language::Sql => CommentStyle::Sql,
-            Language::Json | Language::Markdown | Language::Generic => CommentStyle::None,
+            Language::Json | Language::Markdown | Language::Code | Language::Generic => {
+                CommentStyle::None
+            }
         }
     }
 

@@ -478,10 +478,8 @@ fn strip_hash_comments(
                         i = end;
                         continue;
                     }
-                    None => {
-                        unsure = true;
-                        break;
-                    }
+                    // Read on as a plain string, which still sees a `"""` later on
+                    None => unsure = true,
                 }
             }
             if opens_string && bytes[i] == b'"' {
@@ -579,21 +577,39 @@ fn f_string_prefix(b: &[u8], at: usize) -> bool {
         && prefix.iter().any(|c| b"fFtT".contains(c))
 }
 
+/// How deep f-strings and their fields may nest before this reader gives up
+const F_STRING_DEPTH: usize = 32;
+
 /// The byte after the one-line f-string whose quote is at `at`, reading its `{…}` fields
 /// as code. `None` if it does not end on this line, or holds what this reader does not
-/// know, such as a triple quote or a comment.
+/// know, such as a triple quote, a comment or a quote in a format spec.
 fn f_string_end(b: &[u8], at: usize) -> Option<usize> {
+    f_string_end_at(b, at, 0)
+}
+
+fn f_string_end_at(b: &[u8], at: usize, depth: usize) -> Option<usize> {
     let quote = b[at];
-    if b[at..].starts_with(&[quote; 3]) {
+    if depth > F_STRING_DEPTH || b[at..].starts_with(&[quote; 3]) {
         return None;
     }
+    let raw = b[..at]
+        .iter()
+        .rev()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .any(|c| matches!(c, b'r' | b'R'));
     let mut i = at + 1;
     while i < b.len() {
         match b[i] {
+            // `\N{BULLET}` names a character
+            b'\\' if !raw && b[i + 1..].starts_with(b"N{") => {
+                i += 3 + b[i + 3..].iter().position(|c| *c == b'}')? + 1;
+            }
+            // `\{` escapes nothing: the `{` still opens a field
+            b'\\' if b.get(i + 1) == Some(&b'{') => i += 1,
             b'\\' => i += 2,
             c if c == quote => return Some(i + 1),
             b'{' if b.get(i + 1) == Some(&b'{') => i += 2,
-            b'{' => i = f_string_field_end(b, i + 1)?,
+            b'{' => i = f_string_field_end(b, i + 1, depth + 1)?,
             _ => i += 1,
         }
     }
@@ -601,12 +617,15 @@ fn f_string_end(b: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The byte after the `}` that closes an f-string field whose code starts at `i`.
-fn f_string_field_end(b: &[u8], mut i: usize) -> Option<usize> {
-    let mut depth = 0usize;
+fn f_string_field_end(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {
+    if depth > F_STRING_DEPTH {
+        return None;
+    }
+    let mut nested = 0usize;
     while i < b.len() {
         match b[i] {
             b'"' | b'\'' if b[i..].starts_with(&[b[i]; 3]) => return None,
-            b'"' | b'\'' if f_string_prefix(b, i) => i = f_string_end(b, i)?,
+            b'"' | b'\'' if f_string_prefix(b, i) => i = f_string_end_at(b, i, depth)?,
             quote @ (b'"' | b'\'') => {
                 i += 1;
                 loop {
@@ -619,19 +638,38 @@ fn f_string_field_end(b: &[u8], mut i: usize) -> Option<usize> {
                 i += 1;
             }
             b'(' | b'[' | b'{' => {
-                depth += 1;
+                nested += 1;
                 i += 1;
             }
             b')' | b']' => {
-                depth = depth.checked_sub(1)?;
+                nested = nested.checked_sub(1)?;
                 i += 1;
             }
-            b'}' if depth == 0 => return Some(i + 1),
+            b'}' if nested == 0 => return Some(i + 1),
             b'}' => {
-                depth -= 1;
+                nested -= 1;
                 i += 1;
             }
+            // A conversion or format spec, `{x!r}` or `{x:>{w}}`: text, not code
+            b'!' if nested == 0 && b.get(i + 1) != Some(&b'=') => {
+                return f_string_spec_end(b, i + 1, depth);
+            }
+            b':' if nested == 0 => return f_string_spec_end(b, i + 1, depth),
             b'#' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The byte after the `}` that closes a field whose format spec starts at `i`. A spec is
+/// text with fields of its own; a quote or backslash in one is beyond this reader.
+fn f_string_spec_end(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {
+    while i < b.len() {
+        match b[i] {
+            b'{' => i = f_string_field_end(b, i + 1, depth + 1)?,
+            b'}' => return Some(i + 1),
+            b'"' | b'\'' | b'\\' => return None,
             _ => i += 1,
         }
     }
@@ -946,15 +984,13 @@ fn opens_copy_data(line: &str) -> bool {
         && line.contains(" from stdin")
 }
 
-/// The delimiter of a MySQL client command such as `DELIMITER $$`: at the start of the
-/// line, alone, and with no quote, comma or bracket. A column or an option named
-/// `delimiter` is not one.
+/// The delimiter of a MySQL client command such as `DELIMITER $$`, its first word after
+/// `DELIMITER`, with no quote, comma or bracket. A column or an option named `delimiter`
+/// is not one, and changes nothing unless its next word holds a `$`.
 fn delimiter_command(line: &str) -> Option<&str> {
     let mut words = line.split_whitespace();
     let (word, delimiter) = (words.next()?, words.next()?);
-    (!line.starts_with(char::is_whitespace)
-        && word.eq_ignore_ascii_case("delimiter")
-        && words.next().is_none()
+    (word.eq_ignore_ascii_case("delimiter")
         && !delimiter.contains(['\'', '"', '`', ',', '(', ')', '[', ']']))
     .then_some(delimiter)
 }
@@ -992,16 +1028,12 @@ fn strip_sql_comments(
         }
         let started_in_text = scans[0].in_text();
         let in_comment = matches!(scans[0].state, SqlState::BlockComment(_));
-        if let Some(delimiter) = delimiter_command(line).filter(|_| !started_in_text && !in_comment)
-        {
-            // With `$$` ending statements, `$$` quotes nothing
-            if delimiter.contains('$') {
-                for scan in &mut scans {
-                    scan.dollar_quotes = false;
-                }
+        // With `$$` ending statements, `$$` quotes nothing. The line is read as any other
+        let delimiter = delimiter_command(line).filter(|_| !started_in_text && !in_comment);
+        if delimiter.is_some_and(|delimiter| delimiter.contains('$')) {
+            for scan in &mut scans {
+                scan.dollar_quotes = false;
             }
-            results.push((line_num, raw()));
-            continue;
         }
         let standard = scans[0].line(line);
         let other = scans[1].line(line);
@@ -1382,6 +1414,38 @@ mod tests {
             let expected: Vec<&str> = lines.iter().copied().filter(|l| *l != "-- DROP").collect();
             assert_eq!(sql_kept(&lines), expected, "{named}");
         }
+        // The mysql client allows it indented, and with more after it
+        for command in ["  DELIMITER $$", "DELIMITER $$ -- for the procedure"] {
+            let lines = [
+                command,
+                "CREATE PROCEDURE help()",
+                "BEGIN",
+                "  SELECT 'Run with $$ as the delimiter:",
+                "-- step 1: back up",
+                "-- step 2: migrate';",
+                "END $$",
+                "DELIMITER ;",
+            ];
+            let kept = sql_kept(&lines);
+            assert!(
+                kept.iter().any(|l| l == "-- step 1: back up"),
+                "{command}: {kept:?}"
+            );
+            assert!(
+                kept.iter().any(|l| l == "-- step 2: migrate';"),
+                "{command}: {kept:?}"
+            );
+        }
+        // A column named `delimiter` with a quote after it is still read
+        let lines = [
+            "CREATE TABLE t (",
+            "  delimiter varchar DEFAULT ''''",
+            ");",
+            "INSERT INTO help VALUES ('a",
+            "-- kept",
+            "');",
+        ];
+        assert_eq!(sql_kept(&lines), lines);
         // `DELIMITER //` leaves dollar quotes alone
         let lines = [
             "DELIMITER //",
@@ -1500,6 +1564,14 @@ mod tests {
             "t = f\"{x:'#'}\"",
             "u = 1  # DROP",
             "elif_ = \"#\"  # DROP",
+            "w = f\"{a:'>3}\" + h('}') + \"  #  not comment\"",
+            "z = rf\"\\{d[\"#\"]}\"  # DROP",
+            "n = f\"\\N{BULLET} {x:#x} {y!r:>{w}} {a != b}\"  # DROP",
+            "HELP = f\"{v:'>3}\" + \"\"\"",
+            "# Usage",
+            "#   tool run --fast",
+            "\"\"\"",
+            "y = 1  # DROP",
         ];
         let kept = |strength| kept_lines(&filter_lines(&lines, 1, Language::Python, strength));
         for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
@@ -1513,10 +1585,31 @@ mod tests {
                     "t = f\"{x:'#'}\"",
                     "u = 1",
                     "elif_ = \"#\"",
+                    "w = f\"{a:'>3}\" + h('}') + \"  #  not comment\"",
+                    "z = rf\"\\{d[\"#\"]}\"",
+                    "n = f\"\\N{BULLET} {x:#x} {y!r:>{w}} {a != b}\"",
+                    "HELP = f\"{v:'>3}\" + \"\"\"",
+                    "# Usage",
+                    "#   tool run --fast",
+                    "\"\"\"",
+                    "y = 1",
                 ],
                 "{strength:?}"
             );
         }
+    }
+
+    #[test]
+    fn deeply_nested_f_strings_do_not_overflow_the_stack() {
+        let line = format!("x = {}", "f\"{".repeat(200_000));
+        let lines = [line.as_str(), "y = 1  # c"];
+        let kept = kept_lines(&filter_lines(
+            &lines,
+            1,
+            Language::Python,
+            FilterStrength::Minimal,
+        ));
+        assert_eq!(kept, [line.as_str(), "y = 1"]);
     }
 
     #[test]

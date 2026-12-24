@@ -2349,6 +2349,7 @@ fn ruby_perl_and_env_lines_are_never_cut_at_a_hash() {
         ("Gemfile", "gem 'rails', git: 'https://x/#main' # pin"),
         ("app.env", "PASSWORD=pa ss #word"),
         ("site.conf", "match ^/a #b;"),
+        ("loop.rb", "  puts\n  puts\n  puts"),
     ];
     for (name, line) in cases {
         let file = dir.join(name);
@@ -2362,7 +2363,8 @@ fn ruby_perl_and_env_lines_are_never_cut_at_a_hash() {
                 .output()
                 .unwrap();
             let text = String::from_utf8(out.stdout).unwrap();
-            assert!(text.lines().any(|l| l == line), "{name} {mode}: {text}");
+            // Three same lines stay three lines: this is code, not a log
+            assert!(text.contains(&format!("{line}\n")), "{name} {mode}: {text}");
             assert!(text.contains("keep = 1"), "{name} {mode}: {text}");
         }
     }

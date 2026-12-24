@@ -226,6 +226,7 @@ pub(crate) fn read_key(lang: &str) -> Option<String> {
             | "markdown"
             | "toml"
             | "sql"
+            | "code"
             | "text"
     )
     .then(|| format!("read-{lang}"))
