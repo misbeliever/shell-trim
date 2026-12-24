@@ -307,7 +307,7 @@ Exported reports include a repeated-operations ranking that `trm inspect` can di
 | `.mcp.json` | Claude Code, Copilot CLI |
 | `.cursor/mcp.json` | Cursor |
 
-Claude Code and Pi also read their instruction files in the folders above the repository. Settings that change what an agent reads are not taken into account, and other project files, such as `.claude/skills`, `.github/copilot-instructions.md` or a file outside this table that an instruction file imports, are not scanned.
+Claude Code and Pi also read their instruction files in the folders above the repository. Any file in this table that Claude Code imports with `@path` is charged to it too, also a rule its own agent does not load at startup. Settings that change what an agent reads are not taken into account, and other project files, such as `.claude/skills`, `.github/copilot-instructions.md` or a file outside this table that an instruction file imports, are not scanned.
 
 The context audit flags always-on rule files of about 1,000 estimated tokens or more and skill bodies of about 2,000 tokens or more. Skill bodies are loaded on demand and are reported separately from startup metadata. The audit also lists repeated global and repo rule blocks for the same agent. It matches text after normalizing whitespace and shows file paths and line numbers. Review the matches before consolidating instructions. Use `--all` for the full list or `--json` for structured findings.
 

@@ -968,3 +968,39 @@ fn agy_is_charged_only_for_rules_that_are_always_on() {
     assert_eq!(charged(&home, &repo, "agy", 0), 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
+    let dir = temp_dir("context_imported_rules");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    for folder in [".claude", ".gemini", ".cursor"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    for (file, text, reader) in [
+        (".agents/rules/style.md", "", "agy"),
+        (
+            ".agents/rules/style.md",
+            "---\ntrigger: manual\n---\n",
+            "agy",
+        ),
+        (
+            ".cursor/rules/style.mdc",
+            "---\nalwaysApply: false\n---\n",
+            "cursor",
+        ),
+    ] {
+        put(repo.join(file), &format!("{text}{}", "a ".repeat(4000)));
+        // Nobody loads it, so it is not listed
+        fs::write(repo.join("CLAUDE.md"), "text\n").unwrap();
+        assert!(!context_json(&home, &repo, &[]).contains(file), "{file}");
+        fs::write(repo.join("CLAUDE.md"), format!("@{file}\n")).unwrap();
+        assert!(charged(&home, &repo, "claude", 0) > 1000, "{file}");
+        assert!(charged(&home, &repo, reader, 0) < 1000, "{file}");
+        let json = context_json(&home, &repo, &[]);
+        let line = json.lines().find(|l| l.contains(file)).unwrap();
+        assert!(line.contains("\"read_by\": [\"claude\"]"), "{line}");
+        fs::remove_file(repo.join(file)).unwrap();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

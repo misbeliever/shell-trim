@@ -167,13 +167,11 @@ where
             let mut readers = instruction_readers(dir, file, claude_instructions);
             // Only these two look above the repository
             readers.retain(|agent| in_project || ["claude", "pi"].contains(agent));
-            if !readers.is_empty() {
-                candidates.push(RuleCandidate {
-                    agent: "repo",
-                    readers,
-                    path,
-                });
-            }
+            candidates.push(RuleCandidate {
+                agent: "repo",
+                readers,
+                path,
+            });
         }
     }
     for dir in ancestors {
@@ -191,6 +189,7 @@ where
             add_readers(&mut candidate.readers, &["claude"]);
         }
     }
+    candidates.retain(|c| !c.readers.is_empty());
     // A file with two names keeps the one the requested agent knows
     candidates.sort_by_key(|c| !in_view(want_agent, c.agent, &c.readers));
 
@@ -312,11 +311,13 @@ fn collect_dir_files(
         let p = entry.path();
         if p.is_file()
             && p.extension().and_then(|e| e.to_str()) == Some(ext)
-            && fs::read_to_string(&p).is_ok_and(|text| is_startup_rule(&text, reader))
+            && let Ok(text) = fs::read_to_string(&p)
         {
+            // Claude can still import one that its own agent does not load
+            let at_startup = is_startup_rule(&text, reader);
             out.push(RuleCandidate {
                 agent,
-                readers: vec![reader],
+                readers: at_startup.then_some(reader).into_iter().collect(),
                 path: p,
             });
         }
