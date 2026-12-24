@@ -676,6 +676,22 @@ function after() {
     }
 
     #[test]
+    fn a_digit_separator_hides_no_declarations() {
+        let cpp = [
+            "void a() {",
+            "  run(10'000, R\"(",
+            "/* {",
+            ")\");",
+            "}",
+            "void b() {",
+            "  x();",
+            "}",
+        ];
+        let expected = [("a", (1, 5)), ("b", (6, 8))];
+        assert_symbols(&cpp, Language::CLike, &expected);
+    }
+
+    #[test]
     fn a_decorator_keeps_brackets_in_its_multiline_strings_to_itself() {
         let ts = "import { Component } from 'x';
 

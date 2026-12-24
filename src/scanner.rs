@@ -281,7 +281,11 @@ impl Scanner {
                         .get(1)
                         .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
                     && rest.get(2) != Some(&b'\'');
-                (!lifetime).then(|| Start::Quote(quote(1, 0, true, false), 1))
+                // Nor does the `'` in the C++ number `10'000`
+                let separator = self.lang == Language::CLike
+                    && rest.get(1).is_some_and(u8::is_ascii_hexdigit)
+                    && ends_in_number(&b[..i]);
+                (!lifetime && !separator).then(|| Start::Quote(quote(1, 0, true, false), 1))
             }
             b'`' => {
                 let go = self.lang == Language::Go;
@@ -498,6 +502,14 @@ impl Scanner {
         }
         i
     }
+}
+
+/// Whether the word at the end of `b` starts with a digit, with any `'` between its digits.
+fn ends_in_number(b: &[u8]) -> bool {
+    // No number is longer, and looking back further takes very long on a long line
+    let word = b.iter().rev().take(200);
+    let word = word.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\''));
+    b.last().is_some_and(u8::is_ascii_hexdigit) && word.last().is_some_and(u8::is_ascii_digit)
 }
 
 fn count_hashes(b: &[u8]) -> usize {
@@ -764,6 +776,22 @@ mod tests {
     }
 
     #[test]
+    fn cpp_digit_separators_open_no_character() {
+        check(
+            Language::CLike,
+            &[
+                "run(10'000, ‹R\"(›",
+                "‹// no /* {›",
+                "‹)\"›); «// yes»",
+                "a = 0xdead'beef'cafe + 1'0.5'0f + 0b1'0; «// yes»",
+                "b = ‹'a'› + u‹'a'› + L‹'\"'› + u8‹'a'› + x1‹'a'›; «// yes»",
+            ],
+        );
+        // Java and Objective-C have none, but nothing else can follow a number either
+        check(Language::CLike, &["case 1: return ‹'\"'›; «// yes»"]);
+    }
+
+    #[test]
     fn any_text_is_read_whole_and_in_linear_time() {
         let bits = [
             "\"", "'", "`", "/", "*", "\\", "#", "r", "${", "}", "(", ")", "é", "🦀", " ", "a",
@@ -801,5 +829,9 @@ mod tests {
         let start = std::time::Instant::now();
         marked(Language::CSharp, &[&quotes, &format!("{} x", &quotes[1..])]);
         assert!(start.elapsed().as_secs() < 5, "raw string");
+        // A number with a separator after every digit
+        let start = std::time::Instant::now();
+        marked(Language::CLike, &[&"1'".repeat(100_000)]);
+        assert!(start.elapsed().as_secs() < 5, "digit separators");
     }
 }
