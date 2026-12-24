@@ -210,6 +210,116 @@ fn c_signature_end(lines: &[&str], lang: Language, idx: usize, depth: i32) -> Op
     }
 }
 
+/// Bounds the search for the end of a signature whose brackets are never closed.
+const SIGNATURE_SCAN_LINES: usize = 1000;
+
+/// The line where the signature of a Rust, Swift or Go declaration at `idx` ends, and
+/// whether a `{` opens its body there. A trait method, a protocol requirement or a Go
+/// function written in assembly has none, so the next `{` is not its own.
+fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, bool)> {
+    let mut scanner = Scanner::new(lang);
+    let mut brackets = 0usize;
+    // The last line with code, and whether the declaration may be complete there
+    let mut last: Option<(usize, bool)> = None;
+    let window = lines.iter().enumerate().skip(idx);
+    for (i, line) in window.take(SIGNATURE_SCAN_LINES) {
+        let mut code = String::new();
+        scanner.line(line, |kind, part| match kind {
+            Kind::Code => code.push_str(&line[part]),
+            Kind::Text => code.push('"'),
+            _ => {}
+        });
+        let code = code.trim();
+        if code.is_empty() {
+            continue;
+        }
+        if let Some((end, true)) = last
+            && starts_swift_member(code)
+        {
+            return Some((end, false));
+        }
+        for c in code.bytes() {
+            match c {
+                b'(' | b'[' => brackets += 1,
+                b')' | b']' => brackets = brackets.checked_sub(1)?,
+                b'{' if brackets == 0 => return Some((i, true)),
+                b';' if brackets == 0 => return Some((i, false)),
+                b'}' if brackets == 0 => return None,
+                _ => {}
+            }
+        }
+        if lang == Language::Go && brackets == 0 {
+            return Some((i, false));
+        }
+        let goes_on = code.ends_with([',', ':', '&', '=', '<'])
+            || code.ends_with("->")
+            || code.split_whitespace().next_back() == Some("where");
+        last = Some((i, lang == Language::Swift && brackets == 0 && !goes_on));
+    }
+    // The file ends with it
+    last.filter(|&(_, complete)| complete && idx + SIGNATURE_SCAN_LINES >= lines.len())
+        .map(|(end, _)| (end, false))
+}
+
+/// Whether a line of Swift starts another declaration, or ends the type around it,
+/// rather than going on with the signature above.
+fn starts_swift_member(code: &str) -> bool {
+    code.starts_with(['}', '@', '#'])
+        || SWIFT_MEMBER_WORDS
+            .iter()
+            .any(|word| starts_with_kw(code, word))
+}
+
+const SWIFT_MEMBER_WORDS: &[&str] = &[
+    "func",
+    "init",
+    "deinit",
+    "subscript",
+    "var",
+    "let",
+    "case",
+    "associatedtype",
+    "typealias",
+    "struct",
+    "class",
+    "enum",
+    "actor",
+    "protocol",
+    "extension",
+    "macro",
+    "import",
+    "operator",
+    "precedencegroup",
+    "public",
+    "private",
+    "fileprivate",
+    "internal",
+    "package",
+    "open",
+    "final",
+    "static",
+    "override",
+    "mutating",
+    "nonmutating",
+    "borrowing",
+    "consuming",
+    "__consuming",
+    "convenience",
+    "required",
+    "optional",
+    "dynamic",
+    "indirect",
+    "nonisolated",
+    "isolated",
+    "distributed",
+    "lazy",
+    "weak",
+    "unowned",
+    "prefix",
+    "infix",
+    "postfix",
+];
+
 /// Find the 0-based closing line of a block starting at `start_idx` at `base_depth`, whose
 /// signature ends at `sig_end`: braces up to there may belong to its parameters.
 fn find_block_end(
@@ -743,6 +853,19 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                 sig_end = end;
             }
         }
+        // Where a declaration without a body ends
+        let mut bodyless_end = None;
+        if matches!(kind, DeclKind::Container | DeclKind::Callable)
+            && matches!(lang, Language::Rust | Language::Swift | Language::Go)
+            // In a string that started above, code and text cannot be told apart
+            && !i.checked_sub(1).is_some_and(|above| info[above].in_text)
+        {
+            match signature_end(lines, lang, i) {
+                Some((end, true)) => sig_end = end,
+                Some((end, false)) => bodyless_end = Some(end),
+                None => {}
+            }
+        }
 
         if kind == DeclKind::Import && depth == 0 {
             if import_start.is_none() {
@@ -793,7 +916,8 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Container => {
                 let start_idx = find_brace_decorator_start(lines, &info, i, lang);
-                let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
+                let end_idx = bodyless_end
+                    .unwrap_or_else(|| find_block_end(lines, lang, &info, i, sig_end, depth));
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
@@ -809,7 +933,8 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Callable => {
                 let start_idx = find_brace_decorator_start(lines, &info, i, lang);
-                let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
+                let end_idx = bodyless_end
+                    .unwrap_or_else(|| find_block_end(lines, lang, &info, i, sig_end, depth));
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {

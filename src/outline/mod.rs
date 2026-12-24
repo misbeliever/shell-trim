@@ -1252,6 +1252,124 @@ export class DataService {
     }
 
     #[test]
+    fn swift_requirements_without_a_body_end_where_they_end() {
+        let swift = [
+            "protocol P: AnyObject {",                    // 1
+            "    func a()",                               // 2
+            "    var b: Int { get }",                     // 3
+            "    func c() // {",                          // 4
+            "    @discardableResult",                     // 5
+            "    func d(_ x: [Int]) async throws -> Int", // 6
+            "",                                           // 7
+            "    /// Doc {",                              // 8
+            "    func many(",                             // 9
+            "        x: Int,",                            // 10
+            "        var y: Int,",                        // 11
+            "        z: @escaping (Int) -> Void",         // 12
+            "    ) async throws -> [String]",             // 13
+            "    // note",                                // 14
+            "    static func make<T>(_ t: T) ->",         // 15
+            "        @Sendable () -> T",                  // 16
+            "        where T: Sendable,",                 // 17
+            "              T: Hashable",                  // 18
+            "    init(id: Int)",                          // 19
+            "    subscript(i: Int) -> Int { get }",       // 20
+            "    func last()",                            // 21
+            "}",                                          // 22
+            "struct S {",                                 // 23
+            "    var body: Data?",                        // 24
+            "    func open(",                             // 25
+            "        f: () -> Void = {",                  // 26
+            "        },",                                 // 27
+            "        g: Int",                             // 28
+            "    )",                                      // 29
+            "        async throws",                       // 30
+            "        -> Int",                             // 31
+            "        where Int: Sendable",                // 32
+            "    {",                                      // 33
+            "        1",                                  // 34
+            "    }",                                      // 35
+            "    func next()",                            // 36
+            "",                                           // 37
+            "    // the body",                            // 38
+            "    {",                                      // 39
+            "    }",                                      // 40
+            "}",                                          // 41
+            "@_silgen_name(\"x\") func linked() -> Int",  // 42
+            "func after() {",                             // 43
+            "}",                                          // 44
+        ];
+        assert_symbols(
+            &swift,
+            Language::Swift,
+            &[
+                ("P", (1, 22)),
+                ("a", (2, 2)),
+                ("c", (4, 4)),
+                ("d", (5, 6)),
+                ("many", (8, 13)),
+                ("make", (15, 18)),
+                ("init", (19, 19)),
+                ("subscript", (20, 20)),
+                ("last", (21, 21)),
+                ("S", (23, 41)),
+                ("body", (24, 24)),
+                ("open", (25, 35)),
+                ("next", (36, 40)),
+                ("linked", (42, 42)),
+                ("after", (43, 44)),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_signature_of_any_length_keeps_its_body() {
+        let params = |line: &'static str| std::iter::repeat_n(line, 60);
+        let check = |lang, before: &[&'static str], param, after: &[&'static str], name| {
+            let mut lines = before.to_vec();
+            lines.extend(params(param));
+            lines.extend(after);
+            let end = lines.len();
+            assert_symbols(&lines, lang, &[(name, (1, end))]);
+        };
+        let rust_end = [") -> u32", "where", "    u8: Copy,", "{", "    1", "}"];
+        check(
+            Language::Rust,
+            &["pub fn many("],
+            "    a: [u8; 2],",
+            &rust_end,
+            "many",
+        );
+        check(
+            Language::Rust,
+            &["struct Wide("],
+            "    u8,",
+            &[");"],
+            "Wide",
+        );
+        check(
+            Language::Rust,
+            &["impl<T> Tr for Big<T>", "where"],
+            "    T: Copy,",
+            &["{", "}"],
+            "Big",
+        );
+        let swift_end = [") -> Int {", "    1", "}"];
+        check(
+            Language::Swift,
+            &["func many("],
+            "    a: Int,",
+            &swift_end,
+            "many",
+        );
+        let go_end = [") (x interface{}, err error) {", "\treturn", "}"];
+        check(Language::Go, &["func many("], "\ta int,", &go_end, "many");
+        // Go functions written in assembly have no body
+        let go = ["func Add(a, b int) int", "", "func Sub() {", "}"];
+        assert_symbols(&go, Language::Go, &[("Add", (1, 1)), ("Sub", (3, 4))]);
+    }
+
+    #[test]
     fn js_regexes_and_nested_templates_do_not_shift_depth() {
         let js = [
             "export function isUrl(s) {",
