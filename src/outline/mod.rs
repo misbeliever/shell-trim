@@ -55,7 +55,7 @@ pub fn outline_overlapping(
     // Look inside the innermost symbol that holds the whole range, then inside what it
     // holds, for as long as that finds more
     let mut opened = Vec::new();
-    while let Some((first, last, indent)) = entries
+    while let Some((first, last, indent, text)) = entries
         .iter()
         .filter(|(first, last, _)| {
             brace
@@ -65,12 +65,19 @@ pub fn outline_overlapping(
                 && !opened.contains(&(*first, *last))
         })
         .min_by_key(|(first, last, _)| last - first)
-        .map(|(first, last, entry)| (*first, *last, entry_indent(entry)))
+        .map(|(first, last, entry)| {
+            let text = entry.split_once("| ").map_or("", |(_, text)| text.trim());
+            (*first, *last, entry_indent(entry), text.to_string())
+        })
     {
         opened.push((first, last));
-        // The body: after the line that opens it, which follows any attributes and a
-        // signature over several lines, up to the symbol's last line
-        let Some(open) = (first - 1..last - 1).find(|&idx| lines[idx].contains('{')) else {
+        // The body: after the line that opens it, which follows the declaration's own
+        // line, past attributes and doc comments that may hold a `{`, and a signature
+        // over several lines whose parameters may hold one too
+        let Some(open) = (first - 1..last - 1)
+            .find(|&idx| compact_signature(lines[idx]) == text)
+            .and_then(|decl| body_open(&lines[decl..last - 1]).map(|at| decl + at))
+        else {
             continue;
         };
         let body = &lines[open + 1..last - 1];
@@ -84,6 +91,11 @@ pub fn outline_overlapping(
                 continue;
             }
             let text = entry.split_once("| ").map_or("", |(_, text)| text);
+            // A whole-file outline never reads code inside a function, so C-like rules
+            // that tell a declaration by its shape would take statements for one
+            if lang == Language::CLike && !declares_in_body(text.trim()) {
+                continue;
+            }
             let label = if range.0 == range.1 {
                 format!("L{}", range.0)
             } else {
@@ -96,6 +108,64 @@ pub fn outline_overlapping(
         entries.sort_by_key(|(first, last, _)| (*first, std::cmp::Reverse(*last)));
     }
     entries.into_iter().map(|(.., entry)| entry).collect()
+}
+
+/// Which of these lines, from a declaration's first, holds the `{` that opens its body:
+/// the first one outside its parameters
+fn body_open(lines: &[&str]) -> Option<usize> {
+    let mut parens = 0usize;
+    lines.iter().position(|line| {
+        let code = line.split("//").next().unwrap_or("");
+        code.chars().any(|c| match c {
+            '(' => {
+                parens += 1;
+                false
+            }
+            ')' => {
+                parens = parens.saturating_sub(1);
+                false
+            }
+            '{' => parens == 0,
+            _ => false,
+        })
+    })
+}
+
+/// Whether an entry found inside a C-like function body is declared there, such as
+/// `static int add(int a, int b)` or `class Local`, not a statement such as
+/// `} else if (x > 0)`, `synchronized (lock)`, `return run(() ->` or `pool.submit(() ->`
+fn declares_in_body(text: &str) -> bool {
+    const STATEMENTS: [&str; 22] = [
+        "await",
+        "case",
+        "catch",
+        "default",
+        "do",
+        "else",
+        "finally",
+        "fixed",
+        "for",
+        "foreach",
+        "goto",
+        "if",
+        "lock",
+        "new",
+        "return",
+        "switch",
+        "synchronized",
+        "throw",
+        "try",
+        "using",
+        "while",
+        "yield",
+    ];
+    let Some((head, _)) = text.split_once('(') else {
+        return !text.starts_with('}') && !text.contains('=');
+    };
+    let words: Vec<&str> = head.split_whitespace().collect();
+    words.len() >= 2
+        && !STATEMENTS.contains(&words[0])
+        && !head.contains(['}', '.', '=', '"', '\''])
 }
 
 /// The lines an outline entry names, as `L5` or `L5-9` before its `|`
@@ -456,6 +526,97 @@ pub(super) fn compact_signature(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ranged_outline_lists_declarations_in_a_body_only_once() {
+        let outline = |src: &str, lang, start, end| {
+            let lines: Vec<&str> = src.lines().collect();
+            super::outline_overlapping(&lines, lang, start, end)
+                .iter()
+                .map(|entry| entry.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        // A `{` in a decorator, a doc comment or a parameter does not open the body
+        let ts = "import { Injectable } from '@angular/core';
+
+@Injectable({ providedIn: 'root' })
+export class DataService {
+  private cache = new Map();
+
+  get(key: string) {
+    return this.cache.get(key);
+  }
+
+  set(key: string, opts: {
+    ttl: number
+  }) {
+    const ttl = opts.ttl;
+    this.cache.set(key, ttl);
+  }
+}
+";
+        assert_eq!(
+            outline(ts, Language::TypeScript, 4, 16),
+            [
+                "L3-17| export class DataService",
+                "L7-9|   get(key: string)",
+                "L11-16|   set(key: string, opts:",
+            ]
+        );
+        assert_eq!(
+            outline(ts, Language::TypeScript, 14, 15),
+            [
+                "L3-17| export class DataService",
+                "L11-16|   set(key: string, opts:"
+            ]
+        );
+        let java = "class Shop {
+  /** Returns the {@link Item} for an id. */
+  public Item find(int id) {
+    if (id < 0) {
+      return null;
+    } else if (id > 9) {
+      return big();
+    }
+    try (Res r = open()) {
+      r.read();
+    } catch (IOException e) {
+      log(e);
+    }
+    pool.submit(() -> {
+      warm();
+    });
+    synchronized (lock) {
+      count++;
+    }
+    Runnable task = new Runnable() {
+      public void run() {}
+    };
+    class Local {
+      int get() {
+        return 1;
+      }
+    }
+    static int add(int a, int b) {
+      return a + b;
+    }
+    return lookup(id, () -> {
+      miss();
+    });
+  }
+}
+";
+        assert_eq!(
+            outline(java, Language::CLike, 4, 33),
+            [
+                "L1-35| class Shop",
+                "L2-34|   public Item find(int id)",
+                "L23-27|     class Local",
+                "L24-26|       int get()",
+                "L28-30|     static int add(int a, int b)",
+            ]
+        );
+    }
+
     use super::*;
 
     #[test]
