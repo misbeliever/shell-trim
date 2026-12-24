@@ -20,6 +20,8 @@ const NOISY_DIRS: &[&str] = &[
     ".venv",
     "dist",
 ];
+/// The code of installed packages, for a search that starts inside `node_modules`.
+const PACKAGE_DIRS: &[&str] = &["node_modules", "dist"];
 
 pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let tool = fs_tool("ls", opts);
@@ -256,11 +258,12 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         {
             return None;
         }
-        let compact = compact_find_output(records, opts.all);
+        let noise = Noise { roots };
+        let compact = compact_find_output(records, &noise, opts.all);
         if compact.len() < output.stdout.len() || opts.all {
             Some(compact)
         } else {
-            Some(filter_noisy_find_records(records))
+            Some(filter_noisy_find_records(records, &noise))
         }
     })
 }
@@ -358,7 +361,49 @@ fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String])> {
     Some((out, &args[paths_start..start]))
 }
 
-pub fn compact_find_output(raw: &str, show_all: bool) -> String {
+/// Which results of a search are build or git noise.
+struct Noise<'a> {
+    roots: &'a [String],
+}
+
+impl Noise<'_> {
+    /// Judges only what is below the starting path: its own folders were asked for. A
+    /// path that several starting paths reach is hidden only if it is noise for each.
+    fn hides(&self, path: &str) -> bool {
+        is_noisy_path(path)
+            && self
+                .roots
+                .iter()
+                .filter_map(|root| Some((root, path_below(path, root)?)))
+                .all(|(root, below)| {
+                    let in_packages = is_in_packages(root);
+                    below.split('/').any(|dir| {
+                        NOISY_DIRS.contains(&dir) && !(in_packages && PACKAGE_DIRS.contains(&dir))
+                    })
+                })
+    }
+}
+
+/// The rest of a path `find` printed for this starting path, which it repeats as typed
+/// except for slashes at the end.
+fn path_below<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(root.trim_end_matches('/'))?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+fn is_in_packages(root: &str) -> bool {
+    let mut dirs: Vec<&str> = Vec::new();
+    for dir in root.split('/') {
+        match dir {
+            "" | "." => {}
+            ".." => drop(dirs.pop()),
+            _ => dirs.push(dir),
+        }
+    }
+    dirs.contains(&"node_modules")
+}
+
+fn compact_find_output(raw: &str, noise: &Noise, show_all: bool) -> String {
     let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut skipped_noisy = 0usize;
     let mut total_kept = 0usize;
@@ -367,7 +412,7 @@ pub fn compact_find_output(raw: &str, show_all: bool) -> String {
         if line.is_empty() {
             continue;
         }
-        if !show_all && is_noisy_path(line) {
+        if !show_all && noise.hides(line) {
             skipped_noisy += 1;
             continue;
         }
@@ -464,11 +509,11 @@ pub(crate) fn quote_name(name: &str) -> String {
     }
 }
 
-fn filter_noisy_find_records(raw: &str) -> String {
+fn filter_noisy_find_records(raw: &str, noise: &Noise) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut hidden = 0usize;
     for line in raw.split_terminator('\0') {
-        if is_noisy_path(line) {
+        if noise.hides(line) {
             hidden += 1;
         } else {
             out.push_str(&quote_name(line));
@@ -534,7 +579,9 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
 ./.git/HEAD
 ./tests/integration.rs
 ";
-        let out = compact_find_output(&raw.replace('\n', "\0"), false);
+        let roots = [".".to_string()];
+        let noise = Noise { roots: &roots };
+        let out = compact_find_output(&raw.replace('\n', "\0"), &noise, false);
         assert!(out.contains("./src/ main.rs, cli.rs"), "got: {out}");
         assert!(out.contains("./tests/ integration.rs"), "got: {out}");
         assert!(!out.contains(".git/HEAD"), "should hide .git: {out}");

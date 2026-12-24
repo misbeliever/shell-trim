@@ -515,7 +515,7 @@ fn find_keeps_a_single_noisy_path_regardless_of_length() {
 }
 
 #[test]
-fn find_keeps_small_results_only_under_explicit_noisy_roots() {
+fn find_prints_small_results_under_explicit_noisy_roots_unchanged() {
     let dir = workspace("find_explicit_noisy");
     for (count, bytes, keep) in [
         (2, 150, true),
@@ -540,7 +540,11 @@ fn find_keeps_small_results_only_under_explicit_noisy_roots() {
         if keep {
             assert_eq!(ours.stdout, native.stdout);
         } else {
-            assert!(text(&ours.stdout).contains("noisy build/git paths hidden"));
+            // Grouped, but the search was pointed at this folder: nothing is hidden
+            let ours = text(&ours.stdout);
+            assert!(ours.starts_with(&format!("{root}/ ")), "{ours}");
+            assert_eq!(ours.matches(".rlib").count(), count, "{ours}");
+            assert!(!ours.contains("[trm:"), "{ours}");
         }
     }
     for roots in [vec!["."], vec!["target/.."], vec!["target/debug/150", "."]] {
@@ -549,6 +553,73 @@ fn find_keeps_small_results_only_under_explicit_noisy_roots() {
         args.extend(["-path", "*/150/*.rlib"]);
         assert!(text(&trm(&dir, &args).stdout).contains("noisy build/git paths hidden"));
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `trm find` has to name every path `find` prints below `args`.
+fn assert_find_shows_all(dir: &Path, args: &[&str]) {
+    let native = text(&run(dir, "find", args).stdout);
+    let mut ours = vec!["find"];
+    ours.extend_from_slice(args);
+    let ours = text(&trm(dir, &ours).stdout);
+    assert!(native.lines().count() > 5, "{args:?}: {native}");
+    assert!(!ours.contains("[trm:"), "{args:?}: {ours}");
+    if ours == native {
+        return;
+    }
+    let shown: BTreeSet<String> = ours
+        .lines()
+        .flat_map(|line| {
+            let (parent, names) = line.split_once("/ ").unwrap();
+            names.split(", ").map(move |n| format!("{parent}/{n}"))
+        })
+        .collect();
+    let native: BTreeSet<String> = native.lines().map(String::from).collect();
+    assert_eq!(shown, native, "{args:?}");
+}
+
+#[test]
+fn find_judges_noisy_folders_only_below_the_starting_path() {
+    let dir = workspace("find_noisy_ancestor");
+    for i in 0..12 {
+        for file in [
+            format!("dist/app/src/f{i}.rs"),
+            format!("dist/app/.git/objects/f{i}.rs"),
+            format!("web/node_modules/pkg/dist/f{i}.js"),
+            format!("web/node_modules/.pnpm/p{i}/node_modules/p{i}/index.js"),
+        ] {
+            write(&dir, &file, "");
+        }
+    }
+    let root = dir.join("dist/app/src");
+    let root = root.to_str().unwrap();
+    for args in [
+        &[root, "-name", "*.rs"][..],
+        &["dist/app/src", "-type", "f"],
+        &["dist/app/src/", "-type", "f"],
+        // The folder a package ships, and packages stored below the named folder
+        &["web/node_modules/pkg", "-name", "*.js"],
+        &["web/node_modules/.pnpm", "-name", "*.js"],
+        &["dist/../web/node_modules/.pnpm", "-name", "*.js"],
+    ] {
+        assert_find_shows_all(&dir, args);
+    }
+    // A build or git folder below the starting path is still hidden, as from inside it
+    for args in [
+        &["find", "dist/app", "-name", "*.rs"][..],
+        &["find", "dist/app/src", "dist/app/.", "-name", "*.rs"],
+        &["find", "dist/app/src", ".", "-path", "*/objects/*"],
+    ] {
+        let ours = text(&trm(&dir, args).stdout);
+        assert!(
+            ours.contains("[trm: 12 noisy build/git paths hidden"),
+            "{args:?}: {ours}"
+        );
+    }
+    // Leaving the folder again does not name it
+    let args = ["find", "dist/..", "-name", "*.rs"];
+    let ours = text(&trm(&dir, &args).stdout);
+    assert!(ours.contains("[trm: 24 noisy build/git"), "{ours}");
     let _ = fs::remove_dir_all(&dir);
 }
 
