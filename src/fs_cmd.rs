@@ -662,8 +662,8 @@ fn compact_find_output(raw: &str, noise: &Noise, show_all: bool) -> String {
             .collect();
         let rem = group.len() - names.len();
         hidden_files += rem;
+        hidden_dirs += usize::from(rem > 0);
         if names.is_empty() {
-            hidden_dirs += 1;
             continue;
         }
         out.push_str(&group[0].0);

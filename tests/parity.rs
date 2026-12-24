@@ -815,6 +815,7 @@ fn find_lists_paths_outside_build_folders_first_when_capped() {
             }
             assert_eq!(shown.len(), 80, "{args:?}: {ours}");
             let cut = number_after(&ours, "[trm: +").unwrap();
+            assert!(!ours.contains("more in 0 dirs"), "{args:?}: {ours}");
             // `*/dist/*` matches all of ci/dist/app, and does not ask for node_modules
             let noisy = number_after(&ours, "dirs, ").unwrap_or(0);
             assert_eq!(shown.len() + cut + noisy, native, "{args:?}: {ours}");
