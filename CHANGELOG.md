@@ -10,6 +10,7 @@
 ### Fixes
 
 - **Give an outline of a range the file's own line numbers.** `trm read big.rs -r 101-112 --outline` counted lines from the start of the range, so `fn f26()` at line 101 showed as `L1-3`, and reading `-r 1-3` next gave the wrong code. The outline now lists the symbols that overlap the range with their real lines, including a symbol that starts before the range or ends after it, and the classes or `impl` blocks that hold them. The note says which lines it covers: `outline of lines 101-112 of 236`.
+- **Keep SQL strings and quoted names whole in `trm read`.** Default reads of `.sql` files cut a line at `--` inside a quoted name such as `"audit--log"` or a `$$ … $$` body, and dropped lines of a string that spanned lines. A `/*` inside a string, as in `'data/*.csv'`, could hide the rest of the file. Comments are now found only outside `'…'`, `E'…'`, `"…"`, `` `…` ``, `[…]`, `$tag$ … $tag$` and `q'[…]'`, and every line in or across a string comes through as it is. Optimizer hints (`/*+ … */`) and MySQL `/*! … */` code stay. Where SQL dialects read a line differently, as `\'` in a string, a `/*` inside a comment or `5--3` do, the rest of the file is printed as it is.
 
 ## v0.3.39 — Exact Output for Pipes
 

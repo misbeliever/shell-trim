@@ -205,6 +205,45 @@ fn outline_of_a_range_uses_file_line_numbers_and_whole_symbols() {
 }
 
 #[test]
+fn sql_reads_keep_strings_and_quoted_names_whole() {
+    let dir = temp_dir("sql_strings");
+    let file = dir.join("mid.sql");
+    let keep = [
+        r#"INSERT INTO "audit--log" (msg) VALUES (1);"#,
+        "SELECT $$ -- inside dollar quote $$;",
+        "INSERT INTO docs VALUES ('Release notes",
+        "-- breaking: drop v1 API",
+        "-- fixed: login bug",
+        "');",
+        "COMMENT ON TABLE imports IS 'Loads files",
+        "matching data/*.csv from the bucket';",
+    ];
+    let mut src = String::from("-- DROP header\n");
+    for line in keep {
+        src.push_str(line);
+        src.push('\n');
+    }
+    for i in 0..100 {
+        src.push_str(&format!("SELECT {i}; -- DROP {i}\n"));
+    }
+    fs::write(&file, &src).unwrap();
+
+    let out = trm_command()
+        .args(["read", file.to_str().unwrap(), "--no-stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let expected: String = keep.iter().map(|line| format!("{line}\n")).collect();
+    assert!(stdout.starts_with(&expected), "{stdout}");
+    assert!(stdout.contains("SELECT 99;\n"), "{stdout}");
+    assert!(!stdout.contains("DROP"), "{stdout}");
+    assert!(!stdout.contains("lines omitted"), "{stdout}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn python_comments_docstrings_and_outline() {
     let dir = temp_dir("py_test");
     let file = dir.join("worker.py");
