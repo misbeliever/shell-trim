@@ -814,6 +814,21 @@ fn claude_is_charged_for_an_agents_md_its_instructions_import() {
     put(repo.join("my docs/3.md"), "@4.md\n");
     put(repo.join("my docs/4.md"), "@../AGENTS.md\n");
     assert!(charged(&home, &repo, "claude", 0) < 1000);
+    // Only files with an extension that Claude Code takes for text are read
+    for (name, loaded) in [
+        ("notes.txt", true),
+        ("NOTES.MD", true),
+        ("notes", true),
+        ("style.mdc", false),
+        ("style.mdx", false),
+        ("style.markdown", false),
+        ("notes.unknown", false),
+    ] {
+        put(repo.join("CLAUDE.md"), &format!("@docs/{name}\n"));
+        put(repo.join("docs").join(name), "@../AGENTS.md\n");
+        let rules = charged(&home, &repo, "claude", 0);
+        assert_eq!(rules > 1000, loaded, "{name} gives {rules}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1118,16 +1133,17 @@ fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
     }
     fs::create_dir_all(repo.join(".git")).unwrap();
     for (file, text, reader) in [
-        (".agents/rules/style.md", "", "agy"),
+        (".agents/rules/style.md", "", Some("agy")),
         (
             ".agents/rules/style.md",
             "---\ntrigger: manual\n---\n",
-            "agy",
+            Some("agy"),
         ),
+        // Claude Code 2.1.358 does not follow an import of a `.mdc` file
         (
             ".cursor/rules/style.mdc",
-            "---\nalwaysApply: false\n---\n",
-            "cursor",
+            "---\nalwaysApply: false\n---\n@../../AGENTS.md\n",
+            None,
         ),
     ] {
         put(repo.join(file), &format!("{text}{}", "a ".repeat(4000)));
@@ -1135,11 +1151,19 @@ fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
         fs::write(repo.join("CLAUDE.md"), "text\n").unwrap();
         assert!(!context_json(&home, &repo, &[]).contains(file), "{file}");
         fs::write(repo.join("CLAUDE.md"), format!("@{file}\n")).unwrap();
-        assert!(charged(&home, &repo, "claude", 0) > 1000, "{file}");
-        assert!(charged(&home, &repo, reader, 0) < 1000, "{file}");
+        put(repo.join("AGENTS.md"), &"b ".repeat(4000));
+        let rules = charged(&home, &repo, "claude", 0);
+        assert_eq!(rules > 1000, reader.is_some(), "{file} gives {rules}");
         let json = context_json(&home, &repo, &[]);
-        let line = json.lines().find(|l| l.contains(file)).unwrap();
-        assert!(line.contains("\"read_by\": [\"claude\"]"), "{line}");
+        let line = json.lines().find(|l| l.contains(file));
+        if let Some(reader) = reader {
+            let line = line.unwrap();
+            assert!(line.contains("\"read_by\": [\"claude\"]"), "{line}");
+            fs::remove_file(repo.join("AGENTS.md")).unwrap();
+            assert!(charged(&home, &repo, reader, 0) < 1000, "{file}");
+        } else {
+            assert_eq!(line, None, "{file}");
+        }
         fs::remove_file(repo.join(file)).unwrap();
     }
     let _ = fs::remove_dir_all(&dir);

@@ -58,7 +58,7 @@ fn resolve(home: &Path, folder: &Path, word: &str) -> Option<PathBuf> {
             None => folder.join(word),
         };
         let path = without_dots(&path);
-        path.is_file().then(|| fs::canonicalize(path).ok())?
+        (is_text_name(&path) && path.is_file()).then(|| fs::canonicalize(path).ok())?
     })
 }
 
@@ -74,6 +74,22 @@ fn without_dots(path: &Path) -> PathBuf {
     }
     out
 }
+
+/// Whether Claude Code reads an imported file of this name. `.mdc`, `.mdx` and `.markdown` are
+/// not among the extensions it takes for text.
+fn is_text_name(path: &Path) -> bool {
+    path.extension().is_none_or(|ext| {
+        let ext = ext.to_string_lossy().to_ascii_lowercase();
+        TEXT_EXTENSIONS.split_whitespace().any(|text| text == ext)
+    })
+}
+
+const TEXT_EXTENSIONS: &str = "
+    md txt text json yaml yml toml xml csv html htm css scss sass less js ts tsx jsx mjs cjs mts
+    cts py pyi pyw rb erb rake go rs java kt kts scala c cpp cc cxx h hpp hxx cs swift sh bash zsh
+    fish ps1 bat cmd env ini cfg conf config properties sql graphql gql proto vue svelte astro ejs
+    hbs pug jade php pl pm lua r dart ex exs erl hrl clj cljs cljc edn hs lhs elm ml mli f f90 f95
+    for cmake make makefile gradle sbt rst adoc asciidoc org tex latex lock log diff patch";
 
 /// The text after each `@` that can start an import.
 fn import_words(content: &str) -> Vec<String> {
