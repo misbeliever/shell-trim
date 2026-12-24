@@ -1369,6 +1369,90 @@ export class DataService {
         assert_symbols(&go, Language::Go, &[("Add", (1, 1)), ("Sub", (3, 4))]);
     }
 
+    #[test]
+    fn rust_macros_in_parentheses_list_the_items_in_them() {
+        for (open, close) in [("(", ");"), ("[", "];")] {
+            let first = format!("macro_rules! ops {open}");
+            let lines = [
+                &first,                       // 1
+                "    ($($t:ident),*) => {$(", // 2
+                "        impl Op for $t {",   // 3
+                "            fn run(self) {", // 4
+                "                self.0",     // 5
+                "            }",              // 6
+                "        }",                  // 7
+                "    )*}",                    // 8
+                close,                        // 9
+                "fn after() {}",              // 10
+            ];
+            assert_symbols(
+                &lines,
+                Language::Rust,
+                &[("ops", (1, 9)), ("Op", (3, 7)), ("after", (10, 10))],
+            );
+            let lines = [
+                &first,
+                "    ($t:ident) => (",
+                "        impl $t {",
+                "            fn run(self) {",
+                "                self.0",
+                "            }",
+                "        }",
+                "    )",
+                close,
+            ];
+            assert_symbols(&lines, Language::Rust, &[("ops", (1, 9)), ("run", (4, 6))]);
+        }
+    }
+
+    #[test]
+    fn rust_braces_in_const_arguments_open_no_body() {
+        let lines = [
+            "impl<T, const N: usize> Tr for Foo<T, { N }>", // 1
+            "where",                                        // 2
+            "    T: Copy,",                                 // 3
+            "{",                                            // 4
+            "    fn push<const M: usize>(self) -> Matrix<{ M + 1 }>", // 5
+            "    where",                                    // 6
+            "        [(); M + 1]: Sized,",                  // 7
+            "        Is<{ (M < 3) && M << 1 > 2 }>: Yes,",  // 8
+            "    {",                                        // 9
+            "        body();",                              // 10
+            "    }",                                        // 11
+            "    fn wide(",                                 // 12
+            "        f: impl Fn(u8) -> Foo<",               // 13
+            "            u8,",                              // 14
+            "            { 1 + 1 },",                       // 15
+            "        >,",                                   // 16
+            "    ) -> [u8; { 1 << 2 }] {",                  // 17
+            "        body();",                              // 18
+            "    }",                                        // 19
+            "    fn required() -> Foo<u8, { 1 }>;",         // 20
+            "    fn last() where u8: Copy, {",              // 21
+            "        body();",                              // 22
+            "    }",                                        // 23
+            "}",                                            // 24
+            "struct Def<const N: usize = { 1 }>",           // 25
+            "where",                                        // 26
+            "    u8: Copy,",                                // 27
+            "{",                                            // 28
+            "    a: u8,",                                   // 29
+            "}",                                            // 30
+        ];
+        assert_symbols(
+            &lines,
+            Language::Rust,
+            &[
+                ("Tr", (1, 24)),
+                ("push", (5, 11)),
+                ("wide", (12, 19)),
+                ("required", (20, 20)),
+                ("last", (21, 23)),
+                ("Def", (25, 30)),
+            ],
+        );
+    }
+
     fn markdown_headings(lines: &[&str]) -> Vec<String> {
         extract_outline(lines, Language::Markdown)
             .iter()

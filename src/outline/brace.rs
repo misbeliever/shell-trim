@@ -217,8 +217,12 @@ const SIGNATURE_SCAN_LINES: usize = 1000;
 /// whether a `{` opens its body there. A trait method, a protocol requirement or a Go
 /// function written in assembly has none, so the next `{` is not its own.
 fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, bool)> {
+    let rust = lang == Language::Rust;
     let mut scanner = Scanner::new(lang);
-    let mut brackets = 0usize;
+    // The brackets open so far. Only Rust needs its `<`: they may hold braces, as in
+    // `Matrix<{ N + 1 }>`. One that is a comparison goes with the bracket around it.
+    let mut brackets: Vec<u8> = Vec::new();
+    let mut previous = b' ';
     // The last line with code, and whether the declaration may be complete there
     let mut last: Option<(usize, bool)> = None;
     let window = lines.iter().enumerate().skip(idx);
@@ -238,23 +242,34 @@ fn signature_end(lines: &[&str], lang: Language, idx: usize) -> Option<(usize, b
         {
             return Some((end, false));
         }
-        for c in code.bytes() {
+        for c in code.bytes().filter(|c| !c.is_ascii_whitespace()) {
+            let nested = brackets.iter().any(|&open| open != b'<');
+            let argument = !brackets.is_empty() && matches!(previous, b'<' | b',' | b'=');
             match c {
-                b'(' | b'[' => brackets += 1,
-                b')' | b']' => brackets = brackets.checked_sub(1)?,
-                b'{' if brackets == 0 => return Some((i, true)),
-                b';' if brackets == 0 => return Some((i, false)),
-                b'}' if brackets == 0 => return None,
+                b'{' if !nested && !argument => return Some((i, true)),
+                b';' if !nested => return Some((i, false)),
+                b'(' | b'[' | b'{' => brackets.push(c),
+                b'<' if rust => brackets.push(c),
+                b'>' if previous != b'-' && brackets.last() == Some(&b'<') => {
+                    brackets.pop();
+                }
+                b')' | b']' | b'}' => {
+                    brackets.truncate(brackets.iter().rposition(|&open| open != b'<')?);
+                }
                 _ => {}
             }
+            previous = c;
         }
-        if lang == Language::Go && brackets == 0 {
+        if lang == Language::Go && brackets.is_empty() {
             return Some((i, false));
         }
         let goes_on = code.ends_with([',', ':', '&', '=', '<'])
             || code.ends_with("->")
             || code.split_whitespace().next_back() == Some("where");
-        last = Some((i, lang == Language::Swift && brackets == 0 && !goes_on));
+        last = Some((
+            i,
+            lang == Language::Swift && brackets.is_empty() && !goes_on,
+        ));
     }
     // The file ends with it
     last.filter(|&(_, complete)| complete && idx + SIGNATURE_SCAN_LINES >= lines.len())
@@ -945,7 +960,9 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                     "{range:>11}| {indent}{}",
                     compact_signature(trimmed)
                 ));
-                if end_idx > i {
+                // The items in `macro_rules! x ( ... );` are listed, not skipped like a body
+                let holds_items = bodyless_end.is_some() && trimmed.contains("macro_rules!");
+                if end_idx > i && !holds_items {
                     // Skip the callable's body
                     for line in &info[i..=end_idx] {
                         depth += line.delta;
