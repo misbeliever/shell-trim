@@ -1171,11 +1171,15 @@ fn audit_counts_output_no_one_reads_apart_from_adoption() {
         "rg \"a > b\" src",
         r"rg a\>b src",
         "rg x $(git ls-files > list)",
+        "git diff \"$(git log --format=\"%H -> %s\" -1)\"",
+        "rg \"$(echo \"x\" | sed \"s/a > b/c/\")\" src",
         // cargo's own messages are still read, and `trm cargo` shortens them
         "cargo build >/dev/null",
     ] {
         expect(command, "\"adopted\":0,\"bypasses\":1,");
     }
+    let nested = "trm rg \"$(printf \"%s\" \"a => b\")\" src";
+    expect(nested, "\"adopted\":1,\"bypasses\":0,");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
     // A saved `trm` run logs nothing, so the event is the hooked command's

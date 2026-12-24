@@ -907,29 +907,17 @@ pub(super) fn output_goes(cmd: &str) -> (Goes, Goes) {
     let bytes = cmd.as_bytes();
     // By descriptor; what stdin and those above stderr are is not known
     let mut fds = [Goes::Out; 10];
-    let (mut in_single, mut in_double, mut ansi) = (false, false, false);
-    let mut nest = Nesting::default();
     // Where the word before a `>` starts, which may be a descriptor, and the last `&` or `<`
     let (mut word_at, mut operator_at) = (0, usize::MAX);
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_single {
-            i += usize::from(ansi && b == b'\\');
-            in_single = b != b'\'';
-        } else if in_double {
-            i += usize::from(b == b'\\');
-            in_double = b != b'"';
-        } else if b == b'\'' {
-            in_single = true;
-            ansi = opens_ansi_quote(bytes, i);
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\\' {
+        if let Some(end) = past_nested(bytes, i) {
+            i = end;
+            continue;
+        }
+        if b == b'\\' {
             i += 1;
-        } else if matches!(b, b'(' | b')' | b'`') {
-            nest.feed(b);
-        } else if !nest.top() {
         } else if b == b'>' && bytes.get(i + 1) != Some(&b'(') {
             let before = (operator_at.wrapping_add(1) == i).then(|| bytes[operator_at]);
             let fd = match &bytes[word_at..i] {
@@ -995,27 +983,90 @@ pub(super) fn output_goes(cmd: &str) -> (Goes, Goes) {
     (fds[1], fds[2])
 }
 
-/// The word a redirect names, without its quotes, and where it ends. Empty before
+/// The word a redirect names, without its outer quotes, and where it ends. Empty before
 /// anything but a word, such as `>(…)`.
 fn redirect_target(bytes: &[u8], mut at: usize) -> (Vec<u8>, usize) {
     while matches!(bytes.get(at), Some(b' ' | b'\t')) {
         at += 1;
     }
-    let (mut word, mut quote) = (Vec::new(), None);
+    let mut word = Vec::new();
     while let Some(&b) = bytes.get(at) {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(b'"') | None if b == b'\\' => {
-                at += 1;
-                word.extend(bytes.get(at));
-            }
-            None if b == b'\'' || b == b'"' => quote = Some(b),
-            None if b" \t\n;&|<>()`".contains(&b) => break,
-            _ => word.push(b),
+        if b" \t\n;&|<>()`".contains(&b) {
+            break;
         }
+        if let Some(end) = past_nested(bytes, at) {
+            word.extend_from_slice(&bytes[at + 1..end.max(at + 2) - 1]);
+            at = end;
+            continue;
+        }
+        at += usize::from(b == b'\\');
+        word.extend(bytes.get(at));
         at += 1;
     }
     (word, at.min(bytes.len()))
+}
+
+/// Where the quotes, `${…}`, brackets or backticks that open at `start` end, with all that
+/// is nested in them: a `$(…)` inside double quotes has quotes of its own. The end of the
+/// command if nothing closes them, or if a `case` in them makes that unclear.
+fn past_nested(bytes: &[u8], start: usize) -> Option<usize> {
+    // What closes each open part. `{` stands for the `}` of a `${…}` inside double quotes,
+    // where a `'` is an ordinary character
+    let mut open: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let top = open.last().copied();
+        let quoted = matches!(top, Some(b'"' | b'{'));
+        match b {
+            b'\\' if top.is_some() => i += 1,
+            b'`' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'`' {
+                    i += 1 + usize::from(bytes[i] == b'\\');
+                }
+            }
+            b'\'' if !quoted => {
+                let ansi = opens_ansi_quote(bytes, i);
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1 + usize::from(ansi && bytes[i] == b'\\');
+                }
+            }
+            b'"' if top == Some(b'"') => drop(open.pop()),
+            b'"' => open.push(b'"'),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                open.push(if quoted { b'{' } else { b'}' });
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                open.push(b')');
+                i += 1;
+            }
+            b'(' if !quoted && top != Some(b'}') => open.push(b')'),
+            b')' if top == Some(b')') => drop(open.pop()),
+            b'}' if matches!(top, Some(b'{' | b'}')) => drop(open.pop()),
+            b'#' if top == Some(b')') && b" \t\n;&|(".contains(&bytes[i - 1]) => {
+                while i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'c' if top == Some(b')')
+                && b" \t\n;&|(".contains(&bytes[i - 1])
+                && bytes[i..].starts_with(b"case")
+                && bytes.get(i + 4).is_none_or(u8::is_ascii_whitespace) =>
+            {
+                return Some(bytes.len());
+            }
+            _ => {}
+        }
+        i += 1;
+        if open.is_empty() {
+            // One byte is an ordinary character, which opens nothing
+            return (i > start + 1).then_some(i.min(bytes.len()));
+        }
+    }
+    Some(bytes.len())
 }
 
 pub(super) fn explicit_trm_telemetry_cmd(kind: ReadCmdKind, sub_cmd: &str) -> Option<&'static str> {

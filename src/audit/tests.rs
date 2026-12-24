@@ -413,15 +413,50 @@ fn redirects_send_output_where_bash_sends_it() {
         "<>f",
         "<<<a",
     ];
+    // Quotes inside a quoted substitution. Each `>` here is text or the substitution's own,
+    // but for one that starts a word
+    let nested = [
+        "\"$(echo \"a > b\")\"",
+        "\"$(printf %s \"%H -> %s\" -1)\"",
+        "\"$(echo \"x\" | sed \"s/a > b/c/\")\"",
+        "\"$(echo \"$(echo \"a > b\")\" '\" > ')\"",
+        "\"$(echo \")\" \"a > b\")\"",
+        "\"$(echo ')\"' $'\\'\"' \"a > b\")\"",
+        "\"$( (echo a); echo \"a > b\")\"",
+        "\"$(echo \"a\" >\"g\")\"",
+        "\"$(echo a # \" ) '\n echo \"a > b\")\"",
+        "\"$(echo \"${x:-\"a > b\"}\" \\\" \"a > b\")\"",
+        "$(echo \"$(echo \") > b\")\")",
+        "\"`echo \"a > b\"`\"",
+        "\"`echo \\`echo a\\` \"a > b\"`\"",
+        "\"${x:-\"a > b\"}\"",
+        "\"${x:-it's > b}\"",
+        "${x:-a > b}",
+        "${x:-'}' > b}",
+        "\"$((2 > 1))\"",
+        "2>\"$(echo \"f > g\")\"",
+        "2>${x:-a > b}",
+        ">\"$(echo \"f g\")\"",
+        "2>$'a\\' > b'",
+    ];
+    let around = [
+        "",
+        ">f",
+        "2>f",
+        ">/dev/null",
+        "\"$(echo \"a\")\">f",
+        "2>&1 >f",
+    ];
     let mut wrong = Vec::new();
     let mut compared = 0;
-    for first in parts {
+    let lists = parts.iter().map(|first| (first, &parts[..]));
+    for (first, seconds) in lists.chain(nested.iter().map(|first| (first, &around[..]))) {
         // Every pair in one bash, each in a subshell of its own
         let mut script = String::from(
             // `OO`: a second `>f` writes its `E` over the first byte
             "f() { echo ran >&9; printf OO; printf E >&2; }\nexec 2>&1 9>notes\n",
         );
-        for second in parts {
+        for second in seconds {
             // `eval`: macOS's bash 3.2 does not know `&>>`, and only this one may fail
             let quoted = format!("f {first} {second}").replace('\'', r"'\''");
             script.push_str(&format!(
@@ -442,8 +477,8 @@ fn redirects_send_output_where_bash_sends_it() {
         let runs: Vec<&str> = text.split("@@\n").collect();
         let notes = fs::read_to_string(dir.join("notes")).unwrap();
         let notes = notes.split("@@\n");
-        assert_eq!(runs.len(), parts.len() + 1, "{first:?}: {text}");
-        for ((second, ran), note) in parts.iter().zip(runs).zip(notes) {
+        assert_eq!(runs.len(), seconds.len() + 1, "{first:?}: {text}");
+        for ((second, ran), note) in seconds.iter().zip(runs).zip(notes) {
             // A redirect bash refuses, such as from a closed descriptor
             if !note.starts_with("ran\n") {
                 continue;
@@ -470,6 +505,9 @@ fn redirects_send_output_where_bash_sends_it() {
         wrong.len(),
         wrong[..wrong.len().min(40)].join("\n")
     );
+    // A `case` would need its own scan, so everything after it is left as it was
+    let case = "f \"$(case x in x) echo \"a > b\";; esac)\"";
+    assert_eq!(output_goes(case), (Goes::Out, Goes::Out));
 }
 
 #[test]
@@ -560,6 +598,8 @@ fn a_long_command_is_read_in_linear_time() {
         format!("rg a{}", "\nrg b".repeat(8_000)),
         // Nothing closes these
         format!("rg a{}", " ((".repeat(60_000)),
+        format!("rg a{}", " \"$(".repeat(40_000)),
+        format!("rg a{}", " \"$(b)\"".repeat(20_000)),
     ] {
         let start = Instant::now();
         let found = classify_shell_command(&command).len();
