@@ -288,6 +288,14 @@ struct Call {
     sessions: Vec<String>,
 }
 
+/// When a call ended and which row says so, in the order they are trusted: the result of a
+/// call moved to the background comes at once, and the notice when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    Notice(u64),
+    Result(u64),
+}
+
 #[derive(Default)]
 struct Calls {
     all: Vec<Call>,
@@ -295,12 +303,13 @@ struct Calls {
     /// Where each call with an ID sits in `all`
     by_id: HashMap<String, usize>,
     /// When the calls with an ID ended
-    ends: HashMap<String, u64>,
+    ends: HashMap<String, End>,
 }
 
 impl Calls {
-    /// The first report of a call's end counts: a stored or resumed copy comes later.
-    fn add_end(&mut self, id: &str, end: u64) {
+    /// The first notice of a call's end counts, or else its first result: a stored or
+    /// resumed copy comes later.
+    fn add_end(&mut self, id: &str, end: End) {
         let known = self.ends.entry(id.to_string()).or_insert(end);
         *known = end.min(*known);
     }
@@ -309,7 +318,9 @@ impl Calls {
     /// and its result can be in different files.
     fn set_ends(&mut self) {
         for (id, &at) in &self.by_id {
-            self.all[at].end = self.ends.get(id).copied();
+            self.all[at].end = self.ends.get(id).map(|end| match *end {
+                End::Notice(end) | End::Result(end) => end,
+            });
         }
     }
 

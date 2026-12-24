@@ -5,11 +5,11 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::json::JsonParser;
+use crate::json::{JsonParser, JsonValue};
 
 use super::codex::{Output, Saved, extract_codex_cmds, extract_codex_output};
 use super::matching::{count_calls, has_hook};
-use super::{AuditBucket, BypassSample, Call, Calls, OutputTotals, mark_counted};
+use super::{AuditBucket, BypassSample, Call, Calls, End, OutputTotals, mark_counted};
 
 pub(super) type ScanSessionsResult = (
     BTreeMap<String, AuditBucket>,
@@ -27,7 +27,7 @@ struct Context {
     ts: Option<u64>,
     saved: Saved,
     /// When each of Claude's calls ended
-    ends: HashMap<String, u64>,
+    ends: HashMap<String, End>,
 }
 
 struct CachedAuditFile {
@@ -494,7 +494,7 @@ fn extract_claude_cmds(line: &str) -> (Option<String>, Vec<(Option<String>, Stri
 
 /// The calls that ended, if this row says so, and when. A call moved to the background gets
 /// a result at once and ends with a notification. A stored request repeats both later.
-fn extract_claude_ends(line: &str) -> Vec<(String, u64)> {
+fn extract_claude_ends(line: &str) -> Vec<(String, End)> {
     // These are long and name their type first; in another order the full check finds it
     if extract_json_string_field(line, "\"type\"").as_deref() == Some("api-request-blob") {
         return Vec::new();
@@ -514,13 +514,18 @@ fn extract_claude_ends(line: &str) -> Vec<(String, u64)> {
     let Some(end) = parse_iso8601_utc(&time) else {
         return Vec::new();
     };
+    let end = if result {
+        End::Result(end)
+    } else {
+        End::Notice(end)
+    };
     ids.into_iter().map(|id| (id, end)).collect()
 }
 
 /// When a row brought back results, and for which calls. The results are most of a
 /// transcript, so their text is passed over.
 fn claude_result_ids(line: &str) -> Option<(String, Vec<String>)> {
-    let row = JsonParser::parse_only(line, |depth, key| match depth {
+    let mut row = JsonParser::parse_only(line, |depth, key| match depth {
         1 => matches!(key, "type" | "timestamp" | "message" | "toolUseResult"),
         2 => matches!(key, "content" | "backgroundTaskId"),
         // The items of `content`
@@ -534,15 +539,40 @@ fn claude_result_ids(line: &str) -> Option<(String, Vec<String>)> {
     if row.get("type")?.as_str()? != "user" || runs_on {
         return None;
     }
+    // Rows of subagents have no `toolUseResult`: only the text says that a call runs on
+    if row.get("toolUseResult").is_none() && line.contains("background") {
+        row = JsonParser::parse(line).ok()?;
+    }
     let ids = row
         .get("message")?
         .get("content")?
         .as_array()?
         .iter()
         .filter(|item| item.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+        .filter(|item| !item.get("content").is_some_and(says_it_runs_on))
         .filter_map(|item| Some(item.get("tool_use_id")?.as_str()?.to_string()))
         .collect();
     Some((row.get("timestamp")?.as_str()?.to_string(), ids))
+}
+
+/// Whether a result is the message that the command runs on in the background. Older
+/// versions put it in plain text after the output so far.
+fn says_it_runs_on(content: &JsonValue) -> bool {
+    let says = |text: &str| {
+        text.lines().any(|line| {
+            line.starts_with("{\"resultType\":\"task\"") && line.contains("\"status\":\"working\"")
+                || line.starts_with("Command ")
+                    && line.contains("background")
+                    && line.contains(" Output is being written to: ")
+        })
+    };
+    match content.as_array() {
+        Some(items) => items
+            .iter()
+            .filter_map(|item| item.get("text")?.as_str())
+            .any(says),
+        None => content.as_str().is_some_and(says),
+    }
 }
 
 /// When a notification about a background call came, and which call it was.

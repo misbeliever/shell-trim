@@ -3,7 +3,7 @@ use std::fs;
 
 use super::matching::{HookEvents, assign, hooked_segments};
 use super::shell::{Goes, classify_shell_command, explicit_trm_telemetry_cmd, output_goes};
-use super::{Call, Calls, ReadCmdKind, mark_counted};
+use super::{Call, Calls, End, ReadCmdKind, mark_counted};
 
 #[test]
 fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
@@ -642,8 +642,8 @@ struct EventFx {
 struct Fixture {
     /// In the order the files were read
     copies: Vec<CopyFx>,
-    /// When a call's result came back, for some calls
-    ends: Vec<(&'static str, u64)>,
+    /// When a call ended, for some calls, and whether a notice says so or its result
+    ends: Vec<(&'static str, bool, u64)>,
     events: Vec<EventFx>,
     cutoff: Option<u64>,
     exclude_undated: bool,
@@ -701,8 +701,9 @@ fn fixture_calls(fx: &Fixture) -> Calls {
         );
     }
     mark_counted(&mut calls.all, fx.cutoff, fx.exclude_undated);
-    for (id, end) in &fx.ends {
-        calls.add_end(id, *end);
+    for &(id, notice, end) in &fx.ends {
+        let row = if notice { End::Notice } else { End::Result };
+        calls.add_end(id, row(end));
     }
     calls.set_ends();
     calls
@@ -786,13 +787,13 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
         ) else {
             continue;
         };
-        // The call's first reported end, unless that is before the call
+        // The call's first notice, or else its first result, unless that is before the call
         let latest = fx
             .ends
             .iter()
-            .filter(|(id, _)| Some(*id) == firsts[call].1)
-            .map(|&(_, end)| end)
-            .min()
+            .filter(|(id, ..)| Some(*id) == firsts[call].1)
+            .min_by_key(|&&(_, notice, end)| (!notice, end))
+            .map(|&(_, _, end)| end)
             .filter(|end| end >= ts)
             .unwrap_or(*ts + 60);
         for (part, hook, kind, arg) in fixture_segments(cmd) {
@@ -1085,7 +1086,7 @@ fn random_fixture(seed: u64) -> Fixture {
         .collect();
     // Some calls take minutes; an end before the call is another copy's
     let ends = (0..dice.below(5))
-        .map(|_| (dice.pick(&ids), 995 + dice.below(150)))
+        .map(|_| (dice.pick(&ids), dice.below(3) == 0, 995 + dice.below(150)))
         .collect();
     Fixture {
         copies,

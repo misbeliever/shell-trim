@@ -1024,17 +1024,109 @@ fn claude_result(id: &str, second: u64, background: bool) -> String {
     )
 }
 
+/// The row that says a background call ended.
+fn claude_notice(id: &str, second: u64) -> String {
+    format!(
+        "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"{}\",\"content\":\"<task-notification>\\n<tool-use-id>{id}</tool-use-id>\\n<status>completed</status>\\n</task-notification>\"}}\n",
+        iso_utc(START + second)
+    )
+}
+
+#[test]
+fn audit_knows_a_background_call_by_the_text_of_its_result() {
+    let dir = temp_dir("audit_moved");
+    // Rows of subagents have no `toolUseResult`, so only the text says that the call runs on
+    let result = |second: u64, content: &str| {
+        claude_result("a", second, false)
+            .replace("\"content\":\"done\"", &format!("\"content\":{content}"))
+    };
+    let moved = "Command did not complete within its 120s timeout and was moved to the background (ID: b1). Output is being written to: /tmp/b1.output.";
+    let task = format!(
+        "{{\"resultType\":\"task\",\"taskId\":\"b1\",\"status\":\"working\",\"statusMessage\":\"{moved}\"}}"
+    );
+    let task_text = json_quote(&task);
+    let notice = claude_notice("a", 300);
+    let mut wrong = Vec::new();
+    for (what, result, notice, event, adopted) in [
+        ("task", result(120, &task_text), &*notice, 299, 1),
+        ("after the notice", result(120, &task_text), &notice, 301, 0),
+        ("no notice", result(2, &task_text), "", 30, 1),
+        (
+            "text items",
+            result(2, &format!("[{{\"type\":\"text\",\"text\":{task_text}}}]")),
+            "",
+            30,
+            1,
+        ),
+        ("older text", result(2, &json_quote(moved)), "", 30, 1),
+        (
+            "older text after some output",
+            result(2, &json_quote(&format!("Compiling x\n{moved}"))),
+            "",
+            30,
+            1,
+        ),
+        (
+            "started in the background",
+            result(
+                2,
+                &json_quote(
+                    "Command running in background with ID: b1. Output is being written to: /tmp/b1.output.",
+                ),
+            ),
+            "",
+            30,
+            1,
+        ),
+        // Only the notice tells
+        ("other words", result(2, "\"goes on\""), &notice, 299, 1),
+        (
+            "a finished command that printed the message",
+            result(2, &json_quote(&format!("src/a.rs:5: {moved}\n> {task}"))),
+            "",
+            30,
+            0,
+        ),
+        (
+            "a finished task",
+            result(2, &json_quote(&task.replace("working", "completed"))),
+            "",
+            30,
+            0,
+        ),
+    ] {
+        let named = "\"sessionId\":\"parent\",";
+        let rows = claude_call("a", 0, "cargo test", named) + &result;
+        let event = logged("parent", event, "cargo", "cargo:test");
+        // The notice is in the parent's file
+        for files in [
+            vec![
+                ("p/parent.jsonl", notice.to_string()),
+                ("p/parent/subagents/agent-1.jsonl", rows.clone()),
+            ],
+            vec![("p/parent.jsonl", rows.clone() + notice)],
+        ] {
+            let report = claude_audit(&dir, &files, &event);
+            let expected = format!("\"adopted\":{adopted},\"bypasses\":{},", 1 - adopted);
+            if !report.contains(&expected) {
+                let at = report.find("\"adopted\"").unwrap();
+                wrong.push(format!(
+                    "{what}, {} files: want {expected} got {}",
+                    files.len(),
+                    &report[at..]
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn audit_waits_for_a_hook_event_as_long_as_the_call_ran() {
     let dir = temp_dir("audit_slow");
     let call = |id: &str, second: u64, command: &str| claude_call(id, second, command, "");
     let test = |second: u64| logged("s", second, "cargo", "cargo:test");
-    let notice = |id: &str, second: u64| {
-        format!(
-            "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"{}\",\"content\":\"<task-notification>\\n<tool-use-id>{id}</tool-use-id>\\n<status>completed</status>\\n</task-notification>\"}}\n",
-            iso_utc(START + second)
-        )
-    };
     let item = |id: &str| format!("{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",");
     let two_results = claude_result("a", 200, false).replace(
         &item("a"),
@@ -1074,7 +1166,7 @@ fn audit_waits_for_a_hook_event_as_long_as_the_call_ran() {
         ),
         (
             "a background call ends with its notice, not with its first result",
-            call("a", 0, "cargo test") + &claude_result("a", 1, true) + &notice("a", 200),
+            call("a", 0, "cargo test") + &claude_result("a", 1, true) + &claude_notice("a", 200),
             test(199),
             1,
             0,
