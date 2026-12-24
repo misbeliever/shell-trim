@@ -107,14 +107,31 @@ impl Scanner {
         !self.interpolations.is_empty()
     }
 
+    /// Between two lines: how many strings go on, each in the code of the one before it.
+    pub(crate) fn strings(&self) -> usize {
+        self.interpolations.len() + usize::from(self.in_text())
+    }
+
     /// Every part of the next line in order, leaving no gap. Parts of the same kind can
     /// follow each other.
     pub(crate) fn line(&mut self, line: &str, mut part: impl FnMut(Kind, Range<usize>)) {
+        self.line_in_strings(line, |kind, range, _| part(kind, range));
+    }
+
+    /// The same, with how many strings each part is in. Text is in its own string.
+    pub(crate) fn line_in_strings(
+        &mut self,
+        line: &str,
+        mut part: impl FnMut(Kind, Range<usize>, usize),
+    ) {
         self.unclosed_regexes = 0;
         let mut at = 0;
         while at < line.len() {
+            let before = self.interpolations.len();
             let (kind, end) = self.next(line, at);
-            part(kind, at..end);
+            // The delimiters of code in a string belong to the string around it
+            let around = before.min(self.interpolations.len());
+            part(kind, at..end, around + usize::from(kind == Kind::Text));
             at = end;
         }
         // A string that cannot go on ends here, closed or not

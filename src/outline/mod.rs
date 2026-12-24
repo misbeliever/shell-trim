@@ -570,6 +570,96 @@ mod tests {
     }
 
     #[test]
+    fn declarations_in_a_string_end_in_it_and_hide_none_after_them() {
+        let entries = |src: &str, ext| {
+            let lines: Vec<&str> = src.lines().collect();
+            let outline = extract_outline(&lines, Language::from_ext(ext));
+            let entry = |entry: &String| entry.trim_start().to_string();
+            outline.iter().map(entry).collect::<Vec<_>>()
+        };
+        let cpp = "const char* shader = R\"(
+uniform mat4 m;
+void main() {
+  // position
+  gl_Position = m;
+}
+float helper(vec2 p) {
+  return p.x;
+}
+void open() {
+)\";
+void after() {
+  x();
+}
+const char* one = R\"x(void first() {
+}
+void second() {
+}
+)x\";
+void last() {
+}";
+        let expected = [
+            "L3-6| void main()",
+            "L7-9| float helper(vec2 p)",
+            "L10-11| void open()",
+            "L12-14| void after()",
+            "L15-16| const char* one = R\"x(void first()",
+            "L17-18| void second()",
+            "L20-21| void last()",
+        ];
+        assert_eq!(entries(cpp, "cpp"), expected);
+        let cs = "public class Tpl
+{
+    const string Src = @\"
+class First
+{
+    void Run()
+    {
+        Go();
+    }
+}
+class Second
+{
+    void Stop()
+    {
+    }
+\";
+    public void After()
+    {
+    }
+}";
+        let expected = [
+            "L1-20| public class Tpl",
+            "L4-10|   class First",
+            "L6-9|     void Run()",
+            "L11-16|   class Second",
+            "L13-15|     void Stop()",
+            "L17-19|   public void After()",
+        ];
+        assert_eq!(entries(cs, "cs"), expected);
+        // Brackets of the code in a string, and of strings in that code, are not its own
+        let ts = "const code = `
+function main() {
+  ${items.map((item) => {
+    return '}' + `}`;
+  })}
+}
+function helper(p) {
+  return p.x;
+}
+`;
+function after() {
+  x();
+}";
+        let expected = [
+            "L2-6| function main()",
+            "L7-9| function helper(p)",
+            "L11-13| function after()",
+        ];
+        assert_eq!(entries(ts, "ts"), expected);
+    }
+
+    #[test]
     fn a_decorator_keeps_brackets_in_its_multiline_strings_to_itself() {
         let ts = "import { Component } from 'x';
 

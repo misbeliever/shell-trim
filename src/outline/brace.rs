@@ -17,15 +17,56 @@ struct LineInfo {
     code_end: usize,
     /// It ends inside a string, whose text ends no declaration.
     in_text: bool,
+    /// The string it starts in, counted from the outermost, or 0 if it starts in code.
+    string: usize,
+    /// How many strings go on through the whole line.
+    strings: usize,
+    /// `{` minus `}` in that string before this line, but never less than 0.
+    text_depth: i32,
+    /// Each `{` and `}` in strings, with the string it is in.
+    text_braces: Vec<(usize, u8)>,
+}
+
+impl LineInfo {
+    /// `{` minus `}` in this string, or in code for 0, and whether there is a `{`.
+    fn braces_in(&self, string: usize) -> (i32, bool) {
+        if string == 0 {
+            return (self.delta, self.opens);
+        }
+        let braces = self.text_braces.iter().filter(|(of, _)| *of == string);
+        braces.fold((0, false), |(delta, opens), (_, brace)| match brace {
+            b'{' => (delta + 1, true),
+            _ => (delta - 1, opens),
+        })
+    }
 }
 
 fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
     let mut scanner = Scanner::new(lang);
+    // For each open string
+    let mut text_depths: Vec<i32> = Vec::new();
     let scan = |line: &&str| {
         let in_comment = scanner.in_comment();
+        let string = if scanner.in_text() {
+            scanner.strings()
+        } else {
+            0
+        };
+        let text_depth = text_depths.last().map_or(0, |depth| *depth);
+        let mut strings = scanner.strings();
+        let mut text_braces = Vec::new();
         let (mut delta, mut opens, mut code_end, mut parens) = (0, false, 0, 0);
-        scanner.line(line, |kind, part| {
+        scanner.line_in_strings(line, |kind, part, inside| {
             let (start, text) = (part.start, &line[part]);
+            strings = strings.min(inside);
+            text_depths.resize(inside, 0);
+            if kind == Kind::Text {
+                for brace in text.bytes().filter(|c| matches!(c, b'{' | b'}')) {
+                    text_braces.push((inside, brace));
+                    let depth = &mut text_depths[inside - 1];
+                    *depth = (*depth + if brace == b'{' { 1 } else { -1 }).max(0);
+                }
+            }
             if kind == Kind::Code {
                 for c in text.bytes() {
                     match c {
@@ -47,6 +88,7 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
                 code_end = start + text.trim_end().len();
             }
         });
+        text_depths.resize(scanner.strings(), 0);
         LineInfo {
             in_comment,
             delta,
@@ -54,6 +96,10 @@ fn scan_lines(lines: &[&str], lang: Language) -> Vec<LineInfo> {
             opens,
             code_end,
             in_text: scanner.in_text(),
+            string,
+            strings: strings.min(scanner.strings()),
+            text_depth: if string > 0 { text_depth } else { 0 },
+            text_braces,
         }
     };
     lines.iter().map(scan).collect()
@@ -210,8 +256,26 @@ fn c_signature_end(lines: &[&str], lang: Language, idx: usize, depth: i32) -> Op
     }
 }
 
+/// The string that holds the declaration on `line`, or 0 if it is code.
+fn string_of(line: &str, lang: Language, info: &LineInfo) -> usize {
+    let c_like = matches!(lang, Language::CLike | Language::CSharp | Language::Kotlin);
+    if info.string > 0 {
+        // Unless the string ends here and code opens a block after it
+        let code = info.strings < info.string && info.opens;
+        return if code { 0 } else { info.string };
+    }
+    // `const char* s = R"(void main() {`, which looks like a function in these languages
+    match info.text_braces.last() {
+        Some((string, _)) if c_like && info.in_text && !info.opens && line.ends_with('{') => {
+            *string
+        }
+        _ => 0,
+    }
+}
+
 /// Find the 0-based closing line of a block starting at `start_idx` at `base_depth`, whose
-/// signature ends at `sig_end`: braces up to there may belong to its parameters.
+/// signature ends at `sig_end`: braces up to there may belong to its parameters. If it is
+/// in a string, only braces in that string count, and it ends there at the latest.
 fn find_block_end(
     lines: &[&str],
     lang: Language,
@@ -219,6 +283,7 @@ fn find_block_end(
     start_idx: usize,
     sig_end: usize,
     base_depth: i32,
+    string: usize,
 ) -> usize {
     let js = matches!(lang, Language::TypeScript | Language::JavaScript);
     let indent = |line: &str| line.len() - line.trim_start().len();
@@ -231,24 +296,29 @@ fn find_block_end(
         && code(sig_end).ends_with("=>")
         && info[start_idx..=sig_end]
             .iter()
-            .map(|line| line.delta)
+            .map(|line| line.braces_in(string).0)
             .sum::<i32>()
             == 0;
     for (i, line) in info.iter().enumerate().skip(start_idx) {
-        if line.opens && !expression {
+        let (delta, opens) = line.braces_in(string);
+        if opens && !expression {
             opened = true;
         }
-        depth += line.delta;
+        depth += delta;
         if !opened && depth < base_depth {
             // Crossed an enclosing closing brace before opening one (e.g. protocol requirement)
             return start_idx;
         }
-        // The text of a string ends nothing
-        if i < sig_end || line.in_text {
+        let string_ends = line.strings < string && (i > start_idx || line.string == string);
+        // The text of a string ends nothing but what is in it
+        if !string_ends && (i < sig_end || line.in_text && string == 0) {
             continue;
         }
         if opened && depth <= base_depth {
             return i;
+        }
+        if string_ends {
+            return if opened || expression { i } else { start_idx };
         }
         // A declaration that ends before any `{` (trait method, prototype, unit struct)
         if !opened && (!expression || depth == base_depth) && code(i).ends_with(';') {
@@ -698,6 +768,9 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
         let LineInfo {
             delta, in_comment, ..
         } = info[i];
+        let string = string_of(trimmed, lang, &info[i]);
+        // With the braces around it in its string
+        let level = depth + if string > 0 { info[i].text_depth } else { 0 };
 
         // Handle Go multi-line `import ( ... )`
         if lang == Language::Go && trimmed == "import (" && depth == 0 && !in_comment {
@@ -719,16 +792,16 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             continue;
         }
 
-        let declares = depth <= 2 && !in_comment;
+        let declares = level <= 2 && !in_comment;
         let mut kind = if declares {
-            classify_brace_line(trimmed, lang, depth)
+            classify_brace_line(trimmed, lang, level)
         } else {
             DeclKind::None
         };
         let mut sig_end = i;
         if declares && matches!(kind, DeclKind::None | DeclKind::Callable) {
             let found = match lang {
-                Language::TypeScript | Language::JavaScript => js_signature_end(lines, i, depth)
+                Language::TypeScript | Language::JavaScript => js_signature_end(lines, i, level)
                     .or_else(|| {
                         let open = lines[i].find('(').filter(|_| kind == DeclKind::Callable)?;
                         let (end, rest) = params_end(lines, lang, i, open)?;
@@ -736,7 +809,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                         (rest.starts_with(['{', ':']) || rest.starts_with("=>")).then_some(end)
                     }),
                 Language::CLike | Language::CSharp | Language::Kotlin => {
-                    c_signature_end(lines, lang, i, depth)
+                    c_signature_end(lines, lang, i, level)
                 }
                 _ => None,
             };
@@ -746,7 +819,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
         }
 
-        if kind == DeclKind::Import && depth == 0 {
+        if kind == DeclKind::Import && level == 0 {
             if import_start.is_none() {
                 import_start = Some(i);
             }
@@ -784,7 +857,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
 
         match kind {
             DeclKind::Marker => {
-                let indent = "  ".repeat(depth.max(0) as usize);
+                let indent = "  ".repeat(level.max(0) as usize);
                 out.push(format!(
                     "{:>11}| {indent}{}",
                     format!("L{}", i + 1),
@@ -795,13 +868,13 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Container => {
                 let start_idx = find_brace_decorator_start(lines, &info, i, lang);
-                let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
+                let end_idx = find_block_end(lines, lang, &info, i, sig_end, level, string);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
                     format!("L{}", start_idx + 1)
                 };
-                let indent = "  ".repeat(depth.max(0) as usize);
+                let indent = "  ".repeat(level.max(0) as usize);
                 out.push(format!(
                     "{range:>11}| {indent}{}",
                     compact_signature(trimmed)
@@ -811,13 +884,13 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
             }
             DeclKind::Callable => {
                 let start_idx = find_brace_decorator_start(lines, &info, i, lang);
-                let end_idx = find_block_end(lines, lang, &info, i, sig_end, depth);
+                let end_idx = find_block_end(lines, lang, &info, i, sig_end, level, string);
                 let range = if end_idx > start_idx {
                     format!("L{}-{}", start_idx + 1, end_idx + 1)
                 } else {
                     format!("L{}", start_idx + 1)
                 };
-                let indent = "  ".repeat(depth.max(0) as usize);
+                let indent = "  ".repeat(level.max(0) as usize);
                 out.push(format!(
                     "{range:>11}| {indent}{}",
                     compact_signature(trimmed)
@@ -834,7 +907,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                 }
             }
             DeclKind::Property => {
-                let indent = "  ".repeat(depth.max(0) as usize);
+                let indent = "  ".repeat(level.max(0) as usize);
                 out.push(format!(
                     "{:>11}| {indent}{}",
                     format!("L{}", i + 1),
