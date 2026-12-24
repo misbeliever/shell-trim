@@ -129,8 +129,9 @@ fn has_short_status_flag(args: &[String]) -> bool {
         if a == "--" {
             break;
         }
-        // A format of the caller's own, or output that does not parse as porcelain
-        // (long form, `!!` entries). Git takes unique prefixes of long names
+        // A format of the caller's own, or output that does not parse as the short form
+        // (long form, `!!` entries, usage text, manual). Git takes unique prefixes of long
+        // names
         let name = a.split('=').next().unwrap_or(a);
         if name.len() > 2
             && [
@@ -139,20 +140,20 @@ fn has_short_status_flag(args: &[String]) -> bool {
                 "--porcelain",
                 "--ignored",
                 "--long",
+                "--no-long",
                 "--no-porcelain",
+                "--no-short",
+                "--help-all",
             ]
             .iter()
             .any(|full| full.starts_with(name))
         {
             return true;
         }
-        if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
-            let rest = &a[1..];
-            if rest.bytes().all(|b| b.is_ascii_alphabetic())
-                && (rest.contains('s') || rest.contains('z'))
-            {
-                return true;
-            }
+        // No value of `-u` or `-M` that git takes holds one of these letters, except
+        // `-ufalse`, and running git as it is stays right for that one
+        if a.starts_with('-') && !a.starts_with("--") && a.contains(['s', 'z', 'h']) {
+            return true;
         }
     }
     false
@@ -224,13 +225,21 @@ fn is_already_compact_show(args: &[String]) -> bool {
 
 fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let mut command = Command::new("git");
+    // The short form names paths as plain `git status` does: from the current directory,
+    // or from the root with `status.relativePaths` off. Porcelain always uses the root
     command
-        .args(["status", "--porcelain=v1", "-b"])
+        .args(["-c", "color.status=false", "status", "--short", "-b"])
         .args(&opts.args[1..]);
     let event = Some(("git", "git:status".to_string(), "git"));
     // The full output is never produced, so no savings are claimed
     git_tool(command, opts, event).run(Mode::Summary, |output, _| {
-        let mut compact = format_porcelain_status(&String::from_utf8_lossy(&output.stdout));
+        let see_all = match opts.args.len() {
+            _ if opts.all => None,
+            1 => Some("trm git --all status"),
+            _ => Some("trm git --all status …"),
+        };
+        let short = String::from_utf8_lossy(&output.stdout);
+        let mut compact = format_short_status(&short, see_all);
         for state in operations_in_progress() {
             compact.push_str(&format!("state: {state} in progress\n"));
         }
@@ -238,7 +247,7 @@ fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     })
 }
 
-/// What porcelain output leaves out: an unfinished merge, rebase and the like.
+/// What the short form leaves out: an unfinished merge, rebase and the like.
 fn operations_in_progress() -> Vec<&'static str> {
     let Some(dir) = status_git_dir() else {
         return Vec::new();
@@ -285,14 +294,16 @@ fn status_git_dir() -> Option<PathBuf> {
     (out.status.success() && !dir.is_empty()).then(|| PathBuf::from(dir))
 }
 
-pub fn format_porcelain_status(porcelain: &str) -> String {
+/// The groups, with long lists cut and `see_all` named as the command that shows them
+/// whole. Without it every entry is shown.
+pub fn format_short_status(short: &str, see_all: Option<&str>) -> String {
     let mut branch = String::new();
     let mut staged: Vec<String> = Vec::new();
     let mut modified: Vec<String> = Vec::new();
     let mut untracked: Vec<String> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
 
-    for line in porcelain.lines() {
+    for line in short.lines() {
         if let Some(b) = line.strip_prefix("## ") {
             branch = b.to_string();
             continue;
@@ -302,8 +313,13 @@ pub fn format_porcelain_status(porcelain: &str) -> String {
         }
         let bytes = line.as_bytes();
         let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let Some(path) = line.get(3..).map(str::trim) else {
+        let y = match bytes[1] {
+            // Changed or untracked files inside a submodule
+            b'm' => 'M',
+            b'?' if x != '?' => 'M',
+            y => y as char,
+        };
+        let Some(path) = line.get(3..) else {
             continue;
         };
 
@@ -318,6 +334,12 @@ pub fn format_porcelain_status(porcelain: &str) -> String {
                 staged.push(format!("{x} {path}"));
             }
             if y != ' ' {
+                // A change after a staged rename is to the file under its new name
+                let path = if matches!(x, 'R' | 'C') && !matches!(y, 'R' | 'C') {
+                    renamed_to(path)
+                } else {
+                    path
+                };
                 modified.push(format!("{y} {path}"));
             }
         }
@@ -337,22 +359,41 @@ pub fn format_porcelain_status(porcelain: &str) -> String {
         out.push("clean".to_string());
     }
 
-    if !conflicts.is_empty() {
-        out.push(format_group("conflicts", &conflicts, 20));
+    let mut cut = false;
+    for (label, items, cap) in [
+        ("conflicts", &conflicts, 20),
+        ("staged", &staged, 25),
+        ("modified", &modified, 25),
+        ("untracked", &untracked, 20),
+    ] {
+        let cap = if see_all.is_some() { cap } else { usize::MAX };
+        cut |= items.len() > cap;
+        if !items.is_empty() {
+            out.push(format_group(label, items, cap));
+        }
     }
-    if !staged.is_empty() {
-        out.push(format_group("staged", &staged, 25));
-    }
-    if !modified.is_empty() {
-        out.push(format_group("modified", &modified, 25));
-    }
-    if !untracked.is_empty() {
-        out.push(format_group("untracked", &untracked, 20));
+    if let Some(command) = see_all.filter(|_| cut) {
+        out.push(format!("[trm: lists cut — '{command}' for all files]"));
     }
 
     let mut s = out.join("\n");
     s.push('\n');
     s
+}
+
+/// The second name of `old -> new`. Git quotes a name that has a space of its own.
+fn renamed_to(path: &str) -> &str {
+    let (mut quoted, mut escaped) = (false, false);
+    for (at, c) in path.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            ' ' if !quoted => return path[at..].strip_prefix(" -> ").unwrap_or(path),
+            _ => {}
+        }
+    }
+    path
 }
 
 fn format_group(label: &str, items: &[String], cap: usize) -> String {
@@ -745,13 +786,31 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
     }
 
     #[test]
-    fn compacts_porcelain_status() {
+    fn compacts_short_status() {
         let p = "## main...origin/main [ahead 1]\nM  src/main.rs\n M src/cli.rs\n?? notes.txt\n";
-        let s = format_porcelain_status(p);
+        let s = format_short_status(p, None);
         assert!(s.contains("branch: main...origin/main [ahead 1]"));
         assert!(s.contains("staged (1): M src/main.rs"));
         assert!(s.contains("modified (1): M src/cli.rs"));
         assert!(s.contains("untracked (1): notes.txt"));
+    }
+
+    #[test]
+    fn a_change_after_a_staged_rename_names_the_new_file_only() {
+        for (entry, name) in [
+            ("old -> new", "new"),
+            (r#""a -> b" -> "c -> ""#, r#""c -> ""#),
+            (r#""q\" -> x" -> c"#, "c"),
+        ] {
+            let s = format_short_status(&format!("RM {entry}\n"), None);
+            assert_eq!(
+                s,
+                format!("staged (1): R {entry}\nmodified (1): M {name}\n")
+            );
+        }
+        // An `add -N` file found to be a rename has nothing staged
+        let s = format_short_status(" R old -> new\n", None);
+        assert_eq!(s, "modified (1): R old -> new\n");
     }
 
     #[test]
@@ -802,22 +861,31 @@ index 333..444 100644
         assert!(has_short_status_flag(&s(&["-s"])));
         assert!(!has_short_status_flag(&s(&["-b"])));
         assert!(!has_short_status_flag(&s(&["--", "-z"])));
-        // Output that porcelain parsing would misread goes to git as it is
+        // Output that parsing the short form would misread goes to git as it is
         assert!(has_short_status_flag(&s(&["--ignored"])));
         assert!(has_short_status_flag(&s(&["--ignored=matching"])));
         assert!(has_short_status_flag(&s(&["--igno"])));
         assert!(has_short_status_flag(&s(&["--long"])));
         assert!(has_short_status_flag(&s(&["--no-porcelain"])));
+        assert!(has_short_status_flag(&s(&["--no-short"])));
+        assert!(has_short_status_flag(&s(&["--no-long"])));
+        assert!(has_short_status_flag(&s(&["--no-lon"])));
         assert!(has_short_status_flag(&s(&["--porc=v2"])));
         assert!(has_short_status_flag(&s(&["--sho"])));
         assert!(has_short_status_flag(&s(&["--nul"])));
+        for help in ["-h", "-bh", "-bh1", "-h=1", "--help", "--help-all"] {
+            assert!(has_short_status_flag(&s(&[help])), "{help}");
+        }
+        assert!(has_short_status_flag(&s(&["-uno", "-h"])));
+        assert!(!has_short_status_flag(&s(&["--", "-h"])));
+        assert!(!has_short_status_flag(&s(&["-unormal", "-M50%"])));
         assert!(!has_short_status_flag(&s(&["--ignore-submodules"])));
         assert!(!has_short_status_flag(&s(&["--untracked-files=no"])));
     }
 
     #[test]
     fn ignored_entries_are_not_reported_as_changes() {
-        let out = format_porcelain_status("## main\n!! target/\n");
+        let out = format_short_status("## main\n!! target/\n", None);
         assert!(!out.contains("target/"), "{out}");
     }
 }

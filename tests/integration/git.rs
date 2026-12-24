@@ -26,7 +26,7 @@ fn compact_status_skips_git_dir_lookup_at_a_normal_repo_root() {
 
     let trace = dir.join("trace");
     let git = dir.join("git");
-    fs::write(&git, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$TRM_TEST_GIT_TRACE\"\nPATH=\"$TRM_TEST_NATIVE_PATH\" exec git \"$@\"\n").unwrap();
+    fs::write(&git, "#!/bin/sh\nverb=$1\n[ \"$1\" = -c ] && verb=$3\nprintf '%s\\n' \"$verb\" >> \"$TRM_TEST_GIT_TRACE\"\nPATH=\"$TRM_TEST_NATIVE_PATH\" exec git \"$@\"\n").unwrap();
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
     let native_path = std::env::var("PATH").unwrap();
     for (cwd, explicit_git_dir, expected) in [

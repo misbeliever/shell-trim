@@ -156,7 +156,7 @@ trm cargo --raw test
 
 ### Git
 
-Compacts verbose `git status` (grouped staged, modified, and untracked files), eligible `git diff` and `git show`, bare `git log` (the newest 20 commits in `--oneline` form, with a notice when there are more), and `git log` with only a commit count (`-5`, `-n 5`, `--max-count=5`): every requested commit with its full message and notes under a one-line header of short hash, date and author. `status` names an unfinished merge, rebase, `am`, cherry-pick, revert, or bisect. Eligible `diff` and `show` capture output to remove header boilerplate, replace lockfiles, `*.min.js`, `*.min.css` and `*.pb.go` with a one-line `+N/-M` stand-in, and cap large diffs while preserving file mode lines. Use `--all` to lift diff limits or `--raw` for native output.
+Compacts verbose `git status` (grouped staged, modified, and untracked files), eligible `git diff` and `git show`, bare `git log` (the newest 20 commits in `--oneline` form, with a notice when there are more), and `git log` with only a commit count (`-5`, `-n 5`, `--max-count=5`): every requested commit with its full message and notes under a one-line header of short hash, date and author. `status` prints the paths `git status` prints in that folder, relative to it unless `status.relativePaths` is off, and names an unfinished merge, rebase, `am`, cherry-pick, revert, or bisect. It lists up to 20 conflicts, 25 staged, 25 modified and 20 untracked entries; a longer list gives the number left out and the command that shows them all. Eligible `diff` and `show` capture output to remove header boilerplate, replace lockfiles, `*.min.js`, `*.min.css` and `*.pb.go` with a one-line `+N/-M` stand-in, and cap large diffs while preserving file mode lines. Use `--all` to lift the `status` and `diff` limits or `--raw` for native output.
 
 A counted log also runs as Git when `format.pretty` is set to a format other than `medium`, `full`, `fuller` or `raw`. Other forms, including `git log` with any other argument, `git show <rev>:<path>`, and `trm git --raw diff`, run as Git itself and keep its terminal behavior and exit status. Native passthrough records usage without output sizes for tracked verbs (`diff`, `status`, `log`, and `show`).
 
@@ -167,7 +167,7 @@ trm git log
 trm git show HEAD
 ```
 
-*Note: `--raw` (and `--all` on `git diff`) are handled as `trm` flags rather than forwarded to `git`; invoke `git diff --raw` directly if you need git's raw diff format.*
+*Note: `--raw` (and `--all` on `git status` and `git diff`) are handled as `trm` flags rather than forwarded to `git`; invoke `git diff --raw` directly if you need git's raw diff format.*
 
 **Where wrapper flags go** (`git`, `cargo`, `swift`, `ls`, `find`): `--raw`, `--all` and `--no-stats` are always safe at the start (`trm cargo --raw test`). Later in the command they are taken only where they cannot be a native option's value or an argument to a program being run; otherwise they are passed through unchanged. If the tool's own error then says that flag is not one of its options, trm adds one line to stderr saying to put it first. Other failures, unfamiliar error wording, output saved to a file and passed-through commands get no hint.
 
