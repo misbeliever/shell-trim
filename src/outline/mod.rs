@@ -18,6 +18,7 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
         | Language::Rust
         | Language::Go
         | Language::CLike
+        | Language::CSharp
         | Language::Kotlin => brace::outline_brace_lang(lines, lang),
         _ => Vec::new(),
     }
@@ -53,6 +54,7 @@ pub fn outline_overlapping(
             | Language::Rust
             | Language::Go
             | Language::CLike
+            | Language::CSharp
             | Language::Kotlin
     );
     // Look inside the innermost symbol that holds the whole range, then inside what it
@@ -96,7 +98,8 @@ pub fn outline_overlapping(
             let text = entry.split_once("| ").map_or("", |(_, text)| text);
             // A whole-file outline never reads code inside a function, so C-like rules
             // that tell a declaration by its shape would take statements for one
-            if matches!(lang, Language::CLike | Language::Kotlin) && !declares_in_body(text.trim())
+            if matches!(lang, Language::CLike | Language::CSharp | Language::Kotlin)
+                && !declares_in_body(text.trim())
             {
                 continue;
             }
@@ -543,6 +546,29 @@ pub(super) fn compact_signature(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declarations_after_raw_and_verbatim_strings_are_found() {
+        let cpp = [
+            "const char* json = R\"({\"a\": \"",
+            "/* {",
+            "})\";",
+            "int after() {",
+            "    return 1;",
+            "}",
+        ];
+        assert_symbols(&cpp, Language::from_ext("cpp"), &[("after", (4, 6))]);
+        let cs = [
+            "class A {",
+            "    string path = @\"C:\\\"; string q = @\"{",
+            "/* \";",
+            "    int After() {",
+            "        return 1;",
+            "    }",
+            "}",
+        ];
+        assert_symbols(&cs, Language::from_ext("cs"), &[("After", (4, 6))]);
+    }
+
     #[test]
     fn a_decorator_keeps_brackets_in_its_multiline_strings_to_itself() {
         let ts = "import { Component } from 'x';

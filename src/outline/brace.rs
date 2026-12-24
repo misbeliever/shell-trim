@@ -306,7 +306,7 @@ fn classify_brace_line(trimmed: &str, lang: Language, depth: i32) -> DeclKind {
         Language::Rust => classify_rust(trimmed, depth),
         Language::TypeScript | Language::JavaScript => classify_ts_js(trimmed, depth),
         Language::Go => classify_go(trimmed, depth),
-        Language::CLike | Language::Kotlin => classify_c_like(trimmed, depth),
+        Language::CLike | Language::CSharp | Language::Kotlin => classify_c_like(trimmed, depth),
         _ => DeclKind::None,
     }
 }
@@ -735,7 +735,9 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                         // Not a call whose callback holds the body
                         (rest.starts_with(['{', ':']) || rest.starts_with("=>")).then_some(end)
                     }),
-                Language::CLike | Language::Kotlin => c_signature_end(lines, lang, i, depth),
+                Language::CLike | Language::CSharp | Language::Kotlin => {
+                    c_signature_end(lines, lang, i, depth)
+                }
                 _ => None,
             };
             if let Some(end) = found {
@@ -1000,6 +1002,7 @@ fn is_multiline_attr_open(trimmed: &str, lang: Language) -> bool {
         | Language::JavaScript
         | Language::Swift
         | Language::CLike
+        | Language::CSharp
         | Language::Kotlin => {
             trimmed.starts_with('@')
                 && !trimmed.starts_with("@interface")
@@ -1047,6 +1050,7 @@ fn is_standalone_attr_line(trimmed: &str, lang: Language) -> bool {
         | Language::JavaScript
         | Language::Swift
         | Language::CLike
+        | Language::CSharp
         | Language::Kotlin => {
             while i < len {
                 while i < len && bytes[i].is_ascii_whitespace() {

@@ -8,7 +8,9 @@ pub enum Language {
     Rust,
     Python,
     Go,
-    CLike, // C, C++, Obj-C, Java, C#
+    CLike, // C, C++, Obj-C, Java
+    /// Read as C-like, but its strings differ: `@"…"` has escapes in Objective-C only
+    CSharp,
     /// Outlined as C-like, but its strings hold code in `${…}`
     Kotlin,
     Shell,
@@ -66,8 +68,10 @@ impl Language {
             "rs" | "rust" => Language::Rust,
             "py" | "pyi" | "pyw" | "python" => Language::Python,
             "go" | "golang" => Language::Go,
-            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "cs"
-            | "objc" => Language::CLike,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "m" | "mm" | "java" | "objc" => {
+                Language::CLike
+            }
+            "cs" => Language::CSharp,
             "kt" | "kts" | "kotlin" => Language::Kotlin,
             "sh" | "bash" | "zsh" | "fish" | "shell" => Language::Shell,
             // Ruby, Perl and config files are not shell: a `#` can be inside `qw()`,
@@ -90,7 +94,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Python => "python",
             Language::Go => "go",
-            Language::CLike => "c-like",
+            Language::CLike | Language::CSharp => "c-like",
             Language::Kotlin => "kotlin",
             Language::Shell => "shell",
             Language::Yaml => "yaml",
@@ -111,6 +115,7 @@ impl Language {
             | Language::JavaScript
             | Language::Go
             | Language::CLike
+            | Language::CSharp
             | Language::Kotlin => CommentStyle::Slash,
             Language::Python => CommentStyle::Hash {
                 python_docstrings: true,
@@ -135,6 +140,7 @@ impl Language {
                 | Language::Python
                 | Language::Go
                 | Language::CLike
+                | Language::CSharp
                 | Language::Kotlin
                 | Language::Markdown
                 | Language::Json

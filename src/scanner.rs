@@ -25,11 +25,23 @@ struct Quote {
     hashes: usize,
     escapes: bool,
     multiline: bool,
-    /// `$` that open code in it: two in a Kotlin `$$"…"`, where `${` is text.
+    /// `$` that open code in it: two in a Kotlin `$$"…"`, where `${` is text. In C#, the
+    /// `$` before it: none means that it holds no code.
     dollars: usize,
+    /// `""` in it is a quote: C# `@"…"`.
+    doubled: bool,
+    /// What a C++ `R"x(…)x"` has between its quote and its bracket.
+    delimiter: Option<Delimiter>,
 }
 
-/// Code inside a string: `${…}` in a JS template, `\(…)` in Swift.
+/// The first `len` of `bytes`: C++ allows no more than 16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Delimiter {
+    bytes: [u8; 16],
+    len: usize,
+}
+
+/// Code inside a string: `${…}` in a JS template, `\(…)` in Swift, `{…}` in C#.
 #[derive(Debug, Clone, Copy)]
 struct Interpolation {
     quote: Quote,
@@ -110,7 +122,10 @@ impl Scanner {
         if self.quote.as_ref().is_some_and(ends) {
             self.quote = None;
         }
-        if let Some(outermost) = self.interpolations.iter().position(|i| ends(&i.quote)) {
+        // Code in a C# string can go on even if the string cannot
+        if self.lang != Language::CSharp
+            && let Some(outermost) = self.interpolations.iter().position(|i| ends(&i.quote))
+        {
             self.interpolations.truncate(outermost);
             self.quote = None;
         }
@@ -131,10 +146,12 @@ impl Scanner {
         while i < b.len() {
             let Some(start) = self.start(line, i) else {
                 if let Some(inside) = self.interpolations.last_mut() {
-                    if b[i] == inside.open {
+                    // A `:` ends C# code unless it is in brackets of any kind
+                    let any = self.lang == Language::CSharp;
+                    if b[i] == inside.open || any && matches!(b[i], b'(' | b'[') {
                         inside.nested += 1;
-                    } else if b[i] == inside.close {
-                        inside.nested -= 1;
+                    } else if b[i] == inside.close || any && matches!(b[i], b')' | b']') {
+                        inside.nested = inside.nested.saturating_sub(1);
                     }
                 }
                 i += 1;
@@ -175,8 +192,26 @@ impl Scanner {
             escapes,
             multiline,
             dollars: 1,
+            doubled: false,
+            delimiter: None,
         };
         match rest[0] {
+            b'"' if self.lang == Language::CSharp => {
+                let run = rest.iter().take_while(|c| **c == b'"').count();
+                let prefix = b[..i].iter().rev();
+                let prefix = prefix.take_while(|c| matches!(c, b'$' | b'@'));
+                let dollars = prefix.clone().filter(|c| **c == b'$').count();
+                let doubled = prefix.count() > dollars;
+                // As many quotes as open a raw string close it
+                let raw = !doubled && run >= 3;
+                let count = if raw { run } else { 1 };
+                let opened = Quote {
+                    dollars,
+                    doubled,
+                    ..quote(count, 0, !doubled && !raw, doubled || raw)
+                };
+                Some(Start::Quote(opened, count))
+            }
             b'"' => {
                 let triple = matches!(
                     self.lang,
@@ -223,6 +258,34 @@ impl Scanner {
                     Start::Quote(raw, hashes + 2)
                 })
             }
+            b'R' if self.lang == Language::CLike && rest.get(1) == Some(&b'"') => {
+                // `R"(…)"` and `R"x(…)x"`, also after `u8`, `u`, `U` or `L`, but not a
+                // macro with a name that ends in `R`
+                let ident = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c >= 0x80;
+                let start = b[..i]
+                    .iter()
+                    .rposition(|c| !ident(c))
+                    .map_or(0, |at| at + 1);
+                if !matches!(&b[start..i], b"" | b"u8" | b"u" | b"U" | b"L") {
+                    return None;
+                }
+                let len = rest[2..].iter().take(17).position(|c| *c == b'(')?;
+                let name = &rest[2..2 + len];
+                if !name
+                    .iter()
+                    .all(|c| c.is_ascii_graphic() && !b"\\)".contains(c))
+                {
+                    return None;
+                }
+                let mut bytes = [0; 16];
+                bytes[..len].copy_from_slice(name);
+                let raw = Quote {
+                    byte: b'"',
+                    delimiter: Some(Delimiter { bytes, len }),
+                    ..quote(1, 0, false, true)
+                };
+                Some(Start::Quote(raw, len + 3))
+            }
             // Only the first of a run, so that a long one is counted once
             b'#' if self.lang == Language::Swift && !b[..i].ends_with(b"#") => {
                 let hashes = count_hashes(rest);
@@ -257,7 +320,14 @@ impl Scanner {
             c => self
                 .interpolations
                 .last()
-                .is_some_and(|inside| c == inside.close && inside.nested == 0)
+                .is_some_and(|inside| {
+                    // After a `:` comes the format in C#, which is text: `{when:dd//MM}`
+                    let format = self.lang == Language::CSharp
+                        && c == b':'
+                        && rest.get(1) != Some(&b':')
+                        && !b[..i].ends_with(b":");
+                    (c == inside.close || format) && inside.nested == 0
+                })
                 .then_some(Start::InterpolationEnd),
         }
     }
@@ -289,11 +359,26 @@ impl Scanner {
             (Language::TypeScript | Language::JavaScript, b'`') => Some((b'{', b'}')),
             (Language::Swift, b'"') => Some((b'(', b')')),
             (Language::Kotlin, b'"') => Some((b'{', b'}')),
+            (Language::CSharp, b'"') if quote.dollars > 0 => Some((b'{', b'}')),
             _ => None,
         };
         // `${` opens code in a JS template and in any Kotlin string, `\(` in a Swift one
-        let dollar = brackets == Some((b'{', b'}'));
+        let dollar = brackets == Some((b'{', b'}')) && self.lang != Language::CSharp;
         while i < b.len() {
+            if let Some(Delimiter { bytes, len }) = &quote.delimiter {
+                let close = b[i..].strip_prefix(b")");
+                let close = close.and_then(|rest| rest.strip_prefix(&bytes[..*len]));
+                if close.is_some_and(|rest| rest.starts_with(b"\"")) {
+                    self.quote = None;
+                    return i + len + 2;
+                }
+                i += 1;
+                continue;
+            }
+            if quote.doubled && b[i..].starts_with(b"\"\"") {
+                i += 2;
+                continue;
+            }
             let mut opens = false;
             let mut next = i + 1;
             if dollar && b[i] == b'$' {
@@ -304,6 +389,20 @@ impl Scanner {
                 }
                 opens = true;
                 next = i + run;
+            }
+            if self.lang == Language::CSharp && brackets.is_some() && b[i] == b'{' {
+                // `{{` is a bracket in the text, but a raw string has as many `{` as `$`
+                let run = b[i..].iter().take_while(|c| **c == b'{').count();
+                opens = if quote.count >= 3 {
+                    run >= quote.dollars
+                } else {
+                    run % 2 == 1
+                };
+                if !opens {
+                    i += run;
+                    continue;
+                }
+                next = i + run - 1;
             }
             if quote.escapes && b[i] == b'\\' && count_hashes(&b[i + 1..]) >= quote.hashes {
                 next += quote.hashes;
@@ -530,10 +629,60 @@ mod tests {
     }
 
     #[test]
+    fn cpp_raw_strings() {
+        check(
+            Language::CLike,
+            &[
+                "a = ‹R\"(x \" // no)\"› + u8‹R\"(\\)\"› + LR + L‹R\"()\"›; «// yes»",
+                "b = ‹R\"ab(one )\" )a\"›",
+                "‹/* no )abc\" \\›",
+                "‹)ab\"›; «// yes»",
+                // A name that ends in `R` is a macro, and these are no delimiters
+                "c = STR‹\"(\"› d «// yes»",
+                "e = xuR‹\"(\"› + R‹\"a b(\"› + R‹\"12345678901234567(\"› «// yes»",
+                "f = ‹R\"1234567890123456()1234567890123456\"› «// yes»",
+                // Objective-C strings have escapes and end with their line
+                "g = @‹\"say \\\"hi\\\" // no\"› «// yes»",
+                "h = @‹\"open›",
+                "i «// yes»",
+            ],
+        );
+    }
+
+    #[test]
+    fn csharp_strings_of_every_form() {
+        check(
+            Language::from_ext("cs"),
+            &[
+                "a = @‹\"C:\\\"› + @‹\"\"› + @‹\"\"\"q\"\" // no\"› + ‹\"\\\" // no\"› «// yes»",
+                "b = @‹\"one {›",
+                "‹// no \"\"›",
+                "‹\\\"›; @class = ‹'\"'› «// yes»",
+                "c = $‹\"{{ // no {›d[‹\"//\"›]‹:dd//MM} }} {›(e ? ‹\"}\"› : f)‹,3}\"› «// yes»"
+                    .replace("‹,3}", ",3‹}")
+                    .as_str(),
+                "g = $@‹\"{›h[‹\"k\"›]‹}›",
+                "‹// no {›new[] { global::I(‹\"\\\"\"›) }‹} \"\" \\\"› + @$‹\"\\{›j‹}\"› «// yes»",
+                "k = ‹\"\"\"say \"\"hi\"\" \\\"\"\"› + ‹\"\"\"\"›",
+                "‹\"\"\" // no›",
+                "‹\"\"\"\"› + ‹\"\"›; «// yes»",
+                "l = $$‹\"\"\"{ // no } {{{›m[‹\"k\"›]‹}} // no›",
+                "‹\"\"\"›; «// yes»",
+                // Code in a string on one line can go on over a line end
+                "n = $‹\"{›o switch {",
+                "  _ => ‹\"}\"› «// yes»",
+                "}‹} // no\"›; «// yes»",
+                "p = $‹\"open›",
+                "q «// yes»",
+            ],
+        );
+    }
+
+    #[test]
     fn any_text_is_read_whole_and_in_linear_time() {
         let bits = [
             "\"", "'", "`", "/", "*", "\\", "#", "r", "${", "}", "(", ")", "é", "🦀", " ", "a",
-            "\\(", "=/[",
+            "\\(", "=/[", "@", "$", "{", ":", "R", ")\"",
         ];
         let mut seed = 7u64;
         for lang in [
@@ -542,6 +691,7 @@ mod tests {
             Language::Rust,
             Language::Go,
             Language::CLike,
+            Language::from_ext("cs"),
             Language::Kotlin,
         ] {
             for _ in 0..2_000 {

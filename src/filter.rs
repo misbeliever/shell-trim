@@ -1801,6 +1801,19 @@ mod tests {
         ] {
             assert_multiline_form_kept(lang, comment, open, close);
         }
+        for (ext, open, close) in [
+            ("cpp", "auto a = R\"(", ")\";"),
+            ("cpp", "f(u8R\"x(say \"hi\")\"", ")y\" )x\");"),
+            ("mm", "auto a = LR\"--(\\", "\\)--\";"),
+            ("cs", "var a = @\"C:\\", "say \"\"hi\"\" \\\";"),
+            ("cs", "var a = $@\"{d[\"k\"]} {{", "{x:dd//MM}\";"),
+            ("cs", "var a = @$\"", "\";"),
+            ("cs", "var a = \"\"\"\"", "\\\"\"\" \\\"\"\"\";"),
+            ("cs", "var a = $$\"\"\"{", "{{d[\"k\"]}} } \\\"\"\";"),
+            ("java", "String a = \"\"\"", "\\\"\"\" // text \"\"\";"),
+        ] {
+            assert_multiline_form_kept(Language::from_ext(ext), "//", open, close);
+        }
     }
 
     #[test]
