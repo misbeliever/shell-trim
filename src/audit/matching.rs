@@ -59,11 +59,12 @@ fn event_matches_sub_cmd(
 /// Telemetry events by `(session, command)`, each list in time order.
 pub(super) type HookEvents = HashMap<(String, String), Vec<(u64, String)>>;
 
-/// An event is recorded when a run ends, at most this long after its call.
+/// An event is recorded when a run ends. How long after its call that may be, if the
+/// transcript does not say when the call ended.
 const EVENT_WINDOW_SECS: u64 = 60;
 
 /// The events that could be the record of this command, earliest first. Never one
-/// from before the call, which would belong to an earlier command.
+/// from before the call or after its end, which would belong to another command.
 fn matching_events<'a>(
     events: &'a HookEvents,
     sessions: &[String],
@@ -71,8 +72,8 @@ fn matching_events<'a>(
     sub_cmd: &str,
     cwd: Option<&str>,
     call_ts: u64,
+    latest: u64,
 ) -> Vec<(&'a (String, String), usize)> {
-    let latest = call_ts.saturating_add(EVENT_WINDOW_SECS);
     let mut found = Vec::new();
     for session in sessions {
         let key = (session.clone(), expected_cmd.to_string());
@@ -151,12 +152,16 @@ pub(super) fn has_hook(agent: &str) -> bool {
 /// The `(call, segment)` pairs the hook turned into `trm` runs. All calls take part,
 /// counted or not, so that none is credited with another's event.
 pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(usize, usize)> {
-    // (whether it needs the hook, when, which segment) and the events it could be
+    // (whether it needs the hook, its last moment, when, which segment) and the events it could be
     let mut wanting = Vec::new();
     for (index, call) in calls.iter().enumerate() {
         let (true, Some(call_ts)) = (has_hook(&call.agent), call.ts) else {
             continue;
         };
+        let latest = call
+            .end
+            .filter(|&end| end >= call_ts)
+            .unwrap_or_else(|| call_ts.saturating_add(EVENT_WINDOW_SECS));
         for (part, segment) in classify_shell_command(&call.cmd).iter().enumerate() {
             let (kind, sub_cmd) = (&segment.kind, &segment.cmd);
             // The hook leaves a pipeline alone
@@ -183,9 +188,11 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
                 sub_cmd,
                 call.cwd.as_deref(),
                 call_ts,
+                latest,
             );
             if !found.is_empty() {
-                wanting.push(((needs_hook, call_ts, index, part), found));
+                // A quick call inside a slow one is served first: it has fewer to take
+                wanting.push(((needs_hook, latest, call_ts, index, part), found));
             }
         }
     }
@@ -195,7 +202,7 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
         .into_iter()
         .zip(assign(&wants))
         .filter(|((needs_hook, ..), served)| *needs_hook && *served)
-        .map(|((_, _, index, part), _)| (index, part))
+        .map(|((.., index, part), _)| (index, part))
         .collect()
 }
 

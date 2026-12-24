@@ -26,6 +26,8 @@ struct Context {
     model: String,
     ts: Option<u64>,
     saved: Saved,
+    /// When each of Claude's calls ended
+    ends: HashMap<String, u64>,
 }
 
 struct CachedAuditFile {
@@ -52,6 +54,7 @@ impl Default for CachedAuditFile {
                 model: "unknown".to_string(),
                 ts: None,
                 saved: Saved::new(),
+                ends: HashMap::new(),
             },
             entries: Vec::new(),
             outputs: Vec::new(),
@@ -142,6 +145,7 @@ pub(super) fn scan_sessions_with_cache(
     // Only now is it known when each call first ran. A call that only old files hold
     // stays out, as those files do
     mark_counted(&mut calls.all, cutoff, exclude_undated);
+    calls.set_ends();
     let read = OutputTotals::of(&calls.outputs, cutoff, exclude_undated);
     if read.calls > 0 {
         by_agent.entry("codex".to_string()).or_default().output = read;
@@ -348,6 +352,9 @@ fn scan_file(
         call.counted = false;
         calls.add(id.clone(), call);
     }
+    for (id, &end) in &cached.context.ends {
+        calls.add_end(id, end);
+    }
     calls.outputs.extend_from_slice(&cached.outputs);
 }
 
@@ -384,6 +391,10 @@ fn scan_audit_line(
         "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
         "codex" => anonymous(extract_codex_cmds(line, &mut context.saved)),
         "claude" => {
+            if let Some((id, end)) = extract_claude_end(line) {
+                let known = context.ends.entry(id).or_insert(end);
+                *known = end.min(*known);
+            }
             let (session, cmds) = extract_claude_cmds(line);
             row_session = session;
             cmds
@@ -407,6 +418,7 @@ fn scan_audit_line(
             agent: agent.to_string(),
             ts: context.ts,
             timed,
+            end: None,
             recent: false,
             counted: false,
             model: context.model.clone(),
@@ -478,6 +490,39 @@ fn extract_claude_cmds(line: &str) -> (Option<String>, Vec<(Option<String>, Stri
         })
         .collect();
     (session, cmds)
+}
+
+/// The call that ended, if this row says so, and when. A call moved to the background gets
+/// a result at once and ends with a notification. A stored request repeats both later.
+fn extract_claude_end(line: &str) -> Option<(String, u64)> {
+    let result = line.contains("\"tool_result\"");
+    if !result && !(line.contains("<tool-use-id>") && line.contains("<status>")) {
+        return None;
+    }
+    let row = JsonParser::parse(line).ok()?;
+    let kind = row.get("type")?.as_str()?;
+    let end = parse_iso8601_utc(row.get("timestamp")?.as_str()?)?;
+    let id = if result {
+        let content = row.get("message")?.get("content")?.as_array()?;
+        let item = content
+            .iter()
+            .find(|item| item.get("type").and_then(|v| v.as_str()) == Some("tool_result"))?;
+        let runs_on = row
+            .get("toolUseResult")
+            .is_some_and(|result| result.get("backgroundTaskId").is_some());
+        if kind != "user" || runs_on {
+            return None;
+        }
+        item.get("tool_use_id")?.as_str()?.to_string()
+    } else {
+        if kind != "queue-operation" {
+            return None;
+        }
+        let text = row.get("content")?.as_str()?;
+        let (_, rest) = text.split_once("<tool-use-id>")?;
+        rest.split_once("</tool-use-id>")?.0.to_string()
+    };
+    Some((id, end))
 }
 
 fn extract_copilot_cmds(line: &str) -> Vec<String> {

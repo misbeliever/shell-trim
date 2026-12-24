@@ -18,6 +18,7 @@ fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
         agent: "agy".into(),
         ts: Some(ts),
         timed: true,
+        end: None,
         recent: true,
         counted: true,
         model: "unknown".into(),
@@ -473,6 +474,8 @@ struct EventFx {
 struct Fixture {
     /// In the order the files were read
     copies: Vec<CopyFx>,
+    /// When a call's result came back, for some calls
+    ends: Vec<(&'static str, u64)>,
     events: Vec<EventFx>,
     cutoff: Option<u64>,
     exclude_undated: bool,
@@ -519,6 +522,7 @@ fn fixture_calls(fx: &Fixture) -> Calls {
                 agent: copy.agent.to_string(),
                 ts: copy.ts,
                 timed: copy.timed,
+                end: None,
                 recent: copy.recent,
                 counted: false,
                 model: "model".into(),
@@ -529,6 +533,10 @@ fn fixture_calls(fx: &Fixture) -> Calls {
         );
     }
     mark_counted(&mut calls.all, fx.cutoff, fx.exclude_undated);
+    for (id, end) in &fx.ends {
+        calls.add_end(id, *end);
+    }
+    calls.set_ends();
     calls
 }
 
@@ -582,13 +590,13 @@ struct Contention {
 /// The `(call, segment)` pairs the hook is credited with, by trying assignments.
 fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
     let merged = model_merge(fx);
-    let agents: Vec<&str> = {
+    let firsts: Vec<(&str, Option<&str>)> = {
         // The agent of a merged call is that of its first copy
         let mut firsts = Vec::new();
         let mut seen = HashSet::new();
         for copy in &fx.copies {
             if copy.id.is_none_or(|id| seen.insert(id)) {
-                firsts.push(copy.agent);
+                firsts.push((copy.agent, copy.id));
             }
         }
         firsts
@@ -599,14 +607,26 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
         part: usize,
         hook: bool,
         ts: u64,
+        latest: u64,
         candidates: Vec<usize>,
     }
     let mut segments = Vec::new();
     for (call, (ts, cmd, sessions, _, _)) in merged.iter().enumerate() {
-        let (Some(ts), true) = (ts, matches!(agents[call], "claude" | "agy" | "antigravity"))
-        else {
+        let (Some(ts), true) = (
+            ts,
+            matches!(firsts[call].0, "claude" | "agy" | "antigravity"),
+        ) else {
             continue;
         };
+        // The call's first reported end, unless that is before the call
+        let latest = fx
+            .ends
+            .iter()
+            .filter(|(id, _)| Some(*id) == firsts[call].1)
+            .map(|&(_, end)| end)
+            .min()
+            .filter(|end| end >= ts)
+            .unwrap_or(*ts + 60);
         for (part, hook, kind, arg) in fixture_segments(cmd) {
             let candidates = fx
                 .events
@@ -619,7 +639,7 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
                     };
                     e.cmd == kind
                         && sessions.contains(&e.session)
-                        && (*ts..=*ts + 60).contains(&e.ts)
+                        && (*ts..=latest).contains(&e.ts)
                         && (kind != "cargo" || names)
                 })
                 .map(|(at, _)| at)
@@ -629,12 +649,14 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
                 part,
                 hook,
                 ts: *ts,
+                latest,
                 candidates,
             });
         }
     }
-    // Explicit `trm` commands first, then by time, then in the order read
-    segments.sort_by_key(|s| (s.hook, s.ts, s.call, s.part));
+    // Explicit `trm` commands first, then by the last moment an event can come, then by
+    // time, then in the order read
+    segments.sort_by_key(|s| (s.hook, s.latest, s.ts, s.call, s.part));
 
     // Whether every segment in `chosen` can be given a different event
     fn servable(chosen: &[&Segment], at: usize, used: &mut Vec<usize>) -> bool {
@@ -759,6 +781,7 @@ fn a_call_before_the_cutoff_keeps_the_event_it_made() {
             copy(Some("old"), "cargo test", Some(1000), "s1"),
             copy(Some("new"), "cargo test", Some(1020), "s1"),
         ],
+        ends: vec![],
         events: vec![
             event("s1", "cargo", "cargo:test", 1015),
             event("s1", "cargo", "cargo:test", 1025),
@@ -780,6 +803,7 @@ fn a_call_two_sessions_hold_leaves_the_other_call_its_event() {
             copy(Some("shared"), "cargo test", Some(1000), "s2"),
             copy(Some("only"), "cargo test", Some(1005), "s2"),
         ],
+        ends: vec![],
         events: vec![
             event("s2", "cargo", "cargo:test", 1006),
             event("s1", "cargo", "cargo:test", 1010),
@@ -799,6 +823,7 @@ fn identical_calls_at_one_time_are_served_in_the_order_they_were_read() {
             copy(Some("a"), "cargo test", Some(1000), "s1"),
             copy(Some("b"), "cargo test", Some(1000), "s1"),
         ],
+        ends: vec![],
         events: vec![event("s1", "cargo", "cargo:test", 1003)],
         cutoff: None,
         exclude_undated: false,
@@ -890,8 +915,13 @@ fn random_fixture(seed: u64) -> Fixture {
             }
         })
         .collect();
+    // Some calls take minutes; an end before the call is another copy's
+    let ends = (0..dice.below(5))
+        .map(|_| (dice.pick(&ids), 995 + dice.below(150)))
+        .collect();
     Fixture {
         copies,
+        ends,
         events,
         cutoff: (dice.below(2) == 0).then(|| 1000 + dice.below(60)),
         exclude_undated: dice.below(2) == 0,

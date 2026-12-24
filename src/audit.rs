@@ -271,6 +271,8 @@ struct Call {
     ts: Option<u64>,
     /// Whether `ts` is the row's own time, not that of a row before it
     timed: bool,
+    /// When its result came back, if the transcript says so
+    end: Option<u64>,
     /// Whether a file new enough for the report holds the call
     recent: bool,
     /// Whether the report counts it
@@ -288,9 +290,25 @@ struct Calls {
     outputs: Vec<codex::Output>,
     /// Where each call with an ID sits in `all`
     by_id: HashMap<String, usize>,
+    /// When the calls with an ID ended
+    ends: HashMap<String, u64>,
 }
 
 impl Calls {
+    /// The first report of a call's end counts: a stored or resumed copy comes later.
+    fn add_end(&mut self, id: &str, end: u64) {
+        let known = self.ends.entry(id.to_string()).or_insert(end);
+        *known = end.min(*known);
+    }
+
+    /// Tell each call when it ended, once every file is read: the first copy of a call
+    /// and its result can be in different files.
+    fn set_ends(&mut self) {
+        for (id, &at) in &self.by_id {
+            self.all[at].end = self.ends.get(id).copied();
+        }
+    }
+
     /// Count a call once. A repeat adds its session, and the earliest timed copy says
     /// when and where the call was made, whichever file is read first.
     fn add(&mut self, id: Option<String>, call: Call) {

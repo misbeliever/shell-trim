@@ -1008,3 +1008,114 @@ fn audit_credits_a_subagent_call_to_the_session_that_started_it() {
     assert!(report.contains("\"adopted\":1,\"bypasses\":1"), "{report}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The row that brings a call's result back. `background` is a call that still runs.
+fn claude_result(id: &str, second: u64, background: bool) -> String {
+    let extra = if background {
+        "\"toolUseResult\":{\"backgroundTaskId\":\"b1\"},"
+    } else {
+        ""
+    };
+    format!(
+        "{{\"type\":\"user\",{extra}\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"{id}\",\"content\":\"done\"}}]}},\"timestamp\":\"{}\"}}\n",
+        iso_utc(START + second)
+    )
+}
+
+#[test]
+fn audit_waits_for_a_hook_event_as_long_as_the_call_ran() {
+    let dir = temp_dir("audit_slow");
+    let call = |id: &str, second: u64, command: &str| claude_call(id, second, command, "");
+    let test = |second: u64| logged("s", second, "cargo", "cargo:test");
+    let notice = |id: &str, second: u64| {
+        format!(
+            "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"{}\",\"content\":\"<task-notification>\\n<tool-use-id>{id}</tool-use-id>\\n<status>completed</status>\\n</task-notification>\"}}\n",
+            iso_utc(START + second)
+        )
+    };
+    for (what, rows, events, adopted, bypasses) in [
+        (
+            "a slow build",
+            call("a", 0, "cargo test") + &claude_result("a", 180, false),
+            test(180),
+            1,
+            0,
+        ),
+        (
+            "a quick command after a slow one",
+            call("a", 0, "cargo test && git status") + &claude_result("a", 91, false),
+            test(90) + &logged("s", 91, "git", "git:status"),
+            2,
+            0,
+        ),
+        (
+            "an event after the call ended is another command's",
+            call("a", 0, "cargo test") + &claude_result("a", 10, false),
+            test(30),
+            0,
+            1,
+        ),
+        (
+            "a slow explicit call keeps its event from a native one",
+            call("a", 0, "trm cargo test")
+                + &call("b", 80, "cargo test")
+                + &claude_result("a", 90, false)
+                + &claude_result("b", 95, false),
+            test(90),
+            1,
+            1,
+        ),
+        (
+            "a background call ends with its notice, not with its first result",
+            call("a", 0, "cargo test") + &claude_result("a", 1, true) + &notice("a", 200),
+            test(199),
+            1,
+            0,
+        ),
+        (
+            "a background call without a notice",
+            call("a", 0, "cargo test") + &claude_result("a", 1, true),
+            test(50),
+            1,
+            0,
+        ),
+        (
+            "nothing says when the call ended",
+            call("a", 0, "cargo test"),
+            test(61),
+            0,
+            1,
+        ),
+        (
+            "a stored request repeats a result later",
+            call("a", 0, "cargo test")
+                + &claude_result("a", 10, false)
+                + &claude_result("a", 100, false).replace("\"user\"", "\"api-request-blob\""),
+            test(90),
+            0,
+            1,
+        ),
+    ] {
+        let report = claude_audit(&dir, &[("s.jsonl", rows)], &events);
+        let expected = format!("\"adopted\":{adopted},\"bypasses\":{bypasses},");
+        assert!(report.contains(&expected), "{what}: {report}");
+    }
+    // A slow native call and a quick hooked one inside it: the event is the quick one's
+    let rows = call("slow", 0, "cargo test --lib")
+        + &call("quick", 100, "cargo test --doc")
+        + &claude_result("quick", 110, false)
+        + &claude_result("slow", 300, false);
+    claude_audit(&dir, &[("s.jsonl", rows)], &test(105));
+    let out = telemetry_command(&dir.join("events.jsonl"))
+        .env(
+            "TRM_AUDIT_DIR",
+            format!("claude:{}", dir.join("transcripts").display()),
+        )
+        .args(["audit", "--since", "all", "--bypasses"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("(cargo) cargo test --lib"), "{text}");
+    assert!(!text.contains("(cargo) cargo test --doc"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
