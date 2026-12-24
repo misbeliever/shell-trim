@@ -3,6 +3,7 @@ mod data;
 mod python;
 
 use crate::lang::Language;
+use crate::scanner::{Kind, Scanner};
 
 /// Produces a compact structural outline of a file with exact 1-based line ranges.
 pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
@@ -78,7 +79,7 @@ pub fn outline_overlapping(
         // over several lines whose parameters may hold one too
         let Some(open) = (first - 1..last - 1)
             .find(|&idx| compact_signature(lines[idx]) == text)
-            .and_then(|decl| body_open(&lines[decl..last - 1]).map(|at| decl + at))
+            .and_then(|decl| body_open(&lines[decl..last - 1], lang).map(|at| decl + at))
         else {
             continue;
         };
@@ -114,23 +115,29 @@ pub fn outline_overlapping(
 }
 
 /// Which of these lines, from a declaration's first, holds the `{` that opens its body:
-/// the first one outside its parameters
-fn body_open(lines: &[&str]) -> Option<usize> {
+/// the first one in code outside its parameters, so not in a string or comment
+fn body_open(lines: &[&str], lang: Language) -> Option<usize> {
+    let mut scanner = Scanner::new(lang);
     let mut parens = 0usize;
     lines.iter().position(|line| {
-        let code = line.split("//").next().unwrap_or("");
-        code.chars().any(|c| match c {
-            '(' => {
-                parens += 1;
-                false
+        let mut opens = false;
+        scanner.line(line, |kind, part| {
+            if kind != Kind::Code || opens {
+                return;
             }
-            ')' => {
-                parens = parens.saturating_sub(1);
-                false
+            for c in line[part].bytes() {
+                match c {
+                    b'(' => parens += 1,
+                    b')' => parens = parens.saturating_sub(1),
+                    b'{' if parens == 0 => {
+                        opens = true;
+                        return;
+                    }
+                    _ => {}
+                }
             }
-            '{' => parens == 0,
-            _ => false,
-        })
+        });
+        opens
     })
 }
 
@@ -162,13 +169,20 @@ fn declares_in_body(text: &str) -> bool {
         "while",
         "yield",
     ];
+    // A label such as `outer:` names the statement after it
+    let text = match text.split_once(": ") {
+        Some((label, rest)) if !label.is_empty() && label.bytes().all(is_ident_byte) => rest,
+        _ => text,
+    };
     let Some((head, _)) = text.split_once('(') else {
         return !text.starts_with('}') && !text.contains('=');
     };
     let words: Vec<&str> = head.split_whitespace().collect();
+    // Kotlin names an extension function after its receiver: `fun String.shout()`
     words.len() >= 2
         && !STATEMENTS.contains(&words[0])
-        && !head.contains(['}', '.', '=', '"', '\''])
+        && !head.contains(['}', '=', '"', '\''])
+        && (words[0] == "fun" || !head.contains('.'))
 }
 
 /// The lines an outline entry names, as `L5` or `L5-9` before its `|`
@@ -661,6 +675,48 @@ export class DataService {
                 "L23-27|     class Local",
                 "L24-26|       int get()",
                 "L28-30|     static int add(int a, int b)",
+            ]
+        );
+        // A `//` or `(` in a parameter's string, or a label, changes nothing
+        let java = "class Shop {
+  public void find(@Value(\"${base.url:http://localhost}\") String base, String p = \"(\") {
+    outer: for (int i = 0; i < 3; i++) {
+      next();
+    }
+    record Point(int x, int y) {}
+    static int add(int a, int b) {
+      return a + b;
+    }
+  }
+}
+";
+        assert_eq!(
+            outline(java, Language::CLike, 3, 9),
+            [
+                "L1-11| class Shop",
+                "L2-10|   public void find(@Value(\"${base.url:http://localhost}\") String base, String p = \"(\")",
+                "L6|     record Point(int x, int y) {}",
+                "L7-9|     static int add(int a, int b)",
+            ]
+        );
+        let kt = "class Shop {
+  fun find(base: String = \"https://x.example\") {
+    fun String.shout(): String {
+      return uppercase()
+    }
+    fun helper(a: Int): Int {
+      return a
+    }
+  }
+}
+";
+        assert_eq!(
+            outline(kt, Language::Kotlin, 3, 8),
+            [
+                "L1-10| class Shop",
+                "L2-9|   fun find(base: String = \"https://x.example\")",
+                "L3-5|     fun String.shout(): String",
+                "L6-8|     fun helper(a: Int): Int",
             ]
         );
     }
