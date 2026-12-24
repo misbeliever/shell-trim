@@ -276,7 +276,13 @@ fn js_signature_end(lines: &[&str], idx: usize, depth: i32) -> Option<usize> {
 
 /// The line where the body of a C-like function opens, if a function starts at `idx`:
 /// its `{` may be on a later line, after more parameters or a constructor's initializers.
-fn c_signature_end(lines: &[&str], lang: Language, idx: usize, depth: i32) -> Option<usize> {
+fn c_signature_end(
+    lines: &[&str],
+    lang: Language,
+    info: &[LineInfo],
+    idx: usize,
+    depth: i32,
+) -> Option<usize> {
     let trimmed = lines[idx].trim();
     if trimmed.starts_with(['#', '/', '*', '{', '}', '@', ':'])
         || [
@@ -311,22 +317,46 @@ fn c_signature_end(lines: &[&str], lang: Language, idx: usize, depth: i32) -> Op
     let (mut end, rest) = params_end(lines, lang, idx, open)?;
     let mut text = code_part(rest, lang);
     let mut initializers = false;
+    let mut read = end - idx;
+    let mut open: i32 = -info[idx..end].iter().map(|line| line.parens).sum::<i32>();
     loop {
         let one_line = text.ends_with('}') && text.contains(") {");
         if text.starts_with('{') || text.ends_with('{') || one_line {
             return Some(end);
         }
-        if text.contains([';', '=']) || end >= idx + SIGNATURE_MAX_LINES {
+        if text.contains([';', '=']) || read >= SIGNATURE_MAX_LINES {
             return None;
         }
         // Constructor initializers go on after a comma
         initializers |= text.starts_with(':');
-        let goes_on = initializers && text.ends_with(',');
+        let mut goes_on = text.ends_with(',');
+        open -= info[end].parens;
         end += 1;
-        while lines.get(end)?.trim().is_empty() {
+        // The text of a string opens no body, but code after it may
+        let in_string = |i: usize| info[i].strings > info[idx].strings;
+        loop {
+            let line = info.get(end)?;
+            let from_string = line.string > info[idx].string || in_string(end - 1);
+            if from_string && !line.in_text && !in_string(end) {
+                let code = &lines[end][..line.code_end];
+                if line.opens && code.ends_with('{') {
+                    return Some(end);
+                }
+                if code.ends_with(';') {
+                    return None;
+                }
+                goes_on = code.ends_with(',');
+            } else if !from_string && !in_string(end) && !lines[end].trim().is_empty() {
+                break;
+            }
+            open -= line.parens;
+            read += usize::from(!from_string && !in_string(end));
             end += 1;
         }
+        read += 1;
         text = code_part(lines[end].trim(), lang);
+        // They also go on in open brackets
+        goes_on = initializers && (goes_on || open > 0);
         if !goes_on && !text.starts_with(['{', ':', ',']) {
             return None;
         }
@@ -409,7 +439,7 @@ fn body_after_string(
 /// Find the 0-based closing line of a block starting at `start_idx` at `base_depth`, whose
 /// signature ends at `sig_end`: braces up to there may belong to its parameters. If it is
 /// in a string, as `string_of` tells, only braces in that string count, and it ends there
-/// at the latest.
+/// at the latest. For one in code, the lines inside a string in it do not count.
 fn find_block_end(
     lines: &[&str],
     lang: Language,
@@ -435,10 +465,13 @@ fn find_block_end(
             == 0;
     for (i, line) in info.iter().enumerate().skip(start_idx) {
         let (delta, opens) = line.braces_in(string, opened_here && i == start_idx);
+        depth += delta;
+        if string == 0 && line.strings > info[start_idx].strings {
+            continue;
+        }
         if opens && !expression {
             opened = true;
         }
-        depth += delta;
         if !opened && depth < base_depth {
             // Crossed an enclosing closing brace before opening one (e.g. protocol requirement)
             return start_idx;
@@ -959,7 +992,7 @@ pub(super) fn outline_brace_lang(lines: &[&str], lang: Language) -> Vec<String> 
                         (rest.starts_with(['{', ':']) || rest.starts_with("=>")).then_some(end)
                     }),
                 Language::CLike | Language::CSharp | Language::Kotlin => {
-                    c_signature_end(lines, lang, i, level)
+                    c_signature_end(lines, lang, &info, i, level)
                 }
                 _ => None,
             };

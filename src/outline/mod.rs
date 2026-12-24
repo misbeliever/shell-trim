@@ -875,6 +875,112 @@ function user(id) {
     }
 
     #[test]
+    fn a_block_in_the_code_of_a_string_is_not_the_body() {
+        let cs = r#"class NotFound : Exception
+{
+    public NotFound(int[] ids) : base($$"""
+        {
+          "ids": [{{string.Join(",", ids.Select(i => { return i; }))}}]
+        }
+        """)
+    {
+        Id = ids[0];
+    }
+    public NotFound(string id) : base($$"""
+        id: {{Run(() => { return id; })}};
+        """, id)
+    {
+        Id = id;
+    }
+    public NotFound(long id) : base($$"""
+        {
+          {{Run(
+            () => { return id; })}}
+          {{Run(
+            () => { return id; })}}""") {
+        Id = id;
+    }
+    public NotFound(char id) : base($$"""
+        {
+        }
+        """
+            .Trim(),
+        id
+    )
+    {
+        Id = id;
+    }
+    public void Last()
+    {
+        X();
+    }
+}"#;
+        let lines: Vec<&str> = cs.lines().collect();
+        let expected = [
+            ("NotFound(int", (3, 10)),
+            ("NotFound(string", (11, 16)),
+            ("NotFound(long", (17, 24)),
+            ("NotFound(char", (25, 34)),
+            ("Last", (35, 38)),
+        ];
+        assert_symbols(&lines, Language::CSharp, &expected);
+        // A function that is itself in the code of a string ends there
+        let ts = "class Page extends Base(`
+  ${items.map((item) => {
+    return item;
+  })}
+`) {
+  run() {
+  }
+}
+const page = `${render(
+  function inner() {
+    return 1;
+  }
+)}`;
+const list = () => `${items.map((item) => {
+  return item;
+})}
+  ${items.map((item) => {
+    return item;
+  })}
+`;
+function last() {
+}";
+        let lines: Vec<&str> = ts.lines().collect();
+        let expected = [
+            ("Page", (1, 8)),
+            ("run", (6, 7)),
+            ("inner", (10, 12)),
+            ("list", (14, 20)),
+            ("last", (21, 22)),
+        ];
+        assert_symbols(&lines, Language::TypeScript, &expected);
+    }
+
+    #[test]
+    fn constructor_initializers_over_several_lines_are_read() {
+        let cpp = [
+            "struct Loader {",
+            "  Loader(int bits, int size)",
+            "      : scale(",
+            "            size > 8 ? 1 : 2),",
+            "        bits(bits) {",
+            "    load();",
+            "  }",
+            "};",
+            "class Text {",
+            "  Text(int size) : Base(",
+            "    size)",
+            "  {",
+            "  }",
+            "};",
+        ];
+        let expected = [("Loader(", (2, 7)), ("Text(", (10, 13))];
+        assert_symbols(&cpp, Language::CLike, &expected);
+    }
+
+    #[test]
     fn a_function_in_a_string_that_opens_where_another_ends_is_whole() {
         let cpp = [
             "const char* two = R\"(void main() {",
