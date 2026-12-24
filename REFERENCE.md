@@ -300,8 +300,8 @@ Exported reports include a repeated-operations ranking that `trm inspect` can di
 | `.claude/CLAUDE.md` | Claude Code, Copilot CLI |
 | `CLAUDE.local.md` | Claude Code |
 | `GEMINI.md` | Antigravity, Copilot CLI |
-| `.cursor/rules/*.mdc` | Cursor |
-| `.agents/rules/*.md` | Antigravity |
+| `.cursor/rules/*.mdc` | Cursor, except files with `alwaysApply: false` |
+| `.agents/rules/*.md` | Antigravity, only files with `trigger: always_on` |
 | `.agents/skills` | all but Claude Code |
 | `.github/skills` | Copilot CLI |
 | `.mcp.json` | Claude Code, Copilot CLI |

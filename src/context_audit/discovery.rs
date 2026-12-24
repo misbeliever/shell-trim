@@ -101,7 +101,6 @@ struct RuleCandidate {
     agent: &'static str,
     readers: Vec<&'static str>,
     path: PathBuf,
-    check_frontmatter: bool,
 }
 
 pub(super) fn scan_rules<F>(
@@ -139,7 +138,6 @@ where
         agent,
         readers: vec![agent],
         path: home.join(file),
-        check_frontmatter: false,
     })
     .into();
     collect_dir_files(
@@ -174,7 +172,6 @@ where
                     agent: "repo",
                     readers,
                     path,
-                    check_frontmatter: false,
                 });
             }
         }
@@ -215,9 +212,6 @@ where
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if candidate.check_frontmatter && is_opt_out_rule(&content) {
-            continue;
-        }
         let bytes = content.len();
         let tokens = telemetry::estimate_tokens_for_lang(bytes, "markdown");
         seen.insert(key, out.len());
@@ -289,24 +283,19 @@ pub(super) fn rule_overlaps(rules: &[RuleItem]) -> Vec<RuleOverlap<'_>> {
     overlaps
 }
 
-fn is_opt_out_rule(content: &str) -> bool {
-    let Some(fm) = extract_frontmatter(content) else {
-        return false;
+/// Whether a file in a rules folder is loaded when a session starts. Antigravity discards one
+/// without a valid `trigger`, and loads all but `always_on` later or on request.
+fn is_startup_rule(content: &str, reader: &str) -> bool {
+    let value = |key: &str| {
+        let mut lines = extract_frontmatter(content)?.lines();
+        let value = lines.find_map(|line| line.trim().strip_prefix(key))?;
+        let value = value.split(" #").next().unwrap_or(value).trim();
+        Some(value.trim_matches(['"', '\'']))
     };
-    for line in fm.lines() {
-        let t = line.trim();
-        if let Some(v) = t.strip_prefix("alwaysApply:")
-            && v.trim().eq_ignore_ascii_case("false")
-        {
-            return true;
-        }
-        if let Some(v) = t.strip_prefix("trigger:")
-            && v.trim().eq_ignore_ascii_case("model_decision")
-        {
-            return true;
-        }
+    if reader == "agy" {
+        return value("trigger:") == Some("always_on");
     }
-    false
+    !value("alwaysApply:").is_some_and(|v| v.eq_ignore_ascii_case("false"))
 }
 
 fn collect_dir_files(
@@ -321,12 +310,14 @@ fn collect_dir_files(
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some(ext) {
+        if p.is_file()
+            && p.extension().and_then(|e| e.to_str()) == Some(ext)
+            && fs::read_to_string(&p).is_ok_and(|text| is_startup_rule(&text, reader))
+        {
             out.push(RuleCandidate {
                 agent,
                 readers: vec![reader],
                 path: p,
-                check_frontmatter: true,
             });
         }
     }

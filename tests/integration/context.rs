@@ -932,3 +932,39 @@ fn an_override_replaces_agents_md_in_the_home_folders_too() {
     assert_eq!(rules("codex"), base);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn agy_is_charged_only_for_rules_that_are_always_on() {
+    let dir = temp_dir("context_agy_rules");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let body = "rule ".repeat(200);
+    for (text, always) in [
+        (format!("---\ntrigger: always_on\n---\n{body}"), true),
+        (
+            format!("---\ntrigger: \"always_on\" # all\n---\n{body}"),
+            true,
+        ),
+        (format!("---\ntrigger: manual\n---\n{body}"), false),
+        (
+            format!("---\ntrigger: glob\nglobs: \"*.rs\"\n---\n{body}"),
+            false,
+        ),
+        (format!("---\ntrigger: model_decision\n---\n{body}"), false),
+        (format!("---\ntrigger: alwaysOn\n---\n{body}"), false),
+        (format!("---\ndescription: d\n---\n{body}"), false),
+        (body.clone(), false),
+    ] {
+        put(repo.join(".agents/rules/team.md"), &text);
+        let rules = charged(&home, &repo, "agy", 0);
+        assert_eq!(rules > 0, always, "{:?}", &text[..40]);
+    }
+    // Nor does a link there make agy a reader of a file it discards
+    put(repo.join("CLAUDE.md"), &body);
+    fs::remove_file(repo.join(".agents/rules/team.md")).unwrap();
+    std::os::unix::fs::symlink("../../CLAUDE.md", repo.join(".agents/rules/team.md")).unwrap();
+    assert_eq!(charged(&home, &repo, "agy", 0), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
