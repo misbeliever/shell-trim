@@ -6,6 +6,8 @@
 
 - **Name the command that shows a cut diff in full.** The notice in `trm git diff` and `trm git show` said to "pass --all or --raw". Where the Claude Code hook had added `trm`, Claude had typed plain `git`, and `git diff --all` prints nothing while `git show --all` prints other commits. The last line now gives the whole command, such as ``[trm: diff cut — full: `trm git --all show HEAD~1 -- ':(top,literal)src/a.rs'`]``, which works from any folder of the repository. Where git would pick other commits or files with a path added, as in `git show -3`, it names the same command without one. A file under a folder whose name ends in ` b` keeps its whole path.
 - **Take `--all` in `trm read`.** It prints the whole file, as `--raw` does. It was an unknown option.
+- **Give ignored tests one line per reason in `trm cargo test`.** Tests with `#[ignore = "reason"]` were listed one by one on every run, while those without a reason were only counted. The reasons now follow the result, such as `  10 ignored: requires macOS sandbox-exec`; `--raw` names the tests.
+- **Send Antigravity to its own `read_file` for long ranges.** It cuts the middle out of shell output over about 10 KB, so a wide `trm read -r` arrived with a hole. Its rules now ask for `read_file` above 200 lines. Run `trm install` to update them.
 - **Stop recommending `delta`.** `trm stats --recommend` and the dashboard suggested turning on unchanged-read stubs, but `trm` cannot see when an agent cut its output, so a stub can stand for a file the agent never got.
 
 ### Fixes
@@ -22,6 +24,7 @@
 - **Read more JavaScript and JSX as it is.** `/*` in text such as `image/*` or `https://a.b/*` hid all later declarations from outlines, `-s` and `trm map`; so did some regexes with `/*` in them. Text between two tags that starts with `//` was left out as a comment.
 - **Name moved and quoted files in full in `trm git diff`.** A file moved to `dir b/y.txt` was called `y.txt`, as was one shown without prefixes. In `git show --remerge-diff`, a lockfile with a conflict was called skipped and then printed.
 - **Keep long numbers in `trm pipe --summary`.** The id `1234567890123456789` was printed as `1234567890123456800`. JSON with a form feed between values is refused, as in other parsers.
+- **Keep a failing test's output whole in `trm cargo test`.** When a test that runs `cargo test` itself failed and printed that output, some of its lines disappeared and its counts were added to the total.
 - **Keep the statistics of another `TRM_HOME` apart.** `trm stats` run with `TRM_HOME` set moved the events a sandbox had saved in `/tmp` for the user's own home into the other one.
 
 ## v0.3.40 — Safer Reads and Fairer Audits

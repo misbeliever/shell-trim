@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
@@ -40,6 +40,7 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     if subcmd != "fmt" {
         let mut filter = CargoFilter::new(subcmd == "test");
         filter.merged = merged;
+        filter.shows_output = shows_test_output(&opts.args);
         return tool.stream(&mut filter);
     }
     // Shortening whole diffs needs the complete output
@@ -185,7 +186,9 @@ struct CargoFilter {
     test: bool,
     /// Both streams come through one pipe
     merged: bool,
-    in_failures: bool,
+    /// The tests' own output is printed as they run
+    shows_output: bool,
+    failures: Option<Failures>,
     /// In a failing build script's output, which Cargo prints indented under
     /// `--- stdout` and `--- stderr`
     in_build_output: bool,
@@ -193,9 +196,57 @@ struct CargoFilter {
     passed: usize,
     failed: usize,
     ignored: usize,
+    /// How many tests were ignored for each reason given
+    reasons: BTreeMap<String, usize>,
+}
+
+/// The part of libtest's output that starts with `failures:`: what each failing test
+/// printed, under `---- name stdout ----`, then `failures:` again and their names. A test
+/// can print the output of another run, so only the names tell where it ends.
+#[derive(Default)]
+struct Failures {
+    /// The first test with a heading
+    first: Option<String>,
+    /// These lines are the names
+    names: bool,
+    /// The first test is among them
+    complete: bool,
+    /// The counts of the last result line that did not end this part
+    result: Option<(usize, usize, usize)>,
+}
+
+impl Failures {
+    fn line(&mut self, line: &str) {
+        let name = line.strip_prefix("    ");
+        if line.trim() == "failures:" {
+            self.names = true;
+        } else if name.is_none() && !line.trim().is_empty() {
+            self.names = false;
+        }
+        self.complete |= self.names && name.is_some() && name == self.first.as_deref();
+        if self.first.is_none()
+            && let Some(heading) = line.strip_prefix("---- ")
+            && let Some(heading) = heading.trim_end().strip_suffix(" ----")
+        {
+            let test = heading.strip_suffix(" stdout").unwrap_or(heading);
+            self.first = Some(test.to_string());
+        }
+    }
+
+    /// Whether libtest's own result can come next
+    fn end(&self) -> bool {
+        self.first.is_none() || self.complete
+    }
 }
 
 impl CargoFilter {
+    fn count(&mut self, (passed, failed, ignored): (usize, usize, usize)) {
+        self.saw_result = true;
+        self.passed += passed;
+        self.failed += failed;
+        self.ignored += ignored;
+    }
+
     fn new(test: bool) -> Self {
         Self {
             test,
@@ -222,7 +273,7 @@ impl Filter for CargoFilter {
         }
         // Only a line laid out as Cargo's status is progress: a program a test or a build
         // runs can write to stderr too. From one pipe, a failing test's own lines stay.
-        let status = is_status_line(line) && (stderr || self.merged && !self.in_failures);
+        let status = is_status_line(line) && (stderr || self.merged && self.failures.is_none());
         if stderr || status {
             if crate::stream::diagnostic(line) {
                 return Keep::Show;
@@ -240,17 +291,27 @@ impl Filter for CargoFilter {
         }
         // Aggregate `test result: ok. 15 passed; 0 failed; 0 ignored; ...`. Another line
         // starting so, such as a failing test's own output, is shown
-        if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
-            self.saw_result = true;
-            self.in_failures = false;
-            self.passed += p;
-            self.failed += f;
-            self.ignored += ig;
+        let result = parse_test_result_counts(trimmed);
+        if let Some(counts) = result
+            && self.failures.as_ref().is_none_or(Failures::end)
+        {
+            self.failures = None;
+            self.count(counts);
             return Keep::Progress;
         }
-        self.in_failures |= trimmed == "failures:";
-        if self.in_failures {
+        if trimmed == "failures:" {
+            self.failures.get_or_insert_default();
+        }
+        if let Some(failures) = &mut self.failures {
+            failures.line(line);
+            failures.result = result.or(failures.result);
             return Keep::Show;
+        }
+        if !self.shows_output
+            && let Some(reason) = ignore_reason(line)
+        {
+            *self.reasons.entry(reason.to_string()).or_default() += 1;
+            return Keep::Hide;
         }
         let counting = trimmed.starts_with("running ")
             && (trimmed.ends_with(" tests") || trimmed.ends_with(" test"));
@@ -271,24 +332,38 @@ impl Filter for CargoFilter {
     }
 
     fn summary(&mut self, success: bool, _shown_stdout: bool) -> Option<String> {
-        if !self.saw_result {
-            return None;
+        // Another test harness may not name the failing tests at the end
+        if let Some(counts) = self.failures.take().and_then(|failures| failures.result) {
+            self.count(counts);
         }
-        let status = if self.failed == 0 && success {
-            "ok"
-        } else {
-            "FAILED"
-        };
-        let mut summary = format!(
-            "test result: {status}. {} passed; {} failed",
-            self.passed, self.failed
-        );
-        if self.ignored > 0 {
-            summary.push_str(&format!("; {} ignored", self.ignored));
+        let mut summary = String::new();
+        if self.saw_result {
+            let status = if self.failed == 0 && success {
+                "ok"
+            } else {
+                "FAILED"
+            };
+            summary = format!(
+                "test result: {status}. {} passed; {} failed",
+                self.passed, self.failed
+            );
+            if self.ignored > 0 {
+                summary.push_str(&format!("; {} ignored", self.ignored));
+            }
+            summary.push('\n');
         }
-        summary.push('\n');
-        Some(summary)
+        for (reason, count) in &self.reasons {
+            summary.push_str(&format!("  {count} ignored: {reason}\n"));
+        }
+        (!summary.is_empty()).then_some(summary)
     }
+}
+
+/// The reason in libtest's line for a test with `#[ignore = "reason"]`:
+/// `test name ... ignored, reason`.
+fn ignore_reason(line: &str) -> Option<&str> {
+    let (_, reason) = line.strip_prefix("test ")?.split_once(" ... ignored, ")?;
+    Some(reason.trim()).filter(|reason| !reason.is_empty())
 }
 
 /// The counts of a libtest summary: `test result: ok.` or `FAILED.`, then `N passed;
@@ -368,6 +443,9 @@ failures:
    Compiling a line this test prints
 thread 'tests::breaks' panicked at src/lib.rs:4:9:
 
+failures:
+    tests::breaks
+
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 error: test failed, to rerun pass `--lib`
 ",
@@ -383,6 +461,9 @@ failures:
 ---- tests::breaks stdout ----
    Compiling a line this test prints
 thread 'tests::breaks' panicked at src/lib.rs:4:9:
+
+failures:
+    tests::breaks
 
 error: test failed, to rerun pass `--lib`
 test result: FAILED. 1 passed; 1 failed
@@ -565,6 +646,9 @@ test result: bogus
    Compiling demo v0.1.0 (/w)
 thread 'tests::breaks' panicked at src/lib.rs:4:9:
 
+failures:
+    tests::breaks
+
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 ",
             )];
@@ -621,6 +705,153 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         assert!(out.contains("test b ... FAILED"));
         assert!(out.contains("panicked at 'boom'"));
         assert!(out.contains("test result: FAILED. 1 passed; 1 failed\n"));
+    }
+
+    #[test]
+    fn ignored_tests_take_one_line_per_reason() {
+        let raw = "\
+running 9 tests
+test tests::empty ... ignored,\x20
+test tests::multi ... ignored, first line
+second line
+test tests::net1 ... ignored, needs network
+test tests::net2 ... ignored, needs network
+test tests::plain ... ignored
+test tests::slow ... ignored, slow ... ignored, really
+  test tests::indented ... ignored, not libtest's
+testing x ... ignored, not libtest's
+test tests::bad ... FAILED
+
+failures:
+
+---- tests::bad stdout ----
+test x ... ignored, printed by a test
+
+failures:
+    tests::bad
+
+test result: FAILED. 0 passed; 1 failed; 6 ignored; 0 measured; 0 filtered out
+running 1 test
+test far ... ignored, needs network
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+";
+        for merged in [false, true] {
+            let mut filter = CargoFilter::new(true);
+            filter.merged = merged;
+            assert_eq!(
+                filtered(&mut filter, &[(false, raw)], false),
+                "\
+test tests::empty ... ignored,\x20
+second line
+  test tests::indented ... ignored, not libtest's
+testing x ... ignored, not libtest's
+test tests::bad ... FAILED
+failures:
+
+---- tests::bad stdout ----
+test x ... ignored, printed by a test
+
+failures:
+    tests::bad
+
+test result: FAILED. 0 passed; 1 failed; 7 ignored
+  1 ignored: first line
+  3 ignored: needs network
+  1 ignored: slow ... ignored, really
+"
+            );
+        }
+        // Tests that end before their result: what was hidden is still told
+        let raw = "running 2 tests\ntest a ... ignored, needs network\n";
+        assert_eq!(
+            filtered(&mut CargoFilter::new(true), &[(false, raw)], false),
+            "  1 ignored: needs network\n"
+        );
+    }
+
+    #[test]
+    fn a_failing_test_can_print_the_output_of_another_run() {
+        let inner = "\
+running 2 tests
+test c ... ignored, needs token
+test d ... ok
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+running 1 test
+test e ... FAILED
+
+failures:
+
+---- e stdout ----
+no
+
+failures:
+    e
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+test f ... ok
+";
+        let raw = format!(
+            "\
+running 3 tests
+test i ... ignored, needs network
+test runs_inner ... FAILED
+test z ... FAILED
+
+failures:
+
+---- runs_inner stdout ----
+{inner}
+---- z stdout ----
+no
+
+failures:
+    runs_inner
+    z
+
+test result: FAILED. 0 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out
+running 1 test
+test last ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+"
+        );
+        for merged in [false, true] {
+            let mut filter = CargoFilter::new(true);
+            filter.merged = merged;
+            let out = filtered(&mut filter, &[(false, &raw)], false);
+            assert!(out.contains(inner), "{out}");
+            assert!(
+                out.ends_with(
+                    "    runs_inner
+    z
+
+test result: FAILED. 1 passed; 2 failed; 1 ignored
+  1 ignored: needs network
+"
+                ),
+                "{out}"
+            );
+        }
+        // A heading a passing test's child process prints opens no section
+        let raw = "failures:\nnone\ntest result: ok. 1 passed; 0 failed\ntest a ... ok\n";
+        assert_eq!(
+            filtered(&mut CargoFilter::new(true), &[(false, raw)], true),
+            "failures:\nnone\ntest result: ok. 1 passed; 0 failed\n"
+        );
+    }
+
+    #[test]
+    fn output_a_run_asks_for_is_not_taken_for_an_ignored_test() {
+        let raw = "\
+test a ... checking db ... ignored, 3 rows were corrupt
+ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+";
+        let mut filter = CargoFilter::new(true);
+        filter.shows_output = true;
+        assert_eq!(
+            filtered(&mut filter, &[(false, raw)], true),
+            "test a ... checking db ... ignored, 3 rows were corrupt\nok\ntest result: ok. 1 passed; 0 failed\n"
+        );
     }
 
     #[test]

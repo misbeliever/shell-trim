@@ -169,7 +169,10 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
     .unwrap();
     fs::write(
         project.join("src/lib.rs"),
-        "#[test]\nfn fixture_passes() { assert_eq!(2 + 2, 4); }\n",
+        "#[test]\nfn fixture_passes() { assert_eq!(2 + 2, 4); }\n\
+         #[test]\n#[ignore = \"needs network\"]\nfn fetches() {}\n\
+         #[test]\n#[ignore = \"needs network\"]\nfn uploads() {}\n\
+         #[test]\n#[ignore]\nfn waits() {}\n",
     )
     .unwrap();
     let out = trm_command()
@@ -190,7 +193,7 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
     assert!(out.status.success(), "{diagnostics}");
     assert_eq!(
         stdout.trim(),
-        "test result: ok. 1 passed; 0 failed",
+        "test result: ok. 1 passed; 0 failed; 3 ignored\n  2 ignored: needs network",
         "{diagnostics}"
     );
     assert!(!stderr.contains("Compiling "), "{diagnostics}");

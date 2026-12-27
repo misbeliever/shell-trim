@@ -89,7 +89,7 @@ fn rule_block_for(agent: &str) -> String {
             "Never pipe `trm` output (`| head`, `| tail`, `| grep`): run piped commands natively. Use `--all` or `--raw` only to recover missing output.",
         )),
         "agy" => Some((
-            "Use `trm read FILE -r A-B` (exact lines, so no `--raw` or `sed -n`) or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `read_file` for images, PDFs, and small slices.",
+            "Use `trm read FILE -r A-B` (exact lines, so no `--raw` or `sed -n`) or `-s SYMBOL`, and `trm read FILE` for code files over 260 lines. Use native `read_file` for images, PDFs, and ranges over 200 lines (shell output is cut at 10 KB).",
             "Never pipe `trm` output (`| head`, `| tail`, `| grep`): run piped commands natively. Use `--all` or `--raw` only to recover missing output.",
         )),
         _ => None,
@@ -1072,7 +1072,8 @@ mod tests {
     #[test]
     fn rule_blocks_do_not_grow_unnoticed() {
         for (agent, cap) in [
-            ("agy", 535),
+            // Its shell drops the middle of longer output, which cost more in repeated reads
+            ("agy", 575),
             ("claude", 504),
             ("codex", 370),
             ("copilot", 692),
