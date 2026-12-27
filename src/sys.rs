@@ -145,31 +145,69 @@ pub(crate) fn children(pid: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Whether a process can read the pipe whose writing end is `ours`.
+/// Whether a process can read the pipe whose writing end is `ours`. In doubt, it can.
 #[cfg(target_os = "linux")]
 pub(crate) fn reads_pipe(pid: u32, ours: Pipe) -> bool {
-    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    fds.flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .filter(|&fd| pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.1))
-        // Both ends have one name. The last octal digit of the flags is 1 for writing only
-        .any(|fd: u32| {
-            std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).is_ok_and(|info| {
-                info.lines()
-                    .any(|line| line.starts_with("flags:") && !line.ends_with('1'))
-            })
-        })
+    use std::io::ErrorKind::PermissionDenied;
+
+    // While it becomes another program, a process lets nobody look for a moment
+    for _ in 0..20 {
+        match has_reading_end(pid, ours) {
+            Ok(reads) => return reads,
+            Err(error) if error.kind() == PermissionDenied && !has_ended(pid) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
-/// The descriptors a process was given as files: `/dev/fd/63` for the `<(…)` of a shell.
-/// `None` while it is becoming another program and has no arguments yet.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn fd_arguments(pid: u32) -> Option<Vec<u32>> {
-    let arguments = arguments(pid)?;
-    // `/dev/fd/63`, or `/proc/self/fd/63`
-    let fds = arguments
+#[cfg(target_os = "linux")]
+fn has_reading_end(pid: u32, ours: Pipe) -> std::io::Result<bool> {
+    use std::io::ErrorKind::NotFound;
+
+    let name = format!("pipe:[{}]", ours.1);
+    // A descriptor can be closed since it was listed
+    let is_ours = |fd: &str| match std::fs::read_link(format!("/proc/{pid}/fd/{fd}")) {
+        Ok(link) => Ok(link.as_os_str() == name.as_str()),
+        Err(error) if error.kind() == NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let fd = entry?.file_name().to_string_lossy().into_owned();
+        if !is_ours(&fd)? {
+            continue;
+        }
+        // Both ends have one name. The last octal digit of the flags is 1 for writing only
+        match std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) {
+            Ok(info) => {
+                let mut lines = info.lines();
+                if lines.any(|line| line.starts_with("flags:") && !line.ends_with('1')) {
+                    return Ok(true);
+                }
+            }
+            Err(error) if error.kind() == NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // It can move the pipe to its standard input while we look
+    is_ours("0")
+}
+
+/// Whether a process is over and only waits for its parent to notice.
+#[cfg(target_os = "linux")]
+fn has_ended(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, state)| state.starts_with(['Z', 'X']))
+    })
+}
+
+/// The descriptors named in a process's [`arguments`] as files: `/dev/fd/63` for the `<(…)`
+/// of a shell, or `/proc/self/fd/63`.
+pub(crate) fn fds_named_in(arguments: &[u8]) -> impl Iterator<Item = u32> {
+    arguments
         .windows(4)
         .enumerate()
         .filter(|(_, part)| part == b"/fd/")
@@ -178,19 +216,18 @@ pub(crate) fn fd_arguments(pid: u32) -> Option<Vec<u32>> {
             let digits = number.iter().take_while(|b| b.is_ascii_digit()).count();
             std::str::from_utf8(&number[..digits]).ok()?.parse().ok()
         })
-        .collect();
-    Some(fds)
 }
 
+/// The arguments of a process, `None` while it is becoming another program and has none yet.
 #[cfg(target_os = "linux")]
-fn arguments(pid: u32) -> Option<Vec<u8>> {
+pub(crate) fn arguments(pid: u32) -> Option<Vec<u8>> {
     let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or(vec![0]);
     (!arguments.is_empty()).then_some(arguments)
 }
 
 /// The arguments of a process, with its path before them and its environment after them.
 #[cfg(target_os = "macos")]
-fn arguments(pid: u32) -> Option<Vec<u8>> {
+pub(crate) fn arguments(pid: u32) -> Option<Vec<u8>> {
     unsafe extern "C" {
         fn sysctl(
             name: *mut i32,
@@ -279,7 +316,10 @@ pub(crate) fn reads_pipe(pid: u32, ours: Pipe) -> bool {
     fds.iter()
         .take(count)
         .filter(|[_, kind]| *kind == PROX_FDTYPE_PIPE)
-        .any(|&[fd, _]| pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.1))
+        .map(|&[fd, _]| fd)
+        // It can move the pipe to its standard input while we look
+        .chain([0])
+        .any(|fd| pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.1))
 }
 
 #[cfg(target_os = "macos")]
@@ -345,7 +385,7 @@ pub(crate) fn reads_pipe(_: u32, _: Pipe) -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn fd_arguments(_: u32) -> Option<Vec<u32>> {
+pub(crate) fn arguments(_: u32) -> Option<Vec<u8>> {
     Some(Vec::new())
 }
 
@@ -374,5 +414,30 @@ mod tests {
         assert!(open(0).is_ok());
         assert!(open(super::O_NOFOLLOW).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_lets_nobody_look_may_read_the_pipe() {
+        use std::process::{Command, Stdio};
+
+        let none = (u64::MAX, u64::MAX);
+        let mut cat = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let ours = super::pipe_at(cat.id(), 0).unwrap();
+        assert!(super::reads_pipe(cat.id(), ours));
+        assert!(!super::reads_pipe(cat.id(), none));
+
+        // Ended, but not yet waited for: refuses too, and reads nothing
+        cat.kill().unwrap();
+        while !super::has_ended(cat.id()) {
+            std::thread::yield_now();
+        }
+        assert!(!super::reads_pipe(cat.id(), ours));
+        cat.wait().unwrap();
+        assert!(!super::reads_pipe(cat.id(), ours));
+
+        // The first process belongs to root
+        let refused = std::fs::read_dir("/proc/1/fd").is_err();
+        assert_eq!(super::reads_pipe(1, none), refused);
     }
 }

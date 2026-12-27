@@ -5,6 +5,8 @@ pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Num(f64),
+    /// A number as written that `f64` would change, such as a long id
+    Exact(String),
     Str(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
@@ -35,6 +37,7 @@ impl JsonValue {
     pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             JsonValue::Num(n) => Some(*n),
+            JsonValue::Exact(number) => number.parse().ok(),
             _ => None,
         }
     }
@@ -94,6 +97,7 @@ impl JsonValue {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonValue::Num(n) => write_json_num(*n, out),
+            JsonValue::Exact(number) => out.push_str(number),
             JsonValue::Str(s) => out.push_str(&json_string(s)),
             JsonValue::Array(items) => {
                 out.push('[');
@@ -122,7 +126,11 @@ impl JsonValue {
 
     fn write_pretty(&self, out: &mut String, step: usize, depth: usize) {
         match self {
-            JsonValue::Null | JsonValue::Bool(_) | JsonValue::Num(_) | JsonValue::Str(_) => {
+            JsonValue::Null
+            | JsonValue::Bool(_)
+            | JsonValue::Num(_)
+            | JsonValue::Exact(_)
+            | JsonValue::Str(_) => {
                 self.write_compact(out);
             }
             JsonValue::Array(items) => {
@@ -165,6 +173,37 @@ impl JsonValue {
             }
         }
     }
+}
+
+/// The sign, digits and exponent of a number, equal for every way to write the same one.
+pub(crate) fn canonical_json_number(token: &str) -> Option<(bool, String, i64)> {
+    let (negative, token) = token
+        .strip_prefix('-')
+        .map_or((false, token), |unsigned| (true, unsigned));
+    let (mantissa, exponent) = token
+        .split_once(['e', 'E'])
+        .map_or((token, 0), |(mantissa, exponent)| {
+            (mantissa, exponent.parse::<i64>().unwrap_or(i64::MAX))
+        });
+    if exponent == i64::MAX {
+        return None;
+    }
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if integer.len() > 1 && integer.starts_with('0') {
+        return None;
+    }
+    let mut digits = format!("{integer}{fraction}");
+    let mut exponent = exponent.checked_sub(fraction.len() as i64)?;
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((false, "0".to_string(), 0));
+    }
+    digits = trimmed.to_string();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+        exponent = exponent.checked_add(1)?;
+    }
+    Some((negative, digits, exponent))
 }
 
 fn write_json_num(n: f64, out: &mut String) {
@@ -252,7 +291,8 @@ impl<'a> JsonParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        // Not `is_ascii_whitespace`, which takes a form feed too
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
     }
@@ -413,6 +453,14 @@ impl<'a> JsonParser<'a> {
                 &self.src[start..self.pos]
             )
         })?;
+        // Shorter ones without an exponent always fit
+        let token = &self.src[start..self.pos];
+        if (token.len() > 15 || token.contains(['e', 'E']))
+            && (!num.is_finite()
+                || canonical_json_number(token) != canonical_json_number(&num.to_string()))
+        {
+            return Ok(JsonValue::Exact(token.to_string()));
+        }
         Ok(JsonValue::Num(num))
     }
 
@@ -582,7 +630,20 @@ mod tests {
         ] {
             assert!(JsonParser::parse(src).is_err(), "{src:?}");
         }
-        for src in ["0", "-0", "0.1", "-0e1", r#""a\n\t\u0000b""#] {
+        // A form feed is a space elsewhere, not in JSON
+        for src in [
+            "\u{c}1",
+            "[1,\u{c}2]",
+            "{}\u{c}",
+            ".5",
+            "5.",
+            "-",
+            "[1,]",
+            "{\"a\":1,}",
+        ] {
+            assert!(JsonParser::parse(src).is_err(), "{src:?}");
+        }
+        for src in ["0", "-0", "0.1", "-0e1", " \t\r\n1 ", r#""a\n\t\u0000b""#] {
             assert!(JsonParser::parse(src).is_ok(), "{src:?}");
         }
     }
@@ -607,6 +668,29 @@ mod tests {
 
         let reparsed = JsonParser::parse(&val.to_pretty_string(2)).unwrap();
         assert_eq!(reparsed, val);
+    }
+
+    #[test]
+    fn numbers_keep_their_value() {
+        for src in [
+            "1234567890123456789",
+            "-9007199254740993",
+            "1e400",
+            "1e-400",
+            "0.12345678901234567890",
+        ] {
+            let value = JsonParser::parse(src).unwrap();
+            assert_eq!(value.to_compact_string(), src);
+            assert!(value.as_f64().is_some(), "{src}");
+        }
+        for (src, same) in [
+            ("1.5e3", "1500"),
+            ("1798398811877134000", "1798398811877134000"),
+        ] {
+            let value = JsonParser::parse(src).unwrap();
+            assert_eq!(value.to_compact_string(), same);
+            assert!(matches!(value, JsonValue::Num(_)), "{src}");
+        }
     }
 
     #[test]

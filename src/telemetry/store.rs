@@ -89,6 +89,10 @@ fn fallback_log_path() -> Option<PathBuf> {
     if let Some(dir) = env::var_os("TRM_TELEMETRY_DIR") {
         return Some(PathBuf::from(dir).join("fallback/events.jsonl"));
     }
+    // The shared folder holds the events of the user's own home
+    if env::var_os("TRM_HOME").is_some() {
+        return Some(Config::home_dir().join(".local/share/trm-fallback/events.jsonl"));
+    }
     Some(
         PathBuf::from(format!(
             "/tmp/trm-telemetry-{}",
@@ -99,7 +103,10 @@ fn fallback_log_path() -> Option<PathBuf> {
 }
 
 fn legacy_fallback_log_path() -> Option<PathBuf> {
-    if env::var("TRM_LOG_PATH").is_ok() || env::var_os("TRM_TELEMETRY_DIR").is_some() {
+    if ["TRM_LOG_PATH", "TRM_TELEMETRY_DIR", "TRM_HOME"]
+        .iter()
+        .any(|key| env::var_os(key).is_some())
+    {
         return None;
     }
     let user = env::var("USER").unwrap_or_else(|_| "default".into());

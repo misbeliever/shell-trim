@@ -15,6 +15,14 @@
 - **Never call a file "unchanged" that the agent was not shown.** With `delta = true`, a Claude Code subagent could get `[trm: unchanged since full read …]` for a file that only another agent of its session had read. Nothing is left out in Claude Code now, and reads sent to `/dev/null` or a file no longer count as shown. The setting is off by default.
 - **Give exact output to commands that read it as a file.** `cat <(trm git show)`, `diff <(trm git diff) …` and, in zsh, `trm git diff > >(grep x)` and `trm git diff > a > b` got trimmed output.
 - **Say when `trm git status` does not list untracked files.** With `-uno`, or `status.showUntrackedFiles` off, it said `(clean)` even with untracked files present. It now says `(no tracked changes)` and `untracked: not listed`. `-v` and `--show-stash`, whose output was dropped, run as Git itself, and with `status.showStash` on the number of stashes is shown.
+- **Name the lines `--max-lines` cuts off.** `trm read -n 40` counted rows of its own output, so a notice for 50 left-out comment lines counted as one, and a 256-line file could seem to end at line 185. The notice now names the file's lines, such as `[trm: truncated 208 more lines (--max-lines 40): L49-L256 — use -r 49-256]`. A "symbol not found" notice is no longer cut off with them.
+- **Keep the notices of `trm read` whole with `-c`.** It could cut `… (50 lines omitted: L4-L53)` and the `[×40]` of a repeated line, and said `[+56 chars]` where 2,800 were missing from a very long line. Long log lines that differ only at their end are no longer merged as equal.
+- **Filter a range as part of its file.** `trm read --minimal -r 2-7` that began inside a heredoc or a multi-line string left out its `#` lines as comments.
+- **Tell strings from comments and docstrings in Python.** A string continued with a backslash lost its lines that start with `#`. `--aggressive` left out triple-quoted arguments, such as the SQL of `execute("""…""")`, and the code after them.
+- **Read more JavaScript and JSX as it is.** `/*` in text such as `image/*` or `https://a.b/*` hid all later declarations from outlines, `-s` and `trm map`; so did some regexes with `/*` in them. Text between two tags that starts with `//` was left out as a comment.
+- **Name moved and quoted files in full in `trm git diff`.** A file moved to `dir b/y.txt` was called `y.txt`, as was one shown without prefixes. In `git show --remerge-diff`, a lockfile with a conflict was called skipped and then printed.
+- **Keep long numbers in `trm pipe --summary`.** The id `1234567890123456789` was printed as `1234567890123456800`. JSON with a form feed between values is refused, as in other parsers.
+- **Keep the statistics of another `TRM_HOME` apart.** `trm stats` run with `TRM_HOME` set moved the events a sandbox had saved in `/tmp` for the user's own home into the other one.
 
 ## v0.3.40 — Safer Reads and Fairer Audits
 

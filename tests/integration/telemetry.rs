@@ -2778,3 +2778,31 @@ fn stats_tables_keep_each_label_on_one_row_and_cut_it_where_it_matters_least() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The shared folder in `/tmp` holds the events of the user's own home, and reading them
+/// for another one would move them there.
+#[cfg(unix)]
+#[test]
+fn another_home_keeps_its_unsaved_events_to_itself() {
+    let home = temp_dir("own_fallback");
+    let share = home.join(".local/share");
+    fs::create_dir_all(&share).unwrap();
+    // In the way of the main log
+    fs::write(share.join("trm"), "").unwrap();
+    fs::write(home.join("a.txt"), "text\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut command = trm_command();
+        command
+            .env("TRM_HOME", &home)
+            .env_remove("TRM_NO_TELEMETRY");
+        let out = command.current_dir(&home).args(args).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(run(&["read", "a.txt"]), "text\n");
+    let log = share.join("trm-fallback/events.jsonl");
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    fs::remove_file(share.join("trm")).unwrap();
+    let stats = run(&["stats"]);
+    assert!(!log.exists(), "{stats}");
+    let _ = fs::remove_dir_all(&home);
+}

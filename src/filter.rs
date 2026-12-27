@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 
 use crate::lang::{CommentStyle, Language};
 use crate::scanner::{Kind, Scanner};
@@ -8,8 +9,29 @@ const LONG_LINE_KEEP: usize = 240;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilteredItem {
-    Line { num: usize, text: String },
-    Omitted { start: usize, end: usize },
+    Line {
+        num: usize,
+        text: String,
+        /// Characters left out at its end
+        cut: usize,
+        /// How many equal lines in a row it stands for
+        times: usize,
+    },
+    Omitted {
+        start: usize,
+        end: usize,
+    },
+}
+
+impl FilteredItem {
+    fn line(num: usize, text: String) -> Self {
+        Self::Line {
+            num,
+            text,
+            cut: 0,
+            times: 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,15 +40,19 @@ pub enum FilterStrength {
     Aggressive,
 }
 
+/// Leaves out comments and blank runs in the lines numbered `shown` of a file. `lines` are
+/// those from `start_line_num` on. If that is before `shown`, a string or comment that begins
+/// earlier is known for what it is.
 pub fn filter_lines(
     lines: &[&str],
     start_line_num: usize,
+    shown: Range<usize>,
     lang: Language,
     strength: FilterStrength,
 ) -> Vec<FilteredItem> {
     // Line numbers holding string, heredoc or block scalar content: shown untouched
     let mut verbatim = HashSet::new();
-    let stripped: Vec<(usize, Option<String>)> = match lang.comment_style() {
+    let mut stripped: Vec<(usize, Option<String>)> = match lang.comment_style() {
         CommentStyle::Slash => {
             strip_slash_comments(lines, start_line_num, lang, strength, &mut verbatim)
         }
@@ -46,21 +72,92 @@ pub fn filter_lines(
             .collect(),
     };
 
+    stripped.retain(|(num, _)| shown.contains(num));
+
     let mut items = collapse_items(stripped, strength, &verbatim);
     if lang == Language::Generic {
         items = dedup_consecutive_lines(items);
     }
+    // Last, so that lines which differ only at their end are not taken for equal
+    for item in &mut items {
+        if let FilteredItem::Line { num, text, cut, .. } = item
+            && !verbatim.contains(num)
+        {
+            *cut = cut_long_line(text);
+        }
+    }
     items
 }
 
+/// What a line of a language with `//` comments holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Holds {
+    Code,
+    /// A `//` comment and nothing else
+    LineComment,
+    /// A part of a block comment, or nothing
+    Other,
+}
+
+/// In JSX, `//` between two tags is text on the page and not a comment: shows the lines after
+/// one tag, or before the next, that were taken for comments.
+fn keep_jsx_text(rows: &mut [(usize, Option<String>)], lines: &[&str], holds: &[Holds]) {
+    // Whether what comes next is between tags, as far as the lines before it tell
+    let mut inside = false;
+    // The first of the comment lines right before this one
+    let mut dropped: Option<usize> = None;
+    for at in 0..rows.len() {
+        match (holds[at], rows[at].1.as_deref().map(str::trim)) {
+            (Holds::LineComment, None) if inside => {
+                rows[at].1 = Some(lines[at].trim_end().to_string());
+            }
+            (Holds::LineComment, None) => {
+                dropped.get_or_insert(at);
+            }
+            // Without its comments: `{` for the start of a long `{/* … */}`
+            (Holds::Code, Some(line)) => {
+                let braces = |brace| line.matches(brace).count();
+                if ends_with_jsx_tag(line) {
+                    inside = true;
+                } else if !(line.ends_with('}') && braces('{') == braces('}')) {
+                    inside &= !line.ends_with([';', '{', '}', '(', ')', '[', ']', ',', ':']);
+                }
+                let closes = line.starts_with("</");
+                if let Some(first) = dropped.take().filter(|_| closes) {
+                    for row in first..at {
+                        if holds[row] == Holds::LineComment {
+                            rows[row].1 = Some(lines[row].trim_end().to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a line ends with a tag such as `<p>`, `</b>`, `<br />` or the last line of a long
+/// one, and not with `=>` or a type such as `Array<string>`.
+fn ends_with_jsx_tag(line: &str) -> bool {
+    if !line.ends_with('>') || line.ends_with("=>") {
+        return false;
+    }
+    let Some(open) = line.rfind('<') else {
+        return true;
+    };
+    let before = line[..open].chars().next_back();
+    !before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+        || line[open..].starts_with("</")
+}
+
 /// Collapse runs of >= 3 consecutive identical non-blank lines in plain-text/log files
-/// into a single line annotated with `[×N]`.
+/// into a single one.
 fn dedup_consecutive_lines(items: Vec<FilteredItem>) -> Vec<FilteredItem> {
     // Lines are moved, not copied: this holds a whole file
     let mut out = Vec::with_capacity(items.len());
     let mut items = items.into_iter().peekable();
     while let Some(mut item) = items.next() {
-        if let FilteredItem::Line { text, .. } = &mut item
+        if let FilteredItem::Line { text, times, .. } = &mut item
             && !text.trim().is_empty()
         {
             let mut repeats = Vec::new();
@@ -74,23 +171,25 @@ fn dedup_consecutive_lines(items: Vec<FilteredItem>) -> Vec<FilteredItem> {
                 out.append(&mut repeats);
                 continue;
             }
-            text.push_str(&format!("  [×{}]", repeats.len() + 1));
+            *times += repeats.len();
         }
         out.push(item);
     }
     out
 }
 
-fn truncate_long_line(s: String) -> String {
-    if s.len() <= LONG_LINE_THRESHOLD {
-        return s;
+/// Shortens a very long line and returns how many characters that left out.
+fn cut_long_line(line: &mut String) -> usize {
+    if line.len() <= LONG_LINE_THRESHOLD {
+        return 0;
     }
     let mut end = LONG_LINE_KEEP;
-    while end > 0 && !s.is_char_boundary(end) {
+    while !line.is_char_boundary(end) {
         end -= 1;
     }
-    let remaining = s[end..].chars().count();
-    format!("{} … [+{remaining} chars]", &s[..end])
+    let left_out = line[end..].chars().count();
+    line.truncate(end);
+    left_out
 }
 
 fn collapse_items(
@@ -118,10 +217,7 @@ fn collapse_items(
         if verbatim.contains(&num) {
             flush_omit(&mut out, &mut omit_start, omit_end);
             prev_was_blank = false;
-            out.push(FilteredItem::Line {
-                num,
-                text: maybe_text.unwrap_or_default(),
-            });
+            out.push(FilteredItem::line(num, maybe_text.unwrap_or_default()));
             continue;
         }
         match maybe_text {
@@ -150,20 +246,14 @@ fn collapse_items(
                                 omit_end = num;
                             } else {
                                 prev_was_blank = true;
-                                out.push(FilteredItem::Line {
-                                    num,
-                                    text: String::new(),
-                                });
+                                out.push(FilteredItem::line(num, String::new()));
                             }
                         }
                     }
                 } else {
                     flush_omit(&mut out, &mut omit_start, omit_end);
                     prev_was_blank = false;
-                    out.push(FilteredItem::Line {
-                        num,
-                        text: truncate_long_line(text),
-                    });
+                    out.push(FilteredItem::line(num, text));
                 }
             }
         }
@@ -172,7 +262,7 @@ fn collapse_items(
     flush_omit(&mut out, &mut omit_start, omit_end);
 
     // Trim leading/trailing blank lines
-    let spare_blank = |item: Option<&FilteredItem>| matches!(item, Some(FilteredItem::Line { num, text }) if text.is_empty() && !verbatim.contains(num));
+    let spare_blank = |item: Option<&FilteredItem>| matches!(item, Some(FilteredItem::Line { num, text, .. }) if text.is_empty() && !verbatim.contains(num));
     while spare_blank(out.first()) {
         out.remove(0);
     }
@@ -205,12 +295,19 @@ fn strip_slash_comments(
     let mut results = Vec::with_capacity(lines.len());
     // The line on which the open block comment began
     let mut comment_start: Option<usize> = None;
+    let mut holds = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
         let line_num = start_line_num + idx;
         let started_in_text = scanner.in_text() || scanner.in_interpolation();
         let mut out = String::with_capacity(line.len());
+        let mut held = Holds::Other;
         scanner.line(line, |kind, part| {
             let part = &line[part];
+            match kind {
+                Kind::Code | Kind::Text if !part.trim().is_empty() => held = Holds::Code,
+                Kind::LineComment if held == Holds::Other => held = Holds::LineComment,
+                _ => {}
+            }
             let kept = match kind {
                 Kind::Code | Kind::Text => true,
                 Kind::LineComment => is_kept_slash_line_comment(part),
@@ -227,6 +324,7 @@ fn strip_slash_comments(
         } else {
             results.push((line_num, shown(line, out, strength)));
         }
+        holds.push(held);
         if scanner.in_comment() {
             comment_start.get_or_insert(idx);
         } else if let Some(start) = comment_start.take() {
@@ -235,6 +333,9 @@ fn strip_slash_comments(
     }
     if let Some(start) = comment_start {
         restore(&mut results[start..], &lines[start..]);
+    }
+    if matches!(lang, Language::TypeScript | Language::JavaScript) {
+        keep_jsx_text(&mut results, lines, &holds);
     }
     results
 }
@@ -294,11 +395,12 @@ fn strip_hash_comments(
     let mut heredocs: VecDeque<(String, Option<char>, bool)> = VecDeque::new();
     let mut scalar_indent: Option<usize> = None;
     let mut lost = false; // a body whose end we cannot tell: keep the rest as is
-    let mut continuing = false; // the previous shell line ended in an unpaired `\\`
+    let mut continuing = false; // the previous line ended in an unpaired `\\`
     let mut glued = false; // … directly after a word, which this line then extends
     let mut results = Vec::with_capacity(lines.len());
     let mut triple_quote: Option<&[u8; 3]> = None;
-    let mut skipping_docstring = false;
+    let mut docstring_end = 0; // the index of the line after it
+    let mut brackets = 0usize; // open in Python code: what is in them is no docstring
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let line_num = start_line_num + idx;
@@ -343,31 +445,17 @@ fn strip_hash_comments(
 
         // In aggressive mode for Python, strip standalone docstrings
         if python_docstrings && strength == FilterStrength::Aggressive {
-            if skipping_docstring {
-                if let Some(q) = triple_quote {
-                    let q_str = std::str::from_utf8(q).unwrap();
-                    if raw_line.contains(q_str) {
-                        skipping_docstring = false;
-                        triple_quote = None;
-                    }
-                }
+            if idx < docstring_end {
                 results.push((line_num, None));
                 continue;
             }
             if triple_quote.is_none()
+                && !continuing
+                && brackets == 0
                 && (trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''"))
+                && let Some(count) = docstring_lines(&lines[idx..])
             {
-                let q: &[u8; 3] = if trimmed.starts_with("\"\"\"") {
-                    b"\"\"\""
-                } else {
-                    b"'''"
-                };
-                let q_str = std::str::from_utf8(q).unwrap();
-                let after = &trimmed[3..];
-                if !after.contains(q_str) {
-                    skipping_docstring = true;
-                    triple_quote = Some(q);
-                }
+                docstring_end = idx + count;
                 results.push((line_num, None));
                 continue;
             }
@@ -383,12 +471,12 @@ fn strip_hash_comments(
         let mut escaped_end = None;
         let mut commented = false;
         let mut unsure = false; // a line this reader cannot take apart: kept whole
-        if !shell && !yaml {
+        // A Python string goes on to the next line only after a backslash
+        if !shell && !yaml && !continuing {
             in_double = false;
             in_single = false;
         }
-        let started_in_quote =
-            ((shell || yaml) && (in_double || in_single)) || triple_quote.is_some();
+        let started_in_quote = in_double || in_single || triple_quote.is_some();
 
         while i < len {
             if let Some(q) = triple_quote {
@@ -563,6 +651,11 @@ fn strip_hash_comments(
                 break;
             }
 
+            match bytes[i] {
+                b'(' | b'[' | b'{' => brackets += 1,
+                b')' | b']' | b'}' => brackets = brackets.saturating_sub(1),
+                _ => {}
+            }
             let ch = raw_line[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
@@ -581,7 +674,7 @@ fn strip_hash_comments(
         // A trailing unpaired `\\` joins the next line to this one. Such a chain is
         // kept as written: comment boundaries in it are not what they look like
         let trailing = raw_line.len() - raw_line.trim_end_matches('\\').len();
-        let continues = shell && !commented && trailing % 2 == 1;
+        let continues = (shell || python_docstrings) && !commented && trailing % 2 == 1;
         if continues {
             let before = raw_line[..len - 1].bytes().next_back();
             // A line holding only `\\` passes the previous state on
@@ -605,6 +698,30 @@ fn strip_hash_comments(
     }
 
     results
+}
+
+/// How many of the lines the docstring takes that begins the first of them, or `None` if the
+/// string does not end or code follows it.
+fn docstring_lines(lines: &[&str]) -> Option<usize> {
+    let first = lines[0].trim_start();
+    let quote = &first[..3];
+    let mut rest = &first[3..];
+    for (idx, next) in (1..).zip(lines[1..].iter().map(Some).chain([None])) {
+        let b = rest.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i += 2;
+            } else if b[i..].starts_with(quote.as_bytes()) {
+                let after = rest[i + 3..].trim_start();
+                return (after.is_empty() || after.starts_with('#')).then_some(idx);
+            } else {
+                i += 1;
+            }
+        }
+        rest = next?;
+    }
+    None
 }
 
 /// Whether the quote at `at` opens a Python f-string or t-string: `f"`, `rf'`, `Tr"`…
@@ -664,7 +781,19 @@ fn f_string_field_end(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {
     let mut nested = 0usize;
     while i < b.len() {
         match b[i] {
-            b'"' | b'\'' if b[i..].starts_with(&[b[i]; 3]) => return None,
+            quote @ (b'"' | b'\'') if b[i..].starts_with(&[quote; 3]) => {
+                if f_string_prefix(b, i) {
+                    return None;
+                }
+                i += 3;
+                while !b[i..].starts_with(&[quote; 3]) {
+                    i += if *b.get(i)? == b'\\' { 2 } else { 1 };
+                    if i >= b.len() {
+                        return None;
+                    }
+                }
+                i += 3;
+            }
             b'"' | b'\'' if f_string_prefix(b, i) => i = f_string_end_at(b, i, depth)?,
             quote @ (b'"' | b'\'') => {
                 i += 1;
@@ -1120,7 +1249,8 @@ mod tests {
         items
             .iter()
             .filter_map(|it| match it {
-                FilteredItem::Line { text, .. } => Some(text.clone()),
+                FilteredItem::Line { text, cut: 0, .. } => Some(text.clone()),
+                FilteredItem::Line { text, cut, .. } => Some(format!("{text} … [+{cut} chars]")),
                 FilteredItem::Omitted { .. } => None,
             })
             .collect()
@@ -1130,17 +1260,23 @@ mod tests {
     /// shows each of these lines whole.
     fn code_lines(lang: Language, lines: &[&str]) -> Vec<String> {
         assert_minimal_keeps_whole_lines(lang, lines);
-        kept_lines(&filter_lines(lines, 1, lang, FilterStrength::Aggressive))
+        kept_lines(&filter_lines(
+            lines,
+            1,
+            1..lines.len() + 1,
+            lang,
+            FilterStrength::Aggressive,
+        ))
     }
 
     /// Everything a minimal read shows is a line as the file has it, and no line that is
     /// only an ordinary comment (`DROP`) is shown.
     fn assert_minimal_keeps_whole_lines(lang: Language, lines: &[&str]) {
         let shown = |strength| -> Vec<(usize, String)> {
-            filter_lines(lines, 1, lang, strength)
+            filter_lines(lines, 1, 1..lines.len() + 1, lang, strength)
                 .into_iter()
                 .filter_map(|item| match item {
-                    FilteredItem::Line { num, text } => Some((num, text)),
+                    FilteredItem::Line { num, text, .. } => Some((num, text)),
                     FilteredItem::Omitted { .. } => None,
                 })
                 .collect()
@@ -1154,12 +1290,9 @@ mod tests {
         }
         for (num, text) in minimal {
             let source = lines[num - 1];
-            assert!(
-                text == source
-                    || text == source.trim_end()
-                    || text == truncate_long_line(source.trim_end().to_string()),
-                "line {num}: {text}"
-            );
+            let mut whole = source.trim_end().to_string();
+            cut_long_line(&mut whole);
+            assert!(text == source || text == whole, "line {num}: {text}");
             assert!(
                 !text.contains("DROP") || code.iter().any(|line| line.0 == num),
                 "line {num}: {text}"
@@ -1179,7 +1312,13 @@ mod tests {
             "    pat",
             "}",
         ];
-        let min = filter_lines(&lines, 1, Language::Rust, FilterStrength::Minimal);
+        let min = filter_lines(
+            &lines,
+            1,
+            1..lines.len() + 1,
+            Language::Rust,
+            FilterStrength::Minimal,
+        );
         let min_text = kept_lines(&min).join("\n");
         assert!(min_text.contains("//! Module doc kept in minimal"));
         assert!(min_text.contains("/// Function doc kept in minimal"));
@@ -1189,7 +1328,13 @@ mod tests {
             "{min_text}"
         );
 
-        let agg = filter_lines(&lines, 1, Language::Rust, FilterStrength::Aggressive);
+        let agg = filter_lines(
+            &lines,
+            1,
+            1..lines.len() + 1,
+            Language::Rust,
+            FilterStrength::Aggressive,
+        );
         let agg_text = kept_lines(&agg).join("\n");
         assert!(!agg_text.contains("Module doc"));
         assert!(!agg_text.contains("Function doc"));
@@ -1210,7 +1355,13 @@ mod tests {
             "   line 3 */",
             "return re;",
         ];
-        let items = filter_lines(&lines, 1, Language::TypeScript, FilterStrength::Minimal);
+        let items = filter_lines(
+            &lines,
+            1,
+            1..lines.len() + 1,
+            Language::TypeScript,
+            FilterStrength::Minimal,
+        );
         let text = code_lines(Language::TypeScript, &lines).join("\n");
         assert!(
             text.contains("const re = /https?:\\/\\/[a-z/]+/g;"),
@@ -1580,13 +1731,14 @@ mod tests {
                     let line = format!("{a}{b}{c}");
                     let lines = [line.as_str(), "x é -- y", line.as_str(), "SELECT keep;"];
                     for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
-                        let items = filter_lines(&lines, 1, Language::Sql, strength);
+                        let items =
+                            filter_lines(&lines, 1, 1..lines.len() + 1, Language::Sql, strength);
                         let last = items.iter().any(|item| {
                             matches!(item, FilteredItem::Line { text, .. } if text == "SELECT keep;")
                         });
                         assert!(last, "{lines:?}: {items:?}");
                         for item in items {
-                            if let FilteredItem::Line { num, text } = item {
+                            if let FilteredItem::Line { num, text, .. } = item {
                                 let source = lines[num - 1];
                                 let mut rest = source;
                                 for ch in text.chars() {
@@ -1614,7 +1766,13 @@ mod tests {
             "'''",
             "x = 1  # trailing comment",
         ];
-        let min = filter_lines(&lines, 1, Language::Python, FilterStrength::Minimal);
+        let min = filter_lines(
+            &lines,
+            1,
+            1..lines.len() + 1,
+            Language::Python,
+            FilterStrength::Minimal,
+        );
         let min_text = kept_lines(&min).join("\n");
         assert!(!min_text.contains("regular comment"));
         assert!(min_text.contains("# TODO: keep in minimal"));
@@ -1623,6 +1781,208 @@ mod tests {
         assert!(min_text.contains("x = 1  # trailing comment"));
         let code = code_lines(Language::Python, &lines);
         assert_eq!(code.last().unwrap(), "x = 1");
+    }
+
+    #[test]
+    fn python_strings_go_on_after_a_backslash() {
+        let mut lines = vec![
+            "a = 'one \\",
+            "# in the string \\",
+            "\"\"\" too'  # KEPT",
+            "# DROP",
+            "b = \"x\\\\\"",
+            "# DROP",
+            "c = 1 + \\",
+            "  2",
+            "# DROP \\",
+            "# DROP",
+            "d = 'not closed",
+            "# DROP",
+            "e = f'{x} \\",
+            "# in the f-string'",
+            "# DROP",
+            "f = 'x \\",
+            "def\"', \"\"\"\\",
+            "# in the docstring",
+            "\"\"\"",
+        ];
+        for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
+            let items = filter_lines(&lines, 1, 1..lines.len() + 1, Language::Python, strength);
+            let kept: Vec<_> = lines
+                .iter()
+                .filter(|l| !l.starts_with("# DROP"))
+                .copied()
+                .collect();
+            assert_eq!(kept_lines(&items), kept, "{strength:?}");
+        }
+        // A last line that ends in the middle of one
+        lines.truncate(2);
+        assert_eq!(code_lines(Language::Python, &lines), lines);
+    }
+
+    #[test]
+    fn slashes_between_jsx_tags_are_text() {
+        let lines = [
+            "function A() {",
+            "  // DROP",
+            "  return (",
+            "    // DROP",
+            "    <p",
+            "      a=\"b\"",
+            "    >",
+            "      // on the page",
+            "",
+            "      and so is this",
+            "      // here",
+            "      see",
+            "      // there",
+            "",
+            "      // and there",
+            "    </p>",
+            "  );",
+            "  // DROP",
+            "}",
+            "type B = Array<string>",
+            "// DROP",
+            "const c = (d: E) =>",
+            "// DROP",
+            "  d;",
+            "  <p>",
+            "    {page}",
+            "    // {total}",
+            "    <b>x</b>",
+            "    Hello {name}",
+            "    // text",
+            "  </p>;",
+            "// DROP",
+        ];
+        for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
+            let items = filter_lines(
+                &lines,
+                1,
+                1..lines.len() + 1,
+                Language::TypeScript,
+                strength,
+            );
+            let shown = kept_lines(&items);
+            let text = |lines: &mut dyn Iterator<Item = &str>| -> Vec<String> {
+                let lines = lines.filter(|l| !l.is_empty() && !l.contains("DROP"));
+                lines.map(str::to_string).collect()
+            };
+            let shown = text(&mut shown.iter().map(String::as_str));
+            assert_eq!(shown, text(&mut lines.iter().copied()), "{strength:?}");
+        }
+    }
+
+    #[test]
+    fn a_comment_between_jsx_tags_is_no_text() {
+        for open in ["{/*", "{/* <Old>"] {
+            let lines = [
+                "<div>",
+                "  <New />",
+                open,
+                "  <Old a={b} />",
+                "  // c",
+                "*/}",
+                "</div>",
+            ];
+            let items = filter_lines(
+                &lines,
+                1,
+                1..8,
+                Language::TypeScript,
+                FilterStrength::Aggressive,
+            );
+            assert_eq!(
+                kept_lines(&items),
+                ["<div>", "  <New />", "{", "}", "</div>"]
+            );
+            let items = filter_lines(
+                &lines,
+                1,
+                1..8,
+                Language::TypeScript,
+                FilterStrength::Minimal,
+            );
+            assert_eq!(kept_lines(&items), lines);
+        }
+    }
+
+    #[test]
+    fn a_comment_after_a_tag_or_with_a_tag_in_it_starts_no_jsx_text() {
+        let aggressive = |lines: &[&str]| {
+            let shown = 1..lines.len() + 1;
+            let strength = FilterStrength::Aggressive;
+            kept_lines(&filter_lines(
+                lines,
+                1,
+                shown,
+                Language::TypeScript,
+                strength,
+            ))
+        };
+        let lines = [
+            "const a = b",
+            "  ? <A /> /* one:",
+            "     two",
+            "     // three */",
+            "  : <B />;",
+        ];
+        assert_eq!(
+            aggressive(&lines),
+            ["const a = b", "  ? <A />", "  : <B />;"]
+        );
+        let lines = ["/**", " * By A <a@b.c>", " */", "", "// DROP", "f();"];
+        let items = filter_lines(
+            &lines,
+            1,
+            1..7,
+            Language::JavaScript,
+            FilterStrength::Minimal,
+        );
+        assert!(!kept_lines(&items).concat().contains("DROP"));
+        assert_eq!(aggressive(&["<b>src/**/*.ts</b>"]), ["<b>src/**/*.ts</b>"]);
+    }
+
+    #[test]
+    fn only_python_docstrings_are_left_out() {
+        let lines = [
+            "\"\"\"DROP\"\"\"  # DROP",
+            "def main(cur, name):",
+            "    \"\"\"",
+            "    DROP \\\"\"\"",
+            "    DROP",
+            "    \"\"\"",
+            "    cur.execute(",
+            "        \"\"\"",
+            "        DELETE FROM users",
+            "        \"\"\", (name,))",
+            "    run([",
+            "        '''echo hi''', name], check=True)",
+            "    \"\"\"a {}",
+            "    b\"\"\".format(1)",
+            "    x = f\"{a[\"\"\"b\"\"\"]}\"",
+            "    # DROP",
+            "    y = (\")\",  # DROP",
+            "        1)",
+            "    '''DROP",
+            "    # DROP '''",
+            "    \"\"\"not closed",
+            "    return 1",
+        ];
+        let items = filter_lines(
+            &lines,
+            1,
+            1..23,
+            Language::Python,
+            FilterStrength::Aggressive,
+        );
+        let shown = kept_lines(&items);
+        let expected: Vec<String> = [2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 21, 22]
+            .iter()
+            .map(|num: &usize| lines[num - 1].replace("  # DROP", ""))
+            .collect();
+        assert_eq!(shown, expected);
     }
 
     #[test]
@@ -1684,7 +2044,8 @@ mod tests {
                     let line = format!("v = {a}{b}{c}");
                     let lines = [line.as_str(), "keep = 1"];
                     for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
-                        let items = filter_lines(&lines, 1, Language::Python, strength);
+                        let items =
+                            filter_lines(&lines, 1, 1..lines.len() + 1, Language::Python, strength);
                         let kept = kept_lines(&items);
                         assert!(kept.iter().any(|l| l == "keep = 1"), "{line:?}: {kept:?}");
                     }
@@ -1698,10 +2059,10 @@ mod tests {
         let text = code_lines(lang, lines).join("\n");
         assert!(!text.contains("DROP"), "{text}");
         for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
-            let items = filter_lines(lines, 1, lang, strength);
+            let items = filter_lines(lines, 1, 1..lines.len() + 1, lang, strength);
             for &num in body {
                 let kept = items.iter().find_map(|it| match it {
-                    FilteredItem::Line { num: n, text } if *n == num => Some(text.as_str()),
+                    FilteredItem::Line { num: n, text, .. } if *n == num => Some(text.as_str()),
                     _ => None,
                 });
                 assert_eq!(kept, Some(lines[num - 1]), "{strength:?} line {num}");
@@ -1817,7 +2178,13 @@ mod tests {
             &lines,
             &[5, 6, 7, 8, 9, 13, 15, 16, 17, 18, 19, 20],
         );
-        let items = filter_lines(&lines, 1, Language::Yaml, FilterStrength::Minimal);
+        let items = filter_lines(
+            &lines,
+            1,
+            1..lines.len() + 1,
+            Language::Yaml,
+            FilterStrength::Minimal,
+        );
         assert!(kept_lines(&items).contains(&"tag: a#b".to_string()));
         // A block scalar at the document root has no indentation to end it
         let root = ["# DROP before", "--- |", "# a", "# b"];
@@ -1951,7 +2318,13 @@ mod tests {
         for unit in ["a", "a'", "a\""] {
             let line = format!("k: {}", unit.repeat(60_000 / unit.len()));
             let start = std::time::Instant::now();
-            filter_lines(&[line.as_str()], 1, Language::Yaml, FilterStrength::Minimal);
+            filter_lines(
+                &[line.as_str()],
+                1,
+                1..2,
+                Language::Yaml,
+                FilterStrength::Minimal,
+            );
             assert!(
                 start.elapsed().as_secs() < 3,
                 "{unit:?}: {:?}",
@@ -1991,7 +2364,13 @@ mod tests {
             "# DROP after a comment",
         ];
         assert_bodies_kept(Language::Shell, &lines[..13], &[2, 3, 5, 6, 7, 8, 10, 11]);
-        let items = filter_lines(&lines, 1, Language::Shell, FilterStrength::Aggressive);
+        let items = filter_lines(
+            &lines,
+            1,
+            1..lines.len() + 1,
+            Language::Shell,
+            FilterStrength::Aggressive,
+        );
         assert_eq!(kept_lines(&items).last().unwrap(), "x=1");
     }
 
@@ -1999,7 +2378,13 @@ mod tests {
     fn long_line_truncation_respects_utf8_boundaries() {
         let long = "é".repeat(300); // 600 bytes > LONG_LINE_THRESHOLD (500)
         let lines = [long.as_str()];
-        let items = filter_lines(&lines, 1, Language::Generic, FilterStrength::Minimal);
+        let items = filter_lines(
+            &lines,
+            1,
+            1..lines.len() + 1,
+            Language::Generic,
+            FilterStrength::Minimal,
+        );
         let text = kept_lines(&items).join("\n");
         assert!(text.ends_with("… [+180 chars]"), "{text}");
         assert!(text.len() < long.len());

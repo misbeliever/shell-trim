@@ -256,7 +256,7 @@ trm stats -s 7d -a -m -l --misses --recommend
 - `-j, --json` — output stats as JSON
 - `--misses` — list possible misses from raw or full follow-ups
 - `--recommend` — rank repeated operations by cumulative output tokens and suggest tuning or narrower commands
-- **Sandbox-safe logging:** writes to `~/.local/share/trm/events.jsonl` when writable, spills to `/tmp/trm-telemetry-<uid>/events.jsonl` inside sandboxed agent shells, and auto-merges into the persistent log when you run `trm stats`. Records older than today's log are kept by day in `~/.local/share/trm/history/`
+- **Sandbox-safe logging:** writes to `~/.local/share/trm/events.jsonl` when writable, spills to `/tmp/trm-telemetry-<uid>/events.jsonl` inside sandboxed agent shells (with `TRM_HOME` set, to `.local/share/trm-fallback/` in that home), and auto-merges into the persistent log when you run `trm stats`. Records older than today's log are kept by day in `~/.local/share/trm/history/`
 - **Another location:** `TRM_TELEMETRY_DIR=<dir>` keeps both logs under one folder, `<dir>/primary/events.jsonl` and, when that cannot be written, `<dir>/fallback/events.jsonl`. `TRM_LOG_PATH=<file>` names a single log with no fallback and takes precedence
 
 ---

@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::json::{JsonParser, JsonValue};
+use crate::json::{JsonParser, JsonValue, canonical_json_number};
 
 use super::{check_unchanged, write_unless_changed};
 
@@ -549,34 +549,4 @@ fn validate_json_string(input: &str, start: usize, end: usize, path: &Path) -> R
         }
     }
     Ok(())
-}
-
-fn canonical_json_number(token: &str) -> Option<(bool, String, i64)> {
-    let (negative, token) = token
-        .strip_prefix('-')
-        .map_or((false, token), |unsigned| (true, unsigned));
-    let (mantissa, exponent) = token
-        .split_once(['e', 'E'])
-        .map_or((token, 0), |(mantissa, exponent)| {
-            (mantissa, exponent.parse::<i64>().unwrap_or(i64::MAX))
-        });
-    if exponent == i64::MAX {
-        return None;
-    }
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if integer.len() > 1 && integer.starts_with('0') {
-        return None;
-    }
-    let mut digits = format!("{integer}{fraction}");
-    let mut exponent = exponent.checked_sub(fraction.len() as i64)?;
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return Some((false, "0".to_string(), 0));
-    }
-    digits = trimmed.to_string();
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-        exponent = exponent.checked_add(1)?;
-    }
-    Some((negative, digits, exponent))
 }

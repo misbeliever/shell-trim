@@ -2693,12 +2693,208 @@ fn a_block_comment_beside_code_keeps_both_ends() {
     let lines: Vec<&str> = cut.lines().collect();
     assert_eq!(lines[..3], ["int v0;", "int v1;", "int v2;"]);
     assert!(
-        lines[3].starts_with("[trm: truncated 87 more lines"),
+        lines[3].starts_with("[trm: truncated 87 more lines (--max-lines 3): L6-L92 "),
         "{cut}"
     );
     assert_eq!(lines[4..], ["[trm: short-gap omissions: 2]"], "{cut}");
     let all = run("n.c", &source, &["--minimal", "-n", "90"]);
     assert_eq!(all, format!("{tail}[trm: short-gap omissions: 2]\n"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_cut_read_names_the_lines_it_leaves_out() {
+    let dir = temp_dir("cut_names_lines");
+    let comments = "// one of many\n".repeat(50);
+    let commented = format!(
+        "let a = 1;\n// a comment\nlet b = 2;\n{comments}let c = 3;\n// a comment\nlet d = 4;\n"
+    );
+    let functions: String = (0..90)
+        .map(|i| format!("function f{i}() {{\n  return {i};\n}}\n"))
+        .collect();
+    let numbers: String = (1..=90).map(|i| format!("let v{i} = {i};\n")).collect();
+    for (name, text) in [
+        ("c.ts", &commented),
+        ("f.ts", &functions),
+        ("n.ts", &numbers),
+    ] {
+        fs::write(dir.join(name), text).unwrap();
+    }
+    let run = |args: &str| {
+        let mut command = trm_command();
+        command.current_dir(&dir).arg("read").args(args.split(' '));
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    let gaps = |n: usize| format!("[trm: short-gap omissions: {n}]\n");
+    let a_b = "let a = 1;\nlet b = 2;\n";
+    let left = |n: usize, cap: usize, first: usize, last: usize| {
+        format!(
+            "[trm: truncated {n} more lines (--max-lines {cap}): L{first}-L{last} — use -r {first}-{last}]\n"
+        )
+    };
+    let omitted = "… (50 lines omitted: L4-L53)\n";
+    for (args, expected) in [
+        // One row of the output can stand for many lines, and only shown gaps are counted
+        ("c.ts --minimal -n 2", format!("{a_b}{}{}", left(53, 2, 4, 56), gaps(1))),
+        ("c.ts --minimal -n 3", format!("{a_b}{omitted}{}{}", left(3, 3, 54, 56), gaps(1))),
+        ("c.ts --minimal -n 0", left(56, 0, 1, 56)),
+        ("c.ts --minimal -n 5", format!("{a_b}{omitted}let c = 3;\nlet d = 4;\n{}", gaps(2))),
+        // A notice is not text to shorten
+        ("c.ts --minimal -c 10", format!("{a_b}{omitted}let c = 3;\nlet d = 4;\n{}", gaps(2))),
+        ("n.ts -n 2", format!("let v1 = 1;\nlet v2 = 2;\n{}", left(88, 2, 3, 90))),
+        ("n.ts -r 10-40 -n 1", format!("let v10 = 10;\n{}", left(30, 1, 11, 40))),
+        ("n.ts --head 30 -n 1", format!("let v1 = 1;\n{}", left(29, 1, 2, 30))),
+        ("n.ts --tail 30 -L -n 1", format!("61| let v61 = 61;\n{}", left(29, 1, 62, 90))),
+        // The end of a file is read without a count of its lines
+        (
+            "n.ts --tail 30 -n 1",
+            "let v61 = 61;\n[trm: truncated 29 more lines (--max-lines 1)]\n".to_string(),
+        ),
+        (
+            "n.ts -n 89",
+            format!(
+                "{}[trm: truncated 1 more line (--max-lines 89): L90 — use -r 90]\n",
+                numbers.strip_suffix("let v90 = 90;\n").unwrap()
+            ),
+        ),
+        (
+            "f.ts -s f1,f2,f7,nope -n 2",
+            "[L4-L6]\nfunction f1() {\n[trm: truncated 8 more lines (--max-lines 2): L5-L9, L22-L24 — use -r START-END]\n[trm: symbol 'nope' not found]\n".to_string(),
+        ),
+    ] {
+        assert_eq!(run(args), expected, "{args}");
+    }
+    // A symbol inside another, whose lines are named once
+    let class = "class Foo {\n  bar() {\n    return 1;\n  }\n}\nfunction qux() {\n  return 3;\n}\n";
+    fs::write(dir.join("m.ts"), class).unwrap();
+    for (args, notice) in [
+        ("m.ts -s Foo,bar,qux -n 5", left(4, 5, 5, 8)),
+        ("m.ts -s bar,qux,Foo -n 1", left(8, 1, 1, 8)),
+        (
+            "m.ts -s Foo,bar -n 6",
+            "[trm: cut at --max-lines 6: the rest repeats lines shown above]\n".to_string(),
+        ),
+    ] {
+        assert!(run(args).ends_with(&notice), "{args}: {}", run(args));
+    }
+
+    // What trm left out itself is in the count of `-c`, and its marks stay
+    let end = |mark: char| format!("{}{mark}\n", "z".repeat(700));
+    let log = format!(
+        "{}{}{}{}{}",
+        "q".repeat(3000) + "\n",
+        "the same line again\n".repeat(40),
+        end('1'),
+        end('2'),
+        end('3'),
+    ) + &(0..60).map(|i| format!("{i}\n")).collect::<String>();
+    fs::write(dir.join("a.log"), log).unwrap();
+    let z = "z".repeat(240);
+    for (args, first, same, last) in [
+        (
+            "a.log -c 200",
+            format!("{}… [+2800 chars]", "q".repeat(200)),
+            "the same line again  [×40]",
+            format!("{}… [+501 chars]", "z".repeat(200)),
+        ),
+        (
+            "a.log -c 250",
+            format!("{} … [+2760 chars]", "q".repeat(240)),
+            "the same line again  [×40]",
+            format!("{z} … [+461 chars]"),
+        ),
+        (
+            "a.log -c 10",
+            format!("{}… [+2990 chars]", "q".repeat(10)),
+            "the same l… [+9 chars]  [×40]",
+            format!("{}… [+691 chars]", "z".repeat(10)),
+        ),
+        (
+            "a.log",
+            format!("{} … [+2760 chars]", "q".repeat(240)),
+            "the same line again  [×40]",
+            format!("{z} … [+461 chars]"),
+        ),
+    ] {
+        let out = run(args);
+        let lines: Vec<&str> = out.lines().collect();
+        // Lines that differ only at their end are not equal
+        assert_eq!(
+            lines[..5],
+            [&*first, same, &*last, &*last, &*last],
+            "{args}"
+        );
+    }
+    let outline = run("f.ts -n 3");
+    let lines: Vec<&str> = outline.lines().collect();
+    assert_eq!(lines[3], "[trm: truncated 87 more lines (--max-lines 3)]");
+    assert!(
+        lines[4].starts_with("[trm: outline of 270 lines"),
+        "{outline}"
+    );
+    assert_eq!(lines.len(), 5);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_filtered_range_shows_what_the_whole_read_shows() {
+    let dir = temp_dir("filtered_range");
+    let files = [
+        (
+            "a.sh",
+            "cat > a.c <<EOF\n#include <a.h>\n#include <b.h>\n#include <c.h>\n#define A\nint a;\nEOF\n# a comment\necho\n",
+        ),
+        (
+            "a.py",
+            "\"\"\"Usage\n# not\n# a\n# comment\n\"\"\"\n# a comment\nx = 1\n\n\n\ny = 2\n",
+        ),
+        (
+            "a.toml",
+            "a = \"\"\"\n# not\n# a\n# comment\n\"\"\"\n# a comment\nb = 1\n",
+        ),
+        (
+            "a.c",
+            "/* a\nlong\nand\nlonger\ncomment */\nint a;\n// a comment\nint b;\n",
+        ),
+        (
+            "a.sql",
+            "select '\n-- not\n-- a\n-- comment\n';\n-- a comment\nselect 1;\n",
+        ),
+    ];
+    for (name, text) in files {
+        fs::write(dir.join(name), text).unwrap();
+        let count = text.lines().count();
+        let numbered = |args: &[&str]| -> Vec<String> {
+            let mut command = trm_command();
+            command
+                .current_dir(&dir)
+                .args(["read", name, "--minimal", "-L"])
+                .args(args);
+            let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
+            out.lines()
+                .filter(|line| line.contains("| ") && !line.contains("| …"))
+                .map(|line| line.trim_start().to_string())
+                .collect()
+        };
+        let whole = numbered(&[]);
+        for first in 1..=count {
+            for last in first..=count {
+                let expected: Vec<&String> = whole
+                    .iter()
+                    .filter(|line| {
+                        let at: usize = line.split_once('|').unwrap().0.parse().unwrap();
+                        (first..=last).contains(&at)
+                    })
+                    .collect();
+                let range = format!("{first}-{last}");
+                assert_eq!(
+                    numbered(&["-r", &range]).iter().collect::<Vec<_>>(),
+                    expected,
+                    "{name} {range}"
+                );
+            }
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

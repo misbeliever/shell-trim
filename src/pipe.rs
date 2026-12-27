@@ -206,7 +206,7 @@ fn format_json_brief(val: &JsonValue, depth: usize) -> String {
     match val {
         JsonValue::Null => "null".into(),
         JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Num(_) => val.to_compact_string(),
+        JsonValue::Num(_) | JsonValue::Exact(_) => val.to_compact_string(),
         JsonValue::Str(s) => {
             if s.chars().count() > 60 {
                 let end = s.char_indices().nth(57).map_or(s.len(), |(i, _)| i);

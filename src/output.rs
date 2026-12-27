@@ -211,16 +211,21 @@ pub(crate) fn stdout_feeds_a_command() -> bool {
             // the last one of a pipeline reads from us, `cat <(trm …)` was given our output
             // as a file, and in `trm … > >(cat)` the reader is a child of what became trm,
             // on any descriptor
-            return is_shell
-                || reads_ours(pid, 0)
-                // Without arguments it is becoming another program, which an agent never does
-                || crate::sys::fd_arguments(pid)
-                    .is_none_or(|fds| fds.into_iter().any(|fd| reads_ours(pid, fd)))
+            if is_shell {
+                return true;
+            }
+            // Becoming another program, which an agent never does
+            let Some(arguments) = crate::sys::arguments(pid) else {
+                return true;
+            };
+            return reads_ours(pid, 0)
+                || crate::sys::fds_named_in(&arguments).any(|fd| reads_ours(pid, fd))
+                // Meanwhile it did, and what we saw of it is of no use
+                || crate::sys::arguments(pid).is_none_or(|now| now != arguments)
                 || sharing
                     .into_iter()
                     .flat_map(crate::sys::children)
-                    // It can move the pipe to its standard input while we look
-                    .any(|child| crate::sys::reads_pipe(child, ours) || reads_ours(child, 0));
+                    .any(|child| crate::sys::reads_pipe(child, ours));
         }
         sharing.push(pid);
         pid = parent;

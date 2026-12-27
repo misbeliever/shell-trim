@@ -540,7 +540,13 @@ fn another_command_reads_exact_output() {
                 "command git diff > exact; exec \"$T\" git diff > one > two",
             );
             let read = |name| fs::read(repo.join(name)).unwrap();
-            assert!(read("one") == read("exact") && read("two") == read("exact"));
+            // It goes on writing them after the command has ended
+            let copied = || read("one") == read("exact") && read("two") == read("exact");
+            let start = std::time::Instant::now();
+            while !copied() && start.elapsed().as_secs() < 10 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(copied());
         }
         // What was asked for is kept, and the agent's own output is still short
         for (script, lines) in [

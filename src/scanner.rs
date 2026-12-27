@@ -80,6 +80,10 @@ pub(crate) struct Scanner {
     interpolations: Vec<Interpolation>,
     /// On the current line.
     unclosed_regexes: usize,
+    /// On the current line of JS: whether an address such as `https://a.b` came before, and
+    /// where the last `*/` and the last `</` are, once looked for.
+    address: bool,
+    last_ends: Option<[Option<usize>; 2]>,
 }
 
 impl Scanner {
@@ -91,6 +95,8 @@ impl Scanner {
             quote: None,
             interpolations: Vec::new(),
             unclosed_regexes: 0,
+            address: false,
+            last_ends: None,
         }
     }
 
@@ -127,6 +133,8 @@ impl Scanner {
         mut part: impl FnMut(Kind, Range<usize>, usize),
     ) {
         self.unclosed_regexes = 0;
+        self.address = false;
+        self.last_ends = None;
         if self.lang == Language::CSharp && self.comment == 0 {
             // A `}` that closes a string's code has the string's end after it. If it has
             // not, it closes a block, and the string was left open in a line above
@@ -359,6 +367,13 @@ impl Scanner {
                     Start::Quote(raw, hashes + count)
                 })
             }
+            // The address in JSX text such as `<a>https://a.b</a>`
+            b'/' if js && in_url_scheme(b, i) => {
+                self.address = true;
+                None
+            }
+            // `src/*` or `**/*.ts` in JSX text, unless it is a comment on this line alone
+            b'/' if js && rest.get(1) == Some(&b'*') && self.is_glob(b, i) => None,
             b'/' => match rest.get(1) {
                 Some(b'/') => Some(Start::LineComment),
                 Some(b'*') => Some(Start::BlockComment {
@@ -387,6 +402,31 @@ impl Scanner {
                 })
                 .then_some(Start::InterpolationEnd),
         }
+    }
+
+    /// Whether the `/*` at `at` is text such as `src/*`: it belongs to the word before it or
+    /// to an address on the line, and nothing on the line ends it. A closing tag after it
+    /// says the same of `{base}/*</p>`.
+    fn is_glob(&mut self, b: &[u8], at: usize) -> bool {
+        let before = b[..at].last().copied().unwrap_or(b' ');
+        let last = |pair: &[u8]| b.windows(2).rposition(|two| two == pair);
+        let [comment_end, tag_end] = *self
+            .last_ends
+            .get_or_insert_with(|| [last(b"*/"), last(b"</")]);
+        let glued = before.is_ascii_alphanumeric() || b"_*.@~>".contains(&before);
+        let in_tag = (b"}](;:-".contains(&before) || !before.is_ascii())
+            && tag_end.is_some_and(|end| end > at);
+        if !(glued || in_tag || self.address) {
+            return false;
+        }
+        let rest = &b[at + 2..];
+        // `**/` in a path: an empty comment is no loss
+        if glued && rest.starts_with(b"*/") {
+            return true;
+        }
+        comment_end.is_none_or(|end| end < at + 2)
+            // The `*/` of another comment, as in `src/* {/* all */}`
+            || rest.windows(2).find(|two| *two == b"/*" || *two == b"*/") == Some(b"/*")
     }
 
     fn comment_end(&mut self, b: &[u8], mut i: usize) -> usize {
@@ -522,16 +562,71 @@ fn count_hashes(b: &[u8]) -> usize {
     b.iter().take_while(|c| **c == b'#').count()
 }
 
+/// Whether the `/` at `at` is one of the two after a scheme, as in `https://`.
+fn in_url_scheme(b: &[u8], at: usize) -> bool {
+    let first = if b[..at].ends_with(b":/") { at - 1 } else { at };
+    b[first..].starts_with(b"//")
+        && b[..first].ends_with(b":")
+        && b[..first - 1].last().is_some_and(u8::is_ascii_alphabetic)
+        // `case A:// a comment`
+        && b.get(first + 2).is_some_and(|c| !c.is_ascii_whitespace())
+}
+
 /// Whether the `/` at `at` can start a JS regex: it neither divides nor belongs to a JSX tag.
 fn starts_js_regex(line: &str, at: usize) -> bool {
-    let before = line[..at].trim_end();
-    let word = before
-        .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-        .next();
+    // Looking back further takes very long on a long line
+    const LOOK_BACK: usize = 200;
+    let mut from = at.saturating_sub(LOOK_BACK);
+    while !line.is_char_boundary(from) {
+        from += 1;
+    }
+    let mut before = line[from..at].trim_end();
+    // A comment between the two changes nothing
+    while let Some(comment) = before.strip_suffix("*/") {
+        let Some(open) = comment.rfind("/*") else {
+            before = "";
+            break;
+        };
+        before = before[..open].trim_end();
+    }
+    fn last_word(text: &str) -> &str {
+        let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+        let rest = text.trim_end_matches(ident);
+        // `a.return` is a property
+        let word = &text[rest.len()..];
+        if rest.ends_with('.') { "" } else { word }
+    }
+    // Other words such as `in` and `new` can be text in JSX
+    let in_for = || before.contains("for (") || before.contains("for await (");
     let starts = match before.chars().next_back() {
-        _ if matches!(word, Some("return" | "typeof" | "case")) => true,
+        _ if last_word(before) == "of" && in_for() => true,
+        _ if matches!(
+            last_word(before),
+            "return" | "typeof" | "case" | "instanceof" | "yield" | "await"
+        ) =>
+        {
+            true
+        }
         None => true,
+        // `if (…) /a/.test(b)`, but not `(a + b) / c`
+        Some(')') => {
+            let mut open = 0usize;
+            let start = before.bytes().rposition(|c| {
+                open += usize::from(c == b')');
+                open -= usize::from(c == b'(');
+                open == 0
+            });
+            start.is_some_and(|start| {
+                matches!(
+                    last_word(before[..start].trim_end()),
+                    "if" | "while" | "for" | "with"
+                )
+            })
+        }
+        Some('+' | '-') if before.ends_with("++") || before.ends_with("--") => false,
         Some('>') => before.ends_with("=>"),
+        // In a path such as `src/**/a`
+        Some('*') if before.ends_with("**") || before.ends_with("/*") => false,
         Some(c) => "([{,=:;!&|?+-*%^~".contains(c),
     };
     starts && line.as_bytes().get(at + 1) != Some(&b'>')
@@ -623,6 +718,27 @@ mod tests {
             "return ‹/`/›.test(m) && <br /> && </p>",
             "m = ‹'goes on \\›",
             "‹// no'›; «// yes»",
+            "if (a(b) && c) ‹/[/*]/›.test(s); «// yes»",
+            "n = «/* x */» ‹/[/*]/›; o = (a + b) / c / d; «// yes»",
+            "p = q++ / 2 / r; await ‹/[/*]/›; s.return / 2 / t; «// yes»",
+            "<a>https://a.b</a> «// yes»",
+            "<a>https://*.a.b/{id}/*</a>",
+            "<a>https://a.b /*</a>",
+            "<p>image/* files</p>",
+            "<p>**/*.ts</p>",
+            "w«/* yes */» x; «// yes»",
+            "case A:«// { all of src/*»",
+            "default:«// `»",
+            "<p>https://a.b/* {«/* c */»}</p> or src/* {«/* c */»}",
+            "<p>{a}/*</p>",
+            "<p>(/*, é/*, [b]/*)</p>",
+            "<p>{km} in /{total / 2}</p>",
+            "for (const q of ‹/[/*]/›[Symbol.split](a)) f(q); «// yes»",
+            "<p>{km} of /{total / 2}</p>",
+            "<p>src/**/*.ts or a/**/b</p>",
+            "f(«/* a»",
+            "«*/» b);",
+            "u ? v : «// yes»",
         ];
         check(Language::TypeScript, &lines);
         check(Language::JavaScript, &lines);

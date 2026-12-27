@@ -10,14 +10,13 @@ use std::process::{Command, ExitCode, Stdio};
 use crate::cli::{LineRange, NativeOptions, ReadMode, ReadOptions};
 use crate::config::ConfigSnapshot;
 use crate::filter::{self, FilterStrength, FilteredItem};
-use crate::lang::Language;
+use crate::lang::{CommentStyle, Language};
 use crate::outline;
 use crate::read_delta::{DeltaRead, Fingerprint};
 use crate::telemetry;
 
 const BINARY_SNIFF_BYTES: usize = 8192;
 const CHUNK_BYTES: usize = 64 * 1024;
-const SHORT_GAPS: &str = "[trm: short-gap omissions:";
 const NOT_UTF8_NOTICE: &str =
     "[trm: invalid UTF-8 shown as \u{fffd} — use 'trm cat' for exact bytes]";
 
@@ -221,6 +220,8 @@ fn run_single(
                 } else {
                     RangeScan::Count
                 }
+            } else if filters_whole_file(path, opts) {
+                RangeScan::Whole
             } else {
                 RangeScan::Selected
             };
@@ -367,16 +368,19 @@ fn run_single(
 
     let slice_start_1based = range.map_or(1, |r| r.start);
     // An outline of a range is read from the whole file, so its symbols keep their own
-    // line numbers and extents; every other range read holds only its own lines
-    let outline_range = range
-        .filter(|_| mode == ReadMode::Outline && lang.supports_outline())
+    // line numbers and extents, and so are its comments, which a string that begins before
+    // the range can look like; every other range read holds only its own lines
+    let whole_file_range = range
+        .filter(|_| {
+            mode == ReadMode::Outline && lang.supports_outline() || filters_whole_file(path, opts)
+        })
         .map(|r| {
             (
                 r.start,
                 r.end.unwrap_or(all_lines.len()).min(all_lines.len()),
             )
         });
-    let slice_lines: &[&str] = match outline_range {
+    let slice_lines: &[&str] = match whole_file_range {
         Some((start, end)) => &all_lines[start - 1..end],
         None => &all_lines,
     };
@@ -467,21 +471,26 @@ fn run_single(
 
     // Filtered lines, or the file's own when filtering would not make the output smaller
     let filtered = |strength, eff_mode: &mut ReadMode| {
-        let clean_slice = strip_cr_lines(slice_lines);
-        let items = filter::filter_lines(&clean_slice, slice_start_1based, lang, strength);
-        let formatted = format_filtered(items, opts.line_numbers);
-        let est_bytes: usize = formatted.iter().map(|l| l.len() + 1).sum();
+        let clean_lines = strip_cr_lines(&all_lines);
+        let first = match whole_file_range {
+            Some(_) => 1,
+            None => slice_start_1based,
+        };
+        let shown = slice_start_1based..slice_start_1based + slice_lines.len();
+        let items = filter::filter_lines(&clean_lines, first, shown.clone(), lang, strength);
+        let formatted = format_filtered(items, shown, opts.line_numbers);
+        let est_bytes = printed_bytes(&formatted);
         if !opts.line_numbers && est_bytes >= baseline_bytes {
             *eff_mode = ReadMode::Raw;
             // Free the unused copy before making another
-            drop((formatted, clean_slice));
+            drop((formatted, clean_lines));
             format_raw(slice_lines, slice_start_1based, false)
         } else {
             formatted
         }
     };
 
-    let mut output_lines: Vec<String> = if is_minified_auto {
+    let output_rows: Vec<Row> = if is_minified_auto {
         let cap = opts.max_chars.unwrap_or(300);
         let formatted = format_minified_lines(
             slice_lines,
@@ -491,7 +500,7 @@ fn run_single(
             cap,
             opts.line_numbers,
         );
-        let est_bytes: usize = formatted.iter().map(|l| l.len() + 1).sum();
+        let est_bytes = printed_bytes(&formatted);
         if !opts.line_numbers && est_bytes >= baseline_bytes {
             eff_mode = ReadMode::Raw;
             format_raw(slice_lines, slice_start_1based, false)
@@ -506,7 +515,7 @@ fn run_single(
             ReadMode::Minimal => filtered(FilterStrength::Minimal, &mut eff_mode),
             ReadMode::Aggressive => filtered(FilterStrength::Aggressive, &mut eff_mode),
             ReadMode::Outline => {
-                let outlined = match outline_range {
+                let outlined = match whole_file_range {
                     Some((start, end)) => {
                         outline::outline_overlapping(&strip_cr_lines(&all_lines), lang, start, end)
                     }
@@ -514,7 +523,7 @@ fn run_single(
                         outline::extract_outline(&strip_cr_lines(slice_lines), lang)
                     }),
                 };
-                let scope = match outline_range {
+                let scope = match whole_file_range {
                     Some((start, end)) => format!("lines {start}-{end} of {total_lines}"),
                     None => format!("{total_lines} lines"),
                 };
@@ -529,24 +538,24 @@ fn run_single(
                         }
                         None => path.to_string(),
                     };
-                    vec![format!(
+                    vec![Row::footer(format!(
                         "[trm: no outline symbols found in {place} ({total_lines} lines) — use --minimal or --raw]"
-                    )]
+                    ))]
                 } else {
-                    let mut v = outlined;
+                    let mut v: Vec<Row> = outlined.into_iter().map(Row::unnumbered).collect();
                     let (target, result) = match lang {
                         Language::Markdown => ("heading", "section text"),
                         Language::Json | Language::Yaml => ("key", "a key's lines"),
                         _ => ("symbol", "raw code"),
                     };
-                    v.push(format!(
+                    v.push(Row::footer(format!(
                         "[trm: outline of {scope} ({}) — 'trm read {path} -r START-END' or '-s <{target}>' for {result}]",
                         lang.name()
-                    ));
+                    )));
                     if mode == ReadMode::Auto
                         && outline_by_bytes
                         && !opts.line_numbers
-                        && v.iter().map(|line| line.len() + 1).sum::<usize>() >= baseline_bytes
+                        && printed_bytes(&v) >= baseline_bytes
                     {
                         eff_mode = ReadMode::Raw;
                         format_raw(slice_lines, slice_start_1based, false)
@@ -625,7 +634,7 @@ fn run_single(
             (!opts.delta).then_some(snapshot),
         )?;
     } else {
-        apply_limits(&mut output_lines, opts, !skip_max_chars_in_limits);
+        let output_lines = limited(output_rows, opts, !skip_max_chars_in_limits);
         emit_and_log(
             path,
             lang,
@@ -1076,8 +1085,12 @@ fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result
     let (content, marker) = decode_marked(path, &selected)?;
     let line_refs = split_lines_preserving_cr(&content);
     let baseline_bytes = line_refs.iter().map(|line| line.len() + 1).sum();
-    let mut output_lines = format_raw(&line_refs, slice.start_line, opts.line_numbers);
-    apply_limits(&mut output_lines, opts, true);
+    let mut rows = format_raw(&line_refs, slice.start_line, opts.line_numbers);
+    if !head && slice.total_lines.is_none() {
+        // The end was read without a count of the lines before it
+        rows.iter_mut().for_each(|row| row.lines = None);
+    }
+    let output_lines = limited(rows, opts, true);
     emit_and_log(
         path,
         lang,
@@ -1381,30 +1394,30 @@ fn run_symbol_read(
         return Err(msg);
     }
 
-    let mut output_lines: Vec<String> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     for (idx, &(start, end)) in ranges.iter().enumerate() {
         let s_idx = start.saturating_sub(1).min(total_lines);
         let e_idx = end.min(total_lines);
         if idx > 0 {
-            output_lines.push(String::new());
+            rows.push(Row::note(String::new(), None));
         }
-        output_lines.push(format!("[L{start}-L{end}]"));
+        rows.push(Row::note(format!("[L{start}-L{end}]"), None));
         let slice = &all_lines[s_idx..e_idx];
-        output_lines.extend(format_raw(slice, start, opts.line_numbers));
+        rows.extend(format_raw(slice, start, opts.line_numbers));
     }
     for m in missing {
         let sugg = outline::suggest_symbols(&clean_lines, lang, m, 2);
         if sugg.is_empty() {
-            output_lines.push(format!("[trm: symbol '{m}' not found]"));
+            rows.push(Row::footer(format!("[trm: symbol '{m}' not found]")));
         } else {
-            output_lines.push(format!(
+            rows.push(Row::footer(format!(
                 "[trm: symbol '{m}' not found — closest: {}]",
                 sugg.join(" | ")
-            ));
+            )));
         }
     }
 
-    apply_limits(&mut output_lines, opts, true);
+    let output_lines = limited(rows, opts, true);
     emit_and_log(
         path,
         lang,
@@ -1420,28 +1433,191 @@ fn run_symbol_read(
     )
 }
 
-fn apply_limits(output_lines: &mut Vec<String>, opts: &ReadOptions, apply_char_cap: bool) {
-    if apply_char_cap && let Some(limit) = opts.max_chars {
-        for line in output_lines.iter_mut() {
-            let content = line.strip_suffix('\r').unwrap_or(line);
-            if let Some(cut) = crate::style::truncate_chars(content, limit) {
-                *line = cut;
-            }
+/// Whether the comments of a range are told apart by reading the file from its start.
+fn filters_whole_file(path: &str, opts: &ReadOptions) -> bool {
+    matches!(opts.mode, ReadMode::Minimal | ReadMode::Aggressive)
+        && Language::detect(path, opts.lang_override.as_deref()).comment_style()
+            != CommentStyle::None
+}
+
+/// A line of output before the limits asked for.
+struct Row {
+    text: String,
+    /// The lines of the file it stands for, if they are known
+    lines: Option<(usize, usize)>,
+    /// How many of those were left out without a line of their own to say so
+    gaps: usize,
+    /// Characters already left out at the end of the text
+    cut: usize,
+    /// How many equal lines in a row it stands for
+    times: usize,
+    kind: RowKind,
+}
+
+#[derive(PartialEq)]
+enum RowKind {
+    /// From the file
+    Text,
+    /// Of trm, in its place among the text: never shortened
+    Note,
+    /// Of trm, about the whole output: never cut off either
+    Footer,
+}
+
+impl Row {
+    fn of_line(text: String, line: usize) -> Self {
+        Self {
+            lines: Some((line, line)),
+            ..Self::unnumbered(text)
         }
     }
 
-    // The count of short gaps is not a line of the file, and holds for what is left too
-    let gaps = output_lines.pop_if(|line| line.starts_with(SHORT_GAPS));
-    if let Some(cap) = opts.max_lines
-        && output_lines.len() > cap
-    {
-        let omitted = output_lines.len() - cap;
-        output_lines.truncate(cap);
-        output_lines.push(format!(
-            "[trm: truncated {omitted} more lines (--max-lines {cap}) — use -r START-END]"
-        ));
+    fn unnumbered(text: String) -> Self {
+        Self {
+            text,
+            lines: None,
+            gaps: 0,
+            cut: 0,
+            times: 1,
+            kind: RowKind::Text,
+        }
     }
-    output_lines.extend(gaps);
+
+    fn note(text: String, lines: Option<(usize, usize)>) -> Self {
+        Self {
+            lines,
+            kind: RowKind::Note,
+            ..Self::unnumbered(text)
+        }
+    }
+
+    fn footer(text: String) -> Self {
+        Self {
+            kind: RowKind::Footer,
+            ..Self::unnumbered(text)
+        }
+    }
+
+    /// The line to print, with at most `max_chars` of its own.
+    fn print(mut self, max_chars: Option<usize>) -> String {
+        if let Some(limit) = max_chars.filter(|_| self.kind == RowKind::Text) {
+            let content = self.text.strip_suffix('\r').unwrap_or(&self.text);
+            if content.len() > limit
+                && let Some((end, _)) = content.char_indices().nth(limit)
+            {
+                self.cut += content[end..].chars().count();
+                self.text.truncate(end);
+                self.text.push_str(&format!("… [+{} chars]", self.cut));
+                self.cut = 0;
+            }
+        }
+        if self.cut > 0 {
+            self.text.push_str(&format!(" … [+{} chars]", self.cut));
+        }
+        if self.times > 1 {
+            self.text.push_str(&format!("  [×{}]", self.times));
+        }
+        self.text
+    }
+}
+
+fn gaps_notice(rows: &[Row]) -> Option<String> {
+    let gaps: usize = rows.iter().map(|row| row.gaps).sum();
+    (gaps > 0).then(|| format!("[trm: short-gap omissions: {gaps}]"))
+}
+
+/// The size of the output if no limit applies.
+fn printed_bytes(rows: &[Row]) -> usize {
+    let marks = |row: &Row| match (row.cut, row.times) {
+        (0, 1) => 0,
+        (cut, times) => {
+            let bare = Row {
+                cut,
+                times,
+                ..Row::unnumbered(String::new())
+            };
+            bare.print(None).len()
+        }
+    };
+    let text: usize = rows.iter().map(|row| row.text.len() + marks(row) + 1).sum();
+    text + gaps_notice(rows).map_or(0, |notice| notice.len() + 1)
+}
+
+/// The output within `--max-chars` and `--max-lines`, which say what they leave out.
+fn limited(mut rows: Vec<Row>, opts: &ReadOptions, limit_chars: bool) -> Vec<String> {
+    let footers = rows.split_off(
+        rows.iter()
+            .rposition(|row| row.kind != RowKind::Footer)
+            .map_or(0, |last| last + 1),
+    );
+    let cut = match opts.max_lines {
+        Some(cap) if rows.len() > cap => {
+            let rest = rows.split_off(cap);
+            Some(cut_notice(cap, &rows, &rest))
+        }
+        _ => None,
+    };
+    let max_chars = opts.max_chars.filter(|_| limit_chars);
+    let gaps = gaps_notice(&rows);
+    let mut out: Vec<String> = rows.into_iter().map(|row| row.print(max_chars)).collect();
+    out.extend(cut);
+    out.extend(gaps);
+    out.extend(footers.into_iter().map(|row| row.text));
+    out
+}
+
+/// The lines of the file that rows stand for, in order and each once.
+fn line_ranges(rows: &[Row]) -> Vec<(usize, usize)> {
+    let mut lines: Vec<(usize, usize)> = rows.iter().filter_map(|row| row.lines).collect();
+    lines.sort_unstable();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in lines {
+        match ranges.last_mut() {
+            Some(range) if first <= range.1 + 1 => range.1 = range.1.max(last),
+            _ => ranges.push((first, last)),
+        }
+    }
+    ranges
+}
+
+/// Says which lines of the file `--max-lines` cut off. One row can stand for many of them.
+fn cut_notice(cap: usize, shown: &[Row], rest: &[Row]) -> String {
+    const MAX_RANGES: usize = 5;
+    let left_out = line_ranges(rest);
+    // A symbol can be inside another
+    let mut ranges = left_out.clone();
+    for (first, last) in line_ranges(shown) {
+        ranges = ranges
+            .into_iter()
+            .flat_map(|(from, to)| [(from, to.min(first - 1)), (from.max(last + 1), to)])
+            .filter(|(from, to)| from <= to)
+            .collect();
+    }
+    if ranges.is_empty() && !left_out.is_empty() {
+        return format!("[trm: cut at --max-lines {cap}: the rest repeats lines shown above]");
+    }
+    let count = match &ranges[..] {
+        [] => rest.len(),
+        ranges => ranges.iter().map(|(first, last)| last - first + 1).sum(),
+    };
+    let lines = if count == 1 { "line" } else { "lines" };
+    let head = format!("[trm: truncated {count} more {lines} (--max-lines {cap})");
+    let name = |&(first, last): &(usize, usize)| match first == last {
+        true => format!("L{first}"),
+        false => format!("L{first}-L{last}"),
+    };
+    if let [range] = &ranges[..] {
+        let name = name(range);
+        return format!("{head}: {name} — use -r {}]", name.replace('L', ""));
+    }
+    let mut named: Vec<String> = ranges.iter().take(MAX_RANGES).map(name).collect();
+    if named.is_empty() {
+        return format!("{head}]");
+    }
+    if ranges.len() > MAX_RANGES {
+        named.push(format!("and {} more ranges", ranges.len() - MAX_RANGES));
+    }
+    format!("{head}: {} — use -r START-END]", named.join(", "))
 }
 
 fn format_minified_lines(
@@ -1451,7 +1627,7 @@ fn format_minified_lines(
     raw_bytes: usize,
     cap: usize,
     line_numbers: bool,
-) -> Vec<String> {
+) -> Vec<Row> {
     let width = digit_width(start_line + lines.len());
     let mut out = Vec::with_capacity(lines.len() + 1);
     for (idx, raw_line) in lines.iter().enumerate() {
@@ -1464,17 +1640,18 @@ fn format_minified_lines(
         } else {
             line.to_string()
         };
-        if line_numbers {
-            let lineno = start_line + idx;
-            out.push(format!("{lineno:>width$}| {body}"));
+        let lineno = start_line + idx;
+        let text = if line_numbers {
+            format!("{lineno:>width$}| {body}")
         } else {
-            out.push(body);
-        }
+            body
+        };
+        out.push(Row::of_line(text, lineno));
     }
-    out.push(format!(
+    out.push(Row::footer(format!(
         "[trm: minified/wide file ({}, {total_lines} lines) — lines truncated to {cap} chars; use --raw or -c <N> for full]",
         crate::style::fmt_bytes(raw_bytes)
-    ));
+    )));
     out
 }
 
@@ -1564,20 +1741,30 @@ fn read_input(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn format_raw(lines: &[&str], start_line: usize, line_numbers: bool) -> Vec<String> {
-    if !line_numbers {
-        return lines.iter().map(|l| (*l).to_string()).collect();
-    }
+fn format_raw(lines: &[&str], start_line: usize, line_numbers: bool) -> Vec<Row> {
     let max_num = start_line + lines.len().saturating_sub(1);
     let width = digit_width(max_num).max(2);
     lines
         .iter()
         .enumerate()
-        .map(|(i, l)| format!("{:>width$}| {l}", start_line + i))
+        .map(|(i, l)| {
+            let num = start_line + i;
+            let text = if line_numbers {
+                format!("{num:>width$}| {l}")
+            } else {
+                l.to_string()
+            };
+            Row::of_line(text, num)
+        })
         .collect()
 }
 
-fn format_filtered(items: Vec<FilteredItem>, line_numbers: bool) -> Vec<String> {
+/// `shown` holds the lines that `items` were read from.
+fn format_filtered(
+    items: Vec<FilteredItem>,
+    shown: std::ops::Range<usize>,
+    line_numbers: bool,
+) -> Vec<Row> {
     let max_num = items
         .iter()
         .map(|it| match it {
@@ -1589,41 +1776,70 @@ fn format_filtered(items: Vec<FilteredItem>, line_numbers: bool) -> Vec<String> 
     let width = digit_width(max_num).max(2);
     let pad = " ".repeat(width);
 
-    let mut short_gaps = 0;
-    let mut formatted: Vec<_> = items
-        .into_iter()
-        .filter_map(|it| {
-            Some(match it {
-                FilteredItem::Line { num, text } => {
-                    if line_numbers {
-                        if text.is_empty() {
-                            format!("{num:>width$}|")
-                        } else {
-                            format!("{num:>width$}| {text}")
-                        }
-                    } else {
-                        text
-                    }
+    let mut rows: Vec<Row> = Vec::with_capacity(items.len());
+    // Lines left out before the first row
+    let mut leading = 0;
+    for item in items {
+        rows.push(match item {
+            FilteredItem::Line {
+                num,
+                text,
+                cut,
+                times,
+            } => {
+                let text = match (line_numbers, text.is_empty()) {
+                    (true, true) => format!("{num:>width$}|"),
+                    (true, false) => format!("{num:>width$}| {text}"),
+                    (false, _) => text,
+                };
+                Row {
+                    cut,
+                    times,
+                    ..Row::of_line(text, num)
                 }
-                FilteredItem::Omitted { start, end } => {
-                    let count = end.saturating_sub(start) + 1;
-                    if count < 3 {
-                        short_gaps += count;
-                        return None;
+            }
+            FilteredItem::Omitted { start, end } => {
+                let count = end - start + 1;
+                if count < 3 {
+                    match rows.last_mut() {
+                        Some(row) => row.gaps += count,
+                        None => leading += count,
                     }
-                    if line_numbers {
-                        format!("{pad}| … ({count} lines omitted: L{start}-L{end})")
-                    } else {
-                        format!("… ({count} lines omitted: L{start}-L{end})")
-                    }
+                    continue;
                 }
-            })
-        })
-        .collect();
-    if short_gaps > 0 {
-        formatted.push(format!("{SHORT_GAPS} {short_gaps}]"));
+                let notice = format!("… ({count} lines omitted: L{start}-L{end})");
+                let text = if line_numbers {
+                    format!("{pad}| {notice}")
+                } else {
+                    notice
+                };
+                Row::note(text, Some((start, end)))
+            }
+        });
     }
-    formatted
+    match rows.first_mut() {
+        Some(row) => row.gaps += leading,
+        None if leading > 0 => {
+            let count = Row {
+                gaps: leading,
+                ..Row::footer(String::new())
+            };
+            return gaps_notice(&[count]).map(Row::footer).into_iter().collect();
+        }
+        None => {}
+    }
+    // Each row stands for the lines up to the next one, so that a cut names them all
+    let mut next = shown.end;
+    for row in rows.iter_mut().rev() {
+        if let Some((first, last)) = &mut row.lines {
+            *last = next - 1;
+            next = *first;
+        }
+    }
+    if let Some((first, _)) = rows.first_mut().and_then(|row| row.lines.as_mut()) {
+        *first = shown.start;
+    }
+    rows
 }
 
 fn digit_width(n: usize) -> usize {

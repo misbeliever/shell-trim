@@ -612,8 +612,28 @@ impl Skipped {
     }
 }
 
-/// Lines that say a file was created, removed, moved or changed mode.
-const MODE_LINES: [&str; 8] = [
+/// The file of a `diff --git` line whose two halves name the same one: without prefixes, with
+/// others than `a/` and `b/`, or quoted.
+fn name_given_twice(names: &str) -> Option<String> {
+    let (old, new) = names.split_at_checked(names.len() / 2)?;
+    let new = new.strip_prefix(' ')?;
+    if old == new {
+        return Some(new.to_string());
+    }
+    let parts = |name: &str| -> Option<(bool, String)> {
+        let quoted = name.starts_with('"');
+        let name = name.strip_prefix('"').unwrap_or(name);
+        // One letter and a slash
+        let rest = name.get(1..)?.strip_prefix('/')?;
+        Some((quoted, rest.to_string()))
+    };
+    let (old, new) = (parts(old)?, parts(new)?);
+    let quote = if new.0 { "\"" } else { "" };
+    (old == new).then(|| format!("{quote}{}", new.1))
+}
+
+/// Lines that say a file was created, removed, moved, changed mode or merged with a conflict.
+const MODE_LINES: [&str; 9] = [
     "old mode ",
     "new mode ",
     "new file mode ",
@@ -622,6 +642,7 @@ const MODE_LINES: [&str; 8] = [
     "rename to ",
     "copy from ",
     "copy to ",
+    "remerge ",
 ];
 
 /// Whether a line between hunks is still part of the file's diff. `headers`: no hunk yet.
@@ -768,10 +789,12 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
     // Whether both sides have the name `cur_file`
     let mut same_name = false;
     let mut in_submodule = false;
+    let mut submodule: Option<&str> = None;
     let mut cut: Vec<(String, bool)> = Vec::new();
     let mut skipping: Option<Skipped> = None;
     // Between a file's `diff` line and its first hunk
     let mut headers = false;
+    let mut name_line = 0;
     // The old and new lines the current hunk has yet to give. They end where its header
     // says, so what follows is known in any `format.pretty` of a `git show`
     let mut hunk = (0usize, 0usize);
@@ -819,6 +842,7 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
                 skipped.finish(&mut out, &cur_file);
             }
             flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
+            in_submodule = submodule.is_some_and(|path| rest.contains(&format!("{path}/")));
             // `a/path b/path`. A path can hold ` b/` itself
             let half = rest.len().saturating_sub("a/ b/".len()) / 2;
             let twice = rest
@@ -827,9 +851,10 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
                 .filter(|name| rest == format!("a/{name} b/{name}"));
             same_name = twice.is_some() && !in_submodule;
             cur_file = twice
-                .or_else(|| rest.rsplit_once(" b/").map(|(_, b)| b))
-                .unwrap_or(rest)
-                .to_string();
+                .map(str::to_string)
+                .or_else(|| name_given_twice(rest))
+                .or_else(|| rest.rsplit_once(" b/").map(|(_, b)| b.to_string()))
+                .unwrap_or_else(|| rest.to_string());
             file_lines_shown = 0;
             headers = true;
             in_file = true;
@@ -843,6 +868,7 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
                 });
                 out.push(String::new());
             } else {
+                name_line = out.len();
                 out.push(format!("=== {cur_file} ==="));
             }
             continue;
@@ -871,7 +897,24 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
                     last.1 = false;
                 }
             }
-            in_submodule |= line.starts_with("Submodule ");
+            // The `diff` line does not tell where one name ends and the next begins
+            let new_name = ["rename to ", "copy to "]
+                .iter()
+                .find_map(|p| line.strip_prefix(p))
+                // Those of a submodule are given from its own folder
+                .filter(|_| headers && in_file && !in_submodule);
+            if let Some(name) = new_name {
+                cur_file = name.to_string();
+                if skipping.is_none() {
+                    out[name_line] = format!("=== {cur_file} ===");
+                } else if let Some(last) = cut.last_mut() {
+                    last.0.clone_from(&cur_file);
+                }
+            }
+            // `Submodule path 1a2b..3c4d:`
+            if let Some(rest) = line.strip_prefix("Submodule ") {
+                submodule = Some(rest.rsplit_once(' ').map_or("", |(path, _)| path));
+            }
         }
 
         if let Some(skipped) = &mut skipping {
@@ -955,6 +998,73 @@ mod tests {
             );
             assert!(trimmed.contains("rename from old"), "{file}: {trimmed}");
         }
+    }
+
+    #[test]
+    fn a_moved_file_goes_by_its_whole_new_name() {
+        let args = ["diff".to_string()];
+        let moved = |from: &str, to: &str, how: &str| {
+            let raw = format!(
+                "diff --git a/{from} b/{to}\nsimilarity index 90%\n{how} from {from}\n{how} to {to}\nindex 1..2 100644\n--- a/{from}\n+++ b/{to}\n@@ -1 +1 @@\n-rename to x\n+copy to y\n"
+            );
+            trim_git_diff(&raw, Some(&args))
+        };
+        for how in ["rename", "copy"] {
+            let trimmed = moved("old.txt", "dir b/y.txt", how);
+            assert!(trimmed.starts_with("=== dir b/y.txt ===\n"), "{trimmed}");
+            assert_eq!(trimmed.matches("===").count(), 2, "{trimmed}");
+            let skipped = moved("old", "dir b/Cargo.lock", how);
+            assert!(
+                skipped.contains("=== dir b/Cargo.lock (skipped, +1/-1 "),
+                "{skipped}"
+            );
+        }
+        // Without prefixes, two folders look like the `a/` and `b/` of one file
+        let raw = "diff --git a/x b/x\nrename from a/x\nrename to b/x\n";
+        assert!(trim_git_diff(raw, Some(&args)).starts_with("=== b/x ===\n"));
+    }
+
+    #[test]
+    fn a_file_goes_by_its_whole_name_whatever_comes_before_it() {
+        let args = ["diff".to_string()];
+        for (names, name) in [
+            ("a/k b/x b/k b/x", "k b/x"),
+            ("k b/x k b/x", "k b/x"),
+            ("b/x b/x", "b/x"),
+            ("b/k b/x a/k b/x", "k b/x"),
+            ("i/x w/x", "x"),
+            (r#""a/\303\274 b/x" "b/\303\274 b/x""#, r#""\303\274 b/x""#),
+        ] {
+            let raw = format!("diff --git {names}\n@@ -1 +1 @@\n-a\n+b\n");
+            let trimmed = trim_git_diff(&raw, Some(&args));
+            assert_eq!(trimmed, format!("=== {name} ===\n@@ -1 +1 @@\n-a\n+b\n"));
+        }
+        // Git gives the names of a move in a submodule from the submodule's folder
+        let raw = "Submodule lib 1..2:\ndiff --git a/lib/x b/lib/y\nrename from x\nrename to y\n";
+        let trimmed = trim_git_diff(raw, Some(&args));
+        assert!(trimmed.contains("=== lib/y ===\n"), "{trimmed}");
+        // Its other files do not
+        let raw = format!("{raw}diff --git a/m b/k b/m\nrename from m\nrename to k b/m\n");
+        let trimmed = trim_git_diff(&raw, Some(&args));
+        assert!(trimmed.contains("\n=== k b/m ===\n"), "{trimmed}");
+
+        // A tag's message is not indented, and a merge's files have headers of their own
+        let raw = "commit 1\n\ndiff --cc z.bin\nindex 1,2..3\nBinary files differ\ntag v3\n\nrename to foo\n";
+        let trimmed = trim_git_diff(raw, Some(&args));
+        assert!(trimmed.starts_with("commit 1\n"), "{trimmed}");
+        assert!(!trimmed.contains("=== foo"), "{trimmed}");
+    }
+
+    #[test]
+    fn a_conflict_in_a_merge_is_part_of_the_file() {
+        let raw = "diff --git a/Cargo.lock b/Cargo.lock\nremerge CONFLICT (content): Merge conflict in Cargo.lock\nindex 1..2\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,2 +1 @@\n-a\n-b\n+c\n";
+        let trimmed = trim_git_diff(raw, Some(&["show".to_string()]));
+        assert!(
+            trimmed.starts_with("=== Cargo.lock (skipped, +1/-2 "),
+            "{trimmed}"
+        );
+        assert!(trimmed.contains("\nremerge CONFLICT"), "{trimmed}");
+        assert!(!trimmed.contains("+c"), "{trimmed}");
     }
 
     #[test]
