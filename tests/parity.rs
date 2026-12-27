@@ -1568,10 +1568,13 @@ fn git_status_paths_are_the_ones_git_prints_in_that_folder() {
         let native = native_status_groups(&output(test_command("git"), &["status"]));
         assert!(!native.is_empty());
         let ours = output(trm_command(), &["git", "status"]);
-        let ours: Vec<&str> = ours
+        let mut ours: Vec<&str> = ours
             .lines()
             .filter(|l| !l.starts_with("branch: ") && !l.starts_with("state: "))
             .collect();
+        if args.contains(&"-uno") {
+            assert_eq!(ours.pop(), Some("untracked: not listed"));
+        }
         assert_eq!(ours, native, "{cwd:?} {args:?} {env:?}");
     };
     for setting in ["false", "true"] {
@@ -1753,7 +1756,7 @@ fn read_line_numbers_and_text_come_from_the_file() {
         }
         assert!(declarations > 0, "{file}:\n{outline}");
 
-        // Minimal: a numbered line is that line of the file, comments at most cut off
+        // Minimal: a numbered line is that line of the file
         let minimal = text(&trm(&dir, &["read", "--minimal", "-L", file]).stdout);
         let mut rows = 0;
         for row in minimal.lines() {
@@ -1764,7 +1767,7 @@ fn read_line_numbers_and_text_come_from_the_file() {
                 continue;
             };
             let body = body.strip_prefix(' ').unwrap_or(body);
-            assert!(source[number - 1].starts_with(body), "{file}: {row:?}");
+            assert_eq!(source[number - 1].trim_end(), body, "{file}: {row:?}");
             rows += 1;
         }
         assert!(rows > 0, "{file}:\n{minimal}");
@@ -2512,7 +2515,7 @@ fn git_commands_trm_does_not_shorten_look_the_same_on_a_terminal() {
     write(&dir, "Cargo.lock", "one\n");
     git(&dir, &["add", "Cargo.lock"]);
     git(&dir, &["commit", "-qm", "lock"]);
-    write(&dir, "Cargo.lock", "two\n");
+    write(&dir, "Cargo.lock", &"two\n".repeat(100));
     let diff = text(&trm(&dir, &["git", "diff"]).stdout);
     assert!(diff.contains("skipped"), "{diff}");
     let _ = fs::remove_dir_all(&dir);

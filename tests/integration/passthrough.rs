@@ -498,6 +498,50 @@ fn another_command_reads_exact_output() {
                 );
             }
         }
+        // A program that opens the output as a file reads it like any other command
+        if shell != "sh" {
+            for form in [
+                "cat <(@) | cat",
+                "cat <(@)",
+                "wc -c < <(@)",
+                "cmp <(@) c.diff && echo same",
+                "env cat <(@)",
+                "cat <(env @)",
+                "diff <(command git diff) <(@) && echo same",
+                "@ > >(cat; echo end)",
+                "env @ > >(cat)",
+                "@ 2>&1 > >(cat | cat)",
+                "python3 -c 'import sys; print(open(sys.argv[1]).read())' <(@)",
+            ] {
+                // The shell can still be itself, or already be the program that reads
+                for _ in 0..5 {
+                    let script = |tool: &str| {
+                        format!("command git diff > c.diff; {}", form.replace('@', tool))
+                    };
+                    let got = run(shell, &script("\"$T\" git diff"));
+                    let exact = run(shell, &script("git diff"));
+                    assert!(got == exact, "{shell}: {form}: {:.200}", format!("{got:?}"));
+                }
+            }
+            // The agent reads this one, whatever else runs
+            for script in ["sleep 1 & \"$T\" git diff", "cat <(:); \"$T\" git diff"] {
+                let ours = run(shell, script).1;
+                assert!(
+                    ours.contains("more diff lines"),
+                    "{shell}: {script}: {ours:.200}"
+                );
+            }
+        }
+        // zsh copies the output to each of two files
+        if shell == "zsh" {
+            run(shell, "\"$T\" git diff > one > two; :");
+            run(
+                shell,
+                "command git diff > exact; exec \"$T\" git diff > one > two",
+            );
+            let read = |name| fs::read(repo.join(name)).unwrap();
+            assert!(read("one") == read("exact") && read("two") == read("exact"));
+        }
         // What was asked for is kept, and the agent's own output is still short
         for (script, lines) in [
             (r#""$T" rg --max 3 let c.rs | grep -c let"#, "3\n"),

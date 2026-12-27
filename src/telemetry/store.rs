@@ -18,7 +18,7 @@ pub(super) use history::{
 };
 use identity::detect_provider_and_model;
 pub(super) use identity::infer_provider;
-pub(crate) use identity::{detect_agent, detect_session};
+pub(crate) use identity::{detect_agent, detect_session, session_is_shared};
 pub(crate) use location::command_location;
 use location::{grep_location, rg_location};
 use maintenance::{FILE_ON_WRITE_BYTES, MAX_NAMED_LOG_BYTES, MAX_UNFILED_BYTES};

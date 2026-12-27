@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **Name the command that shows a cut diff in full.** The notice in `trm git diff` and `trm git show` said to "pass --all or --raw". Where the Claude Code hook had added `trm`, Claude had typed plain `git`, and `git diff --all` prints nothing while `git show --all` prints other commits. The last line now gives the whole command, such as ``[trm: diff cut — full: `trm git --all show HEAD~1 -- ':(top,literal)src/a.rs'`]``, which works from any folder of the repository. Where git would pick other commits or files with a path added, as in `git show -3`, it names the same command without one. A file under a folder whose name ends in ` b` keeps its whole path.
+- **Take `--all` in `trm read`.** It prints the whole file, as `--raw` does. It was an unknown option.
+- **Stop recommending `delta`.** `trm stats --recommend` and the dashboard suggested turning on unchanged-read stubs, but `trm` cannot see when an agent cut its output, so a stub can stand for a file the agent never got.
+
+### Fixes
+
+- **Keep comments beside code in default reads.** `trm read` of a file with 81-260 lines, and `--minimal`, cut `let limit = 5; // seconds` to `let limit = 5;` with no notice, so units, version pins and warnings disappeared. Only lines that hold nothing but a comment are left out now, and those are counted in a notice, which `--max-lines` no longer cuts off. A block comment that begins or ends beside code is shown to its other end. `--aggressive` still strips comments beside code. In both, a `/*` that is never closed, such as `src/*.ts` in JSX text, no longer hides the rest of the file.
+- **Print every range and symbol `trm read` is asked for.** `trm read F -r 1-2 -r 10-11` printed only lines 10-11, and `-s a -s b` only `b`. Several ranges now come in the order asked for, each under a header such as `[L1-L2]`; one range is still the exact lines alone. A pipe or standard input takes one range.
+- **Never call a file "unchanged" that the agent was not shown.** With `delta = true`, a Claude Code subagent could get `[trm: unchanged since full read …]` for a file that only another agent of its session had read. Nothing is left out in Claude Code now, and reads sent to `/dev/null` or a file no longer count as shown. The setting is off by default.
+- **Give exact output to commands that read it as a file.** `cat <(trm git show)`, `diff <(trm git diff) …` and, in zsh, `trm git diff > >(grep x)` and `trm git diff > a > b` got trimmed output.
+- **Say when `trm git status` does not list untracked files.** With `-uno`, or `status.showUntrackedFiles` off, it said `(clean)` even with untracked files present. It now says `(no tracked changes)` and `untracked: not listed`. `-v` and `--show-stash`, whose output was dropped, run as Git itself, and with `status.showStash` on the number of stashes is shown.
+
 ## v0.3.40 — Safer Reads and Fairer Audits
 
 ### Changes

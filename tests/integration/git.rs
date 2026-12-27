@@ -30,10 +30,10 @@ fn compact_status_skips_git_dir_lookup_at_a_normal_repo_root() {
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
     let native_path = std::env::var("PATH").unwrap();
     for (cwd, explicit_git_dir, expected) in [
-        (repo.clone(), false, "status\n"),
-        (repo.join("nested"), false, "status\nrev-parse\n"),
-        (repo.clone(), true, "status\nrev-parse\n"),
-        (blocked.clone(), false, "status\nrev-parse\n"),
+        (repo.clone(), false, "status\nconfig\n"),
+        (repo.join("nested"), false, "status\nconfig\nrev-parse\n"),
+        (repo.clone(), true, "status\nconfig\nrev-parse\n"),
+        (blocked.clone(), false, "status\nconfig\nrev-parse\n"),
     ] {
         // A privileged process can traverse the fixture despite its mode.
         if cwd == blocked && fs::metadata(fake_git.join("refs/.")).is_ok() {
@@ -59,7 +59,10 @@ fn compact_status_skips_git_dir_lookup_at_a_normal_repo_root() {
             .unwrap();
         assert!(out.status.success(), "{:?}", out.stderr);
         assert!(String::from_utf8_lossy(&out.stdout).contains("bisect in progress"));
-        assert_eq!(fs::read_to_string(&trace).unwrap(), expected);
+        // The settings are read while the status runs
+        let trace = fs::read_to_string(&trace).unwrap();
+        let trace = trace.replace("config\nstatus\n", "status\nconfig\n");
+        assert_eq!(trace, expected);
     }
     fs::set_permissions(fake_git.join("refs"), fs::Permissions::from_mode(0o700)).unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -314,7 +317,8 @@ fn git_diff_trailing_all_and_raw_return_full_diff() {
     assert!(capped.status.success());
     let capped_s = String::from_utf8(capped.stdout).unwrap();
     assert!(
-        capped_s.contains("pass --all or --raw"),
+        capped_s
+            .ends_with("[trm: diff cut — full: `trm git --all diff -- ':(top,literal)big.txt'`]\n"),
         "expected cap hint: {capped_s}"
     );
     assert!(!capped_s.contains("added_line_150"));
@@ -363,7 +367,11 @@ fn git_diff_trailing_all_and_raw_return_full_diff() {
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap()
     };
-    assert_eq!(elsewhere(&[]), capped_s);
+    let command = format!("trm git --all -C {repo} diff");
+    assert_eq!(
+        elsewhere(&[]),
+        capped_s.replace("trm git --all diff", &command)
+    );
     assert_eq!(elsewhere(&["--raw"]), raw_s);
 
     let _ = fs::remove_dir_all(&dir);
@@ -614,6 +622,365 @@ fn git_forms_that_are_not_shortened_become_git_itself() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The command a cut diff names, run by a shell as written.
+#[cfg(unix)]
+#[test]
+fn a_cut_diff_names_the_command_that_shows_it_whole() {
+    let dir = temp_dir("git_cut_hint");
+    let git = |args: &[&str]| String::from_utf8(native(&dir, "git", args)).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "a@b"],
+        &["config", "user.name", "a"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        git(args);
+    }
+    let long = |word: &str| -> String { (0..200).map(|i| format!("{word} {i}\n")).collect() };
+    fs::create_dir_all(dir.join("web/a b")).unwrap();
+    let files = ["web/x.ts", "web/a b/y.ts", "top.txt", "Cargo.lock"];
+    for word in ["zero", "one", "two"] {
+        for file in files {
+            fs::write(dir.join(file), long(word)).unwrap();
+        }
+        fs::write(dir.join("small"), word).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", word]);
+    }
+    for file in files {
+        fs::write(dir.join(file), long("three")).unwrap();
+    }
+    let bin = std::path::Path::new(trm_bin()).parent().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let shell = |folder: &str, script: &str| {
+        let out = common::test_command("sh")
+            .env("PATH", &path)
+            .current_dir(dir.join(folder))
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let named = |out: &str| {
+        let (_, rest) = out
+            .rsplit_once("full: `")
+            .unwrap_or_else(|| panic!("{out}"));
+        rest.split_once("`]\n")
+            .unwrap_or_else(|| panic!("{out}"))
+            .0
+            .to_string()
+    };
+    for (folder, args, file, word) in [
+        ("", "diff -- web/x.ts", "web/x.ts", "three"),
+        ("web", "diff -- x.ts", "web/x.ts", "three"),
+        ("web", "diff x.ts", "web/x.ts", "three"),
+        ("", "diff HEAD~1 -- top.txt small", "top.txt", "three"),
+        ("", "diff HEAD~1 HEAD top.txt small", "top.txt", "two"),
+        (
+            "",
+            "diff HEAD~2 HEAD~1 -- web/x.ts small",
+            "web/x.ts",
+            "one",
+        ),
+        ("", "diff -- 'web/a b'", "web/a b/y.ts", "three"),
+        ("web", "diff HEAD^ HEAD -- '*y.ts'", "web/a b/y.ts", "two"),
+        ("", "diff -- Cargo.lock", "Cargo.lock", "three"),
+        ("", "show HEAD~1 -- top.txt small", "top.txt", "one"),
+        ("web", "show HEAD~1 -- ../Cargo.lock", "Cargo.lock", "one"),
+        ("web", "diff --relative -- x.ts", "x.ts", "three"),
+        ("", "-C web diff HEAD -- x.ts", "web/x.ts", "three"),
+        ("", "diff --no-prefix -- top.txt", "top.txt", "three"),
+    ] {
+        let cut = shell(folder, &format!("trm git {args}"));
+        assert!(!cut.contains(&format!("+{word} 199")), "{args}: {cut}");
+        assert!(!cut.contains("pass --all"), "{args}: {cut}");
+        let command = named(&cut);
+        let whole = shell(folder, &command);
+        assert!(whole.contains(file), "{args}: {command}: {whole:.300}");
+        for i in [0, 199] {
+            let line = format!("\n+{word} {i}\n");
+            assert!(whole.contains(&line), "{args}: {command}: {whole:.300}");
+        }
+        assert!(!whole.contains("[trm:"), "{command}: {whole}");
+    }
+    // Only the file that was cut
+    let one = named(&shell("", "trm git show HEAD~1 -- top.txt small"));
+    assert_eq!(one, "trm git --all show HEAD~1 -- ':(top,literal)top.txt'");
+    // Several: the agent puts in the one it needs
+    let several = named(&shell("web", "trm git show HEAD~1"));
+    assert_eq!(several, "trm git --all show HEAD~1 -- ':(top,literal)FILE'");
+    assert!(shell("web", &several.replace("FILE", "web/x.ts")).contains("+one 199"));
+
+    // `diff.relative` names files from the folder, where `:/` would find nothing
+    git(&["config", "diff.relative", "true"]);
+    let command = named(&shell("web", "trm git diff -- x.ts"));
+    assert!(shell("web", &command).contains("+three 199"), "{command}");
+    git(&["config", "--unset", "diff.relative"]);
+
+    // A renamed file on its own would be shown as a new one
+    git(&["checkout", "-q", "."]);
+    git(&["mv", "top.txt", "moved.txt"]);
+    let changed: String = (0..200)
+        .map(|i| format!("two {i}{}\n", if i < 80 { "!" } else { "" }))
+        .collect();
+    fs::write(dir.join("moved.txt"), changed).unwrap();
+    git(&["add", "."]);
+    let command = named(&shell("", "trm git diff --cached"));
+    let whole = shell("", &command);
+    assert!(
+        whole.contains("rename from top.txt") && whole.contains("+two 79!"),
+        "{command}: {whole}"
+    );
+    git(&["reset", "-q", "--hard"]);
+
+    // Names git's short `:/` would misread, some of them common at the root
+    let odd = [
+        "__init__.py",
+        "@types",
+        "!x",
+        "^car",
+        ":col",
+        "[id].ts",
+        "it's",
+        "-dash",
+    ];
+    for name in odd {
+        fs::write(dir.join(name), long("old")).unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-qm", "odd"]);
+    for name in odd {
+        fs::write(dir.join(name), long("new")).unwrap();
+        let command = named(&shell("web", "trm git diff"));
+        let whole = shell("web", &command);
+        assert!(
+            whole.starts_with(&format!("=== {name} ===\n")),
+            "{command}: {whole:.200}"
+        );
+        assert!(whole.contains("+new 199"), "{command}");
+        assert_eq!(whole.matches("=== ").count(), 1, "{command}");
+        git(&["checkout", "-q", "--", "."]);
+    }
+
+    // Git picks the commits of a `show` by its files, so these name the same command
+    fs::write(dir.join("other"), "x").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "other"]);
+    fs::write(dir.join("web/x.ts"), long("late")).unwrap();
+    git(&["commit", "-qam", "late"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "empty"]);
+    for args in [
+        "-1 --skip=1",
+        "-2",
+        "-n 2",
+        "--max-count=2",
+        "HEAD~2..HEAD",
+        "HEAD^^..",
+        "HEAD~1^!",
+    ] {
+        let command = named(&shell("", &format!("trm git show {args}")));
+        assert!(!command.contains(" -- "), "{args}: {command}");
+        let whole = shell("", &command);
+        assert!(
+            whole.contains("+late 199") && !whole.contains("+two"),
+            "{args}: {command}"
+        );
+    }
+    let range = named(&shell("", "trm git show -L1,190:web/x.ts HEAD~1"));
+    assert!(shell("", &range).contains("+late 189"), "{range}");
+    // A merge that kept its own side of a file: with that file named, git would leave out
+    // the commit that changed it
+    git(&["checkout", "-q", "-b", "side", "HEAD~1"]);
+    fs::write(dir.join("top.txt"), long("side")).unwrap();
+    git(&["commit", "-qam", "side"]);
+    git(&["checkout", "-q", "-"]);
+    git(&["merge", "-q", "-s", "ours", "-m", "ours", "side"]);
+    let merged = named(&shell("", "trm git show HEAD '^HEAD^^'"));
+    assert!(shell("", &merged).contains("+side 199"), "{merged}");
+    git(&["reset", "-q", "--hard", "HEAD^"]);
+
+    // Names git may not take back as it printed them
+    fs::write(dir.join("top.txt"), long("last")).unwrap();
+    let literal = "GIT_LITERAL_PATHSPECS=1; export GIT_LITERAL_PATHSPECS; ";
+    let command = named(&shell("", &format!("{literal}trm git diff")));
+    assert!(
+        shell("", &format!("{literal}{command}")).contains("+last 199"),
+        "{command}"
+    );
+    git(&["checkout", "-q", "--", "."]);
+    git(&["config", "core.quotePath", "false"]);
+    fs::write(dir.join("caf\u{e9}"), long("old")).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "accent"]);
+    let command = named(&shell("", "trm git show"));
+    assert_eq!(command, "trm git --all show");
+
+    // Input that can be read once is not in a command that could be run again
+    let once = shell(
+        "",
+        "cat web/x.ts | trm git diff --no-index - top.txt || true",
+    );
+    assert!(
+        once.ends_with("run it again as `trm git --all diff …`]\n"),
+        "{once}"
+    );
+    fs::write(dir.join("top.txt"), long("last")).unwrap();
+    let once = shell("", "echo top.txt | trm git diff -O/dev/stdin");
+    assert!(
+        once.ends_with("run it again as `trm git --all diff …`]\n"),
+        "{once}"
+    );
+    git(&["checkout", "-q", "--", "."]);
+
+    // A submodule's file has no path here
+    let sub = dir.join("lib");
+    fs::create_dir(&sub).unwrap();
+    let in_sub = |args: &[&str]| native(&sub, "git", args);
+    in_sub(&["init", "-q"]);
+    in_sub(&["config", "user.email", "a@b"]);
+    in_sub(&["config", "user.name", "a"]);
+    in_sub(&["config", "commit.gpgsign", "false"]);
+    for word in ["first", "second"] {
+        fs::write(sub.join("lib.c"), long(word)).unwrap();
+        in_sub(&["add", "."]);
+        in_sub(&["commit", "-qm", word]);
+        if word == "first" {
+            git(&["-c", "advice.addEmbeddedRepo=false", "add", "lib"]);
+            git(&["commit", "-qm", "lib"]);
+        }
+    }
+    git(&["config", "diff.submodule", "diff"]);
+    let command = named(&shell("", "trm git diff"));
+    assert!(shell("", &command).contains("+second 199"), "{command}");
+
+    // Without prefixes, `a/m b/m` is a move between two folders
+    fs::create_dir(dir.join("a")).unwrap();
+    fs::write(dir.join("a/m"), long("move")).unwrap();
+    git(&["add", "a"]);
+    git(&["commit", "-qm", "a"]);
+    fs::create_dir(dir.join("b")).unwrap();
+    git(&["mv", "a/m", "b/m"]);
+    let body = long("move").replacen("move", "moved", 80);
+    fs::write(dir.join("b/m"), body).unwrap();
+    git(&["add", "b"]);
+    git(&["config", "diff.noprefix", "true"]);
+    let command = named(&shell("", "trm git diff --cached"));
+    assert!(shell("", &command).contains("+moved 79"), "{command}");
+    git(&["config", "--unset", "diff.noprefix"]);
+    // Nothing cut, nothing said
+    assert!(!shell("", "trm git diff HEAD~1 -- small").contains("full:"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn git_status_does_not_call_unlisted_files_clean() {
+    let dir = temp_dir("git_status_unlisted");
+    let run = |program: &str, args: &[&str]| {
+        let mut command = common::test_command(program);
+        if program == "git" {
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        }
+        let out = command
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_GLOBAL", dir.join("none"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let trm = |args: &[&str]| run(trm_bin(), &[&["git", "status"], args].concat());
+    let git = |args: &[&str]| run("git", args);
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "a@b"]);
+    git(&["config", "user.name", "a"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    fs::write(dir.join("a"), "a\n").unwrap();
+    git(&["add", "a"]);
+    git(&["commit", "-qm", "one"]);
+    fs::write(dir.join("new"), "x").unwrap();
+
+    let unlisted = "branch: main (no tracked changes)\nuntracked: not listed\n";
+    let listed = "branch: main\nuntracked (1): new\n";
+    let off = [
+        &["-uno"][..],
+        &["--untracked-files=no"],
+        &["--untracked=false"],
+        &["-u0"],
+        &["-buno"],
+        &["-uall", "-uno"],
+        &["-u00"],
+        &["-uOff"],
+        &["--untracked-files="],
+    ];
+    let on = [
+        &[][..],
+        &["-u"],
+        &["-uno", "-uall"],
+        &["-uno", "--untracked-files"],
+        &["-uno", "--no-untracked-files"],
+        &["-unormal"],
+        &["-u1"],
+    ];
+    for args in off {
+        assert_eq!(trm(args), unlisted, "{args:?}");
+    }
+    for args in on {
+        assert_eq!(trm(args), listed, "{args:?}");
+    }
+    // A setting hides them as well, unless the command says otherwise
+    for value in ["no", "false", "Off", "0", "0x0", ""] {
+        git(&["config", "status.showUntrackedFiles", value]);
+        assert_eq!(trm(&[]), unlisted, "{value}");
+        // This one goes back to the setting
+        assert_eq!(trm(&["-uall", "--no-untracked-files"]), unlisted, "{value}");
+        assert_eq!(trm(&["-unormal"]), listed, "{value}");
+    }
+    git(&["config", "status.showUntrackedFiles", "all"]);
+    assert_eq!(trm(&[]), listed);
+    fs::write(dir.join("a"), "b\n").unwrap();
+    assert_eq!(
+        trm(&["-uno"]),
+        "branch: main\nmodified (1): M a\nuntracked: not listed\n"
+    );
+    fs::remove_file(dir.join("new")).unwrap();
+    git(&["checkout", "-q", "a"]);
+    assert_eq!(trm(&[]), "branch: main (clean)\n");
+
+    let path_after = &["--end-of-options", "-uno"];
+    assert_eq!(trm(path_after), "branch: main (clean)\n");
+
+    // A setting asks for the stash count
+    git(&["config", "status.showStash", "true"]);
+    assert_eq!(trm(&[]), "branch: main (clean)\n");
+    fs::write(dir.join("a"), "stashed\n").unwrap();
+    git(&["stash", "-q"]);
+    assert_eq!(trm(&[]), "branch: main (clean)\nstash: 1\n");
+    assert_eq!(trm(&["--no-show-stash"]), "branch: main (clean)\n");
+    git(&["config", "status.showStash", "false"]);
+    assert_eq!(trm(&[]), "branch: main (clean)\n");
+
+    // What the short form cannot show comes from git itself
+    fs::write(dir.join("a"), "staged\n").unwrap();
+    git(&["add", "a"]);
+    for (args, shown) in [
+        (&["-v"][..], "+staged"),
+        (&["-vv"], "+staged"),
+        (&["--verbose"], "+staged"),
+        (&["--verb"], "+staged"),
+        (&["-buno", "-v"], "+staged"),
+        (&["--show-stash"], "stash currently has 1 entry"),
+        (&["--show-st"], "stash currently has 1 entry"),
+    ] {
+        let native = git(&[&["status"], args].concat());
+        assert!(native.contains(shown), "{args:?}: {native}");
+        assert_eq!(trm(args), native, "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }

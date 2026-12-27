@@ -17,6 +17,7 @@ use crate::telemetry;
 
 const BINARY_SNIFF_BYTES: usize = 8192;
 const CHUNK_BYTES: usize = 64 * 1024;
+const SHORT_GAPS: &str = "[trm: short-gap omissions:";
 const NOT_UTF8_NOTICE: &str =
     "[trm: invalid UTF-8 shown as \u{fffd} — use 'trm cat' for exact bytes]";
 
@@ -105,6 +106,9 @@ fn log_identity(path: &str) -> (String, Language) {
 /// others.
 pub fn run(opts: &ReadOptions) -> Result<ExitCode, String> {
     let config = OnceCell::new();
+    if !opts.more_ranges.is_empty() {
+        return run_ranges(opts, &config);
+    }
     let multi = opts.paths.len() > 1;
     let mut code = ExitCode::SUCCESS;
     for (idx, path) in opts.paths.iter().enumerate() {
@@ -119,16 +123,59 @@ pub fn run(opts: &ReadOptions) -> Result<ExitCode, String> {
         let Err(error) = run_single(path, opts, &config) else {
             continue;
         };
-        // Output that cannot be written ends the read
-        if !multi || crate::output::write_failed() {
+        if !multi {
             return Err(error);
         }
-        // What was printed for the file comes before its error
-        crate::output::write_flush(b"")?;
-        eprintln!("trm read: {error}");
+        report_and_go_on(error)?;
         code = ExitCode::FAILURE;
     }
     Ok(code)
+}
+
+/// Several ranges of one file, in the order asked for and headed as several symbols are.
+fn run_ranges(opts: &ReadOptions, config: &OnceCell<ConfigSnapshot>) -> Result<ExitCode, String> {
+    let path = Path::new(&opts.paths[0]);
+    // macOS calls `/dev/stdin < file` a regular file, which is then read on from where the
+    // first range ended
+    if path
+        .metadata()
+        .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+        || path
+            .canonicalize()
+            .is_ok_and(|real| real.starts_with("/dev/fd"))
+    {
+        return Err(
+            "a pipe or standard input can be read once: ask for one --range that holds them all"
+                .into(),
+        );
+    }
+    let mut code = ExitCode::SUCCESS;
+    for (idx, range) in opts.range.iter().chain(&opts.more_ranges).enumerate() {
+        let gap = if idx == 0 { "" } else { "\n" };
+        let end = range.end.map(|end| format!("L{end}")).unwrap_or_default();
+        crate::output::write(format!("{gap}[L{}-{end}]\n", range.start).as_bytes())?;
+        let one = ReadOptions {
+            range: Some(*range),
+            more_ranges: Vec::new(),
+            ..opts.clone()
+        };
+        if let Err(error) = run_single(&opts.paths[0], &one, config) {
+            report_and_go_on(error)?;
+            code = ExitCode::FAILURE;
+        }
+    }
+    Ok(code)
+}
+
+/// Reports a part that failed, after what was printed for it. Output that cannot be written
+/// ends the read.
+fn report_and_go_on(error: String) -> Result<(), String> {
+    if crate::output::write_failed() {
+        return Err(error);
+    }
+    crate::output::write_flush(b"")?;
+    eprintln!("trm read: {error}");
+    Ok(())
 }
 
 fn run_single(
@@ -206,7 +253,8 @@ fn run_single(
         if let (Some(cache), Some(hash)) = (range_cache, input.hash) {
             let total_lines = input.total_lines.expect("fingerprinting scans to EOF");
             let snapshot = config.get().expect("range cache requires configuration");
-            let enabled = opts.delta || snapshot.settings.delta_ranges;
+            let enabled =
+                (opts.delta || snapshot.settings.delta_ranges) && !telemetry::session_is_shared();
             let now = telemetry::now_secs();
             let end = r.end.unwrap_or(total_lines).min(total_lines);
             let mut out_bytes = input.bytes.len();
@@ -511,7 +559,7 @@ fn run_single(
         }
     };
 
-    let delta_enabled = opts.delta || cfg.delta;
+    let delta_enabled = (opts.delta || cfg.delta) && !telemetry::session_is_shared();
     let delta_read = if eff_mode_label.is_none()
         && eff_mode == ReadMode::Raw
         && matches!(opts.mode, ReadMode::Auto | ReadMode::Raw)
@@ -541,7 +589,7 @@ fn run_single(
         })
     {
         let message = format!(
-            "[trm: unchanged since full read {}; use --raw to reprint]",
+            "[trm: unchanged since full read {} in this session; use --raw if you do not have it]",
             telemetry::fmt_age(since, now)
         );
         if message.len() + 1 < baseline_bytes {
@@ -1382,6 +1430,8 @@ fn apply_limits(output_lines: &mut Vec<String>, opts: &ReadOptions, apply_char_c
         }
     }
 
+    // The count of short gaps is not a line of the file, and holds for what is left too
+    let gaps = output_lines.pop_if(|line| line.starts_with(SHORT_GAPS));
     if let Some(cap) = opts.max_lines
         && output_lines.len() > cap
     {
@@ -1391,6 +1441,7 @@ fn apply_limits(output_lines: &mut Vec<String>, opts: &ReadOptions, apply_char_c
             "[trm: truncated {omitted} more lines (--max-lines {cap}) — use -r START-END]"
         ));
     }
+    output_lines.extend(gaps);
 }
 
 fn format_minified_lines(
@@ -1570,7 +1621,7 @@ fn format_filtered(items: Vec<FilteredItem>, line_numbers: bool) -> Vec<String> 
         })
         .collect();
     if short_gaps > 0 {
-        formatted.push(format!("[trm: short-gap omissions: {short_gaps}]"));
+        formatted.push(format!("{SHORT_GAPS} {short_gaps}]"));
     }
     formatted
 }

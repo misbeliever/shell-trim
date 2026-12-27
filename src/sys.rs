@@ -135,10 +135,151 @@ pub(crate) fn process(pid: u32) -> Option<(u32, String)> {
     Some((rest.split(' ').nth(1)?.parse().ok()?, name.to_string()))
 }
 
+/// The processes a process has started and that still run.
+#[cfg(target_os = "linux")]
+pub(crate) fn children(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .filter_map(|child| child.parse().ok())
+        .collect()
+}
+
+/// Whether a process can read the pipe whose writing end is `ours`.
+#[cfg(target_os = "linux")]
+pub(crate) fn reads_pipe(pid: u32, ours: Pipe) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    fds.flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|&fd| pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.1))
+        // Both ends have one name. The last octal digit of the flags is 1 for writing only
+        .any(|fd: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).is_ok_and(|info| {
+                info.lines()
+                    .any(|line| line.starts_with("flags:") && !line.ends_with('1'))
+            })
+        })
+}
+
+/// The descriptors a process was given as files: `/dev/fd/63` for the `<(…)` of a shell.
+/// `None` while it is becoming another program and has no arguments yet.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn fd_arguments(pid: u32) -> Option<Vec<u32>> {
+    let arguments = arguments(pid)?;
+    // `/dev/fd/63`, or `/proc/self/fd/63`
+    let fds = arguments
+        .windows(4)
+        .enumerate()
+        .filter(|(_, part)| part == b"/fd/")
+        .filter_map(|(at, _)| {
+            let number = &arguments[at + 4..];
+            let digits = number.iter().take_while(|b| b.is_ascii_digit()).count();
+            std::str::from_utf8(&number[..digits]).ok()?.parse().ok()
+        })
+        .collect();
+    Some(fds)
+}
+
+#[cfg(target_os = "linux")]
+fn arguments(pid: u32) -> Option<Vec<u8>> {
+    let arguments = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or(vec![0]);
+    (!arguments.is_empty()).then_some(arguments)
+}
+
+/// The arguments of a process, with its path before them and its environment after them.
+#[cfg(target_os = "macos")]
+fn arguments(pid: u32) -> Option<Vec<u8>> {
+    unsafe extern "C" {
+        fn sysctl(
+            name: *mut i32,
+            name_len: u32,
+            old: *mut u8,
+            old_len: *mut usize,
+            new: *mut u8,
+            new_len: usize,
+        ) -> i32;
+    }
+    const CTL_KERN: i32 = 1;
+    const KERN_PROCARGS2: i32 = 49;
+    const ARG_MAX: usize = 1024 * 1024;
+    const EIO: i32 = 5;
+    let mut name = [CTL_KERN, KERN_PROCARGS2, pid as i32];
+    let mut buffer = vec![0u8; ARG_MAX];
+    let mut size = buffer.len();
+    // SAFETY: the name holds the length given, the buffer is writable for `size` bytes, and
+    // nothing is set.
+    let status = unsafe {
+        sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            buffer.as_mut_ptr(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        // Any other error, such as a refusal, says nothing about the process
+        let becoming_another = std::io::Error::last_os_error().raw_os_error() == Some(EIO);
+        return (!becoming_another).then(Vec::new);
+    }
+    buffer.truncate(size);
+    Some(buffer)
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    fn proc_listpids(kind: u32, info: u32, buffer: *mut u32, size: i32) -> i32;
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut u8, size: i32) -> i32;
     fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buffer: *mut u8, size: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn children(pid: u32) -> Vec<u32> {
+    const PROC_PPID_ONLY: u32 = 6;
+    let mut pids = [0u32; 256];
+    // SAFETY: the buffer is writable and its size in bytes is passed.
+    let bytes = unsafe {
+        proc_listpids(
+            PROC_PPID_ONLY,
+            pid,
+            pids.as_mut_ptr(),
+            size_of_val(&pids) as i32,
+        )
+    };
+    let count = usize::try_from(bytes).unwrap_or(0) / size_of::<u32>();
+    pids.into_iter()
+        .take(count)
+        .filter(|&pid| pid > 0)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reads_pipe(pid: u32, ours: Pipe) -> bool {
+    const PROC_PIDLISTFDS: i32 = 1;
+    const PROX_FDTYPE_PIPE: u32 = 6;
+    // struct proc_fdinfo: a descriptor and its type
+    let mut fds = [[0u32; 2]; 1024];
+    let Ok(id) = pid.try_into() else {
+        return false;
+    };
+    // SAFETY: the buffer is writable, aligned for the struct, and its size is passed.
+    let bytes = unsafe {
+        proc_pidinfo(
+            id,
+            PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            size_of_val(&fds) as i32,
+        )
+    };
+    let count = usize::try_from(bytes).unwrap_or(0) / size_of::<[u32; 2]>();
+    fds.iter()
+        .take(count)
+        .filter(|[_, kind]| *kind == PROX_FDTYPE_PIPE)
+        .any(|&[fd, _]| pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.1))
 }
 
 #[cfg(target_os = "macos")]
@@ -191,6 +332,21 @@ pub(crate) fn process(pid: u32) -> Option<(u32, String)> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn pipe_at(_: u32, _: u32) -> Option<Pipe> {
     None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn children(_: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn reads_pipe(_: u32, _: Pipe) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn fd_arguments(_: u32) -> Option<Vec<u32>> {
+    Some(Vec::new())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

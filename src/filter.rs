@@ -38,7 +38,7 @@ pub fn filter_lines(
             strength,
             &mut verbatim,
         ),
-        CommentStyle::Sql => strip_sql_comments(lines, start_line_num, &mut verbatim),
+        CommentStyle::Sql => strip_sql_comments(lines, start_line_num, strength, &mut verbatim),
         CommentStyle::None => lines
             .iter()
             .enumerate()
@@ -203,6 +203,8 @@ fn strip_slash_comments(
 ) -> Vec<(usize, Option<String>)> {
     let mut scanner = Scanner::new(lang);
     let mut results = Vec::with_capacity(lines.len());
+    // The line on which the open block comment began
+    let mut comment_start: Option<usize> = None;
     for (idx, line) in lines.iter().enumerate() {
         let line_num = start_line_num + idx;
         let started_in_text = scanner.in_text() || scanner.in_interpolation();
@@ -222,13 +224,56 @@ fn strip_slash_comments(
         if started_in_text || scanner.in_text() || scanner.in_interpolation() {
             verbatim.insert(line_num);
             results.push((line_num, Some(line.to_string())));
-            continue;
+        } else {
+            results.push((line_num, shown(line, out, strength)));
         }
-        out.truncate(out.trim_end().len());
-        let dropped = out.trim().is_empty() && !line.trim().is_empty();
-        results.push((line_num, (!dropped).then_some(out)));
+        if scanner.in_comment() {
+            comment_start.get_or_insert(idx);
+        } else if let Some(start) = comment_start.take() {
+            keep_comment_beside_code(&mut results[start..], &lines[start..], strength);
+        }
+    }
+    if let Some(start) = comment_start {
+        restore(&mut results[start..], &lines[start..]);
     }
     results
+}
+
+/// A block comment that shares its first or last line with code is shown to its other end:
+/// one of its marks alone would make comment of the code after it, or code of its text.
+/// `rows` are the lines of the comment.
+fn keep_comment_beside_code(
+    rows: &mut [(usize, Option<String>)],
+    lines: &[&str],
+    strength: FilterStrength,
+) {
+    let any_shown = rows
+        .iter()
+        .any(|(_, text)| text.as_ref().is_some_and(|text| !text.trim().is_empty()));
+    if strength == FilterStrength::Minimal && any_shown {
+        restore(rows, lines);
+    }
+}
+
+/// Shows lines as the file has them. Also used for a comment that never ends: what looked
+/// like its start may be text, and it would hide the rest of the file.
+fn restore(rows: &mut [(usize, Option<String>)], lines: &[&str]) {
+    for ((_, text), line) in rows.iter_mut().zip(lines) {
+        *text = Some(line.to_string());
+    }
+}
+
+/// What is shown of a line that reads `code` without its comments. A minimal read leaves
+/// out whole lines, which the gaps it reports count, and never part of one.
+fn shown(line: &str, code: String, strength: FilterStrength) -> Option<String> {
+    if code.trim().is_empty() && !line.trim().is_empty() {
+        return None;
+    }
+    let shown = match strength {
+        FilterStrength::Minimal => line,
+        FilterStrength::Aggressive => &code,
+    };
+    Some(shown.trim_end().to_string())
 }
 
 fn strip_hash_comments(
@@ -556,12 +601,7 @@ fn strip_hash_comments(
             continue;
         }
 
-        let trimmed_end = out.trim_end().to_string();
-        if orig_has_non_ws && trimmed_end.trim().is_empty() {
-            results.push((line_num, None));
-        } else {
-            results.push((line_num, Some(trimmed_end)));
-        }
+        results.push((line_num, shown(raw_line, out, strength)));
     }
 
     results
@@ -1004,6 +1044,7 @@ fn delimiter_command(line: &str) -> Option<&str> {
 fn strip_sql_comments(
     lines: &[&str],
     start_line_num: usize,
+    strength: FilterStrength,
     verbatim: &mut HashSet<usize>,
 ) -> Vec<(usize, Option<String>)> {
     let mut results: Vec<(usize, Option<String>)> = Vec::with_capacity(lines.len());
@@ -1042,30 +1083,30 @@ fn strip_sql_comments(
             results.push((line_num, raw()));
             continue;
         }
-        match scans[0].state {
-            SqlState::BlockComment(_) if !in_comment => comment_start = Some(results.len()),
-            SqlState::BlockComment(_) => {}
-            _ => comment_start = None,
-        }
+        let ended = match scans[0].state {
+            SqlState::BlockComment(_) => {
+                comment_start.get_or_insert(results.len());
+                None
+            }
+            _ => comment_start.take(),
+        };
         if started_in_text || scans[0].in_text() {
             verbatim.insert(line_num);
             results.push((line_num, raw()));
         } else if standard != other {
             results.push((line_num, raw()));
         } else {
-            let mut out = standard;
-            out.truncate(out.trim_end().len());
-            let dropped = out.trim().is_empty() && !line.trim().is_empty();
-            results.push((line_num, (!dropped).then_some(out)));
+            results.push((line_num, shown(line, standard, strength)));
+        }
+        if let Some(start) = ended {
+            keep_comment_beside_code(&mut results[start..], &lines[start..], strength);
         }
         if scans[0].state == SqlState::Code && opens_copy_data(line) {
             copy_data = true;
         }
     }
     if let Some(start) = comment_start {
-        for (num, text) in &mut results[start..] {
-            *text = Some(lines[*num - start_line_num].to_string());
-        }
+        restore(&mut results[start..], &lines[start..]);
     }
 
     results
@@ -1085,6 +1126,47 @@ mod tests {
             .collect()
     }
 
+    /// The lines without their comments, as an aggressive read shows them. A minimal read
+    /// shows each of these lines whole.
+    fn code_lines(lang: Language, lines: &[&str]) -> Vec<String> {
+        assert_minimal_keeps_whole_lines(lang, lines);
+        kept_lines(&filter_lines(lines, 1, lang, FilterStrength::Aggressive))
+    }
+
+    /// Everything a minimal read shows is a line as the file has it, and no line that is
+    /// only an ordinary comment (`DROP`) is shown.
+    fn assert_minimal_keeps_whole_lines(lang: Language, lines: &[&str]) {
+        let shown = |strength| -> Vec<(usize, String)> {
+            filter_lines(lines, 1, lang, strength)
+                .into_iter()
+                .filter_map(|item| match item {
+                    FilteredItem::Line { num, text } => Some((num, text)),
+                    FilteredItem::Omitted { .. } => None,
+                })
+                .collect()
+        };
+        let (minimal, code) = (
+            shown(FilterStrength::Minimal),
+            shown(FilterStrength::Aggressive),
+        );
+        for (num, _) in &code {
+            assert!(minimal.iter().any(|line| line.0 == *num), "line {num}");
+        }
+        for (num, text) in minimal {
+            let source = lines[num - 1];
+            assert!(
+                text == source
+                    || text == source.trim_end()
+                    || text == truncate_long_line(source.trim_end().to_string()),
+                "line {num}: {text}"
+            );
+            assert!(
+                !text.contains("DROP") || code.iter().any(|line| line.0 == num),
+                "line {num}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn rust_raw_strings_lifetimes_and_doc_comments() {
         let lines = [
@@ -1102,15 +1184,18 @@ mod tests {
         assert!(min_text.contains("//! Module doc kept in minimal"));
         assert!(min_text.contains("/// Function doc kept in minimal"));
         assert!(!min_text.contains("regular comment stripped"));
-        assert!(!min_text.contains("trailing comment"));
-        assert!(min_text.contains("pub fn parse<'a>(s: &'a str) -> &'a str {"));
-        assert!(min_text.contains("r#\"// not a comment /* also not */\"#"));
-        assert!(min_text.contains("let empty =  s;"));
+        assert!(
+            min_text.contains(lines[3..].join("\n").as_str()),
+            "{min_text}"
+        );
 
         let agg = filter_lines(&lines, 1, Language::Rust, FilterStrength::Aggressive);
         let agg_text = kept_lines(&agg).join("\n");
         assert!(!agg_text.contains("Module doc"));
         assert!(!agg_text.contains("Function doc"));
+        assert!(!agg_text.contains("trailing comment"));
+        assert!(agg_text.contains("pub fn parse<'a>(s: &'a str) -> &'a str {"));
+        assert!(agg_text.contains("let empty =  s;"));
         assert!(agg_text.contains("r#\"// not a comment /* also not */\"#"));
     }
 
@@ -1126,7 +1211,7 @@ mod tests {
             "return re;",
         ];
         let items = filter_lines(&lines, 1, Language::TypeScript, FilterStrength::Minimal);
-        let text = kept_lines(&items).join("\n");
+        let text = code_lines(Language::TypeScript, &lines).join("\n");
         assert!(
             text.contains("const re = /https?:\\/\\/[a-z/]+/g;"),
             "got: {text}"
@@ -1147,14 +1232,12 @@ mod tests {
 
     /// Lines of code whose strings look like comments, and comments beside them.
     fn assert_code_kept(lang: Language, lines: &[&str]) {
-        for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
-            let text = kept_lines(&filter_lines(lines, 1, lang, strength)).join("\n");
-            for line in lines {
-                let code = line.split("// DROP").next().unwrap().trim_end();
-                assert!(text.contains(code), "{strength:?} {code}\n{text}");
-            }
-            assert!(!text.contains("DROP"), "{strength:?}\n{text}");
+        let text = code_lines(lang, lines).join("\n");
+        for line in lines {
+            let code = line.split("// DROP").next().unwrap().trim_end();
+            assert!(text.contains(code), "{code}\n{text}");
         }
+        assert!(!text.contains("DROP"), "{text}");
     }
 
     #[test]
@@ -1194,8 +1277,7 @@ mod tests {
             "const kept = 1;",
         ];
         for lang in [Language::JavaScript, Language::TypeScript] {
-            let items = filter_lines(&lines, 1, lang, FilterStrength::Minimal);
-            let text = kept_lines(&items).join("\n");
+            let text = code_lines(lang, &lines).join("\n");
             assert!(text.contains("'https://example.com/api';"), "got: {text}");
             assert!(!text.contains("drop me"), "got: {text}");
             assert!(text.contains("'src/**/*.ts';"), "got: {text}");
@@ -1213,8 +1295,7 @@ mod tests {
             "   block comment */",
             "FROM users; -- trailing",
         ];
-        let items = filter_lines(&lines, 1, Language::Sql, FilterStrength::Minimal);
-        let text = kept_lines(&items).join("\n");
+        let text = code_lines(Language::Sql, &lines).join("\n");
         assert!(!text.contains("header comment"));
         assert!(!text.contains("inline block"));
         assert!(!text.contains("multi-line"));
@@ -1241,9 +1322,8 @@ mod tests {
             "------------------------------",
             "SELECT 5 - -3; -- DROP",
         ];
-        let items = filter_lines(&lines, 1, Language::Sql, FilterStrength::Minimal);
         assert_eq!(
-            kept_lines(&items),
+            code_lines(Language::Sql, &lines),
             [
                 r#"INSERT INTO "audit--log" (msg) VALUES (1);"#,
                 "SELECT $$ -- inside dollar quote $$;",
@@ -1284,25 +1364,14 @@ mod tests {
             "SELECT 2;",
         ];
         assert_bodies_kept(Language::Sql, &lines, &[1, 2]);
-        let items = filter_lines(&lines, 1, Language::Sql, FilterStrength::Minimal);
-        assert_eq!(kept_lines(&items)[2..], ["SELECT 1;", "SELECT 2;"]);
+        assert_eq!(
+            code_lines(Language::Sql, &lines)[2..],
+            ["SELECT 1;", "SELECT 2;"]
+        );
     }
 
     fn sql_kept(lines: &[&str]) -> Vec<String> {
-        let min = kept_lines(&filter_lines(
-            lines,
-            1,
-            Language::Sql,
-            FilterStrength::Minimal,
-        ));
-        let agg = kept_lines(&filter_lines(
-            lines,
-            1,
-            Language::Sql,
-            FilterStrength::Aggressive,
-        ));
-        assert_eq!(min, agg, "{lines:?}");
-        min
+        code_lines(Language::Sql, lines)
     }
 
     #[test]
@@ -1551,8 +1620,9 @@ mod tests {
         assert!(min_text.contains("# TODO: keep in minimal"));
         assert!(min_text.contains("# FIXME: also keep in minimal"));
         assert!(min_text.contains("# not a comment inside triple single quotes"));
-        assert!(min_text.contains("x = 1"));
-        assert!(!min_text.contains("trailing comment"));
+        assert!(min_text.contains("x = 1  # trailing comment"));
+        let code = code_lines(Language::Python, &lines);
+        assert_eq!(code.last().unwrap(), "x = 1");
     }
 
     #[test]
@@ -1573,43 +1643,34 @@ mod tests {
             "\"\"\"",
             "y = 1  # DROP",
         ];
-        let kept = |strength| kept_lines(&filter_lines(&lines, 1, Language::Python, strength));
-        for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
-            assert_eq!(
-                kept(strength),
-                [
-                    "x = f\"{\"#\"} keep\"",
-                    "y = f'{d['k']} #1'",
-                    "z = rf\"{a!r:>{w}} {{#}}\" + F'{f\"{'#'}\"}'",
-                    // A quote in a format spec is beyond the reader: kept whole
-                    "t = f\"{x:'#'}\"",
-                    "u = 1",
-                    "elif_ = \"#\"",
-                    "w = f\"{a:'>3}\" + h('}') + \"  #  not comment\"",
-                    "z = rf\"\\{d[\"#\"]}\"",
-                    "n = f\"\\N{BULLET} {x:#x} {y!r:>{w}} {a != b}\"",
-                    "HELP = f\"{v:'>3}\" + \"\"\"",
-                    "# Usage",
-                    "#   tool run --fast",
-                    "\"\"\"",
-                    "y = 1",
-                ],
-                "{strength:?}"
-            );
-        }
+        assert_eq!(
+            code_lines(Language::Python, &lines),
+            [
+                "x = f\"{\"#\"} keep\"",
+                "y = f'{d['k']} #1'",
+                "z = rf\"{a!r:>{w}} {{#}}\" + F'{f\"{'#'}\"}'",
+                // A quote in a format spec is beyond the reader: kept whole
+                "t = f\"{x:'#'}\"",
+                "u = 1",
+                "elif_ = \"#\"",
+                "w = f\"{a:'>3}\" + h('}') + \"  #  not comment\"",
+                "z = rf\"\\{d[\"#\"]}\"",
+                "n = f\"\\N{BULLET} {x:#x} {y!r:>{w}} {a != b}\"",
+                "HELP = f\"{v:'>3}\" + \"\"\"",
+                "# Usage",
+                "#   tool run --fast",
+                "\"\"\"",
+                "y = 1",
+            ]
+        );
     }
 
     #[test]
     fn deeply_nested_f_strings_do_not_overflow_the_stack() {
         let line = format!("x = {}", "f\"{".repeat(200_000));
         let lines = [line.as_str(), "y = 1  # c"];
-        let kept = kept_lines(&filter_lines(
-            &lines,
-            1,
-            Language::Python,
-            FilterStrength::Minimal,
-        ));
-        assert_eq!(kept, [line.as_str(), "y = 1"]);
+        let kept = code_lines(Language::Python, &lines);
+        assert!(kept == [line.as_str(), "y = 1"]);
     }
 
     #[test]
@@ -1634,6 +1695,8 @@ mod tests {
 
     /// Every body line must come through untouched, comments around it must not.
     fn assert_bodies_kept(lang: Language, lines: &[&str], body: &[usize]) {
+        let text = code_lines(lang, lines).join("\n");
+        assert!(!text.contains("DROP"), "{text}");
         for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
             let items = filter_lines(lines, 1, lang, strength);
             for &num in body {
@@ -1643,8 +1706,6 @@ mod tests {
                 });
                 assert_eq!(kept, Some(lines[num - 1]), "{strength:?} line {num}");
             }
-            let text = kept_lines(&items).join("\n");
-            assert!(!text.contains("DROP"), "{strength:?}:\n{text}");
         }
     }
 
@@ -1907,8 +1968,7 @@ mod tests {
             r"echo c\\ # DROP: the backslash is escaped, the space is real",
         ];
         assert_bodies_kept(Language::Shell, &lines, &[1, 2]);
-        let items = filter_lines(&lines, 1, Language::Shell, FilterStrength::Minimal);
-        assert_eq!(kept_lines(&items)[2], r"echo c\\");
+        assert_eq!(code_lines(Language::Shell, &lines)[2], r"echo c\\");
     }
 
     #[test]

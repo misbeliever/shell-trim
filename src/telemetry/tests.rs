@@ -534,51 +534,21 @@ fn delta_recommendation_requires_enough_stubs_and_raw_followups() {
     }
 }
 
+/// trm cannot see whether an agent got the file it would call unchanged.
 #[test]
-fn recommends_delta_for_repeated_qualifying_activity() {
+fn never_recommends_turning_delta_on() {
     let config = ConfigSnapshot::fixture(Config::default());
     let read = Event {
         config_profiles: config.trial_profiles(["outline", "delta"]),
         ..delta_fixture_event()
     };
-    let mut repeats = vec![read.clone(); 6];
-    repeats[0].req_mode = "raw".into();
-    repeats[5].ts += crate::read_delta::TTL_SECS;
     let snap = StatsSnapshot::default();
-    let recommends_delta = |events: &[Event], enabled| {
-        let config = ConfigSnapshot::fixture(Config {
-            delta: enabled,
-            ..Config::default()
-        });
-        collect_recommendations(events, &snap, &config, &Default::default())
-            .actions
-            .iter()
-            .any(|hint| {
-                hint.next_step
-                    .as_deref()
-                    .is_some_and(|step| step.contains("trm delta on"))
-            })
-    };
-    assert!(recommends_delta(&repeats, false));
-    let delta = collect_recommendations(&repeats, &snap, &config, &Default::default())
-        .actions
-        .into_iter()
-        .find(|hint| {
-            hint.next_step
+    let report = collect_recommendations(&vec![read; 50], &snap, &config, &Default::default());
+    assert!(report.actions.iter().all(|hint| {
+        !hint.title.to_lowercase().contains("delta")
+            && hint
+                .next_step
                 .as_deref()
-                .is_some_and(|step| step.contains("trm delta on"))
-        })
-        .unwrap();
-    assert!(
-        delta
-            .evidence
-            .contains("5 of 5 eligible automatic full reads repeated at the same size")
-    );
-    assert!(!recommends_delta(&repeats, true));
-    assert!(!recommends_delta(&repeats[..5], false));
-    repeats[5].ts += 1;
-    assert!(!recommends_delta(&repeats, false));
-    repeats[5].ts -= 1;
-    repeats[2].path = "AGENTS.md".into();
-    assert!(!recommends_delta(&repeats, false));
+                .is_none_or(|s| !s.contains("delta"))
+    }));
 }

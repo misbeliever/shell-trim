@@ -154,6 +154,27 @@ pub(crate) fn stdout_is_saved() -> bool {
     file.metadata().is_ok_and(|meta| meta.is_file()) && !is_agent_capture(&file)
 }
 
+/// Whether stdout is `/dev/null` or a device like it: nobody sees what is printed.
+#[cfg(unix)]
+pub(crate) fn stdout_is_discarded() -> bool {
+    use std::io::IsTerminal;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    let stdout = io::stdout();
+    !stdout.is_terminal()
+        && stdout
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).metadata())
+            .is_ok_and(|meta| meta.file_type().is_char_device())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stdout_is_discarded() -> bool {
+    false
+}
+
 /// Whether stdout is a pipe that the agent is not known to read itself: `trm … | grep`,
 /// `x=$(trm …)`. A shell gives such a command another output than its own, while a command
 /// the agent reads shares it with every shell above. In doubt, another command reads it.
@@ -172,6 +193,8 @@ pub(crate) fn stdout_feeds_a_command() -> bool {
     let Some(ours) = crate::sys::pipe_at(std::process::id(), 1) else {
         return true;
     };
+    let reads_ours = |pid, fd| crate::sys::pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.1);
+    let mut sharing = vec![std::process::id()];
     let mut pid = std::os::unix::process::parent_id();
     // More than any real chain of shells and wrappers
     for _ in 0..32 {
@@ -184,9 +207,22 @@ pub(crate) fn stdout_feeds_a_command() -> bool {
             "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "busybox"
         );
         if !shares {
-            // Some shells become the last command of a pipeline, which then reads from us
-            return is_shell || crate::sys::pipe_at(pid, 0).is_some_and(|pipe| pipe.0 == ours.1);
+            // A shell can become the last command it runs, and is then no longer above us:
+            // the last one of a pipeline reads from us, `cat <(trm …)` was given our output
+            // as a file, and in `trm … > >(cat)` the reader is a child of what became trm,
+            // on any descriptor
+            return is_shell
+                || reads_ours(pid, 0)
+                // Without arguments it is becoming another program, which an agent never does
+                || crate::sys::fd_arguments(pid)
+                    .is_none_or(|fds| fds.into_iter().any(|fd| reads_ours(pid, fd)))
+                || sharing
+                    .into_iter()
+                    .flat_map(crate::sys::children)
+                    // It can move the pipe to its standard input while we look
+                    .any(|child| crate::sys::reads_pipe(child, ours) || reads_ours(child, 0));
         }
+        sharing.push(pid);
         pid = parent;
     }
     true

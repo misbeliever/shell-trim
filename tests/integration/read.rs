@@ -283,13 +283,13 @@ fn sql_reads_keep_strings_and_quoted_names_whole() {
         "COMMENT ON TABLE imports IS 'Loads files",
         "matching data/*.csv from the bucket';",
     ];
-    let mut src = String::from("-- DROP header\n");
+    let mut src = String::from("-- DROP: a header long enough to be worth a notice\n");
     for line in keep {
         src.push_str(line);
         src.push('\n');
     }
     for i in 0..100 {
-        src.push_str(&format!("SELECT {i}; -- DROP {i}\n"));
+        src.push_str(&format!("SELECT {i}; -- note {i}\n"));
     }
     fs::write(&file, &src).unwrap();
 
@@ -301,7 +301,7 @@ fn sql_reads_keep_strings_and_quoted_names_whole() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     let expected: String = keep.iter().map(|line| format!("{line}\n")).collect();
     assert!(stdout.starts_with(&expected), "{stdout}");
-    assert!(stdout.contains("SELECT 99;\n"), "{stdout}");
+    assert!(stdout.contains("SELECT 99; -- note 99\n"), "{stdout}");
     assert!(!stdout.contains("DROP"), "{stdout}");
     assert!(!stdout.contains("lines omitted"), "{stdout}");
 
@@ -664,7 +664,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
     let sw_s = String::from_utf8(sw.stdout).unwrap();
     assert!(sw_s.contains("keep // and /* inside raw */"), "got: {sw_s}");
     assert!(!sw_s.contains("strip me"));
-    assert!(!sw_s.contains("trailing"));
+    assert!(sw_s.contains("let b = 2 // trailing\n"));
 
     // Rust raw string r#"..."# containing // and /*
     let rs_file = dir.join("raw.rs");
@@ -694,7 +694,7 @@ fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
         .unwrap();
     let js_s = String::from_utf8(js.stdout).unwrap();
     assert!(js_s.contains("/https?:\\/\\/[a-z/*]+/gi;"), "got: {js_s}");
-    assert!(!js_s.contains("// inline"));
+    assert!(js_s.contains("gi; // inline\n"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2252,8 +2252,7 @@ fn lines_already_shown_are_never_left_out_of_a_pipe() {
     )
     .unwrap();
     let run = |shell: &str, session: &str, script: &str| {
-        let out = Command::new(shell)
-            .env("TRM_NO_TELEMETRY", "1")
+        let out = common::test_command(shell)
             .env("TRM_HOME", &dir)
             .env("TRM_CONFIG", dir.join("config.toml"))
             .env("TRM_SESSION", session)
@@ -2400,11 +2399,11 @@ fn kotlin_string_templates_hold_code_not_comments() {
     };
     let minimal = read(&["--minimal"]);
     assert!(
-        minimal.contains("    val s = \"${a + \"/*\"}\"\n"),
+        minimal.contains("    val s = \"${a + \"/*\"}\" // why\n"),
         "{minimal}"
     );
     assert!(
-        minimal.contains("    val raw = \"\"\"C:\\path\\\"\"\"\n"),
+        minimal.contains("    val raw = \"\"\"C:\\path\\\"\"\" // raw\n"),
         "{minimal}"
     );
     for n in 1..=31 {
@@ -2510,5 +2509,307 @@ fn a_read_of_several_files_stops_when_its_output_is_closed() {
     assert!(out.status.success());
     assert!(out.stderr.is_empty(), "{out:?}");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unchanged_note_stands_only_for_a_file_the_agent_was_shown() {
+    let dir = temp_dir("delta_not_shown");
+    fs::write(
+        dir.join("config.toml"),
+        "[read]\ndelta = true\ndelta_ranges = true\n",
+    )
+    .unwrap();
+    let content: String = (1..=60)
+        .map(|i| format!("line {i} of the notes\n"))
+        .collect();
+    fs::write(dir.join("notes.txt"), &content).unwrap();
+    let command = |session: &str, args: &[&str]| {
+        let mut command = trm_command();
+        command
+            .current_dir(&dir)
+            .env("TRM_HOME", &dir)
+            .env("TRM_CONFIG", dir.join("config.toml"))
+            .env_remove("TRM_SESSION")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_SESSION_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env(session, "one")
+            .args(args);
+        command
+    };
+    let run = |session: &str, args: &[&str]| {
+        String::from_utf8(command(session, args).output().unwrap().stdout).unwrap()
+    };
+    let part: String = content.split_inclusive('\n').take(30).collect();
+
+    // Claude Code gives its subagents the session of the agent that started them
+    for session in ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"] {
+        for args in [
+            &["read", "notes.txt"][..],
+            &["read", "--delta", "notes.txt"],
+        ] {
+            for _ in 0..2 {
+                assert_eq!(run(session, args), content, "{session} {args:?}");
+            }
+        }
+        run(session, &["read", "-r", "1-20", "notes.txt"]);
+        assert_eq!(run(session, &["read", "-r", "1-30", "notes.txt"]), part);
+    }
+
+    // Also with the id of the agent that started Claude Code, or one set by hand
+    for id in ["CODEX_THREAD_ID", "TRM_SESSION"] {
+        for args in [
+            &["read", "notes.txt"][..],
+            &["read", "-r", "1-30", "notes.txt"],
+        ] {
+            for _ in 0..2 {
+                let out = command(id, args).env("CLAUDECODE", "1").output().unwrap();
+                assert!(!String::from_utf8_lossy(&out.stdout).contains("[trm:"));
+            }
+        }
+        fs::remove_dir_all(dir.join(".cache")).unwrap();
+    }
+    // What Claude Code was shown, the agent that started it was not
+    for args in [
+        &["read", "--raw", "notes.txt"][..],
+        &["read", "-r", "1-20", "notes.txt"],
+    ] {
+        command("CODEX_THREAD_ID", args)
+            .env("CLAUDECODE", "1")
+            .output()
+            .unwrap();
+    }
+    assert_eq!(
+        run("CODEX_THREAD_ID", &["read", "-r", "1-30", "notes.txt"]),
+        part
+    );
+    assert_eq!(run("CODEX_THREAD_ID", &["read", "notes.txt"]), content);
+    fs::remove_dir_all(dir.join(".cache")).unwrap();
+
+    // Nobody saw what went to /dev/null or a file
+    let saved = || std::fs::File::create(dir.join("saved")).unwrap();
+    let null = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap()
+    };
+    for args in [&["read", "notes.txt"][..], &["read", "--raw", "notes.txt"]] {
+        for sink in [null(), saved()] {
+            command("CODEX_THREAD_ID", args)
+                .stdout(sink)
+                .status()
+                .unwrap();
+            command("CODEX_THREAD_ID", &["read", "-r", "1-20", "notes.txt"])
+                .stdout(null())
+                .status()
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        run("CODEX_THREAD_ID", &["read", "-r", "1-30", "notes.txt"]),
+        part
+    );
+    assert_eq!(run("CODEX_THREAD_ID", &["read", "notes.txt"]), content);
+    // The note says what to do if the first output was cut
+    let note = run("CODEX_THREAD_ID", &["read", "notes.txt"]);
+    assert!(note.contains("use --raw if you do not have it"), "{note}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_reads_keep_a_comment_beside_code() {
+    let dir = temp_dir("trailing_comments");
+    for (name, line, alone) in [
+        ("a.rs", "let limit = 5; // seconds", "// alone"),
+        (
+            "b.ts",
+            "const wait = 120; /* 2 min */ // not 3",
+            "/* alone */",
+        ),
+        ("c.py", "x = 1  # must stay 1", "# alone"),
+        ("d.sh", "sleep 5 # let it settle", "# alone"),
+        (
+            "e.yml",
+            "- uses: actions/checkout@08c6903 # v5.0.0",
+            "# alone",
+        ),
+        ("f.toml", "retries = 3 # see the runbook", "# alone"),
+        ("g.sql", "select 1; -- one row", "-- alone"),
+        ("h.kt", "val a = 1 // unit: ms", "// alone"),
+    ] {
+        // Whole lines of comments are what makes this mode worth it, and they are counted
+        let block = format!("{}\n", alone.replace("alone", "a line of its own")).repeat(4);
+        let source = format!("{line}\n{}{block}{line}\n", format!("{line}\n").repeat(99));
+        fs::write(dir.join(name), &source).unwrap();
+        for args in [&["read", name][..], &["read", "--minimal", name]] {
+            let out = trm_command().current_dir(&dir).args(args).output().unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let expected = source.replace(&block, "… (4 lines omitted: L101-L104)\n");
+            assert_eq!(out, expected, "{name} {args:?}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_block_comment_beside_code_keeps_both_ends() {
+    let dir = temp_dir("comment_ends");
+    let tail: String = (0..90).map(|i| format!("int v{i};\n")).collect();
+    let block = "/* a comment\n   of its own\n   that is\n   long enough */\n";
+    let run = |name: &str, source: &str, args: &[&str]| {
+        fs::write(dir.join(name), source).unwrap();
+        let mut command = trm_command();
+        command.current_dir(&dir).args(["read", name]).args(args);
+        String::from_utf8(command.output().unwrap().stdout).unwrap()
+    };
+    let omitted = |first: usize| format!("… (4 lines omitted: L{first}-L{})\n", first + 3);
+    for beside in [
+        "int a; /* old value, kept\n          for callers */\n",
+        "/* old value, kept\n\n   for callers */ int a;\n",
+        "int a; /* one\n two\n three */ int b; /* four\n five */\n",
+    ] {
+        for (name, more) in [("u.c", ""), ("u.sql", "select 1;\n")] {
+            let source = format!("{more}{beside}{block}{tail}");
+            let first = more.lines().count() + beside.lines().count() + 1;
+            let expected = source.replace(block, &omitted(first));
+            assert_eq!(run(name, &source, &[]), expected, "{name}");
+        }
+    }
+    // What looks like a comment that never ends may be text, and hides nothing
+    for source in [
+        format!("return (\n  <p>\n    Matches src/*.ts files\n  </p>);\n{tail}"),
+        format!("/* never closed\n{tail}"),
+    ] {
+        for args in [&[][..], &["--aggressive"]] {
+            assert!(run("h.tsx", &source, args).ends_with(&tail), "{source:.80}");
+        }
+    }
+    // A cut read still says that lines before the cut are missing
+    let source = format!("// the first line of a comment\n// and the second\n{tail}");
+    let cut = run("n.c", &source, &["--minimal", "-n", "3"]);
+    let lines: Vec<&str> = cut.lines().collect();
+    assert_eq!(lines[..3], ["int v0;", "int v1;", "int v2;"]);
+    assert!(
+        lines[3].starts_with("[trm: truncated 87 more lines"),
+        "{cut}"
+    );
+    assert_eq!(lines[4..], ["[trm: short-gap omissions: 2]"], "{cut}");
+    let all = run("n.c", &source, &["--minimal", "-n", "90"]);
+    assert_eq!(all, format!("{tail}[trm: short-gap omissions: 2]\n"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_range_and_symbol_asked_for_is_printed() {
+    let dir = temp_dir("several_ranges");
+    let source: String = (1..=300).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    fs::write(dir.join("a.rs"), &source).unwrap();
+    fs::write(dir.join("b.rs"), "fn only_here() {}\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.insert(0, "read");
+        let out = trm_command().current_dir(&dir).args(args).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    };
+    let ranges = "[L1-L2]\nfn f1() {}\nfn f2() {}\n\n[L10-L10]\nfn f10() {}\n\n[L299-]\nfn f299() {}\nfn f300() {}\n";
+    for args in [
+        &["a.rs", "-r", "1-2", "-r", "10", "-r", "299-"][..],
+        &[
+            "--range=1-2",
+            "--lines",
+            "10",
+            "a.rs",
+            "--range",
+            "299-",
+            "--raw",
+        ],
+    ] {
+        assert_eq!(
+            run(args),
+            (Some(0), ranges.into(), String::new()),
+            "{args:?}"
+        );
+    }
+    // One range is still the file's own bytes
+    assert_eq!(run(&["a.rs", "-r", "10"]).1, "fn f10() {}\n");
+
+    // A range that is not there does not hide the others
+    let (code, out, err) = run(&["a.rs", "-r", "900-901", "-r", "5"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(out.ends_with("[L5-L5]\nfn f5() {}\n"), "{out}");
+    assert!(err.contains("900"), "{err}");
+
+    let symbols = run(&["a.rs", "-s", "f3,f9"]).1;
+    assert!(
+        symbols.contains("f3()") && symbols.contains("f9()"),
+        "{symbols}"
+    );
+    assert_eq!(run(&["a.rs", "-s", "f3", "--symbol=f9"]).1, symbols);
+    let (_, out, _) = run(&["a.rs", "-s", "f3", "-s", "nothing_like_it"]);
+    assert!(out.contains("symbol 'nothing_like_it' not found"), "{out}");
+
+    // Standard input can be read once
+    let (code, out, err) = run(&["-", "-r", "1", "-r", "2"]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert_ne!(run(&["a.rs", "-r", "1-2", "-s", "f3"]).0, Some(0));
+    // A file in memory is a file
+    #[cfg(target_os = "linux")]
+    {
+        let memory = std::path::PathBuf::from(format!("/dev/shm/trm_{}", std::process::id()));
+        fs::copy(dir.join("a.rs"), &memory).unwrap();
+        let (code, out, _) = run(&[memory.to_str().unwrap(), "-r", "1", "-r", "3"]);
+        fs::remove_file(&memory).unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(out, "[L1-L1]\nfn f1() {}\n\n[L3-L3]\nfn f3() {}\n");
+    }
+    // So can a pipe that looks like a file
+    #[cfg(unix)]
+    for script in [
+        "\"$T\" read <(cat a.rs) -r 1-2 -r 5",
+        "cat a.rs | \"$T\" read /dev/stdin -r 1-2 -r 5",
+        "\"$T\" read /dev/stdin -r 1-2 -r 5 < a.rs",
+        "mkfifo p; cat a.rs > p & \"$T\" read p -r 1-2 -r 5; code=$?; cat p >/dev/null; exit $code",
+    ] {
+        let out = common::test_command("bash")
+            .current_dir(&dir)
+            .env("T", trm_bin())
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        // Linux opens the file behind it again, from its start
+        if cfg!(target_os = "linux") && script.ends_with("< a.rs") {
+            let expected = "[L1-L2]\nfn f1() {}\nfn f2() {}\n\n[L5-L5]\nfn f5() {}\n";
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(1), "{script}: {out:?}");
+        assert!(out.stdout.is_empty(), "{script}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("read once"),
+            "{out:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_takes_all_as_the_whole_file() {
+    let dir = temp_dir("read_all");
+    let source: String = (1..=300)
+        .map(|i| format!("// n{i}\nfn f{i}() {{}}\n"))
+        .collect();
+    fs::write(dir.join("a.rs"), &source).unwrap();
+    for args in [
+        &["read", "a.rs", "--all"][..],
+        &["read", "--all", "a.rs"],
+        &["read", "--minimal", "--all", "a.rs"],
+    ] {
+        let out = trm_command().current_dir(&dir).args(args).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), source, "{args:?}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

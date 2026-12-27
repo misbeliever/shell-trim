@@ -24,8 +24,8 @@ fn expand_home_paths(paths: Vec<String>) -> Vec<String> {
 pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
     let mut paths: Vec<String> = Vec::new();
     let mut mode = ReadMode::Auto;
-    let mut range: Option<LineRange> = None;
-    let mut symbol: Option<String> = None;
+    let mut ranges: Vec<LineRange> = Vec::new();
+    let mut symbols: Vec<String> = Vec::new();
     let mut head: Option<usize> = None;
     let mut tail: Option<usize> = None;
     let mut max_lines: Option<usize> = None;
@@ -45,7 +45,7 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
                 let v = args.get(i).ok_or("missing value for --mode")?;
                 mode = ReadMode::parse(v)?;
             }
-            "--raw" => mode = ReadMode::Raw,
+            "--raw" | "--all" => mode = ReadMode::Raw,
             "--delta" => delta = true,
             "--minimal" => mode = ReadMode::Minimal,
             "--outline" | "--symbols" => mode = ReadMode::Outline,
@@ -53,7 +53,7 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
             "-r" | "--range" | "--lines" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for --range")?;
-                range = Some(LineRange::parse(v)?);
+                ranges.push(LineRange::parse(v)?);
             }
             "-s" | "--symbol" => {
                 i += 1;
@@ -61,7 +61,7 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
                 if v.trim().is_empty() {
                     return Err("--symbol cannot be empty".into());
                 }
-                symbol = Some(v.clone());
+                symbols.push(v.clone());
             }
             "-H" | "--head" => {
                 i += 1;
@@ -113,14 +113,14 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
                 mode = ReadMode::parse(&s["--mode=".len()..])?;
             }
             s if s.starts_with("--range=") => {
-                range = Some(LineRange::parse(&s["--range=".len()..])?);
+                ranges.push(LineRange::parse(&s["--range=".len()..])?);
             }
             s if s.starts_with("--symbol=") => {
                 let v = &s["--symbol=".len()..];
                 if v.trim().is_empty() {
                     return Err("--symbol cannot be empty".into());
                 }
-                symbol = Some(v.to_string());
+                symbols.push(v.to_string());
             }
             s if s.starts_with("--head=") => {
                 let v = &s["--head=".len()..];
@@ -166,8 +166,8 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
-    let selectors = usize::from(range.is_some())
-        + usize::from(symbol.is_some())
+    let selectors = usize::from(!ranges.is_empty())
+        + usize::from(!symbols.is_empty())
         + usize::from(head.is_some())
         + usize::from(tail.is_some());
     if selectors > 1 {
@@ -177,15 +177,24 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
     if paths.is_empty() {
         return Err("missing <file> argument".into());
     }
-    if paths.len() > 1 && range.is_some() {
+    if paths.len() > 1 && !ranges.is_empty() {
         return Err("--range can only be used with a single file".into());
     }
+    if ranges.len() > 1 && paths[0] == "-" {
+        return Err(
+            "a pipe or standard input can be read once: ask for one --range that holds them all"
+                .into(),
+        );
+    }
+    let mut ranges = ranges.into_iter();
 
     Ok(Command::Read(ReadOptions {
         paths: expand_home_paths(paths),
         mode,
-        range,
-        symbol,
+        range: ranges.next(),
+        more_ranges: ranges.collect(),
+        // One `-s` takes several names this way
+        symbol: (!symbols.is_empty()).then(|| symbols.join(",")),
         head,
         tail,
         max_lines,

@@ -71,6 +71,20 @@ pub(crate) fn detect_session() -> Option<String> {
         .or_else(|| non_empty_env("OPENCODE_SESSION_ID"))
 }
 
+/// Whether several agents may run under this session: Claude Code gives a subagent the
+/// environment of the agent that started it, so what one was shown, another may not have
+/// seen. That holds for an id Claude Code itself was started with, too.
+pub(crate) fn session_is_shared() -> bool {
+    [
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+    ]
+    .into_iter()
+    .any(|key| non_empty_env(key).is_some())
+}
+
 pub(super) fn detect_provider_and_model() -> (String, String) {
     let explicit_provider = non_empty_env("TRM_PROVIDER").map(|s| s.to_lowercase());
     if let Some(m) = non_empty_env("TRM_MODEL") {

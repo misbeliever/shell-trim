@@ -19,6 +19,11 @@ pub fn test_command(program: &str) -> Command {
         .env_remove("TRM_LOG_PATH")
         .env_remove("TRM_TELEMETRY_DIR")
         .env_remove("TRM_AUDIT_DIR")
-        .env_remove("RIPGREP_CONFIG_PATH");
+        .env_remove("RIPGREP_CONFIG_PATH")
+        // The tests may run inside Claude Code
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CLAUDE_SESSION_ID");
     command
 }

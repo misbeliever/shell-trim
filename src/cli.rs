@@ -121,6 +121,8 @@ pub struct ReadOptions {
     pub paths: Vec<String>,
     pub mode: ReadMode,
     pub range: Option<LineRange>,
+    /// The ranges after the first, of one file
+    pub more_ranges: Vec<LineRange>,
     pub symbol: Option<String>,
     pub head: Option<usize>,
     pub tail: Option<usize>,
@@ -263,12 +265,12 @@ USAGE:
 
 READ OPTIONS:
   -m, --mode <mode>      auto (default) | raw | minimal | outline | aggressive
-      --raw              shorthand for --mode raw
+      --raw, --all       shorthand for --mode raw
       --minimal          shorthand for --mode minimal
       --outline          shorthand for --mode outline
       --aggressive       shorthand for --mode aggressive
-  -r, --range <A-B>      1-based line range (e.g. 40-120, 40:120, 100-, -50)
-  -s, --symbol <name>    extract exact raw declaration/body for a symbol name
+  -r, --range <A-B>      1-based line range (e.g. 40-120, 40:120, 100-, -50); repeatable
+  -s, --symbol <name>    extract exact raw declaration/body for a symbol name; repeatable
   -H, --head <N>         read first N lines (raw)
   -T, --tail <N>         read last N lines (raw)
   -n, --max-lines <N>    cap output lines
@@ -276,6 +278,7 @@ READ OPTIONS:
   -L, --line-numbers     prefix every output line with its 1-based line number
   -l, --lang <ext>       override language detection (useful for stdin '-')
       --delta            skip unchanged full reads and overlapping range lines in the same session
+                         (not in Claude Code, whose subagents share its session)
       --no-stats         do not record telemetry for this invocation
 
 SEARCH OPTIONS (trm rg / trm grep; grep ignores --block and --per-file, and
@@ -340,7 +343,7 @@ AUTO MODE HEURISTICS:
   - Markdown, JSON, YAML (>=10240 bytes) -> outline when at least three entries are present
   - Agent instruction Markdown -> raw
   - Small files (<=80 L)   -> raw
-  - Medium files (81-260)  -> minimal (strips non-doc comments & blank runs)
+  - Medium files (81-260)  -> minimal (strips lines of non-doc comments & blank runs)
   - Large files (>260 L)   -> outline (declarations + [Lstart-Lend] ranges)
 ";
 

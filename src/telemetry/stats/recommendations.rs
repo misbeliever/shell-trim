@@ -65,20 +65,6 @@ pub(in crate::telemetry) fn collect_recommendations(
             });
         }
     }
-    if !config.delta {
-        let (repeats, tokens, eligible) = delta_candidates(delta_events());
-        if repeats >= 5 && tokens >= 1_500 {
-            report.actions.push(Recommendation {
-                title: "Try delta for repeated full reads".into(),
-                evidence: format!(
-                    "{repeats} of {eligible} eligible automatic full reads repeated at the same size within 15m (~{} tokens).",
-                    fmt_num(tokens)
-                ),
-                action: action(ConfigChange::Delta(true)),
-                next_step: Some("Try: trm read --delta <file> · Enable by default: trm delta on".into()),
-            });
-        }
-    }
     if config_trials.contains_key("delta")
         && !report
             .actions
@@ -90,7 +76,7 @@ pub(in crate::telemetry) fn collect_recommendations(
         } else {
             format!(
                 "{} fresh full reads eligible for comparison",
-                delta_candidates(delta_events()).2
+                eligible_full_reads(delta_events())
             )
         };
         report.collecting.push(format!("Delta · {evidence}"));
@@ -866,45 +852,20 @@ fn shell_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
 }
 
-// Stats supplies events in timestamp order.
-fn delta_candidates<'a>(events: impl Iterator<Item = &'a Event>) -> (usize, usize, usize) {
-    let mut previous = BTreeMap::new();
-    let mut repeats = 0;
-    let mut tokens = 0;
-    let mut eligible = 0;
-    for e in events {
-        let Some(session) = e.session.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if e.cmd != "read"
-            || e.eff_mode != "raw"
-            || !matches!(e.req_mode.as_str(), "auto" | "raw")
-            || e.range.is_some()
-            || e.path.is_empty()
-            || matches!(e.path.as_str(), "-" | "<stdin>")
-            || crate::read::is_agent_instruction(&e.path)
-        {
-            continue;
-        }
-        let key = (e.agent.as_str(), session, e.path.as_str());
-        // Matching byte counts conservatively excludes reads that appear truncated.
-        if e.raw_bytes != e.out_bytes {
-            previous.remove(&key);
-            continue;
-        }
-        let prior = previous.insert(key, e);
-        if e.req_mode == "auto" {
-            eligible += 1;
-            if prior.is_some_and(|prior| {
-                e.raw_bytes == prior.raw_bytes
-                    && e.ts.saturating_sub(prior.ts) <= crate::read_delta::TTL_SECS
-            }) {
-                repeats += 1;
-                tokens += e.raw_tokens;
-            }
-        }
-    }
-    (repeats, tokens, eligible)
+/// Automatic whole-file reads printed in full, which an unchanged-read stub could replace.
+fn eligible_full_reads<'a>(events: impl Iterator<Item = &'a Event>) -> usize {
+    events
+        .filter(|e| {
+            e.session.as_deref().is_some_and(|s| !s.is_empty())
+                && e.cmd == "read"
+                && e.eff_mode == "raw"
+                && e.req_mode == "auto"
+                && e.range.is_none()
+                && !matches!(e.path.as_str(), "" | "-" | "<stdin>")
+                && !crate::read::is_agent_instruction(&e.path)
+                && e.raw_bytes == e.out_bytes
+        })
+        .count()
 }
 
 fn discovery_bursts(
