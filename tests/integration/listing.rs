@@ -65,7 +65,7 @@ fn ls_find_and_ui_once_work() {
     assert!(fnd.status.success());
     let fnd_s = String::from_utf8(fnd.stdout).unwrap();
     assert!(fnd_s.contains("app.rs"), "got: {fnd_s}");
-    assert!(!fnd_s.contains(".git/HEAD"), "should hide .git: {fnd_s}");
+    assert!(fnd_s.contains("HEAD"), "got: {fnd_s}");
 
     let ui = trm_command()
         .env("TRM_LOG_PATH", dir.join("events.jsonl"))
@@ -110,37 +110,6 @@ fn ui_without_a_terminal_prints_one_frame_and_exits() {
     let shown = fs::read_to_string(&frame).unwrap();
     assert_eq!(shown.matches("1 Overview").count(), 1, "got: {shown}");
     assert!(!shown.contains("\x1b[?1049h"), "got: {shown}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn small_find_shows_every_path() {
-    let dir = temp_dir("small_find_git");
-    fs::create_dir_all(dir.join(".git")).unwrap();
-    fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-    fs::write(dir.join("a.rs"), "fn main() {}\n").unwrap();
-
-    // A notice would be longer than the paths it replaced
-    let out = trm_command()
-        .current_dir(&dir)
-        .args(["find", ".", "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(s.contains("a.rs"), "expected a.rs in output: {s}");
-    assert!(s.contains(".git/HEAD"), "expected the full list: {s}");
-
-    // `--all` should include .git
-    let all = trm_command()
-        .current_dir(&dir)
-        .args(["find", "--all", ".", "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(all.status.success());
-    let all_s = String::from_utf8(all.stdout).unwrap();
-    assert!(all_s.contains(".git"), "--all should show .git: {all_s}");
-
     let _ = fs::remove_dir_all(&dir);
 }
 

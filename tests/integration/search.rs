@@ -26,7 +26,7 @@ fn native_ripgrep_preserves_requested_all_mode_in_stats() {
 }
 
 #[test]
-fn rg_skips_only_complete_rechecks_of_growing_files() {
+fn rg_rechecks_are_misses_only_after_incomplete_rows() {
     let dir = temp_dir("rg_growing_log");
     let log = dir.join("events.jsonl");
     let file = dir.join("browser.log");
@@ -42,12 +42,11 @@ fn rg_skips_only_complete_rechecks_of_growing_files() {
     let path = file.to_str().unwrap();
     for (rows, extra, width, misses) in [
         (9, 18, 10, 0), // polling a growing log
-        (9, 0, 10, 1),  // unchanged
-        (9, 1, 400, 2), // shortened lines
-        (60, 1, 10, 3), // omitted rows
+        (9, 0, 10, 0),  // unchanged
+        (9, 1, 400, 1), // shortened lines
+        (60, 1, 10, 2), // omitted rows
     ] {
-        // Indented, so that even the complete rows are shorter than rg's
-        let line = format!("        result {}\n", "x".repeat(width));
+        let line = format!("result {}\n", "x".repeat(width));
         fs::write(&file, line.repeat(rows)).unwrap();
         let shown = run(&["rg", "result", path]);
         assert_eq!(shown.matches(":result").count(), rows.min(50), "{shown}");
@@ -826,8 +825,10 @@ fn rg_pair(dir: &std::path::Path, trm_args: &[&str], args: &[&str]) -> (String, 
 #[test]
 fn rg_cut_rows_show_the_match() {
     let dir = temp_dir("rg_cut_rows");
-    let long =
-        |before: usize, after: usize| format!("{}NEEDLE{}", "é".repeat(before), "z".repeat(after));
+    // Indentation counts like any other text
+    let long = |before: usize, after: usize| {
+        format!("\t  {}NEEDLE{}", "é".repeat(before), "z".repeat(after))
+    };
     for (before, after) in [
         (0, 400),
         (90, 400),
@@ -837,13 +838,12 @@ fn rg_cut_rows_show_the_match() {
         (900, 20),
     ] {
         let line = long(before, after);
-        // Indentation is not part of the count, and moves rg's column
-        fs::write(dir.join("f"), format!("\t  {line}\n")).unwrap();
+        fs::write(dir.join("f"), format!("{line}\n")).unwrap();
         for limit in [None, Some(40), Some(20)] {
             let flag = limit.map(|n| format!("--max-chars={n}"));
             let flags: Vec<&str> = flag.as_deref().into_iter().collect();
             let (out, _) = rg_pair(&dir, &flags, &["-n", "NEEDLE", "f"]);
-            let row = out.strip_prefix("1:").unwrap().trim();
+            let row = out.strip_prefix("1:").unwrap().trim_end();
             if row == line {
                 continue;
             }
@@ -865,13 +865,6 @@ fn rg_cut_rows_show_the_match() {
         }
     }
 
-    // Indentation longer than the limit
-    let line = format!("{}{}", " ".repeat(300), long(100, 900));
-    fs::write(dir.join("f"), format!("{line}\n")).unwrap();
-    let (out, _) = rg_pair(&dir, &[], &["-n", "NEEDLE", "f"]);
-    assert!(out.starts_with("1:é") && out.contains("NEEDLE"), "{out}");
-    assert!(out.ends_with("… [+826 chars]\n"), "{out}");
-
     // A cut that would take more room than the text it hides is made only when asked for
     let line = format!("{}NEEDLE", "x".repeat(176));
     fs::write(dir.join("f"), format!("{line}\n").repeat(3)).unwrap();
@@ -879,11 +872,10 @@ fn rg_cut_rows_show_the_match() {
     let (out, _) = rg_pair(&dir, &[], &["-n", "NEEDLE", "./f", "./g"]);
     assert_eq!(out.matches(&line).count(), 6, "{out}");
     // Also where other savings make the whole shorter than rg's
-    let indented = format!("{}{line}\n", " ".repeat(20));
-    fs::write(dir.join("h"), indented.repeat(3)).unwrap();
+    fs::write(dir.join("h"), format!("{line}\n").repeat(20)).unwrap();
     let (out, _) = rg_pair(&dir, &[], &["-n", "-H", "NEEDLE", "./h"]);
-    assert!(out.starts_with("./h (3)\n"), "{out}");
-    assert_eq!(out.matches(&format!(":{line}\n")).count(), 3, "{out}");
+    assert!(out.starts_with("./h (20)\n"), "{out}");
+    assert_eq!(out.matches(&format!(":{line}\n")).count(), 20, "{out}");
     let (out, _) = rg_pair(&dir, &["--max-chars=180"], &["-n", "NEEDLE", "./f", "./g"]);
     assert_eq!(out.matches("[+2 chars] …xxx").count(), 6, "{out}");
 
@@ -1030,9 +1022,10 @@ fn rg_finds_the_match_in_a_very_long_line_at_once() {
     // The first match is there, not a later one
     let (out, _) = rg_pair(&dir, &[], &["-n", "require|TARGET", "m.js"]);
     assert_eq!(out.matches("TARGET").count(), 3, "{out}");
-    // Where it cannot be found in time, the line keeps its start and its count
+    // Where it cannot be found in time, the line keeps its start and says so
     let (out, _) = rg_pair(&dir, &[], &["-n", "-w", "export.*from|require", "m.js"]);
     assert_eq!(out.matches(":ééé").count(), 3, "{out}");
+    assert_eq!(out.matches("[trm: the match may be").count(), 3, "{out}");
     // It took minutes with columns
     in_time(start);
 
@@ -1077,6 +1070,11 @@ fn rg_finds_the_match_in_a_very_long_line_at_once() {
         let (out, _) = rg_pair(&dir, &[], &["-n", "-w", &pattern, "v"]);
         let shown: Vec<bool> = out.lines().map(|row| row.contains("TARGET")).collect();
         assert_eq!(shown, [true, true, false, false, false], "{pattern}: {out}");
+        assert_eq!(
+            out.matches("the match may be").count(),
+            3,
+            "{pattern}: {out}"
+        );
     }
     // Text that only looks like one takes none
     fs::write(dir.join("v"), line.repeat(5).replace("TARGET", "x*{1+}")).unwrap();
@@ -1131,6 +1129,8 @@ fn rg_cut_rows_show_the_match_in_odd_places() {
         &["-n", "(?i)needle", "f"],
         &["-n", "(?x) NEED LE", "f"],
         &["-n", "a|(NEEDLE)", "f"],
+        &["-n", ".*NEEDLE", "f"],
+        &["-n", "-x", "^.*NEEDLE", "f"],
         &["-n", "--", "NEEDLE", "f"],
     ] {
         let (out, _) = rg_pair(&dir, &[], args);
@@ -1143,14 +1143,13 @@ fn rg_cut_rows_show_the_match_in_odd_places() {
 #[test]
 fn rg_names_that_look_like_rows_stay_apart() {
     let dir = temp_dir("rg_row_names");
-    let body = "                      error one\n".repeat(3);
-    fs::write(dir.join("0.log"), &body).unwrap();
+    fs::write(dir.join("0-long.log"), "  error one\n".repeat(6)).unwrap();
     fs::write(dir.join("12"), "x\ny\nerror two\n").unwrap();
     let (out, _) = rg_pair(&dir, &[], &["error"]);
-    let want = "0.log (3)\n1:error one\n2:error one\n3:error one\n./12:3:error two\n";
-    assert_eq!(out, want);
+    let rows: String = (1..=6).map(|i| format!("{i}:  error one\n")).collect();
+    assert_eq!(out, format!("./0-long.log (6)\n{rows}./12:3:error two\n"));
     // A name that ends in a newline: everything as rg prints it
-    fs::remove_file(dir.join("0.log")).unwrap();
+    fs::remove_file(dir.join("0-long.log")).unwrap();
     fs::write(dir.join("end\n"), "error\n").unwrap();
     let (ours, native) = rg_pair(&dir, &[], &["-n", "--sort", "path", "error"]);
     assert_eq!(ours, native);
@@ -1182,17 +1181,14 @@ fn rg_names_that_look_like_rows_stay_apart() {
 }
 
 #[test]
-fn rg_rows_keep_the_end_of_their_lines() {
+fn rg_rows_keep_the_blanks_of_their_lines() {
     let dir = temp_dir("rg_line_ends");
     let line = |i| format!("\t\t        value {i} \t \n");
     let lines: String = (0..5).map(line).collect();
     fs::write(dir.join("ws"), format!("{lines}  \t\n\u{a0}end\u{a0}\r\n")).unwrap();
-    let kept: String = (0..5)
-        .map(|i| format!("{}:value {i} \t \n", i + 1))
-        .collect();
     for flags in [&[][..], &["--all"], &["--max", "9"]] {
-        let (out, _) = rg_pair(&dir, flags, &["-n", r"\s+$", "ws"]);
-        assert_eq!(out, format!("{kept}6:  \t\n7:\u{a0}end\u{a0}\r\n"));
+        let (out, native) = rg_pair(&dir, flags, &["-n", r"\s+$", "ws"]);
+        assert_eq!(out, native);
     }
     // A long line is cut around the blanks at its end
     fs::write(dir.join("ws"), format!("{} \t \n", "x".repeat(400))).unwrap();

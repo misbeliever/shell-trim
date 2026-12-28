@@ -121,6 +121,14 @@ fn check_file(path: &Path, broken: &mut Vec<String>) {
         .lines()
         .filter_map(parse_row)
         .collect();
+    // Nothing is left out silently
+    for (l, line) in (1..).zip(&lines) {
+        if String::from_utf8_lossy(line).contains(char::is_alphanumeric)
+            && !rows.iter().any(|row| row.start <= l && l <= row.end)
+        {
+            broken.push(format!("{name}: line {l} is in no outline row"));
+        }
+    }
     for (i, row) in rows.iter().enumerate() {
         let at = format!("{name}: L{}-{} `{}`", row.start, row.end, row.text);
         if row.start == 0 || row.start > row.end || row.end > n {

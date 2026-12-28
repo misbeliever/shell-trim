@@ -294,7 +294,7 @@ fn export_then_inspect_round_trips_report_file() {
     let mut code = String::new();
     for i in 0..140 {
         code.push_str(&format!(
-            "// comment line {i}\npub fn f_{i}() -> usize {{ {i} }}\n"
+            "/// Comment line {i}\npub fn f_{i}() -> usize {{\n    let doubled = {i} * 2;\n    doubled + 1\n}}\n"
         ));
     }
     fs::write(&sample, &code).unwrap();

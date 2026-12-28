@@ -182,7 +182,7 @@ fn outline_of_a_range_uses_file_line_numbers_and_whole_symbols() {
     assert!(outline.contains("L5-7|       fn g()"), "{outline}");
     assert!(!outline.contains("fn f()"), "{outline}");
 
-    // Every YAML child key in the range, not only the first few of the file
+    // Every YAML child key in the range
     let yaml = dir.join("big.yaml");
     let mut src = String::from("root:\n");
     src.extend((1..=30).map(|i| format!("  k{i}:\n    a: 1\n    b: 2\n")));
@@ -288,6 +288,47 @@ fn range_slicing_and_auto_mode_thresholds() {
     assert!(range_s.contains(" 5| pub fn fn_0() {"));
     assert!(!range_s.contains("fn_1"));
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_automatic_outline_names_code_outside_declarations_and_is_shorter_than_the_file() {
+    let dir = temp_dir("outline_rest");
+    let read = |name: &str, body: &str, args: &[&str]| {
+        fs::write(dir.join(name), body).unwrap();
+        String::from_utf8(read_output(&dir.join(name), args)).unwrap()
+    };
+    let functions = |count: usize| -> String {
+        (0..count)
+            .map(|i| format!("def f{i}():\n{}\n", "    x = 1\n".repeat(90)))
+            .collect()
+    };
+    let around = |functions: String| format!("LIMIT = 5\n\n{functions}\nif x:\n    f1()\n");
+    let shown = read("a.py", &around(functions(3)), &[]);
+    let rows: Vec<&str> = shown.lines().map(str::trim_start).collect();
+    assert_eq!(rows[..2], ["L1| LIMIT = 5", "L3-93| def f0():"], "{shown}");
+    assert_eq!(rows[4], "L280-281| if x:", "{shown}");
+    assert!(rows[5].starts_with("[trm: outline of 281"), "{shown}");
+    // Only declarations count towards the three an outline needs
+    let few = around(functions(2)) + &"\n".repeat(100);
+    assert_eq!(read("few.py", &few, &[]), few);
+
+    // Names of short functions take more than the functions
+    let short: String = (1..=300).map(|i| format!("fn f{i}() {{}}\n")).collect();
+    assert_eq!(read("short.rs", &short, &[]), short);
+    let numbered = read("short.rs", &short, &["-L"]);
+    assert!(numbered.starts_with("  1| fn f1() {}\n"), "{numbered}");
+    assert!(read("short.rs", &short, &["--outline"]).contains("[trm: outline of 300"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn equal_lines_of_a_file_without_an_extension_are_not_merged() {
+    let dir = temp_dir("no_extension");
+    let data = "[0, 0, 0, 0],\n".repeat(100);
+    fs::write(dir.join("table"), &data).unwrap();
+    let shown = read_output(&dir.join("table"), &[]);
+    assert_eq!(String::from_utf8(shown).unwrap(), data);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -447,8 +488,8 @@ fn symbol_jump_and_multi_file_read_work() {
 }
 
 #[test]
-fn multi_symbol_and_fuzzy_symbol_fallback_work() {
-    let dir = temp_dir("sym_fuzzy");
+fn several_symbols_are_read_and_a_missing_one_names_the_closest() {
+    let dir = temp_dir("sym_closest");
     let f = dir.join("Recorder.swift");
     fs::write(
         &f,
@@ -489,7 +530,7 @@ fn multi_symbol_and_fuzzy_symbol_fallback_work() {
         "should not include unmatched symbol: {ms}"
     );
 
-    // Fuzzy fallback when `-s finishRecording` misses exact name
+    // Nothing is called `finishRecording`
     let miss = trm_command()
         .args([
             "read",
@@ -1554,9 +1595,7 @@ fn a_failed_file_does_not_stop_a_read_of_several() {
     assert!(stdout.contains("==> c.rs <=="), "{stdout}");
     for file in ["a.rs", "c.rs"] {
         assert!(
-            stderr.contains(&format!(
-                "symbol 'beta' not found in the outline of '{file}'"
-            )),
+            stderr.contains(&format!("-s has no entry for 'beta' in '{file}'")),
             "{stderr}"
         );
     }
@@ -1735,7 +1774,7 @@ fn a_cut_read_names_the_lines_it_leaves_out() {
         ),
         (
             "f.ts -s f1,f2,f7,nope -n 2",
-            "[L4-L6]\nfunction f1() {\n[trm: truncated 8 more lines (--max-lines 2): L5-L9, L22-L24 — use -r START-END]\n[trm: symbol 'nope' not found in the outline]\n".to_string(),
+            "[L4-L6]\nfunction f1() {\n[trm: truncated 8 more lines (--max-lines 2): L5-L9, L22-L24 — use -r START-END]\n[trm: -s has no entry for 'nope']\n".to_string(),
         ),
     ] {
         assert_eq!(run(args), expected, "{args}");
@@ -1866,7 +1905,10 @@ fn every_range_and_symbol_asked_for_is_printed() {
     );
     assert_eq!(run(&["a.rs", "-s", "f3", "--symbol=f9"]).1, symbols);
     let (_, out, _) = run(&["a.rs", "-s", "f3", "-s", "nothing_like_it"]);
-    assert!(out.contains("symbol 'nothing_like_it' not found"), "{out}");
+    assert!(
+        out.contains("-s has no entry for 'nothing_like_it'"),
+        "{out}"
+    );
 
     // Standard input can be read once
     let (code, out, err) = run(&["-", "-r", "1", "-r", "2"]);
@@ -2001,10 +2043,7 @@ fn reads_say_when_a_file_has_no_outline_and_name_paths_to_copy() {
     );
 
     let (_, _, err) = run(&["o p.rs", "-s", "zzz"]);
-    assert!(
-        err.contains("not found in the outline of 'o p.rs'"),
-        "{err}"
-    );
+    assert!(err.contains("in 'o p.rs'"), "{err}");
     assert!(err.contains("`trm read 'o p.rs' "), "{err}");
     for (args, command) in [
         (

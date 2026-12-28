@@ -469,7 +469,7 @@ fn config_toml_doctor_and_cursor_hook_install_work() {
     let mut src = String::from("import Foundation\n\nstruct S {\n");
     for i in 0..4 {
         src.push_str(&format!(
-            "    func f{i}() {{\n        let x = {i}\n    }}\n"
+            "    func f{i}() {{\n        let x = {i}\n        print(\"The value of x is now \\(x)\")\n    }}\n"
         ));
     }
     src.push_str("}\n");

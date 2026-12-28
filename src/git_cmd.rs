@@ -1,11 +1,12 @@
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
 
 use crate::cli::ExecTrimOptions;
 use crate::wrap::{Mode, Tool};
 
 const MAX_DIFF_LINES_PER_FILE: usize = 120;
-const PLAIN_LOG_COMMITS: usize = 20;
+const LOG_NOTICE: &str = "[trm: one line per commit, newest 20 at most, no author, date, \
+    message body or notes — `trm git --raw log` for all]\n";
 
 const LOCKFILES: &[&str] = &[
     "Cargo.lock",
@@ -34,32 +35,14 @@ pub(crate) fn chdir_prefix_len(args: &[String]) -> usize {
 /// this before it adds `trm`.
 pub(crate) fn shortens(args: &[String]) -> bool {
     let skip = chdir_prefix_len(args);
-    if skip > 0 {
-        // Only diff and show hand git every argument; status and log run git of their own
-        let verb = args.get(skip).map(String::as_str);
-        return matches!(verb, Some("diff" | "show")) && shortens(&args[skip..]);
-    }
-    let rest = args.get(1..).unwrap_or(&[]);
-    match args.first().map(String::as_str) {
-        Some("status") => !has_short_status_flag(rest),
-        // Beyond a count, any argument says what the caller wants to see
-        Some("log") => rest.is_empty() || is_commit_count(rest),
+    let rest = args.get(skip + 1..).unwrap_or(&[]);
+    match args.get(skip).map(String::as_str) {
+        // Any argument says what the caller wants to see
+        Some("status") => rest.is_empty(),
+        // The short log is a command of its own, which leaves out `-C`
+        Some("log") => args.len() == 1,
         Some("diff") => !is_diff_check(rest) && !is_already_compact_diff(rest),
         Some("show") => !is_already_compact_show(rest),
-        _ => false,
-    }
-}
-
-/// Whether these are one commit limit and nothing else.
-fn is_commit_count(args: &[String]) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    match args {
-        [flag, count] => matches!(flag.as_str(), "-n" | "--max-count") && digits(count),
-        [one] => one
-            .strip_prefix("--max-count=")
-            .or_else(|| one.strip_prefix("-n"))
-            .or_else(|| one.strip_prefix('-'))
-            .is_some_and(digits),
         _ => false,
     }
 }
@@ -72,21 +55,16 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         .unwrap_or("");
     let shorten = !opts.raw && shortens(&opts.args);
 
-    if shorten && subcmd == "status" {
-        return run_compact_status(opts);
-    }
-
     if shorten && !opts.all && subcmd == "log" {
-        if opts.args.len() == 1 {
-            return run_compact_log(opts);
-        }
-        let settings = Settings::start(LOG_SETTINGS).finish();
-        if has_whole_messages(&settings) {
-            return run_counted_log(opts, &settings);
-        }
+        return run_compact_log(opts);
     }
 
     let mut command = Command::new("git");
+    let chdir = &opts.args[..chdir_prefix_len(&opts.args)];
+    if shorten && !opts.all && subcmd == "status" && !untracked_files_are_set(chdir) {
+        // Git leaves out its hints on what to type next, and prints everything else
+        command.args(["-c", "advice.statusHints=false"]);
+    }
     command.stdin(Stdio::inherit()).args(&opts.args);
     let verb = if crate::cli::git_subcommand(&opts.args) == Some("log") {
         Some("log")
@@ -103,7 +81,11 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     if !(shorten && matches!(subcmd, "diff" | "show")) {
         return git_tool(command, opts, event).passthrough();
     }
-    git_tool(command, opts, event).run(Mode::Stdout, |output, _| {
+    git_tool(command, opts, event).run(Mode::Stdout, |output| {
+        // 1 says that there are differences. After an error the output is not whole
+        if output.status.code().is_none_or(|code| code > 1) {
+            return None;
+        }
         // Decoding would change a line that is not UTF-8
         let raw = std::str::from_utf8(&output.stdout).ok()?;
         let has_diff = || raw.starts_with("diff --git ") || raw.contains("\ndiff --git ");
@@ -123,68 +105,6 @@ fn git_tool<'a>(
         opts,
         event,
     }
-}
-
-/// Prints what `summary` makes of git's output, or, where it gives `None`, becomes git with
-/// the arguments as they were typed. What such a summary leaves out is never produced, so no
-/// savings are claimed.
-fn summarize(
-    command: Command,
-    opts: &ExecTrimOptions,
-    event: (&str, String, &str),
-    summary: impl FnOnce(&str) -> Option<String>,
-) -> Result<ExitCode, String> {
-    let mut native = false;
-    let done = git_tool(command, opts, Some(event.clone())).run(Mode::Attempt, |output, _| {
-        // Decoding would change a name or a message that is not UTF-8
-        let text = std::str::from_utf8(&output.stdout).ok().and_then(summary);
-        native = text.is_none();
-        text
-    })?;
-    if !native {
-        return Ok(done);
-    }
-    let mut command = Command::new("git");
-    command.args(&opts.args);
-    git_tool(command, opts, Some(event)).passthrough()
-}
-
-fn has_short_status_flag(args: &[String]) -> bool {
-    for a in args {
-        if a == "--" {
-            break;
-        }
-        // A format of the caller's own, or output that does not parse as the short form
-        // (long form, `!!` entries, usage text, manual) or that it leaves out (the staged
-        // diff, the stash count). Git takes unique prefixes of long
-        // names
-        let name = a.split('=').next().unwrap_or(a);
-        if name.len() > 2
-            && [
-                "--short",
-                "--null",
-                "--porcelain",
-                "--ignored",
-                "--long",
-                "--no-long",
-                "--no-porcelain",
-                "--no-short",
-                "--help-all",
-                "--verbose",
-                "--show-stash",
-            ]
-            .iter()
-            .any(|full| full.starts_with(name))
-        {
-            return true;
-        }
-        // No value of `-u` or `-M` that git takes holds one of these letters, except
-        // `-ufalse`, and running git as it is stays right for that one
-        if a.starts_with('-') && !a.starts_with("--") && a.contains(['s', 'z', 'h', 'v']) {
-            return true;
-        }
-    }
-    false
 }
 
 /// The arguments before `--`: after it they are paths, whatever they look like.
@@ -263,457 +183,34 @@ fn is_already_compact_show(args: &[String]) -> bool {
         })
 }
 
-fn run_compact_status(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-    let mut command = Command::new("git");
-    // The short form names paths as plain `git status` does: from the current directory,
-    // or from the root with `status.relativePaths` off. Porcelain always uses the root
-    command
-        .args(["-c", "color.status=false", "status", "--short", "-b"])
-        .args(&opts.args[1..]);
-    let event = ("git", "git:status".to_string(), "git");
-    let settings = Settings::start(STATUS_SETTINGS);
-    summarize(command, opts, event, |short| {
-        let settings = settings.finish();
-        let is_on = |name| setting_is_on(&settings, name);
-        // A section of its own, which the short form does not have
-        if is_on("status.submodulesummary") == Some(true) {
-            return None;
-        }
-        let see_all = (!opts.all).then(|| format!("trm git --all{}", quoted(&opts.args)));
-        let args = &opts.args[1..];
-        let untracked = is_on("status.showuntrackedfiles").unwrap_or(true);
-        let unlisted = !untracked_option(args).unwrap_or(untracked);
-        let mut compact = format_short_status(short, see_all.as_deref(), unlisted);
-        let no_stash = |a: &String| a.len() > "--no-sho".len() && "--no-show-stash".starts_with(a);
-        if is_on("status.showstash") == Some(true) && !options(args).any(no_stash) {
-            let count = stash_count();
-            if count > 0 {
-                compact.push_str(&format!("stash: {count}\n"));
-            }
-        }
-        for state in operations_in_progress(refs_are_files(&settings)) {
-            compact.push_str(&format!("state: {state} in progress\n"));
-        }
-        Some(compact)
-    })
-}
-
-/// Whether git takes a value of `-u`, or of a setting, for "no".
-fn is_off(value: &str) -> bool {
-    let value = value.to_ascii_lowercase();
-    // Git reads `00` and `0k` as numbers
-    let number = value.trim_start_matches(['+', '-', '0', 'x']);
-    matches!(&*value, "no" | "false" | "off") || matches!(number, "" | "k" | "m" | "g")
-}
-
-/// Whether the arguments of `git status` say to list untracked files or not, if they do.
-fn untracked_option(args: &[String]) -> Option<bool> {
-    let mut listed = None;
-    for arg in options(args).take_while(|a| *a != "--end-of-options") {
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, value) = match long.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (long, None),
-            };
-            if name.starts_with('u') && "untracked-files".starts_with(name) {
-                listed = Some(!value.is_some_and(is_off));
-            } else if name.starts_with("no-u") && "no-untracked-files".starts_with(name) {
-                listed = None;
-            }
-        } else if let Some(at) = arg.strip_prefix('-').and_then(|short| short.find('u')) {
-            // The rest of a bundle such as `-buno` is the value
-            let value = &arg[at + 2..];
-            listed = Some(value.is_empty() || !is_off(value));
-        }
-    }
-    listed
-}
-
-/// Settings of `git status` that the short form ignores or does not mention, and the one that
-/// says where refs are kept.
-const STATUS_SETTINGS: &str =
-    r"status\.(showuntrackedfiles|showstash|submodulesummary)|extensions\.refstorage";
-const LOG_SETTINGS: &str = r"format\.pretty|log\.mailmap";
-
-/// Settings as git resolves them, from its global, local and included files.
-struct Settings(Option<Child>);
-
-impl Settings {
-    /// Reads those whose names match while another command runs.
-    fn start(names: &str) -> Self {
-        let child = Command::new("git")
-            .args(["config", "-z", "--get-regexp"])
-            .arg(format!("^({names})$"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        Self(child.ok())
-    }
-
-    /// Names in lower case, each with its value unless it has none.
-    fn finish(self) -> Vec<(String, Option<String>)> {
-        let out = self.0.and_then(|child| child.wait_with_output().ok());
-        let out = out.map(|out| out.stdout).unwrap_or_default();
-        String::from_utf8_lossy(&out)
-            .split_terminator('\0')
-            .map(|entry| match entry.split_once('\n') {
-                Some((name, value)) => (name.to_string(), Some(value.to_string())),
-                None => (entry.to_string(), None),
-            })
-            .collect()
-    }
-}
-
-/// The value of a setting: the last one counts. A name alone has none.
-fn setting<'a>(settings: &'a [(String, Option<String>)], name: &str) -> Option<&'a Option<String>> {
-    let entry = settings.iter().rev().find(|(set, _)| set == name);
-    entry.map(|(_, value)| value)
-}
-
-/// Whether a setting that is there is on. A name alone means yes.
-fn setting_is_on(settings: &[(String, Option<String>)], name: &str) -> Option<bool> {
-    setting(settings, name).map(|value| value.as_deref().is_none_or(|value| !is_off(value)))
-}
-
-/// Whether `CHERRY_PICK_HEAD` and the like are files in the git folder.
-fn refs_are_files(settings: &[(String, Option<String>)]) -> bool {
-    std::env::var_os("GIT_REFERENCE_BACKEND").is_none()
-        && setting(settings, "extensions.refstorage")
-            .is_none_or(|storage| storage.as_deref() == Some("files"))
-}
-
-fn stash_count() -> usize {
+/// Whether Git's settings say which untracked files a status lists. If they say none, only
+/// a hint tells that there may be some.
+fn untracked_files_are_set(chdir: &[String]) -> bool {
     Command::new("git")
-        .args(["stash", "list", "--format=%H"])
+        .args(chdir)
+        .args(["config", "--get", "status.showUntrackedFiles"])
         .output()
-        .map_or(0, |out| out.stdout.iter().filter(|&&b| b == b'\n').count())
-}
-
-/// What the short form leaves out: an unfinished merge, rebase and the like.
-fn operations_in_progress(refs_are_files: bool) -> Vec<&'static str> {
-    let Some(dir) = status_git_dir() else {
-        return Vec::new();
-    };
-    let has_file = |name: &str| dir.join(name).exists();
-    let has_ref = |name: &str| {
-        if refs_are_files {
-            return has_file(name);
-        }
-        Command::new("git")
-            .args(["show-ref", "--exists", name])
-            .output()
-            .is_ok_and(|out| out.status.success())
-    };
-    let sequence = sequence_in_progress(&dir);
-    [
-        (has_file("MERGE_HEAD"), "merge"),
-        (
-            has_file("rebase-merge") || has_file("rebase-apply/rebasing"),
-            "rebase",
-        ),
-        (has_file("rebase-apply/applying"), "am"),
-        (
-            sequence == Some("cherry-pick") || has_ref("CHERRY_PICK_HEAD"),
-            "cherry-pick",
-        ),
-        (
-            sequence == Some("revert") || has_ref("REVERT_HEAD"),
-            "revert",
-        ),
-        (has_file("BISECT_LOG"), "bisect"),
-    ]
-    .into_iter()
-    .filter(|(active, _)| *active)
-    .map(|(_, name)| name)
-    .collect()
-}
-
-/// The operation with commits still to do, also between two of them. Git reads it from the
-/// first command of the list too.
-fn sequence_in_progress(dir: &Path) -> Option<&'static str> {
-    let todo = std::fs::read(dir.join("sequencer/todo")).ok()?;
-    let mut words = todo.trim_ascii_start().split(|b| matches!(b, b' ' | b'\t'));
-    match words.next()? {
-        b"pick" | b"p" => Some("cherry-pick"),
-        b"revert" => Some("revert"),
-        _ => None,
-    }
-}
-
-fn status_git_dir() -> Option<PathBuf> {
-    let local = Path::new(".git");
-    // Let Git resolve discovery overrides, gitfiles, and unusual repository layouts.
-    if !std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_"))
-        && local.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-        // Looking up "." also requires permission to traverse the directory.
-        && local.join("objects/.").is_dir()
-        && local.join("refs/.").is_dir()
-        && !local.join("commondir").exists()
-        && let Ok(head) = std::fs::read_to_string(local.join("HEAD"))
-        && head
-            .trim_end()
-            .strip_prefix("ref: refs/")
-            .is_some_and(|name| !name.is_empty())
-    {
-        return Some(local.to_path_buf());
-    }
-
-    let out = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .output()
-        .ok()?;
-    let dir = String::from_utf8_lossy(&out.stdout);
-    let dir = dir.trim_end_matches(['\r', '\n']);
-    (out.status.success() && !dir.is_empty()).then(|| PathBuf::from(dir))
-}
-
-/// The groups, with long lists cut and `see_all` named as the command that shows them
-/// whole. Without it every entry is shown. `unlisted`: git was told to leave out untracked
-/// files.
-pub fn format_short_status(short: &str, see_all: Option<&str>, unlisted: bool) -> String {
-    let mut branch = String::new();
-    let mut staged: Vec<String> = Vec::new();
-    let mut modified: Vec<String> = Vec::new();
-    let mut untracked: Vec<String> = Vec::new();
-    let mut conflicts: Vec<String> = Vec::new();
-
-    for line in short.lines() {
-        if let Some(b) = line.strip_prefix("## ") {
-            branch = b.to_string();
-            continue;
-        }
-        if line.len() < 4 {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let x = bytes[0] as char;
-        let (y, inside) = match bytes[1] {
-            // The submodule's commit is the same, so `git add` of it does nothing
-            b'm' => ('M', " (modified content)"),
-            b'?' if x != '?' => ('M', " (untracked content)"),
-            y => (y as char, ""),
-        };
-        let Some(path) = line.get(3..) else {
-            continue;
-        };
-
-        if x == '!' && y == '!' {
-            continue;
-        } else if x == '?' && y == '?' {
-            untracked.push(path.to_string());
-        } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
-            conflicts.push(format!("{x}{y} {path}"));
-        } else {
-            if x != ' ' {
-                staged.push(format!("{x} {path}"));
-            }
-            if y != ' ' {
-                // A change after a staged rename is to the file under its new name
-                let path = if matches!(x, 'R' | 'C') && !matches!(y, 'R' | 'C') {
-                    renamed_to(path)
-                } else {
-                    path
-                };
-                modified.push(format!("{y} {path}{inside}"));
-            }
-        }
-    }
-
-    let mut out = Vec::new();
-    let is_clean =
-        staged.is_empty() && modified.is_empty() && untracked.is_empty() && conflicts.is_empty();
-
-    let clean = if unlisted {
-        "no tracked changes"
-    } else {
-        "clean"
-    };
-    if !branch.is_empty() {
-        if is_clean {
-            out.push(format!("branch: {branch} ({clean})"));
-        } else {
-            out.push(format!("branch: {branch}"));
-        }
-    } else if is_clean {
-        out.push(clean.to_string());
-    }
-
-    let mut cut = false;
-    for (label, items, cap) in [
-        ("conflicts", &conflicts, 20),
-        ("staged", &staged, 25),
-        ("modified", &modified, 25),
-        ("untracked", &untracked, 20),
-    ] {
-        let cap = if see_all.is_some() { cap } else { usize::MAX };
-        cut |= items.len() > cap;
-        if !items.is_empty() {
-            out.push(format_group(label, items, cap));
-        }
-    }
-    if unlisted {
-        out.push("untracked: not listed".to_string());
-    }
-    if let Some(command) = see_all.filter(|_| cut) {
-        out.push(format!("[trm: lists cut — `{command}` for all files]"));
-    }
-
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
-}
-
-/// The second name of `old -> new`. Git quotes a name that has a space of its own.
-fn renamed_to(path: &str) -> &str {
-    let (mut quoted, mut escaped) = (false, false);
-    for (at, c) in path.char_indices() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' => escaped = true,
-            '"' => quoted = !quoted,
-            ' ' if !quoted => return path[at..].strip_prefix(" -> ").unwrap_or(path),
-            _ => {}
-        }
-    }
-    path
-}
-
-fn format_group(label: &str, items: &[String], cap: usize) -> String {
-    let shown: Vec<&str> = items.iter().take(cap).map(|s| s.as_str()).collect();
-    if items.len() > cap {
-        format!(
-            "{label} ({}): {}, … (+{} more)",
-            items.len(),
-            shown.join(", "),
-            items.len() - cap
-        )
-    } else {
-        format!("{label} ({}): {}", items.len(), shown.join(", "))
-    }
+        .is_ok_and(|out| out.status.success())
 }
 
 fn run_compact_log(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     let mut command = Command::new("git");
-    // One commit more than is shown tells whether the list was cut. A signature check
-    // would add lines of its own
-    command
-        .args(["log", "--oneline", "--no-show-signature", "-n"])
-        .arg((PLAIN_LOG_COMMITS + 1).to_string());
-    // What `--oneline` leaves out of the commits shown
-    let rest = Command::new("git")
-        .args(["log", "--no-show-signature", "--notes", "--format=%b%N"])
-        .arg(format!("-{PLAIN_LOG_COMMITS}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let event = Some(("git", "git:log".to_string(), "git"));
-    // The full log is never produced, so no savings are claimed
-    git_tool(command, opts, event).run(Mode::Summary, |output, _| {
-        let has_more = rest
-            .and_then(Child::wait_with_output)
-            .map_or(true, |out| !out.stdout.trim_ascii().is_empty());
-        cut_log(&output.stdout, has_more)
-    })
-}
-
-/// Whether git prints whole messages, in a format that is longer than the one-line header.
-/// A configured `short` or one-line format is smaller still, and what another one holds is
-/// unknown.
-fn has_whole_messages(settings: &[(String, Option<String>)]) -> bool {
-    setting(settings, "format.pretty").is_none_or(|format| {
-        matches!(
-            format.as_deref(),
-            Some("" | "medium" | "full" | "fuller" | "raw")
-        )
-    })
-}
-
-/// As many commits as were asked for, each with a one-line header and its whole message.
-fn run_counted_log(
-    opts: &ExecTrimOptions,
-    settings: &[(String, Option<String>)],
-) -> Result<ExitCode, String> {
-    let author = match setting_is_on(settings, "log.mailmap") {
-        Some(false) => "%an",
-        _ => "%aN",
-    };
-    let mut command = Command::new("git");
-    // Neither a message nor a note holds a NUL
-    command
-        .args(["log", "--no-show-signature", "--notes", "--date=short"])
-        .arg(format!("--format=commit %h %ad {author}%n%B%x00%N%x00"))
-        .args(&opts.args[1..]);
-    let event = ("git", "git:log".to_string(), "git");
-    summarize(command, opts, event, |log| {
-        if log.is_empty() {
-            return Some(String::new());
-        }
-        let full = quoted(&opts.args);
-        let notice = format!("[trm: short commit headers — `trm git --raw{full}` for full]\n");
-        Some(name_notes(log) + &notice)
-    })
-}
-
-/// The log with git's heading above each note, which stands between two NULs.
-fn name_notes(log: &str) -> String {
-    let mut named = String::with_capacity(log.len());
-    for (at, part) in log.split('\0').enumerate() {
-        if at % 2 == 1 && !part.is_empty() {
-            if !named.ends_with('\n') {
-                named.push('\n');
-            }
-            named.push_str("Notes:\n");
-        }
-        named.push_str(part);
+    // A signature check would add lines of its own
+    command.args(["log", "--oneline", "--no-show-signature", "-n", "20"]);
+    let mut printed = (0, 0);
+    let exit = git_tool(command, opts, None).run(Mode::Stdout, |output| {
+        let lines = output.stdout.iter().filter(|&&b| b == b'\n').count();
+        printed = (lines, output.stdout.len());
+        None
+    })?;
+    let (lines, bytes) = printed;
+    if bytes > 0 {
+        crate::output::write(LOG_NOTICE.as_bytes())?;
+        // The full log is never produced, so no savings are claimed
+        let event = Some(("git", "git:log".to_string(), "git"));
+        git_tool(Command::new("git"), opts, event).log("auto", "trimmed", lines, bytes, bytes);
     }
-    named
-}
-
-/// The first commits and a notice, or `None` when nothing is left out. `has_more`: a commit
-/// has more to its message than the subject, or a note.
-fn cut_log(oneline: &[u8], has_more: bool) -> Option<String> {
-    let mut lines = oneline.split_inclusive(|&b| b == b'\n');
-    let shown: Vec<u8> = lines
-        .by_ref()
-        .take(PLAIN_LOG_COMMITS)
-        .flatten()
-        .copied()
-        .collect();
-    let is_cut = lines.next().is_some();
-    if !is_cut && !has_more {
-        return None;
-    }
-    let notice = |count| {
-        let mut parts = Vec::new();
-        if is_cut {
-            parts.push(format!("the newest {count} commits"));
-        }
-        let mut commands = Vec::new();
-        if has_more {
-            parts.push("subjects only".to_string());
-            // Another format may have no message, or not the notes
-            let format = if has_whole_messages(&Settings::start(LOG_SETTINGS).finish()) {
-                ""
-            } else {
-                " --notes --pretty=medium"
-            };
-            commands.push(format!("`trm git log -{count}{format}` for whole messages"));
-        }
-        if is_cut {
-            commands.push("`trm git --raw log` for the full list".to_string());
-        }
-        format!("[trm: {} — {}]", parts.join(", "), commands.join(", "))
-    };
-    match String::from_utf8(shown) {
-        Ok(shown) => Some(format!("{shown}{}\n", notice(PLAIN_LOG_COMMITS))),
-        // Another output encoding: every commit read is printed as git wrote it
-        Err(_) => {
-            eprintln!("{}", notice(PLAIN_LOG_COMMITS + usize::from(is_cut)));
-            None
-        }
-    }
+    Ok(exit)
 }
 
 fn is_skipped_file(path: &str) -> bool {
@@ -1120,6 +617,7 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
             .find_map(|p| line.strip_prefix(p));
         if let Some(name) = combined.filter(|_| !in_body) {
             headers = Some(format!("a/{name} b/{name}"));
+            same_name = true;
         }
         let was_header = headers.is_some();
         if in_file && !in_body && line.starts_with("@@") {
@@ -1181,10 +679,11 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
             continue;
         }
 
-        // Drop noisy file headers. Anywhere else the same text is content
+        // Drop noisy file headers. Anywhere else the same text is content. Only the `index`
+        // line tells a link, and only `---` the old name of a file compared with another
         if was_header
-            && (line.starts_with("index ")
-                || line.starts_with("--- a/")
+            && (line.starts_with("index ") && !line.ends_with(" 120000")
+                || line.starts_with("--- a/") && same_name
                 || line.starts_with("+++ b/"))
         {
             continue;
@@ -1306,6 +805,23 @@ mod tests {
     }
 
     #[test]
+    fn a_header_line_that_says_more_than_the_heading_stays() {
+        let args = ["diff".to_string()];
+        let raw = "diff --git a/old b/new\nindex 1..2 100644\n--- a/old\n+++ b/new\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(
+            trim_git_diff(raw, Some(&args)),
+            "=== new ===\n--- a/old\n@@ -1 +1 @@\n-a\n+b\n"
+        );
+        // Only this line says that the file is a link
+        let raw =
+            "diff --git a/ln b/ln\nindex 1..2 120000\n--- a/ln\n+++ b/ln\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(
+            trim_git_diff(raw, Some(&args)),
+            "=== ln ===\nindex 1..2 120000\n@@ -1 +1 @@\n-a\n+b\n"
+        );
+    }
+
+    #[test]
     fn a_conflict_in_a_merge_is_part_of_the_file() {
         let raw = "diff --git a/Cargo.lock b/Cargo.lock\nremerge CONFLICT (content): Merge conflict in Cargo.lock\nindex 1..2\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,2 +1 @@\n-a\n-b\n+c\n";
         let trimmed = trim_git_diff(raw, Some(&["show".to_string()]));
@@ -1410,9 +926,11 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
         for (text, shortened) in [
             ("log", true),
             ("log x", false),
+            ("log -5", false),
             ("status", true),
             ("status -sb", false),
-            ("status -- -s", true),
+            ("status -uno", false),
+            ("status -- -s", false),
             ("diff", true),
             ("diff --stat", false),
             ("diff --stat -- a", false),
@@ -1429,12 +947,13 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
             ("show HEAD:a", false),
             ("branch", false),
             ("", false),
-            // `-C dir` stays on the diff and show path, which hands git every argument
+            // A plain log runs a command of its own, without `-C dir`
             ("-C dir diff", true),
             ("-C dir show", true),
             ("-C a -C b diff", true),
             ("-C dir diff --stat", false),
-            ("-C dir status", false),
+            ("-C dir status", true),
+            ("-C dir status -s", false),
             ("-C dir log", false),
             ("-C diff", false),
         ] {
@@ -1465,34 +984,6 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
                 .collect::<Vec<_>>();
             assert_eq!(is_diff_check(&args), check, "{flags}");
         }
-    }
-
-    #[test]
-    fn compacts_short_status() {
-        let p = "## main...origin/main [ahead 1]\nM  src/main.rs\n M src/cli.rs\n?? notes.txt\n";
-        let s = format_short_status(p, None, false);
-        assert!(s.contains("branch: main...origin/main [ahead 1]"));
-        assert!(s.contains("staged (1): M src/main.rs"));
-        assert!(s.contains("modified (1): M src/cli.rs"));
-        assert!(s.contains("untracked (1): notes.txt"));
-    }
-
-    #[test]
-    fn a_change_after_a_staged_rename_names_the_new_file_only() {
-        for (entry, name) in [
-            ("old -> new", "new"),
-            (r#""a -> b" -> "c -> ""#, r#""c -> ""#),
-            (r#""q\" -> x" -> c"#, "c"),
-        ] {
-            let s = format_short_status(&format!("RM {entry}\n"), None, false);
-            assert_eq!(
-                s,
-                format!("staged (1): R {entry}\nmodified (1): M {name}\n")
-            );
-        }
-        // An `add -N` file found to be a rename has nothing staged
-        let s = format_short_status(" R old -> new\n", None, false);
-        assert_eq!(s, "modified (1): R old -> new\n");
     }
 
     #[test]
@@ -1531,44 +1022,5 @@ index 333..444 100644
         assert!(is_already_compact_show(&s(&["--stdin"])));
         assert!(!is_already_compact_show(&s(&["HEAD"])));
         assert!(!is_already_compact_show(&s(&["abc123"])));
-    }
-
-    #[test]
-    fn recognizes_machine_readable_status_flags() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert!(has_short_status_flag(&s(&["-z"])));
-        assert!(has_short_status_flag(&s(&["-sz"])));
-        assert!(has_short_status_flag(&s(&["-uall", "-z"])));
-        assert!(has_short_status_flag(&s(&["--null"])));
-        assert!(has_short_status_flag(&s(&["--porcelain=v2"])));
-        assert!(has_short_status_flag(&s(&["-s"])));
-        assert!(!has_short_status_flag(&s(&["-b"])));
-        assert!(!has_short_status_flag(&s(&["--", "-z"])));
-        // Output that parsing the short form would misread goes to git as it is
-        assert!(has_short_status_flag(&s(&["--ignored"])));
-        assert!(has_short_status_flag(&s(&["--ignored=matching"])));
-        assert!(has_short_status_flag(&s(&["--igno"])));
-        assert!(has_short_status_flag(&s(&["--long"])));
-        assert!(has_short_status_flag(&s(&["--no-porcelain"])));
-        assert!(has_short_status_flag(&s(&["--no-short"])));
-        assert!(has_short_status_flag(&s(&["--no-long"])));
-        assert!(has_short_status_flag(&s(&["--no-lon"])));
-        assert!(has_short_status_flag(&s(&["--porc=v2"])));
-        assert!(has_short_status_flag(&s(&["--sho"])));
-        assert!(has_short_status_flag(&s(&["--nul"])));
-        for help in ["-h", "-bh", "-bh1", "-h=1", "--help", "--help-all"] {
-            assert!(has_short_status_flag(&s(&[help])), "{help}");
-        }
-        assert!(has_short_status_flag(&s(&["-uno", "-h"])));
-        assert!(!has_short_status_flag(&s(&["--", "-h"])));
-        assert!(!has_short_status_flag(&s(&["-unormal", "-M50%"])));
-        assert!(!has_short_status_flag(&s(&["--ignore-submodules"])));
-        assert!(!has_short_status_flag(&s(&["--untracked-files=no"])));
-    }
-
-    #[test]
-    fn ignored_entries_are_not_reported_as_changes() {
-        let out = format_short_status("## main\n!! target/\n", None, false);
-        assert!(!out.contains("target/"), "{out}");
     }
 }

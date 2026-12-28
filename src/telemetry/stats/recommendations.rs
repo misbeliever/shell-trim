@@ -227,7 +227,7 @@ pub(in crate::telemetry) fn collect_recommendations(
             if event.ts <= since || event.req_mode.strip_prefix("trial-") != Some(mode) {
                 continue;
             }
-            // Too few outline entries, so the whole file was shown
+            // Too few outline entries, or no shorter than the file, which was shown
             if mode == "outline" && matches!(event.eff_mode.as_str(), "minimal" | "raw") {
                 sample.fallbacks += 1;
             } else if event.eff_mode == mode {
@@ -280,7 +280,7 @@ pub(in crate::telemetry) fn collect_recommendations(
             if mode == "outline" && (mostly_fallbacks || (fresh >= 10 && retries * 4 >= fresh)) {
                 let evidence = if mostly_fallbacks {
                     format!(
-                        "{fallbacks} of {attempts} Outline attempts for {lang} in {} showed the whole file, which had too few outline entries.",
+                        "{fallbacks} of {attempts} Outline attempts for {lang} in {} showed the whole file, because the outline had too few entries or was not shorter.",
                         display_path(root)
                     )
                 } else {

@@ -11,16 +11,9 @@ use crate::telemetry;
 pub(crate) enum Mode {
     /// Trim stdout; stderr passes through as it is
     Stdout,
-    /// Both streams are trimmed together and printed on stdout
-    Merged,
     /// Like `Stdout`, for a tool asked to end each record with NUL instead of a
     /// newline: `trim` gets the records, and the tool's own output has newlines
     Records,
-    /// A summary of output never produced in full: nothing is printed on failure,
-    /// and no savings are claimed
-    Summary,
-    /// As [`Mode::Summary`], but without a summary nothing is printed: the tool runs again
-    Attempt,
 }
 
 pub(crate) struct Tool<'a> {
@@ -32,7 +25,7 @@ pub(crate) struct Tool<'a> {
 }
 
 impl Tool<'_> {
-    fn log(&self, req_mode: &str, eff_mode: &str, lines: usize, raw: usize, out: usize) {
+    pub(crate) fn log(&self, req_mode: &str, eff_mode: &str, lines: usize, raw: usize, out: usize) {
         if self.opts.log_stats
             && let Some((cmd, key, lang)) = &self.event
         {
@@ -101,109 +94,51 @@ impl Tool<'_> {
 
     /// Run the tool and print what `trim` returns, if that is shorter than the tool's
     /// own output; otherwise print that output unchanged.
-    ///
-    /// `trim` also receives the merged text of a [`Mode::Merged`] run (empty otherwise).
     pub(crate) fn run(
         mut self,
         mode: Mode,
-        trim: impl FnOnce(&Output, &str) -> Option<String>,
+        trim: impl FnOnce(&Output) -> Option<String>,
     ) -> Result<ExitCode, String> {
         let program = self.program;
-        let output = crate::child::output(&mut self.command).map_err(|e| run_error(program, e))?;
+        let mut output =
+            crate::child::output(&mut self.command).map_err(|e| run_error(program, e))?;
         let code = i32::from(crate::output::exit_status(output.status));
         let exit = ExitCode::from(code as u8);
-        let hint = || {
-            let args = &self.opts.args;
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let flag = crate::cli::rejected_flag(args, &stderr).map(|at| args[at].as_str());
-            crate::cli::hint_after_failure(program, flag, code);
-        };
-        let errors = || {
-            if !output.stderr.is_empty() {
-                let _ = io::stderr().write_all(&output.stderr);
-            }
-            hint();
-        };
-
-        let merged = if mode == Mode::Merged {
-            combine_streams(&output.stdout, &output.stderr)
-        } else {
-            String::new()
-        };
-        let lines_again: Vec<u8> = if mode == Mode::Records {
-            let newline = |&b: &u8| if b == 0 { b'\n' } else { b };
-            output.stdout.iter().map(newline).collect()
-        } else {
-            Vec::new()
-        };
-        let raw: &[u8] = if mode == Mode::Merged {
-            merged.as_bytes()
-        } else {
-            // The tool runs again where there is no summary, and then prints it itself
-            if mode != Mode::Attempt || code != 0 {
-                errors();
-            }
-            if mode == Mode::Records {
-                &lines_again
-            } else {
-                &output.stdout
-            }
-        };
-        let summary = matches!(mode, Mode::Summary | Mode::Attempt);
-        // An empty summary input is still a result: a clean tree has a line to show
-        let nothing = match mode {
-            Mode::Summary | Mode::Attempt => code != 0,
-            Mode::Stdout | Mode::Records | Mode::Merged => raw.is_empty(),
-        };
-        if nothing {
-            if mode == Mode::Merged {
-                hint();
-            }
+        if !output.stderr.is_empty() {
+            let _ = io::stderr().write_all(&output.stderr);
+        }
+        let args = &self.opts.args;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let flag = crate::cli::rejected_flag(args, &stderr).map(|at| args[at].as_str());
+        crate::cli::hint_after_failure(program, flag, code);
+        if output.stdout.is_empty() {
             return Ok(exit);
         }
 
-        let trimmed = trim(&output, &merged).filter(|trimmed| summary || trimmed.len() < raw.len());
-        if mode == Mode::Attempt {
-            if trimmed.is_none() {
-                return Ok(exit);
+        let trimmed = trim(&output).filter(|trimmed| trimmed.len() < output.stdout.len());
+        if mode == Mode::Records {
+            for byte in output.stdout.iter_mut().filter(|byte| **byte == 0) {
+                *byte = b'\n';
             }
-            errors();
         }
-        let bytes = trimmed.as_ref().map_or(raw, |t| t.as_bytes());
-        if summary && bytes.is_empty() {
-            return Ok(exit);
-        }
+        let raw = &output.stdout;
+        let bytes = trimmed.as_ref().map_or(raw.as_slice(), |t| t.as_bytes());
         crate::output::write(bytes)?;
-        if mode == Mode::Merged {
-            hint();
-        }
 
-        let (req_mode, eff_mode) = match mode {
-            Mode::Summary | Mode::Attempt => ("auto", "trimmed"),
-            Mode::Merged => ("auto", if trimmed.is_some() { "trimmed" } else { "raw" }),
-            Mode::Stdout | Mode::Records => {
-                let req = if self.opts.raw {
-                    "raw"
-                } else if self.opts.all {
-                    "all"
-                } else {
-                    "auto"
-                };
-                let eff = match trimmed {
-                    None => "raw",
-                    Some(_) if self.opts.all => "all",
-                    Some(_) => "trimmed",
-                };
-                (req, eff)
-            }
-        };
-        let (counted, raw_len) = if summary {
-            (bytes, bytes.len())
+        let req_mode = if self.opts.raw {
+            "raw"
+        } else if self.opts.all {
+            "all"
         } else {
-            (raw, raw.len())
+            "auto"
         };
-        let lines = String::from_utf8_lossy(counted).lines().count().max(1);
-        self.log(req_mode, eff_mode, lines, raw_len, bytes.len());
+        let eff_mode = match trimmed {
+            None => "raw",
+            Some(_) if self.opts.all => "all",
+            Some(_) => "trimmed",
+        };
+        let lines = String::from_utf8_lossy(raw).lines().count().max(1);
+        self.log(req_mode, eff_mode, lines, raw.len(), bytes.len());
         Ok(exit)
     }
 }
@@ -214,18 +149,4 @@ pub(crate) fn run_error(program: &str, e: io::Error) -> String {
     } else {
         format!("failed to run {program}: {e}")
     }
-}
-
-pub(crate) fn combine_streams(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut s = String::with_capacity(stdout.len() + stderr.len() + 1);
-    if !stdout.is_empty() {
-        s.push_str(&String::from_utf8_lossy(stdout));
-    }
-    if !stderr.is_empty() {
-        if !s.is_empty() && !s.ends_with('\n') {
-            s.push('\n');
-        }
-        s.push_str(&String::from_utf8_lossy(stderr));
-    }
-    s
 }

@@ -44,7 +44,7 @@ fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
     assert!(merged.contains("INFO tick (x200)"), "{merged}");
     let distinct: String = (0..50).map(|i| format!("event {i}\n")).collect();
     let capped = String::from_utf8(run(&["pipe", "-n", "10"], distinct.as_bytes())).unwrap();
-    assert!(capped.contains("omitted"), "{capped}");
+    assert!(capped.contains("40 of 50 lines left out"), "{capped}");
     assert_eq!(run(&["pipe"], json.as_bytes()), json.as_bytes());
     assert!(run(&["pipe", "--summary"], json.as_bytes()).len() < json.len());
     assert_eq!(run(&["pipe"], table.as_bytes()), table.as_bytes());
@@ -158,34 +158,13 @@ fn pipe_summarizes_json_and_collapses_logs() {
 }
 
 #[test]
-fn pipe_raw_preserves_binary_and_non_utf8_bytes() {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    for payload in [b"A\0B".as_slice(), b"A\xffB".as_slice()] {
-        let mut child = trm_command()
-            .args(["pipe", "--raw", "--no-stats"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(payload).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        assert_eq!(out.stdout, payload, "raw pipe altered bytes");
+fn pipe_preserves_binary_and_non_utf8_bytes() {
+    let log = [b"error: disk full \0\n".to_vec(), b"tick\n".repeat(200)].concat();
+    for payload in [b"A\0B".as_slice(), b"A\xffB", &log] {
+        for flag in ["--raw", "--no-stats", "--logs", "--summary"] {
+            assert_eq!(pipe(&[flag], payload), payload, "{flag}");
+        }
     }
-
-    let mut child = trm_command()
-        .args(["pipe", "--no-stats"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(b"A\0B").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("binary stdin"), "got: {stdout}");
 }
 
 #[test]
@@ -308,8 +287,8 @@ fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
     }
     let preview = run(&["pipe", "--summary"], table.as_bytes());
     assert!(!preview.contains("FAILED"), "{preview}");
-    assert!(preview.contains("rows omitted"), "{preview}");
-    assert!(preview.contains("a preview, not every row"), "{preview}");
+    assert!(preview.contains("lines omitted"), "{preview}");
+    assert!(preview.contains("a preview, not every line"), "{preview}");
     assert!(preview.contains("without --summary"), "{preview}");
     for args in [
         &["pipe", "--summary", "--raw"][..],
@@ -338,12 +317,12 @@ fn the_limits_hold_for_input_that_is_not_utf8() {
     let mut input: Vec<u8> = (0..500)
         .flat_map(|i| format!("line {i}\n").into_bytes())
         .collect();
-    input.extend(b"FAIL caf\xe9\nInput: \xe8\nbad \xe9\nerror \xea\n");
+    input.extend(b"bad \xe9\n");
     input.extend(b"line\n".repeat(20));
     input.extend(b"last \xff\n");
     let out = pipe(&["--max-lines", "4"], &input);
-    let shown = b"line 0\nline 1\n... (499 lines omitted; showing 3 diagnostic and context lines \xe2\x80\x94 use --raw for all) ...\nFAIL caf\xe9\nInput: \xe8\nerror \xea\nline (x20)\nlast \xff\n[trm: ";
-    assert!(out.starts_with(shown), "{}", String::from_utf8_lossy(&out));
+    let shown = b"line 0\nline 1\n[trm: 499 of 522 lines left out here \xe2\x80\x94 use --raw for all]\nline (x20)\nlast \xff\n";
+    assert!(out == shown, "{}", String::from_utf8_lossy(&out));
 
     let table = [
         b"+----+\n|id|\n+----+\n".to_vec(),
@@ -353,7 +332,7 @@ fn the_limits_hold_for_input_that_is_not_utf8() {
     .concat();
     let out = pipe(&["--summary"], &table);
     assert!(out.starts_with(b"+----+\n|id|\n+----+\n|\xe9 |\n") && out.len() < table.len());
-    assert!(String::from_utf8_lossy(&out).contains("(+87 rows omitted)"));
+    assert!(String::from_utf8_lossy(&out).contains("(+87 lines omitted)"));
 }
 
 fn pipe(args: &[&str], input: &[u8]) -> Vec<u8> {

@@ -244,12 +244,13 @@ USAGE:
   trm grep [options] <grep-args...>        real grep, exact unless --max/--max-chars
   trm swift [options] <args...>            trim swift build/test output (also: trm swiftc)
   trm cargo [options] <args...>            trim cargo build/check/clippy/test output
-  trm git [options] <args...>              compact git status/diff/log/show output
-  trm ls [options] [args...]               compact directory listing (strips ls -l noise)
-  trm find [options] [args...]             directory-grouped find (hides .git/target/node_modules)
+  trm git [options] <args...>              shorter diff, show and bare log; status without hints
+  trm ls [options] [args...]               compact directory listing (ls -l: names and sizes)
+  trm find [options] [args...]             directory-grouped find (up to 80 paths)
   trm pipe [--summary] [--logs] [-n N]     piped input is returned as it is, unless you ask:
-                                           --summary samples large JSON, --logs merges log lines;
-                                           --summary also previews box tables (or run bare `cmd | trm`)
+                                           --logs merges equal lines and keeps the first and
+                                           last 60 (-n N: N in all); --summary samples large
+                                           JSON and previews box tables (or run bare `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
   trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health
@@ -267,7 +268,7 @@ READ OPTIONS:
                          a log are merged and lines of over 500 bytes cut)
       --outline          shorthand for --mode outline
   -r, --range <A-B>      1-based line range (e.g. 40-120, 40:120, 100-, -50); repeatable
-  -s, --symbol <name>    extract exact raw declaration/body for a symbol name; repeatable
+  -s, --symbol <name>    exact lines of the declarations that define this name; repeatable
   -H, --head <N>         read first N lines (raw)
   -T, --tail <N>         read last N lines (raw)
   -n, --max-lines <N>    cap output lines
@@ -338,7 +339,8 @@ AUTO MODE HEURISTICS:
   - Agent instruction Markdown -> raw
   - Small files (<=80 L)   -> raw
   - Medium files (81-260)  -> minimal (merges equal log lines & cuts very long ones)
-  - Large files (>260 L)   -> outline (declarations + [Lstart-Lend] ranges)
+  - Large files (>260 L)   -> outline (declarations with their lines, and a row for each
+                              run of other lines) if that is shorter than the file
 ";
 
 pub fn parse(args: &[String]) -> Result<Command, String> {
@@ -922,11 +924,9 @@ fn trm_flag_allowed(program: &str, forwarded: &[String]) -> bool {
 /// Whether this line is a tool's own complaint that `flag` is not one of its options.
 /// Only exact, known messages count: an unfamiliar one means no hint.
 fn rejects_flag(line: &str, flag: &str) -> bool {
-    let name = flag.trim_start_matches('-');
     [
         format!("fatal: unrecognized argument: {flag}"), // git log, show
         format!("error: invalid option: {flag}"),        // git diff
-        format!("error: unknown option `{name}'"),       // git status
         format!("ls: unrecognized option `{flag}'"),     // BSD ls
         format!("ls: unrecognized option '{flag}'"),     // GNU ls
         format!("find: {flag}: unknown primary or operator"), // BSD find
@@ -946,8 +946,6 @@ pub fn hint_after_failure(program: &str, rejected: Option<&str>, code: i32) {
         return;
     }
     if let Some(flag) = rejected {
-        // `cargo fmt` errors are re-emitted on stdout: let them appear first
-        let _ = std::io::Write::flush(&mut std::io::stdout());
         eprintln!("trm: if {flag} was meant for trm, put it first: trm {program} {flag} …");
     }
 }

@@ -43,7 +43,9 @@ impl Language {
         }
         match p.extension().and_then(|e| e.to_str()) {
             Some(ext) => Self::from_ext(&ext.to_lowercase()),
-            None => Language::Generic,
+            // Standard input, else a script or data file like any other
+            None if path == "-" => Language::Generic,
+            None => Language::Code,
         }
     }
 

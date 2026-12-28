@@ -19,6 +19,8 @@ const LINE_END_KEPT: usize = 4 * 1024;
 
 pub(crate) enum Keep {
     Show,
+    /// Shown, after these lines for stdout that were hidden until now
+    ShowAfter(String),
     Hide,
     /// Hidden, but worth showing if the tool goes quiet
     Progress,
@@ -27,7 +29,7 @@ pub(crate) enum Keep {
 pub(crate) trait Filter {
     fn line(&mut self, stderr: bool, line: &str) -> Keep;
     /// Text for stdout once the tool has exited.
-    fn summary(&mut self, success: bool, shown_stdout: bool) -> Option<String>;
+    fn summary(&mut self, success: bool) -> Option<String>;
     /// Whether the tool writes both streams into one pipe, read as stdout. Which stream
     /// a line came from is then unknown.
     fn merged(&self) -> bool {
@@ -70,7 +72,6 @@ pub(crate) struct Run {
 struct Printed {
     closed: [bool; 2],
     mid_line: [bool; 2],
-    stdout_used: bool,
     bytes: usize,
     error: Option<io::Error>,
 }
@@ -91,7 +92,6 @@ impl Printed {
             Ok(()) => {
                 self.bytes += bytes.len();
                 self.mid_line[stream] = !bytes.ends_with(b"\n");
-                self.stdout_used |= stream == 0;
             }
             Err(e) => {
                 self.closed[stream] = true;
@@ -158,10 +158,14 @@ impl Lines<'_> {
             let bytes = &self.partial[stream];
             let text = String::from_utf8_lossy(bytes);
             let text = text.trim_end_matches(['\n', '\r']);
-            match self.filter.line(stream == 1, text) {
+            let keep = self.filter.line(stream == 1, text);
+            if let Keep::ShowAfter(held) = &keep {
+                self.printed.write(0, held.as_bytes());
+            }
+            match keep {
                 // Printed already: the filter only counts it
                 _ if open => {}
-                Keep::Show => self.printed.write(stream, bytes),
+                Keep::Show | Keep::ShowAfter(_) => self.printed.write(stream, bytes),
                 Keep::Hide => {}
                 Keep::Progress => {
                     if self.progress.len() == PROGRESS_KEPT {
@@ -238,9 +242,8 @@ pub(crate) fn run(
     let status = tool.wait()?;
     lines.finish_line(0);
     lines.finish_line(1);
-    let shown_stdout = lines.printed.stdout_used;
-    let summary = lines.filter.summary(status.success(), shown_stdout);
-    // What trm adds after the tool, totals or a failure hint, starts on a new line
+    let summary = lines.filter.summary(status.success());
+    // What trm adds after the tool, held lines or a failure hint, starts on a new line
     if summary.is_some() || !status.success() || left_running {
         for stream in 0..2 {
             if lines.printed.mid_line[stream] {
@@ -279,15 +282,17 @@ pub(crate) fn diagnostic(line: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn filtered(filter: &mut dyn Filter, pieces: &[(bool, &str)], success: bool) -> String {
     let mut out = String::new();
-    let mut shown_stdout = false;
     for (stderr, text) in pieces {
         for line in text.split_inclusive('\n') {
-            if matches!(filter.line(*stderr, line.trim_end()), Keep::Show) {
+            let keep = filter.line(*stderr, line.trim_end_matches(['\n', '\r']));
+            if let Keep::ShowAfter(held) = &keep {
+                out.push_str(held);
+            }
+            if matches!(keep, Keep::Show | Keep::ShowAfter(_)) {
                 out.push_str(line);
-                shown_stdout |= !stderr;
             }
         }
     }
-    out.push_str(&filter.summary(success, shown_stdout).unwrap_or_default());
+    out.push_str(&filter.summary(success).unwrap_or_default());
     out
 }

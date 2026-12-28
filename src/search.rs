@@ -199,6 +199,8 @@ struct RgForm<'a> {
     heading: bool,
     /// The files are sorted
     sorted: bool,
+    /// The match rows are those without a match
+    inverted: bool,
     paths: Vec<&'a str>,
     patterns: Vec<&'a str>,
     /// How the patterns are read: `-i`, `-S`, `-s`, `-w` and `-F`, as short options in order
@@ -228,7 +230,8 @@ impl<'a> RgForm<'a> {
     fn first_matches(&self, lines: &[&str]) -> Vec<Option<usize>> {
         // One line of 11 KB, or 50 of 1.6 KB: about 60 ms at worst
         let mut budget: usize = 128 * 1024 * 1024;
-        let mut found = vec![None; lines.len()];
+        // Without a match to keep in view, a line keeps its start
+        let mut found = vec![self.inverted.then_some(0); lines.len()];
         let reads = |option| self.reading.contains(&option);
         let whole = !reads('F') && !reads('w') && self.patterns.iter().all(|p| closes_only_own(p));
         let repeats = |pattern: &&str| pattern.contains(['*', '+', '{']);
@@ -241,7 +244,7 @@ impl<'a> RgForm<'a> {
         command.args(self.reading.iter().map(|option| format!("-{option}")));
         for pattern in &self.patterns {
             command.arg(if whole {
-                format!("--regexp=(?:{pattern}).*")
+                format!("--regexp=(?:{}).*", without_any_start(pattern))
             } else {
                 format!("--regexp={pattern}")
             });
@@ -376,7 +379,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
         "context",
     ];
     let (mut files, mut numbered, mut heading) = (false, false, true);
-    let mut sorted = false;
+    let (mut sorted, mut inverted) = (false, false);
     // The first word is the pattern, unless an option gives one
     let (mut words, mut patterns, mut reading) = (Vec::new(), Vec::new(), Vec::new());
     let mut args = args.iter();
@@ -415,6 +418,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
             }
             numbered |= name == "line-number";
             heading &= name != "no-heading";
+            inverted |= name == "invert-match";
             reading.extend(match name {
                 "ignore-case" => Some('i'),
                 "smart-case" => Some('S'),
@@ -438,6 +442,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
                     break;
                 }
                 numbered |= letter == 'n';
+                inverted |= letter == 'v';
                 if "iSswF".contains(letter) {
                     reading.push(letter);
                 }
@@ -459,6 +464,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
         numbered,
         heading,
         sorted,
+        inverted,
         paths: words,
         patterns,
         reading,
@@ -677,8 +683,6 @@ struct GrepRows<'a> {
     fixed: bool,
     /// The rows are those without a match
     inverted: bool,
-    /// Rows without a match can stand among the others
-    context: bool,
     pattern: &'a str,
     /// Empty where the pattern is not plain text
     texts: Vec<&'a str>,
@@ -731,7 +735,6 @@ impl<'a> GrepRows<'a> {
             extended: has('E') && !has('F'),
             fixed: has('F'),
             inverted: has('v'),
-            context: ['A', 'B', 'C'].into_iter().any(has),
             pattern,
             texts,
             ..Self::default()
@@ -753,26 +756,26 @@ impl<'a> GrepRows<'a> {
         }
         // Mostly the same file as in the row before
         let last = self.last.borrow().len();
-        let same = (last > 0 && row.starts_with(self.last.borrow().as_str()))
-            .then(|| self.text_at(row, last + 1))
-            .flatten();
-        if same.is_some() && row[last..].starts_with(':') {
-            return same;
+        if last > 0
+            && row.starts_with(self.last.borrow().as_str())
+            && row[last..].starts_with(':')
+            && let Some(end) = self.text_at(row, last + 1)
+        {
+            return Some(end);
+        }
+        if self.looked_up.get() >= LOOK_UPS {
+            return None;
         }
         // Only the disk tells where a name ends that can hold these characters itself
-        let mut ends = row
+        let ends = row
             .match_indices([':', '-'])
             .take_while(|(at, _)| *at <= PATH_MAX)
-            .filter_map(|(at, mark)| Some((at, mark, self.text_at(row, at + 1)?)));
-        if self.looked_up.get() >= LOOK_UPS {
-            let first = || ends.find(|(_, mark, _)| *mark == ":").map(|(.., end)| end);
-            return same.or_else(first);
-        }
+            .filter_map(|(at, _)| Some((at, self.text_at(row, at + 1)?)));
         let is_name = |name: &str| {
             self.looked_up.set(self.looked_up.get() + 1);
             name == "(standard input)" || Path::new(name).exists()
         };
-        let (at, _, end) = ends.filter(|(at, ..)| is_name(&row[..*at])).last()?;
+        let (at, end) = ends.filter(|(at, _)| is_name(&row[..*at])).last()?;
         self.last.replace(row[..at].to_string());
         Some(end)
     }
@@ -900,25 +903,23 @@ impl<'a> GrepRows<'a> {
     }
 
     /// The rows cut to `limit` characters, or `None` for one that is left out, fits, or
-    /// has its match where it cannot be told. File, line number and match stay.
+    /// has its text or its match where it cannot be told. File, line number and match stay.
     fn cut(&self, rows: &[Option<&str>], limit: usize) -> Vec<Option<String>> {
         let mut texts: Vec<_> = rows
             .iter()
             .map(|row| {
                 let row = row.filter(|row| row.chars().count() > limit)?;
-                let end = self.prefix(row);
-                let at = self.first_match(&row[end.unwrap_or(0)..]);
-                Some((row, end, at))
+                let (prefix, text) = row.split_at(self.prefix(row)?);
+                Some((prefix, text, self.first_match(text)))
             })
             .collect();
         // What stands before a line without a match ends in `-`, if there is anything
-        let may_match = |row: &str, end| !self.inverted && !row[..end].ends_with('-');
+        let may_match = |prefix: &str| !self.inverted && !prefix.ends_with('-');
         let asked: Vec<_> = texts
             .iter_mut()
             .flatten()
-            .filter_map(|(row, end, at)| {
-                let end = end.unwrap_or(0);
-                (at.is_none() && may_match(row, end)).then_some((&row[end..], at))
+            .filter_map(|(prefix, text, at)| {
+                (at.is_none() && may_match(prefix)).then_some((*text, at))
             })
             .collect();
         if !asked.is_empty() {
@@ -927,20 +928,9 @@ impl<'a> GrepRows<'a> {
                 *place = at;
             }
         }
-        let cut = |(row, end, at): (&str, Option<usize>, Option<usize>)| {
-            let known = end.is_some();
-            let end = end.unwrap_or(0);
-            let (prefix, text) = row.split_at(end);
-            let without_match = !may_match(row, end) || end == 0 && self.context;
-            if !known {
-                // The name is to stay, and nobody knows where it ends
-                let cut = at.is_none() && without_match;
-                return cut
-                    .then(|| crate::style::truncate_chars(row, limit))
-                    .flatten();
-            }
+        let cut = |(prefix, text, at): (&str, &str, Option<usize>)| {
             let indent = text.len() - text.trim_start().len();
-            let at = at.or(without_match.then_some(indent))?;
+            let at = at.or((!may_match(prefix)).then_some(indent))?;
             // The smallest limit that can be asked for
             let room = limit.saturating_sub(prefix.chars().count()).max(20);
             crate::style::truncate_around(text, room, at).map(|text| format!("{prefix}{text}"))
@@ -1281,14 +1271,8 @@ fn omitted_rows(matches: usize, context: usize) -> String {
     }
 }
 
-/// A row without its indentation. The end stays as it is, and so does a line of nothing but
-/// blanks: a search for `\s+$` is about them.
-fn without_indent(line: &str) -> &str {
-    match line.trim_start_matches([' ', '\t']) {
-        "" | "\r" => line,
-        text => text,
-    }
-}
+/// After a line cut from its start, because where its match is could not be found in time.
+const UNPLACED: &str = " [trm: the match may be in the part left out — use --raw]";
 
 /// `None` unless every row is understood and at least one is a row. Files are listed by
 /// path, so a repeated search shows, and cuts, the same files; parallel rg prints them in
@@ -1328,8 +1312,8 @@ fn format_matches(
     let mut shown_total: usize = 0;
     let mut cap_hits = 0;
     let mut shortened = false;
-    // Lines over the limit, and where in `out` they belong
-    let mut long: Vec<(usize, &str)> = Vec::new();
+    // Lines over the limit, where in `out` they belong, and whether they are context
+    let mut long: Vec<(usize, &str, bool)> = Vec::new();
     let mut overflow_files: Vec<(&str, usize)> = Vec::new();
     let mut overflow_matches: usize = 0;
     let mut overflow_context = 0;
@@ -1403,11 +1387,10 @@ fn format_matches(
         for row in &items[..take] {
             out.push_str(row.num);
             out.push(row.sep);
-            let text = without_indent(row.text);
-            if text.len() > limits.chars && text.chars().count() > limits.chars {
-                long.push((out.len(), row.text));
+            if row.text.len() > limits.chars && row.text.chars().count() > limits.chars {
+                long.push((out.len(), row.text, row.sep == '-'));
             } else {
-                out.push_str(text);
+                out.push_str(row.text);
             }
             out.push('\n');
         }
@@ -1429,13 +1412,7 @@ fn format_matches(
         let preview: Vec<String> = overflow_files
             .iter()
             .take(5)
-            .map(|(p, c)| {
-                let name = Path::new(p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(p);
-                format!("{name} ({c})")
-            })
+            .map(|(path, count)| format!("{path} ({count})"))
             .collect();
         let more_suffix = if overflow_files.len() > 5 {
             format!(", +{} more", overflow_files.len() - 5)
@@ -1451,19 +1428,20 @@ fn format_matches(
     }
 
     if !long.is_empty() {
-        let lines: Vec<&str> = long.iter().map(|&(_, line)| line).collect();
+        let lines: Vec<&str> = long.iter().map(|&(_, line, _)| line).collect();
         let mut whole = String::with_capacity(out.len() + long.len() * limits.chars);
         let mut done = 0;
-        for ((place, line), at) in long.iter().zip(first_matches(&lines)) {
-            let text = without_indent(line);
-            let indent = line.len() - text.len();
-            let at = at.unwrap_or(0).saturating_sub(indent);
+        for ((place, line, context), at) in long.iter().zip(first_matches(&lines)) {
+            let mut cut = crate::style::truncate_around(line, limits.chars, at.unwrap_or(0));
+            // The whole line can be megabytes, which would push out every other match
+            if let Some(cut) = cut.as_mut().filter(|_| at.is_none() && !context) {
+                cut.push_str(UNPLACED);
+            }
             // A line just over the limit can be shorter than its cut form with the note
-            let cut = crate::style::truncate_around(text, limits.chars, at)
-                .filter(|cut| limits.chars_asked || cut.len() < text.len());
+            let cut = cut.filter(|cut| limits.chars_asked || cut.len() < line.len());
             shortened |= cut.is_some();
             whole.push_str(&out[done..*place]);
-            whole.push_str(cut.as_deref().unwrap_or(text));
+            whole.push_str(cut.as_deref().unwrap_or(line));
             done = *place;
         }
         whole.push_str(&out[done..]);
@@ -1557,7 +1535,7 @@ mod tests {
 
     /// Every line cut from its start
     fn from_start(lines: &[&str]) -> Vec<Option<usize>> {
-        vec![None; lines.len()]
+        vec![Some(0); lines.len()]
     }
 
     #[test]
@@ -1750,20 +1728,14 @@ mod tests {
             ),
             // No match: the start, or what follows the indentation
             (
-                "-C1 n.*le f",
-                format!("{}{x}", " ".repeat(50)),
-                "[+37 chars] …             xxxxxxxxxxxxxxxxxxxxxxxxxxx… [+73 chars]",
+                "-nC1 n.*le f",
+                format!("7-{}{x}", " ".repeat(50)),
+                "7-[+38 chars] …            xxxxxxxxxxxxxxxxxxxxxxxxxx… [+74 chars]",
             ),
             (
                 "-v needle f",
                 format!("{x}needle"),
                 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+66 chars]",
-            ),
-            // The name of the file cannot be told from the text
-            (
-                "-rnC1 needle .",
-                format!("no/such-7-{x}"),
-                "no/such-7-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+70 chars]",
             ),
             // One file: BSD grep names it all the same
             (
@@ -1794,6 +1766,11 @@ mod tests {
         let unknown = format!("no/such:7:{x}needle");
         assert_eq!(rows("-rn needle .")(&unknown, 40), None);
         assert_eq!(rows("-rn n.*le .")(&unknown, 40), None);
+        // A row that is not known to be context is not taken for it
+        for args in ["-rnC1 needle .", "-C1 needle f", "-nC1 needle f"] {
+            let notice = format!("Binary file {x} matches");
+            assert_eq!(rows(args)(&notice, 40), None, "{args}");
+        }
         let stdin = format!("(standard input):7:{x}needle");
         let want = "(standard input):7:[+85 chars] …xxxxxxxxxxxxxxxneedle";
         assert_eq!(rows("-Hn needle")(&stdin, 40).as_deref(), Some(want));
@@ -1803,49 +1780,24 @@ mod tests {
     #[test]
     fn long_rows_need_few_look_ups() {
         let text = "10:00:00.123-05:00 a-b-c: d-e:f ".repeat(20);
-        for (args, mark) in [("-rn needle .", ":"), ("-rn -C 3 needle .", "-")] {
-            let args: Vec<&str> = args.split(' ').collect();
-            let rows = GrepRows::read(args);
-            for i in 1..5000 {
-                let row = format!("Cargo.toml{mark}{i}{mark}{text}needle");
-                let cut = rows.cut(&[Some(&row)], 60).remove(0).unwrap();
-                assert!(
-                    cut.starts_with(&format!("Cargo.toml{mark}{i}{mark}")),
-                    "{cut}"
-                );
-                assert!(cut.ends_with("needle"), "{cut}");
-            }
-            assert!(rows.looked_up.get() < 11_000, "{}", rows.looked_up.get());
-        }
-        // A line number has the same mark on both sides, also where nothing is looked up
         let rows = GrepRows::read(["-rn", "needle", "."]);
-        assert_eq!(rows.prefix("Cargo.toml:1:x"), Some(13));
-        rows.looked_up.set(usize::MAX);
-        assert_eq!(rows.prefix("Cargo.toml-2024:3:x"), Some(18));
-        assert_eq!(rows.prefix("Cargo.toml-3-x"), Some(13));
-        // Without a number, `-` may belong to the name, and nothing is looked up for ever
-        let rows = GrepRows::read(["-r", "needle", "."]);
-        for _ in 0..200 {
-            let row = format!("Cargo.toml-{text}");
-            assert!(rows.cut(&[Some(&row)], 60)[0].is_some());
+        for i in 1..5000 {
+            let row = format!("Cargo.toml:{i}:{text}needle");
+            let cut = rows.cut(&[Some(&row)], 60).remove(0).unwrap();
+            assert!(cut.starts_with(&format!("Cargo.toml:{i}:[+")), "{cut}");
+            assert!(cut.ends_with("needle"), "{cut}");
         }
-        let row = format!("src/search.rs:{text}");
-        let cut = rows.cut(&[Some(&row)], 60).remove(0);
-        assert!(!cut.unwrap_or_default().starts_with("src/search.rs:["));
-    }
-
-    #[test]
-    fn only_indentation_is_cut_from_a_row() {
-        for (line, shown) in [
-            ("\t  x \t ", "x \t "),
-            ("  x\r", "x\r"),
-            // Nothing but blanks: what a search for them is about
-            (" \t ", " \t "),
-            ("  \r", "  \r"),
-            ("", ""),
-            ("\u{a0} x\u{a0}", "\u{a0} x\u{a0}"),
-        ] {
-            assert_eq!(without_indent(line), shown, "{line:?}");
+        assert!(rows.looked_up.get() < 100, "{}", rows.looked_up.get());
+        // A line number has the same mark on both sides
+        assert_eq!(rows.prefix("Cargo.toml-3-x"), Some(13));
+        // Nothing is looked up for ever, and then only the file of the row before is known
+        for _ in 0..1000 {
+            rows.prefix(&format!("Cargo.toml-3-{text}"));
+        }
+        assert!(rows.looked_up.get() < 11_000, "{}", rows.looked_up.get());
+        assert_eq!(rows.prefix("Cargo.toml:1:x"), Some(13));
+        for row in ["Cargo.toml-3-x", "Cargo.toml-2024:3:x", "src/search.rs:3:x"] {
+            assert_eq!(rows.prefix(row), None, "{row}");
         }
     }
 
@@ -1936,6 +1888,11 @@ mod tests {
         // The same files make the cut on every run
         let (capped, _) = format_matches(rows, "<stdin>", limits(1), false, &from_start).unwrap();
         assert!(capped.starts_with("lib/c.rs"), "{capped}");
+        // Each with its folder: many files can have the same name
+        assert!(
+            capped.contains("in 2 files (src/a.rs (1), src/b.rs (1))"),
+            "{capped}"
+        );
         let (kept, _) = format_matches(rows, "<stdin>", limits(50), true, &from_start).unwrap();
         assert!(kept.starts_with("src/b.rs"), "{kept}");
     }

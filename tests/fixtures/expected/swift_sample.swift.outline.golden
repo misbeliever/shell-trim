@@ -1,4 +1,5 @@
        L1-2| // 2 imports (Foundation, SwiftUI)
+       L4-6| /* Outer comment
          L9| // MARK: - Protocol
      L11-15| protocol SessionProviding
         L13|   func send(_ request: String) async throws -> Data

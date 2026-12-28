@@ -359,8 +359,6 @@ fn rg_ungrouped_output_is_native_bytes() {
 
 // ---------------------------------------------------------------- find
 
-const NOISY: [&str; 2] = ["node_modules", "target"];
-
 fn find_fixture(label: &str) -> PathBuf {
     let dir = workspace(label);
     for i in 0..100 {
@@ -376,8 +374,8 @@ fn find_fixture(label: &str) -> PathBuf {
     ] {
         write(&dir, file, "");
     }
-    for noisy in NOISY {
-        write(&dir, &format!("d/{noisy}/skipped"), "");
+    for build in ["node_modules", "target"] {
+        write(&dir, &format!("d/{build}/output"), "");
     }
     dir
 }
@@ -428,10 +426,6 @@ fn find_lists_only_real_paths_and_counts_the_rest() {
         for line in output.split_terminator('\n') {
             if line.starts_with("[trm:") {
                 hidden += number_after(line, "[trm: +").unwrap_or(0);
-                if let Some(at) = line.find(" noisy") {
-                    let count = line[..at].rsplit([' ', ':']).next().unwrap();
-                    hidden += count.parse::<usize>().unwrap();
-                }
                 continue;
             }
             let (parent, names) = line
@@ -451,77 +445,6 @@ fn find_lists_only_real_paths_and_counts_the_rest() {
             assert!(native.contains(path), "{args:?}: invented {path:?}");
         }
         assert_eq!(shown.len() + hidden, native.len(), "{args:?}:\n{output}");
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_announces_hidden_paths_in_every_form() {
-    let dir = find_fixture("find_silent");
-    let real = run(&dir, "find", &["d", "-type", "d"]);
-    let ours = trm(&dir, &["find", "d", "-type", "d"]);
-    assert!(
-        ours.stdout == real.stdout || text(&ours.stdout).contains("[trm:"),
-        "{}",
-        text(&ours.stdout)
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_keeps_a_single_noisy_path_regardless_of_length() {
-    let dir = workspace("find_only_noisy");
-    // The full path is longer than the hidden-path notice.
-    let path =
-        "d/node_modules/codex-runtimes/codex-primary-runtime/dependencies/node/playwright-core";
-    fs::create_dir_all(dir.join(path)).unwrap();
-    for name in ["node_modules", "playwright-core"] {
-        let real = run(&dir, "find", &["d", "-name", name]);
-        assert!(!real.stdout.is_empty());
-        let ours = trm(&dir, &["find", "d", "-name", name]);
-        assert_eq!(ours.stdout, real.stdout);
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_prints_small_results_under_explicit_noisy_roots_unchanged() {
-    let dir = workspace("find_explicit_noisy");
-    for (count, bytes, keep) in [
-        (2, 150, true),
-        (5, 370, true),
-        (5, 371, false),
-        (6, 300, false),
-    ] {
-        let root = format!("target/debug/{bytes}");
-        for i in 0..count {
-            let prefix = format!("{root}/liblibc{i}");
-            let size = bytes / count + usize::from(i < bytes % count);
-            write(
-                &dir,
-                &format!("{prefix}{}.rlib", "x".repeat(size - prefix.len() - 6)),
-                "",
-            );
-        }
-        let args = ["-P", &root, "-name", "liblibc*.rlib"];
-        let native = run(&dir, "find", &args);
-        assert_eq!(native.stdout.len(), bytes);
-        let ours = trm(&dir, &["find", "-P", &root, "-name", "liblibc*.rlib"]);
-        if keep {
-            assert_eq!(ours.stdout, native.stdout);
-        } else {
-            // Grouped, but the search was pointed at this folder: nothing is hidden
-            let ours = text(&ours.stdout);
-            assert!(ours.starts_with(&format!("{root}/ ")), "{ours}");
-            assert_eq!(ours.matches(".rlib").count(), count, "{ours}");
-            assert!(!ours.contains("[trm:"), "{ours}");
-        }
-    }
-    for roots in [vec!["."], vec!["target/.."], vec!["target/debug/150", "."]] {
-        let mut args = vec!["find"];
-        args.extend(roots);
-        args.extend(["-path", "*/150/*.rlib"]);
-        assert!(text(&trm(&dir, &args).stdout).contains("noisy build/git paths hidden"));
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -549,187 +472,28 @@ fn assert_find_shows_all(dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn find_judges_noisy_folders_only_below_the_starting_path() {
-    let dir = workspace("find_noisy_ancestor");
-    for i in 0..12 {
-        for file in [
-            format!("dist/app/src/f{i}.rs"),
-            format!("dist/app/.git/objects/f{i}.rs"),
-            format!("web/node_modules/pkg/dist/f{i}.js"),
-            format!("web/node_modules/.pnpm/p{i}/node_modules/p{i}/index.js"),
-        ] {
-            write(&dir, &file, "");
-        }
-    }
-    let root = dir.join("dist/app/src");
-    let root = root.to_str().unwrap();
-    for args in [
-        &[root, "-name", "*.rs"][..],
-        &["dist/app/src", "-type", "f"],
-        &["dist/app/src/", "-type", "f"],
-        // The folder a package ships, and packages stored below the named folder
-        &["web/node_modules/pkg", "-name", "*.js"],
-        &["web/node_modules/.pnpm", "-name", "*.js"],
-        &["dist/../web/node_modules/.pnpm", "-name", "*.js"],
-    ] {
-        assert_find_shows_all(&dir, args);
-    }
-    // A build or git folder below the starting path is still hidden, as from inside it
-    for args in [
-        &["find", "dist/app", "-name", "*.rs"][..],
-        &["find", "dist/app/src", "dist/app/.", "-name", "*.rs"],
-        &["find", "dist/app/src", ".", "-path", "*/objects/*"],
-    ] {
-        let ours = text(&trm(&dir, args).stdout);
-        assert!(
-            ours.contains("[trm: 12 noisy build/git paths hidden"),
-            "{args:?}: {ours}"
-        );
-    }
-    // Leaving the folder again does not name it
-    let args = ["find", "dist/..", "-name", "*.rs"];
-    let ours = text(&trm(&dir, &args).stdout);
-    assert!(ours.contains("[trm: 24 noisy build/git"), "{ours}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_shows_the_noisy_folders_a_test_names() {
-    let dir = workspace("find_named_noisy");
+fn find_hides_no_path_for_the_name_of_its_folder() {
+    let dir = workspace("find_folder_names");
     for i in 0..7 {
         for file in [
-            format!("pkgs/p{i}/node_modules/dep/dist/index.js"),
-            format!("pkgs/p{i}/node_modules/dep/.git/HEAD"),
-            format!("pkgs/p{i}/target/debug/lib{i}.rlib"),
-            format!("pkgs/p{i}/src/index.js"),
+            "__pycache__/m.pyc",
+            "node_modules/dep/index.js",
+            "src/target/arch.rs",
+            "src/main.rs",
         ] {
-            write(&dir, &file, "");
+            write(&dir, &format!("pkgs/p{i}/{file}"), "");
         }
     }
     for args in [
-        &[".", "-type", "d", "-name", "node_modules"][..],
-        &[".", "-name", "node_modules", "-prune"],
-        &[".", "-name", "node_mod*"],
-        &[".", "-name", "[Nn]ode_modules"],
-        &[".", "-iname", "NODE_MODULES"],
-        // Named folders inside another noisy folder
-        &[".", "-name", ".git"],
-        &[".", "(", "-name", ".git", "-o", "-name", "target", ")"],
-        &[".", "!", "!", "-name", "target"],
-        &[".", "-path", "*/target/*", "-name", "*.rlib"],
-        &[
-            "pkgs",
-            "-path",
-            "*/dep/.git/*",
-            "-o",
-            "-path",
-            "*/target/*",
-            "-type",
-            "f",
-        ],
-        &["pkgs", "-path", "*/node_modules/*", "-name", "*.js"],
-        &[".", "-ipath", "*/Target/*", "-type", "f"],
-        &[".", "-wholename", "*/target*", "-type", "f"],
-        &[".", "-regex", ".*/target/.*", "-type", "f"],
-        &[".", "-regex", r".*/\.git/.*"],
-        &[
-            ".",
-            "-path",
-            "*/src",
-            "-prune",
-            "-o",
-            "-path",
-            "*/target/*",
-            "-type",
-            "f",
-        ],
+        &[".", "-mindepth", "1"][..],
+        &[".", "-name", "*.pyc"],
+        &[".", "-name", "*.rs"],
+        &["pkgs", "-name", "n*s"],
+        &["pkgs", "-path", "*/dep/*"],
+        &["pkgs", "-name", "target", "-prune", "-o", "-type", "f"],
     ] {
         assert_find_shows_all(&dir, args);
     }
-
-    // These name no build or git folder, or name one to leave it out
-    for (hidden, args) in [
-        (14, &[".", "-name", "*.js", "-o", "-name", "*.rlib"][..]),
-        (7, &[".", "-type", "f", "-name", "H*"]),
-        (7, &[".", "-path", "*/debug/*"]),
-        (
-            14,
-            &[
-                "pkgs",
-                "-type",
-                "f",
-                "!",
-                "-path",
-                "*/node_modules/*",
-                "-o",
-                "-name",
-                "HEAD",
-            ],
-        ),
-        (
-            7,
-            &[
-                ".",
-                "-type",
-                "f",
-                "-not",
-                "-name",
-                "node_modules",
-                "-name",
-                "*.js",
-            ],
-        ),
-        // Only the folder itself is named, not what is in it
-        (7, &[".", "-name", "target", "-o", "-name", "*.js"]),
-        // find lists a pruned folder here too, but the search is for the rest
-        (
-            7,
-            &[
-                ".",
-                "-name",
-                "node_modules",
-                "-prune",
-                "-o",
-                "-name",
-                "*.js",
-            ],
-        ),
-        (
-            14,
-            &[
-                ".",
-                "(",
-                "-name",
-                "node_modules",
-                "-o",
-                "-name",
-                "target",
-                ")",
-                "-prune",
-                "-o",
-                "-name",
-                "*.js",
-            ],
-        ),
-    ] {
-        let mut ours = vec!["find"];
-        ours.extend_from_slice(args);
-        let ours = text(&trm(&dir, &ours).stdout);
-        assert!(
-            ours.contains(&format!("[trm: {hidden} noisy build/git paths hidden")),
-            "{args:?}: {ours}"
-        );
-    }
-    // The pattern repeats the starting path, which names nothing below it
-    for i in 0..9 {
-        fs::create_dir_all(dir.join(format!("dist/lib{i}/dist"))).unwrap();
-        write(&dir, &format!("dist/app/dist/f{i}.js"), "");
-    }
-    let args = ["find", "dist/app", "-path", "dist/app/*.js"];
-    let ours = text(&trm(&dir, &args).stdout);
-    assert!(ours.contains("[trm: 9 noisy"), "{ours}");
-    // A name is not a path: this asks for every such folder below
-    assert_find_shows_all(&dir, &["dist", "-name", "dist"]);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -786,280 +550,21 @@ fn find_lists_paths_outside_build_folders_first_when_capped() {
             assert_eq!(shown.len(), 80, "{args:?}: {ours}");
             let cut = number_after(&ours, "[trm: +").unwrap();
             assert!(!ours.contains("more in 0 dirs"), "{args:?}: {ours}");
-            // `*/dist/*` matches all of ci/dist/app, and does not ask for node_modules
-            let noisy = number_after(&ours, "dirs, ").unwrap_or(0);
-            assert_eq!(shown.len() + cut + noisy, native, "{args:?}: {ours}");
+            assert_eq!(shown.len() + cut, native, "{args:?}: {ours}");
+            assert!(ours.contains("node_modules or .git first"), "{ours}");
+            assert!(ours.contains("pass --all"), "{ours}");
         }
     }
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Packages and build output in seven projects, seven results for each kind.
-fn build_folders_fixture(name: &str) -> PathBuf {
-    let dir = workspace(name);
-    for i in 0..7 {
-        for file in [
-            "node_modules/dep/package.json",
-            "target/debug/l.rlib",
-            "src/widget.rs",
-        ] {
-            write(&dir, &format!("pkgs/p{i}/{file}"), "");
-        }
-    }
-    dir
-}
-
-/// The notice `trm find` has to give when it hides `hidden` paths.
-fn assert_find_hides(dir: &Path, hidden: usize, args: &[&str]) {
-    let mut ours = vec!["find"];
-    ours.extend_from_slice(args);
-    let ours = text(&trm(dir, &ours).stdout);
-    assert!(
-        ours.contains(&format!("[trm: {hidden} noisy build/git paths hidden")),
-        "{args:?}: {ours}"
-    );
-}
-
 #[test]
-fn find_shows_a_folder_named_before_a_wildcard_that_spans_slashes() {
-    let dir = build_folders_fixture("find_path_spans");
-    for args in [
-        &[".", "-path", "*node_modules*package.json"][..],
-        &["pkgs", "-path", "*target*rlib"],
-        &["pkgs", "-path", "pkgs/p?/target*.rlib"],
-        &["pkgs", "-path", "*target?debug?l*"],
-        &["pkgs", "-path", "*/[^/]*target*rlib"],
-        &["pkgs", "-ipath", "*Node_Mod*package.json"],
-    ] {
-        assert_find_shows_all(&dir, args);
-    }
-    for args in [
-        &["pkgs", "-path", "*p*.rlib"][..],
-        &["pkgs", "-path", "*debug*rlib"],
-        &["pkgs", "-path", "*t*bug*rlib"],
-    ] {
-        assert_find_hides(&dir, 7, args);
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_shows_every_folder_when_all_are_pruned() {
-    let dir = build_folders_fixture("find_all_pruned");
-    let (nm, target) = ("node_modules", "target");
-    for args in [
-        &[
-            "pkgs", "-name", nm, "-prune", "-o", "-name", target, "-prune",
-        ][..],
-        &[
-            "pkgs", "-type", "d", "(", "-name", nm, "-prune", "-o", "-name", target, "-prune", ")",
-        ],
-        &[
-            "pkgs", "-name", nm, "-prune", "-o", "(", "-name", target, "-prune", ")",
-        ],
-        &[
-            "pkgs", "(", "-name", nm, "-prune", "-o", "-name", target, ")", "-prune",
-        ],
-    ] {
-        assert_find_shows_all(&dir, args);
-    }
-    // One branch lists something else, so the pruned folders are left out
-    for args in [
-        &[
-            "pkgs", "-name", nm, "-prune", "-o", "-name", target, "-prune", "-o", "-name", "*.rs",
-        ][..],
-        &[
-            "pkgs", "(", "-name", nm, "-prune", "-o", "-name", target, "-prune", ")", "-o",
-            "-name", "*.rs",
-        ],
-        &[
-            "pkgs", "-name", nm, "-prune", "-o", "(", "-name", target, "-prune", "-o", "-name",
-            "*.rs", ")",
-        ],
-        // The same when the other search comes first
-        &[
-            "pkgs", "-name", "*.rs", "-o", "-name", nm, "-prune", "-o", "-name", target, "-prune",
-        ],
-        &[
-            "pkgs", "-type", "f", "-o", "-type", "d", "(", "-name", nm, "-o", "-name", target, ")",
-            "-prune",
-        ],
-        &[
-            "pkgs", "(", "-name", "*.rs", "-o", "-name", nm, "-prune", ")", "-o", "-name", target,
-            "-prune",
-        ],
-        &[
-            "pkgs", "-type", "f", "-o", "(", "-name", nm, "-prune", "-o", "-name", target,
-            "-prune", ")",
-        ],
-    ] {
-        assert_find_hides(&dir, 14, args);
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_reads_a_bracket_class_in_a_regex_folder_name() {
-    let dir = build_folders_fixture("find_regex_class");
-    for i in 0..7 {
-        write(&dir, &format!("pkgs/p{i}/.git/HEAD"), "");
-    }
-    for args in [
-        &["pkgs", "-regex", ".*/[t]arget/.*"][..],
-        &["pkgs", "-regex", ".*/[Tt]arget/.*"],
-        &["pkgs", "-regex", ".*/[.]git/.*"],
-        &["pkgs", "-regex", ".*/target[/.]debug.*"],
-        &["pkgs", "-regex", r".*/\.git/.*"],
-        &["pkgs", "-iregex", ".*/[N]ode[_]modules/.*"],
-    ] {
-        assert_find_shows_all(&dir, args);
-    }
-    for args in [
-        &["pkgs", "-regex", ".*/[a-z]*/debug/.*"][..],
-        &["pkgs", "-regex", ".*/[^/]*/debug/.*"],
-        // The class goes on with the name: this asks for a file
-        &[
-            "pkgs",
-            "-regex",
-            ".*/target[.]js|.*rlib",
-            "-o",
-            "-name",
-            "*.rlib",
-        ],
-    ] {
-        assert_find_hides(&dir, 7, args);
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_reads_the_choices_of_a_regex_folder_name() {
-    let dir = build_folders_fixture("find_regex_choices");
-    for i in 0..7 {
-        write(&dir, &format!("pkgs/p{i}/.git/HEAD"), "");
-        write(&dir, &format!("pkgs/p{i}/.venv/lib/x.py"), "");
-    }
-    // Only BSD find has `-E`
-    let runs_here = |args: &&[&str]| cfg!(target_os = "macos") || args[0] != "-E";
-    for args in [
-        &["pkgs", "-regex", ".*/node_mod.*"][..],
-        &["pkgs", "-regex", ".*/node_[a-z]*/.*"],
-        &["pkgs", "-regex", r".*/node_[^/]*/dep"],
-        &["pkgs", "-regex", ".*/.*_modules/.*"],
-        &["pkgs", "-regex", ".*/[^x]arget/.*"],
-        &["pkgs", "-regex", r".*/target\(/.*\)*"],
-        &["-E", "pkgs", "-regex", ".*/targets?/.*"],
-        &["-E", "pkgs", "-regex", ".*/targets*/.*"],
-        &["-E", "pkgs", "-regex", ".*/targets{0,1}/.*"],
-        &["-E", "pkgs", "-regex", ".*/node_modules+/.*"],
-        &["-E", "pkgs", "-regex", r".*/\.(git|venv)/.*"],
-        &["-E", "pkgs", "-regex", r".*/(\.(git|venv)|target)(/.*)?"],
-        &["-E", "pkgs", "-regex", ".*/(node_)?modules/.*"],
-        &["-E", "pkgs", "-regex", "^pkgs/p[0-9]+/target(/.*)?$"],
-        &["-E", "pkgs", "-iregex", ".*/[N]ODE_MOD(ULE)?S?/.*"],
-        &[
-            "-E",
-            "pkgs",
-            "-regex",
-            ".*/[Nn][Oo][Dd][Ee]_[Mm][Oo][Dd][Uu][Ll][Ee][Ss]/.*",
-        ],
-    ]
-    .into_iter()
-    .filter(runs_here)
-    {
-        assert_find_shows_all(&dir, args);
-    }
-    for args in [
-        &["-E", "pkgs", "-regex", r".*\.(rlib|toml)"][..],
-        &["-E", "pkgs", "-regex", r".*/(debug|release)/.*"],
-        &["-E", "pkgs", "-regex", r".*/[^/]+/[^/]+/[^/]+\.rlib"],
-        &["-E", "pkgs", "-regex", r".*/([a-z]|[0-9])+\.(rlib|js)"],
-        &["-E", "pkgs", "-regex", r".*/target(s|ed)/.*|.*rlib"],
-    ]
-    .into_iter()
-    .filter(runs_here)
-    {
-        assert_find_hides(&dir, 7, args);
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A regex can stand for hundreds of path patterns. They are read once, not again for
-/// every result, so spelling a name in classes costs next to nothing.
-#[test]
-fn find_reads_the_patterns_of_a_regex_once() {
-    let dir = workspace("find_regex_patterns_once");
-    // Stands in for `find` over 20,000 files
-    write(
-        &dir,
-        "bin/find",
-        "#!/bin/sh\nexec awk 'BEGIN { for (i = 0; i < 20000; i++) \
-         printf \"./dist/d%d/node_modules%d.js%c\", i / 100, i, 0 }'\n",
-    );
-    let stub = dir.join("bin/find");
-    fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let path = format!("{}/bin:{}", dir.display(), std::env::var("PATH").unwrap());
-    let search = |regex: &str| {
-        let args = ["find", ".", "-iregex", regex];
-        let start = std::time::Instant::now();
-        let ours = text(&trm_with_path(&dir, &args, path.clone()).stdout);
-        let took = start.elapsed();
-        assert_eq!(
-            ours,
-            "[trm: 20000 noisy build/git paths hidden — pass --all to show all paths]\n"
-        );
-        took
-    };
-    // The fastest of three, as other tests run at the same time
-    let fastest = |regex: &str| (0..3).map(|_| search(regex)).min().unwrap();
-    let plain = fastest(".*/node_modules.*");
-    for regex in [
-        ".*/[Nn][Oo][Dd][Ee]_[Mm][Oo][Dd][Uu][Ll][Ee][Ss].*",
-        r".*/[Tt][Aa][Rr][Gg][Ee][Tt]/.*\|.*[.]js",
-    ] {
-        let classes = fastest(regex);
-        assert!(
-            classes < plain * 5,
-            "{regex}: {classes:?}, against {plain:?} for a plain name"
-        );
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_counts_hidden_paths_when_grouping() {
-    let dir = workspace("find_grouped_notice");
-    write(&dir, "d/top", "");
-    for i in 0..40 {
-        fs::create_dir_all(dir.join(format!("d/node_modules/package{i:02}"))).unwrap();
-    }
-    let ours = text(&trm(&dir, &["find", "d", "-type", "d"]).stdout);
-    // 40 packages and node_modules itself
-    assert_eq!(
-        ours,
-        "./ d\n[trm: 41 noisy build/git paths hidden — pass --all to show all paths]\n"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_counts_hidden_paths_when_keeping_the_plain_list() {
-    let dir = workspace("find_plain_notice");
-    // A chain of directories makes grouping longer than the plain list
-    let chain = format!("d{}", "/x".repeat(60));
-    fs::create_dir_all(dir.join(&chain)).unwrap();
-    fs::create_dir_all(dir.join("d/node_modules").join("p".repeat(80))).unwrap();
-    let real = text(&run(&dir, "find", &["d", "-type", "d"]).stdout);
-    let kept: String = real
-        .lines()
-        .filter(|line| !line.contains("node_modules"))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    let ours = text(&trm(&dir, &["find", "d", "-type", "d"]).stdout);
-    assert_eq!(
-        ours,
-        format!("{kept}[trm: 2 noisy build/git paths hidden — pass --all to show all paths]\n")
-    );
+fn find_prints_the_plain_list_when_grouping_is_longer() {
+    let dir = workspace("find_plain_list");
+    fs::create_dir_all(dir.join(format!("d{}", "/x".repeat(60)))).unwrap();
+    let real = run(&dir, "find", &["d", "-type", "d"]);
+    let ours = trm(&dir, &["find", "d", "-type", "d"]);
+    assert_eq!(text(&ours.stdout), text(&real.stdout));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1232,126 +737,20 @@ fn git_diff_keeps_changed_lines_that_look_like_headers() {
 }
 
 #[test]
-fn git_status_names_every_native_path_with_its_state() {
-    let dir = repository("git_status");
-    write(&dir, "edit", "changed\n");
-    write(&dir, "sp ace", "new\n");
-    write(&dir, "staged", "new\n");
-    git(&dir, &["add", "staged"]);
-    write(&dir, "staged", "again\n");
-    git(&dir, &["mv", "moved", "renamed"]);
-    fs::remove_file(dir.join("gone")).unwrap();
-
-    let native = git(&dir, &["status", "--porcelain=v1"]);
-    let ours = text(&trm(&dir, &["git", "status"]).stdout);
-    let group = |name: &str| {
-        ours.lines()
-            .find(|l| l.starts_with(name))
-            .unwrap_or_default()
-            .to_string()
-    };
-    for line in native.lines() {
-        let (state, path) = line.split_at(3);
-        let mut state = state.chars();
-        let (index, tree) = (state.next().unwrap(), state.next().unwrap());
-        if index == '?' {
-            assert!(group("untracked").contains(path), "{line}:\n{ours}");
-            continue;
-        }
-        for (letter, name) in [(index, "staged"), (tree, "modified")] {
-            if letter != ' ' {
-                let entry = format!("{letter} {path}");
-                assert!(group(name).contains(&entry), "{line}:\n{ours}");
-            }
-        }
-    }
-
-    // A capped group says how many paths it left out
-    for i in 0..40 {
-        write(&dir, &format!("many{i:02}"), "");
-    }
-    let total = git(&dir, &["status", "--porcelain=v1"])
-        .lines()
-        .filter(|l| l.starts_with("??"))
-        .count();
-    let ours = text(&trm(&dir, &["git", "status"]).stdout);
-    let line = ours.lines().find(|l| l.starts_with("untracked")).unwrap();
-    assert_eq!(number_after(line, "untracked ("), Some(total), "{line}");
-    assert_eq!(number_after(line, "(+"), Some(total - 20), "{line}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// The groups `trm git status` prints, built from the long form of git's own status.
-fn native_status_groups(long: &str) -> Vec<String> {
-    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
-    for line in long.lines() {
-        match line {
-            "Unmerged paths:" => groups.push(("conflicts", Vec::new())),
-            "Changes to be committed:" => groups.push(("staged", Vec::new())),
-            "Changes not staged for commit:" => groups.push(("modified", Vec::new())),
-            "Untracked files:" => groups.push(("untracked", Vec::new())),
-            _ => {}
-        }
-        let Some(entry) = line.strip_prefix('\t') else {
-            continue;
-        };
-        let (name, entries) = groups.last_mut().unwrap();
-        // Git's short form also puts quotes around a name for its spaces
-        let quoted = |path: &str| match path.ends_with("sp ace") {
-            true => format!("\"{path}\""),
-            false => path.to_string(),
-        };
-        if *name == "untracked" {
-            entries.push(quoted(entry));
-            continue;
-        }
-        let (state, path) = entry.split_once(':').unwrap();
-        let state = match state {
-            "new file" => "A",
-            "modified" => "M",
-            "deleted" => "D",
-            "renamed" => "R",
-            "typechange" => "T",
-            "both modified" => "UU",
-            _ => panic!("{line}"),
-        };
-        let (path, inside) = path.split_once(" (").unwrap_or((path, ""));
-        // What changed inside a submodule, which git's short form does not say after new
-        // commits
-        let inside = match inside {
-            "" => String::new(),
-            _ if inside.starts_with("new commits") => String::new(),
-            _ => format!(" ({inside}"),
-        };
-        entries.push(format!("{state} {}{inside}", quoted(path.trim_start())));
-    }
-    groups.sort_by_key(|(name, _)| {
-        ["conflicts", "staged", "modified", "untracked"]
-            .iter()
-            .position(|group| group == name)
-    });
-    groups
-        .into_iter()
-        .map(|(name, entries)| format!("{name} ({}): {}", entries.len(), entries.join(", ")))
-        .collect()
-}
-
-#[test]
-fn git_status_options_that_ask_for_the_long_form_print_it() {
+fn git_status_with_any_argument_is_git_as_typed() {
     let dir = repository("git_status_long");
     write(&dir, "edit", "changed\n");
     write(&dir, "new", "");
-    for option in [
-        "--long",
-        "--no-long",
-        "--no-lon",
-        "--no-short",
-        "--no-porcelain",
-    ] {
+    for option in ["--long", "--no-short", "-uall", "-sb", "-v", "."] {
         let args = ["git", "status", option];
-        let native = git(&dir, &args[1..]);
-        assert!(native.contains("Untracked files:"), "{option}: {native}");
-        assert_eq!(text(&trm(&dir, &args).stdout), native, "{option}");
+        assert_eq!(text(&trm(&dir, &args).stdout), git(&dir, &args[1..]));
+    }
+    // The same goes for trm's own flags
+    let native = git(&dir, &["status"]);
+    assert!(native.contains("(use \"git add"), "{native}");
+    for flag in ["--raw", "--all"] {
+        assert_eq!(text(&trm(&dir, &["git", flag, "status"]).stdout), native);
+        assert_eq!(text(&trm(&dir, &["git", "status", flag]).stdout), native);
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1386,207 +785,13 @@ fn git_status_help_is_the_text_git_prints() {
 }
 
 #[test]
-fn git_status_says_how_to_see_a_cut_list_and_all_shows_it() {
-    let dir = repository("git_status_all");
-    let many = |kind: &str, body: &str| {
-        for i in 0..30 {
-            write(&dir, &format!("{kind}{i:02}"), body);
-        }
-    };
-    let commit = |body: &str| {
-        many("conflict", body);
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-qm", body]);
-    };
-    many("modified", "base\n");
-    commit("base\n");
-    git(&dir, &["checkout", "-qb", "side"]);
-    commit("side\n");
-    git(&dir, &["checkout", "-q", "-"]);
-    commit("main\n");
-    run(&dir, "git", &["merge", "side"]);
-    many("modified", "changed\n");
-    many("staged", "new\n");
-    git(&dir, &["add", "staged*"]);
-    many("untracked", "new\n");
-
-    let status = |args: &[&str]| text(&trm(&dir, args).stdout);
-    let notice = |command: &str| format!("[trm: lists cut — `{command}` for all files]\n");
-    let native = native_status_groups(&git(&dir, &["status"]));
-    assert_eq!(native.len(), 4);
-
-    for args in [
-        &["git", "--all", "status"][..],
-        &["git", "status", "--all"],
-        &["git", "status", "--all", "."],
-    ] {
-        let all = status(args);
-        let groups: Vec<&str> = all.lines().filter(|l| l.contains("): ")).collect();
-        assert_eq!(groups, native, "{args:?}");
-        assert!(!all.contains("[trm:"), "{all}");
-    }
-
-    let cut = status(&["git", "status"]);
-    assert_eq!(cut.matches(" more)").count(), 4, "{cut}");
-    assert!(cut.contains(&notice("trm git --all status")), "{cut}");
-    let cut = status(&["git", "status", "."]);
-    assert!(cut.contains(&notice("trm git --all status .")), "{cut}");
-    let whole = status(&["git", "status", "edit", "modified0*"]);
-    assert!(!whole.contains("[trm:"), "{whole}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn git_status_paths_are_the_ones_git_prints_in_that_folder() {
-    let top = workspace("git_status_paths");
-    let library = top.join("library");
-    let dir = top.join("repo");
-    for repo in [&library, &dir] {
-        fs::create_dir_all(repo).unwrap();
-        git(repo, &["init", "-q"]);
-        git(repo, &["config", "user.email", "a@b"]);
-        git(repo, &["config", "user.name", "a"]);
-        git(repo, &["config", "commit.gpgsign", "false"]);
-    }
-    write(&library, "lib", "lib\n");
-    git(&library, &["add", "."]);
-    git(&library, &["commit", "-qm", "lib"]);
-    for file in [
-        "f.txt",
-        "both",
-        "sub/both",
-        "sub/old",
-        "sub/out",
-        "sub/deep/a.rs",
-        "sub/deep/gone",
-        "sub/sp ace",
-        "caf\u{e9}/x",
-    ] {
-        write(&dir, file, &format!("{file}\n"));
-    }
-    git(&dir, &["add", "."]);
-    let library = library.display().to_string();
-    let allow = "protocol.file.allow=always";
-    for path in ["sub/mod", "sub/moved-on", "sub/untracked-in"] {
-        git(
-            &dir,
-            &["-c", allow, "submodule", "--quiet", "add", &library, path],
-        );
-    }
-    git(&dir, &["commit", "-qm", "base"]);
-    let tree = top.join("tree");
-    git(
-        &dir,
-        &["worktree", "add", "-q", &tree.display().to_string()],
-    );
-    git(&dir, &["checkout", "-qb", "side"]);
-    write(&dir, "sub/both", "side\n");
-    git(&dir, &["commit", "-qam", "side"]);
-    git(&dir, &["checkout", "-q", "-"]);
-    write(&dir, "sub/both", "main\n");
-    git(&dir, &["commit", "-qam", "main"]);
-    run(&dir, "git", &["merge", "side"]);
-
-    // Changes that native status reports, in the main tree and in a linked one
-    for repo in [&dir, &tree] {
-        write(repo, "f.txt", "changed\n");
-        write(repo, "both", "changed\n");
-        write(repo, "sub/deep/a.rs", "changed\n");
-        write(repo, "sub/sp ace", "changed\n");
-        write(repo, "caf\u{e9}/x", "changed\n");
-        fs::remove_file(repo.join("sub/deep/gone")).unwrap();
-        git(repo, &["mv", "sub/old", "sub/new"]);
-        git(repo, &["mv", "sub/out", "out"]);
-        write(repo, "sub/new", "changed after the rename\n");
-        write(repo, "sub/fresh/x", "");
-        write(repo, "sub/fresh.txt", "");
-        write(repo, "top.txt", "");
-    }
-    write(&dir, "sub/mod/lib", "changed\n");
-    write(&dir, "sub/untracked-in/new", "");
-    let moved_on = dir.join("sub/moved-on");
-    git(
-        &moved_on,
-        &[
-            "-c",
-            "user.name=a",
-            "-c",
-            "user.email=a@b",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            "on",
-        ],
-    );
-
-    let git_dir = dir.join(".git").display().to_string();
-    let work_tree = dir.display().to_string();
-    let explicit = [
-        ("GIT_DIR", git_dir.as_str()),
-        ("GIT_WORK_TREE", work_tree.as_str()),
-    ];
-    let check = |cwd: &Path, args: &[&str], env: &[(&str, &str)]| {
-        let output = |mut command: Command, first: &[&str]| {
-            let out = command
-                .args(first)
-                .args(args)
-                .current_dir(cwd)
-                .env("LC_ALL", "C")
-                .envs(env.iter().copied())
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{cwd:?} {args:?}");
-            text(&out.stdout)
-        };
-        let native = native_status_groups(&output(test_command("git"), &["status"]));
-        assert!(!native.is_empty());
-        let ours = output(trm_command(), &["git", "status"]);
-        let mut ours: Vec<&str> = ours
-            .lines()
-            .filter(|l| !l.starts_with("branch: ") && !l.starts_with("state: "))
-            .collect();
-        if args.contains(&"-uno") {
-            assert_eq!(ours.pop(), Some("untracked: not listed"));
-        }
-        assert_eq!(ours, native, "{cwd:?} {args:?} {env:?}");
-    };
-    for setting in ["false", "true"] {
-        git(&dir, &["config", "status.relativePaths", setting]);
-        for repo in [&dir, &tree] {
-            for folder in ["", "sub", "sub/deep", "sub/fresh"] {
-                for args in [&[][..], &["."], &["-uall"], &["-uno", "--", ".."]] {
-                    // `..` leaves the repository at its root, and `.` may hold no change
-                    if folder.is_empty() && args.contains(&"..") {
-                        continue;
-                    }
-                    check(&repo.join(folder), args, &[]);
-                }
-            }
-        }
-        check(&dir.join("sub"), &[], &explicit);
-        // Without a work tree of its own, a set GIT_DIR makes the folder the top
-        check(&dir.join("sub"), &[], &explicit[..1]);
-    }
-
-    // Colors would hide the columns the summary is built from
-    git(&dir, &["config", "color.status", "always"]);
-    let colored = text(&trm(&dir.join("sub"), &["git", "status"]).stdout);
-    assert!(colored.contains("M deep/a.rs"), "{colored}");
-    assert!(!colored.contains('\u{1b}'), "{colored}");
-    let _ = fs::remove_dir_all(&top);
-}
-
-#[test]
-fn a_plain_git_log_shows_twenty_commits_and_says_when_there_are_more() {
+fn a_plain_git_log_shows_twenty_commits_and_always_says_what_is_left_out() {
     let dir = repository("git_log");
     let start: usize = git(&dir, &["rev-list", "--count", "HEAD"])
         .trim()
         .parse()
         .unwrap();
-    let notice = "[trm: the newest 20 commits — `trm git --raw log` for the full list]\n";
+    let notice = "[trm: one line per commit, newest 20 at most, no author, date, message body or notes — `trm git --raw log` for all]\n";
     for total in [start, 20, 21, 25] {
         let have: usize = git(&dir, &["rev-list", "--count", "HEAD"])
             .trim()
@@ -1595,10 +800,7 @@ fn a_plain_git_log_shows_twenty_commits_and_says_when_there_are_more() {
         for i in have..total {
             git(&dir, &["commit", "-qm", &format!("c{i}"), "--allow-empty"]);
         }
-        let mut expected = git(&dir, &["log", "--oneline", "-n", "20"]);
-        if total > 20 {
-            expected.push_str(notice);
-        }
+        let expected = git(&dir, &["log", "--oneline", "-n", "20"]) + notice;
         assert_eq!(
             text(&trm(&dir, &["git", "log"]).stdout),
             expected,
@@ -1608,54 +810,6 @@ fn a_plain_git_log_shows_twenty_commits_and_says_when_there_are_more() {
     // A signature check would put more than one line on a commit
     git(&dir, &["config", "log.showSignature", "true"]);
     assert!(text(&trm(&dir, &["git", "log"]).stdout).ends_with(notice));
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_counted_git_log_keeps_every_commit_and_message() {
-    let dir = repository("git_log_count");
-    for i in 0..30 {
-        let body = format!("subject {i}\n\nwhy {i}\n  indented {i}");
-        git(&dir, &["commit", "-qm", &body, "--allow-empty"]);
-    }
-    git(&dir, &["notes", "add", "-m", "a note"]);
-    for count in [
-        &["-1"][..],
-        &["-n", "25"],
-        &["-n7"],
-        &["--max-count=3"],
-        &["--max-count", "4"],
-    ] {
-        let mut args = vec![
-            "log",
-            "--no-show-signature",
-            "--notes",
-            "--date=short",
-            "--format=commit %h %ad %aN%n%B%N",
-        ];
-        args.extend_from_slice(count);
-        let notice = format!(
-            "[trm: short commit headers — `trm git --raw log {}` for full]\n",
-            count.join(" ")
-        );
-        // The newest commit has the note
-        let expected = git(&dir, &args).replacen("\na note", "\nNotes:\na note", 1) + &notice;
-        let mut ours = vec!["git", "log"];
-        ours.extend_from_slice(count);
-        let ours = text(&trm(&dir, &ours).stdout);
-        assert_eq!(ours, expected, "{count:?}");
-        assert!(ours.contains("why 29\n  indented 29") && ours.contains("a note"));
-        let mut native = vec!["log"];
-        native.extend_from_slice(count);
-        assert!(ours.len() < git(&dir, &native).len(), "{count:?}");
-    }
-    assert_eq!(text(&trm(&dir, &["git", "log", "-0"]).stdout), "");
-    // Output in another encoding comes from git itself
-    git(&dir, &["commit", "-qm", "caf\u{e9}", "--allow-empty"]);
-    git(&dir, &["config", "i18n.logOutputEncoding", "latin1"]);
-    let out = trm(&dir, &["git", "log", "-1"]);
-    assert!(out.stdout.windows(4).any(|w| w == b"caf\xe9"));
-    assert_eq!(out.stdout, run(&dir, "git", &["log", "-1"]).stdout);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1674,6 +828,9 @@ fn git_log_with_any_argument_is_git_as_typed() {
         &["log", "--all"],
         &["log", "--", "long"],
         &["log", "--oneline"],
+        &["log", "-5"],
+        &["log", "-n", "5"],
+        &["log", "--max-count=5"],
         &["log", "-5", "--oneline"],
         &["log", "-5", "--stat"],
         &["log", "-p", "-n", "2"],
@@ -1800,6 +957,7 @@ fn build_diagnostics_keep_files_lines_and_status() {
                 "failures:",
                 "thread 'tests::breaks' panicked at src/lib.rs:40:9:",
                 "assertion `left == right` failed",
+                "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out",
             ],
         ),
         (
@@ -1820,6 +978,8 @@ fn build_diagnostics_keep_files_lines_and_status() {
             &[
                 "/w/Tests/T.swift:42: error: -[T breaks] : XCTAssertEqual failed",
                 "Test Case '-[T breaks]' failed (0.002 seconds).",
+                "Test Suite 'All tests' failed at 2026-12-28 04:56:30.634.",
+                "\t Executed 2 tests, with 1 failure (0 unexpected) in 0.003 (0.004) seconds",
             ],
         ),
     ] {
@@ -2017,6 +1177,9 @@ fn ls_fixture(label: &str) -> (PathBuf, Vec<(&'static str, &'static str)>) {
     (dir, special)
 }
 
+/// What a shortened `ls -l` ends with, also with `--all`.
+const LS_NOTICE: &str = "[trm: permissions, owners and dates left out — pass --raw to see them]";
+
 /// The names of a grouped line: quoted ones are read to their closing quote.
 fn grouped_names(mut rest: &str, separator: &str) -> Vec<String> {
     let mut names = Vec::new();
@@ -2065,7 +1228,10 @@ fn compact_ls_keeps_every_name_as_it_is() {
         let args = [&["ls"][..], flags, &["d"]].concat();
         let out = text(&trm(&dir, &args).stdout);
         let lines: Vec<&str> = out.split_terminator('\n').collect();
-        assert_eq!(lines.len(), 2, "{flags:?}:\n{out}");
+        assert_eq!(lines.len(), 3, "{flags:?}:\n{out}");
+        assert_eq!(lines[2], LS_NOTICE, "{flags:?}");
+        let all = text(&trm(&dir, &[&["ls", "--all"][..], flags, &["d"]].concat()).stdout);
+        assert_eq!(all, out, "--all {flags:?}");
         assert_eq!(lines[0], "dirs (1): \"sub  dir \"/", "{flags:?}");
         let listed = lines[1].strip_prefix("files (39): ").unwrap();
         // Each with the size `ls` gives it: an empty file is told from a small one
@@ -2119,7 +1285,7 @@ fn a_long_listing_gives_each_size_as_ls_does() {
             .collect();
         assert_eq!(
             text(&trm(&dir, &["ls", flags, "d"]).stdout),
-            format!("files (4): {}\n", sizes.join(", "))
+            format!("files (4): {}\n{LS_NOTICE}\n", sizes.join(", "))
         );
     }
     let _ = fs::remove_dir_all(&dir);
@@ -2184,19 +1350,25 @@ fn other_ls_forms_are_native() {
 
 #[cfg(unix)]
 #[test]
-fn a_long_listing_with_a_symlink_is_native() {
+fn a_long_listing_with_a_symlink_or_pipe_is_native() {
     let (dir, _) = ls_fixture("ls_symlink");
     // Grouped output would spell the link and this file the same way
     write(&dir, "d/link -> target", "");
     let compact = text(&trm(&dir, &["ls", "-l", "d"]).stdout);
     assert!(compact.starts_with("dirs (1): "), "{compact}");
+    let is_native = || {
+        for flags in ["-l", "-la", "-lh"] {
+            let real = run(&dir, "ls", &[flags, "d"]);
+            let ours = trm(&dir, &["ls", flags, "d"]);
+            assert_eq!(text(&ours.stdout), text(&real.stdout), "{flags}");
+            assert_eq!(ours.status.code(), real.status.code(), "{flags}");
+        }
+    };
     std::os::unix::fs::symlink("target", dir.join("d/link")).unwrap();
-    for flags in ["-l", "-la", "-lh"] {
-        let real = run(&dir, "ls", &[flags, "d"]);
-        let ours = trm(&dir, &["ls", flags, "d"]);
-        assert_eq!(text(&ours.stdout), text(&real.stdout), "{flags}");
-        assert_eq!(ours.status.code(), real.status.code(), "{flags}");
-    }
+    is_native();
+    fs::remove_file(dir.join("d/link")).unwrap();
+    assert!(run(&dir, "mkfifo", &["d/pipe"]).status.success());
+    is_native();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2562,26 +1734,25 @@ fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
         let message = format!("- subject {n}\n\nindex of the body {n}");
         git(&dir, &["commit", "-qm", &message]);
     }
-    for (format, trims_log) in [
-        ("medium", true),
-        ("full", true),
-        ("fuller", true),
-        ("raw", true),
-        ("short", false),
-        ("oneline", false),
-        ("reference", false),
-        ("email", false),
-        ("format:%s", false),
-        ("tformat:%B", false),
+    for format in [
+        "medium",
+        "full",
+        "fuller",
+        "raw",
+        "short",
+        "oneline",
+        "reference",
+        "email",
+        "format:%s",
+        "tformat:%B",
     ] {
         git(&dir, &["config", "format.pretty", format]);
-        let native = git(&dir, &["log", "-3"]);
-        let ours = trm(&dir, &["git", "log", "-3"]).stdout;
-        if trims_log {
-            assert!(ours.len() < native.len(), "{format}");
-        } else {
-            assert_eq!(text(&ours), native, "{format}");
-        }
+        let log = text(&trm(&dir, &["git", "log"]).stdout);
+        assert!(
+            log.contains("- subject 2\n") && !log.contains("- subject 1\n"),
+            "{log}"
+        );
+        assert!(log.ends_with("for all]\n"), "{format}: {log}");
 
         let args = ["show", "HEAD", "HEAD~1", "HEAD~2"];
         let native = git(&dir, &args);
@@ -2613,14 +1784,13 @@ fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
             "{format}: {ours}"
         );
     }
-    // A cut plain log in another encoding keeps its bytes
+    // A plain log in another encoding keeps its bytes
     git(&dir, &["config", "--unset", "format.pretty"]);
     git(&dir, &["commit", "-qm", "caf\u{e9}", "--allow-empty"]);
     git(&dir, &["config", "i18n.logOutputEncoding", "latin1"]);
     let out = trm(&dir, &["git", "log"]);
-    assert!(text(&out.stderr).contains("`trm git log -21` for whole messages"));
     assert!(out.stdout.windows(4).any(|w| w == b"caf\xe9"));
-    assert!(text(&out.stderr).contains("newest 21 commits"));
+    assert!(out.stdout.ends_with(b"`trm git --raw log` for all]\n"));
 }
 
 #[test]
@@ -2669,14 +1839,12 @@ exit 101
         assert_eq!(ours.status.code(), native.status.code());
         assert!(ours.stderr.is_empty(), "{}", text(&ours.stderr));
         let (native, ours) = (text(&native.stdout), text(&ours.stdout));
-        // All but cargo's progress and the passing test, in the order cargo wrote them. This
-        // run has no result line
+        // All but cargo's progress, in the order cargo wrote them. This run has no result
+        // line, so the passing test follows at the end
         let kept: Vec<&str> = native
             .lines()
-            .filter(|l| {
-                !l.ends_with("... ok") && !l.contains("Compiling") && !l.starts_with("running")
-            })
-            .chain(["  a run of 2 tests has no \"test result\" line: 1 passed"])
+            .filter(|l| !l.ends_with("... ok") && !l.contains("Compiling"))
+            .chain(["test tests::passes ... ok"])
             .collect();
         assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
     }
@@ -2709,6 +1877,7 @@ echo '   Compiling demo v0.1.0 (/w)' >&2
 echo 'running 2 tests'
 echo 'test tests::passes ... ok'
 echo 'test tests::breaks ... FAILED'
+echo 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out'
 echo 'error: test failed, to rerun pass `--lib`' >&2
 exit 101
 ",
@@ -2745,10 +1914,7 @@ exit 101
         // Cargo's progress and the passing test go; the rest keeps cargo's order
         let kept: Vec<&str> = native
             .lines()
-            .filter(|l| {
-                !l.contains("Compiling") && !l.ends_with("... ok") && !l.starts_with("running")
-            })
-            .chain(["  a run of 2 tests has no \"test result\" line: 1 passed"])
+            .filter(|l| !l.contains("Compiling") && !l.ends_with("... ok"))
             .collect();
         assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
     }
@@ -2766,6 +1932,7 @@ fn cargo_on_a_terminal_still_reads_each_stream_on_its_own() {
 echo '   Compiling other v0.2.0 (/o)' >&2
 echo 'running 1 test'
 echo 'test tests::passes ... ok'
+echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
 ",
     );
     let env_path = format!("PATH={path}");
@@ -2802,9 +1969,8 @@ echo 'error: test failed, to rerun pass `--lib`' >&2
 exit 101
 ",
     );
-    let shell = |line: &str, nocapture: bool| {
-        let mut command = test_command("bash");
-        command
+    let shell = |line: &str| {
+        test_command("bash")
             .args(["-c", line])
             .current_dir(&dir)
             .env(
@@ -2817,52 +1983,73 @@ exit 101
                         .display()
                 ),
             )
-            .env("TRM_HOME", dir.join(".trm-home"));
-        if nocapture {
-            command.env("RUST_TEST_NOCAPTURE", "1");
-        } else {
-            command.env_remove("RUST_TEST_NOCAPTURE");
-        }
-        command.output().unwrap()
+            .env("TRM_HOME", dir.join(".trm-home"))
+            .output()
+            .unwrap()
     };
-    let (native, ours) = (
-        shell("cargo test 2>&1", false),
-        shell("trm cargo test 2>&1", false),
-    );
+    let (native, ours) = (shell("cargo test 2>&1"), shell("trm cargo test 2>&1"));
     assert_eq!(ours.status.code(), Some(101));
     assert_eq!(native.status.code(), Some(101));
-    let (native, ours) = (text(&native.stdout), text(&ours.stdout));
-    // The test's own lines, in the order cargo printed them around them
-    let block = "---- tests::breaks stdout ----
-   Compiling demo v0.1.0 (/w)
-test result: bogus
-thread 'tests::breaks' panicked at src/lib.rs:4:9:";
-    assert!(native.contains(block) && ours.contains(block), "{ours}");
-    assert!(!ours.starts_with("   Compiling"), "{ours}");
-    assert!(
-        ours.ends_with("test result: FAILED. 1 passed; 1 failed\n"),
-        "{ours}"
-    );
+    // Only Cargo's own progress and the passing test go
+    let kept = text(&native.stdout)
+        .replacen("   Compiling demo v0.1.0 (/w)\n", "", 1)
+        .replace("test tests::passes ... ok\n", "");
+    assert_eq!(text(&ours.stdout), kept);
 
     // Asked to show the tests' output, a run is passed through as it is
-    for (line, nocapture) in [
-        ("cargo test -- --nocapture", false),
-        ("cargo test -- --show-output", false),
-        ("cargo test", true),
-        ("cargo test -- --nocapture 2>&1", false),
+    for line in [
+        "cargo test -- --nocapture",
+        "cargo test -- --show-output",
+        "cargo test -- --nocapture 2>&1",
         // Newer libtest's spelling of the same flag
-        ("cargo test -- --no-capture 2>&1", false),
-        ("cargo test -- --show-output 2>&1", false),
-        ("cargo test 2>&1", true),
+        "cargo test -- --no-capture 2>&1",
+        "cargo test -- --show-output 2>&1",
     ] {
-        let native = shell(line, nocapture);
-        let ours = shell(&format!("trm {line}"), nocapture);
+        let native = shell(line);
+        let ours = shell(&format!("trm {line}"));
         assert_eq!(text(&ours.stdout), text(&native.stdout), "{line}");
         assert_eq!(text(&ours.stderr), text(&native.stderr), "{line}");
         assert_eq!(ours.status.code(), native.status.code(), "{line}");
     }
-    let off = shell("RUST_TEST_NOCAPTURE=0 trm cargo test 2>&1", false);
-    assert_eq!(text(&off.stdout), ours);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cargo_fmt_check_keeps_each_stream_and_bytes_that_are_not_utf8() {
+    let dir = workspace("cargo_fmt");
+    let long = "echo '-old line'; echo '+new line'; echo ' context'\n".repeat(5);
+    let diffs = format!("echo 'Diff in /w/a.rs:1:'\n{long}echo 'Diff in /w/a.rs:40:'\n{long}");
+    let run = |program: &str, path: &str| {
+        test_command(program)
+            .args(if program == "cargo" {
+                &[][..]
+            } else {
+                &["cargo"]
+            })
+            .args(["fmt", "--check"])
+            .current_dir(&dir)
+            .env("PATH", path)
+            .env("TRM_HOME", dir.join(".trm-home"))
+            .output()
+            .unwrap()
+    };
+    let trm = env!("CARGO_BIN_EXE_trm");
+    for (extra, shortened) in [("", true), ("printf 'caf\\351\\n'\n", false)] {
+        let script = format!("{diffs}{extra}printf 'warning: caf\\351\\n' >&2\nexit 1\n");
+        let path = fake_cargo(&dir, &script);
+        let (native, ours) = (run("cargo", &path), run(trm, &path));
+        assert_eq!(ours.status.code(), Some(1));
+        assert_eq!(ours.stderr, b"warning: caf\xe9\n");
+        assert_eq!(ours.stderr, native.stderr);
+        if shortened {
+            assert_eq!(
+                text(&ours.stdout),
+                "Diff in /w/a.rs:1:\nFiles needing formatting: 1 (use --raw for full diffs)\n"
+            );
+        } else {
+            assert_eq!(ours.stdout, native.stdout);
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

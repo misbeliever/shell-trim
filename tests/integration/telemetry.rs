@@ -1378,7 +1378,7 @@ fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
     let log = dir.join("events.jsonl");
     let file = dir.join("src/example.py");
     let text: String = (0..35)
-        .map(|i| format!("def example_{i}():\n    return {i}\n\n"))
+        .map(|i| format!("def example_{i}():\n    print(\"example {i}\")\n    return {i}\n\n"))
         .collect();
     fs::write(&file, &text).unwrap();
     let run = |args: &[&str]| {
@@ -1410,7 +1410,7 @@ fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
     let outline = run(&["read", "example.py"]);
     assert!(!outline.contains("    return 17"), "{outline}");
     assert!(run(&["read", "--mode", "minimal", "example.py"]).contains("    return 17"));
-    assert_eq!(run(&["read", "example.py", "-r", "2-2"]), "    return 0\n");
+    assert_eq!(run(&["read", "example.py", "-r", "3-3"]), "    return 0\n");
     fs::write(
         dir.join("src/one_symbol.py"),
         format!("def only():\n{}", "    x = 1\n".repeat(100)),
@@ -1991,7 +1991,7 @@ fn read_preferences_in_linked_worktrees_do_not_launch_git() {
     fs::create_dir(&repo).unwrap();
     native(&repo, "git", &["init", "-q"]);
     let text = (0..35)
-        .map(|i| format!("def example_{i}():\n    return {i}\n\n"))
+        .map(|i| format!("def example_{i}():\n    print(\"example {i}\")\n    return {i}\n\n"))
         .collect::<String>();
     fs::write(repo.join("a.py"), text).unwrap();
     native(&repo, "git", &["add", "a.py"]);

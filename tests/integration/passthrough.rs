@@ -54,7 +54,9 @@ fn saved_files_get_exact_bytes_and_pipes_stay_trimmed() {
     let repo = dir.join("repo");
     fs::create_dir_all(&repo).unwrap();
     let source: String = (0..120)
-        .map(|i| format!("// note {i}\nfn f{i}() {{\n    let a = {i};\n}}\n"))
+        .map(|i| {
+            format!("// note {i}\nfn f{i}() {{\n    let a = {i};\n    println!(\"{{a}}\");\n}}\n")
+        })
         .collect();
     let mut bytes = b"bin\0\xff\r\n".repeat(50);
     bytes.extend_from_slice(b"unterminated");
@@ -281,7 +283,6 @@ fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
 
     for (args, flag) in [
         (&["git", "show", "-i", "--no-stats"][..], "--no-stats"),
-        (&["git", "status", "-M", "--raw"], "--raw"),
         (&["git", "diff", "-R", "--no-stats"], "--no-stats"),
         (&["find", ".", "-empty", "--all"], "--all"),
         (&["cargo", "check", "--frobnicate", "--raw"], "--raw"),
@@ -308,6 +309,7 @@ fn hint_appears_only_when_the_tool_rejects_a_passed_through_trm_flag() {
     for args in [
         &["git", "diff", "--exit-code", "--raw"][..],
         &["git", "log", "--bogus-switch", "--no-stats"],
+        &["git", "status", "-M", "--raw"],
         &["cargo", "run", "tool", "--raw"],
         &["swift", "run", "tool", "--raw"],
         &["ls", "-v", "missing-file"],
@@ -383,7 +385,9 @@ fn another_command_reads_exact_output() {
     fs::create_dir_all(repo.join("target")).unwrap();
     fs::create_dir_all(&bin).unwrap();
     let source: String = (0..400)
-        .map(|i| format!("// note {i}\nfn f{i}() {{\n    let a = {i};\n}}\n"))
+        .map(|i| {
+            format!("// note {i}\nfn f{i}() {{\n    let a = {i};\n    println!(\"{{a}}\");\n}}\n")
+        })
         .collect();
     fs::write(repo.join("c.rs"), &source).unwrap();
     for i in 0..30 {
@@ -417,8 +421,8 @@ fn another_command_reads_exact_output() {
         ),
         (
             "swift",
-            "Test Case '-[A.B t$i]' passed (0.001 seconds).",
-            "Executed 5 tests, with 0 failures (0 unexpected) in 0.005 (0.006) seconds",
+            "✔ Test t$i() passed after 0.001 seconds.",
+            "✔ Test run with 5 tests in 0 suites passed after 0.005 seconds.",
         ),
     ] {
         let path = bin.join(tool);

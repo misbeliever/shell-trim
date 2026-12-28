@@ -62,7 +62,7 @@ In a FreePaw Swift test run, the default 8 KiB preview cut off the failing asser
 | Read an exact range | `trm read src/pipe.rs -r 20-40` |
 | [Group matches by file](REFERENCE.md#searching-with-ripgrep) | `trm rg "trim_logs" src/` |
 | [Explore a directory](REFERENCE.md#directory-listings) | `trm ls -la src/` or `trm find src -name '*.rs'` |
-| [Review changes](REFERENCE.md#git) | `trm git diff` or `trm git log -5` |
+| [Review changes](REFERENCE.md#git) | `trm git diff` or `trm git log` |
 | [Run tests](REFERENCE.md#builds-and-tests) | `trm cargo test` or `trm swift test` |
 | [Inspect a long log](REFERENCE.md#piped-output) | `docker logs api 2>&1 \| trm pipe --logs` |
 

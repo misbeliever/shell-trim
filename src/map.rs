@@ -45,7 +45,6 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
     }
     let (mut files, partial_walk) =
         tracked_files(&root).map_or_else(|| walk_files(&root), |files| (files, false));
-    files.retain(|path| !is_noisy_path(path));
     // Cached: the priority detects each file's language, too slow to repeat per comparison
     files.sort_by_cached_key(|path| (file_priority(path), path.clone()));
     files.dedup();
@@ -285,7 +284,7 @@ fn is_public(declaration: &str, lang: Language) -> bool {
 }
 
 fn file_priority(path: &str) -> u8 {
-    if is_test_path(path) {
+    if is_test_path(path) || is_noisy_path(path) {
         3
     } else if is_entry(path) {
         0

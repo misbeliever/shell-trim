@@ -34,7 +34,7 @@ pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
 /// The outline entries of the whole file whose lines overlap `start..=end` (1-based), so
 /// each keeps its own line numbers and extent, and a container stays with its members.
 /// A range inside a function also lists what is declared in it, which a whole-file
-/// outline steps over, and every YAML child key in the range is listed.
+/// outline steps over.
 pub fn outline_overlapping(
     lines: &[&str],
     lang: Language,
@@ -42,11 +42,7 @@ pub fn outline_overlapping(
     end: usize,
 ) -> Vec<String> {
     let overlaps = |(first, last): (usize, usize)| first <= end && start <= last;
-    let outlined = match lang {
-        Language::Yaml => data::outline_yaml_children(lines, usize::MAX),
-        _ => extract_outline(lines, lang),
-    };
-    let mut entries: Vec<(usize, usize, String)> = outlined
+    let mut entries: Vec<(usize, usize, String)> = extract_outline(lines, lang)
         .into_iter()
         .filter_map(|entry| {
             let range = entry_range(&entry)?;
@@ -209,76 +205,58 @@ fn entry_indent(entry: &str) -> usize {
         .map_or(0, |(_, text)| text.len() - text.trim_start().len())
 }
 
-/// Find 1-based inclusive `(start, end)` line ranges for declarations matching `symbol`.
-/// Prefers declarations that define the name, then ones that mention it as a whole word;
-/// falls back to case-insensitive substring matches.
+/// Outline entries with a row for each run of lines in `start..=end` (1-based) that none of
+/// them covers, in its place, so an outline names what it does not know too. A line that is
+/// blank or only punctuation neither makes a run nor begins or ends one.
+pub fn with_uncovered(
+    lines: &[&str],
+    entries: Vec<String>,
+    start: usize,
+    end: usize,
+) -> Vec<String> {
+    let says_something = |line: &usize| lines[line - 1].contains(char::is_alphanumeric);
+    let mut out = Vec::with_capacity(entries.len());
+    let mut next = start;
+    for entry in entries.into_iter().map(Some).chain([None]) {
+        let (first, last) = entry
+            .as_deref()
+            .and_then(entry_range)
+            .unwrap_or((end + 1, end));
+        let mut between = next..first;
+        if let Some(from) = between.find(says_something) {
+            let to = between.rfind(says_something).unwrap_or(from);
+            let text = lines[from - 1].trim_start_matches('\u{feff}');
+            out.push(format!(
+                "{:>11}| {}",
+                data::yaml_range(from, to),
+                compact_signature(text)
+            ));
+        }
+        next = next.max(last + 1);
+        out.extend(entry);
+    }
+    out
+}
+
+/// Find 1-based inclusive `(start, end)` line ranges of the declarations that define `symbol`.
 pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(usize, usize)> {
     if lang == Language::Yaml {
-        let entries = data::yaml_entries(lines);
-        let exact = find_yaml_path_in_entries(&entries, symbol);
-        if !exact.is_empty() {
-            return exact;
-        }
-        let query = symbol.to_lowercase();
-        let fuzzy: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                let key = if entry.parent.is_some() {
-                    &entry.path
-                } else {
-                    &entry.key
-                };
-                key.to_lowercase().contains(&query)
-            })
-            .map(|entry| (entry.start, entry.end))
-            .collect();
-        return fuzzy;
+        return find_yaml_path_ranges(lines, symbol);
     }
-    let entries = extract_outline(lines, lang);
-    let mut defines = Vec::new();
-    let mut exact = Vec::new();
-    let mut fuzzy = Vec::new();
-    let sym_lower = symbol.to_lowercase();
-
-    for entry in entries {
-        let Some((range_part, decl)) = entry.split_once('|') else {
-            continue;
-        };
-        let decl_trimmed = decl.trim();
-        if decl_trimmed.starts_with("//")
-            || decl_trimmed.starts_with("# ") && lang != Language::Markdown
-        {
-            continue;
-        }
-        let Some((start, end)) = parse_outline_range(range_part.trim()) else {
-            continue;
-        };
-        let key = match lang {
-            Language::Json => data::json_key(decl_trimmed).map(|(key, _)| key),
-            Language::Yaml => decl_trimmed.split_once(':').map(|(key, _)| key.trim()),
-            _ => None,
-        };
-        if key.map_or_else(|| has_word_match(decl_trimmed, symbol), |key| key == symbol) {
-            exact.push((start, end));
-            if lang == Language::Markdown
-                || key.is_some()
-                || has_word_match(before_params(decl_trimmed, lang), symbol)
-            {
-                defines.push((start, end));
-            }
-        } else if key
-            .unwrap_or(decl_trimmed)
-            .to_lowercase()
-            .contains(&sym_lower)
-        {
-            fuzzy.push((start, end));
-        }
-    }
-
-    [defines, exact, fuzzy]
-        .into_iter()
-        .find(|ranges| !ranges.is_empty())
-        .unwrap_or_default()
+    extract_outline(lines, lang)
+        .iter()
+        .filter_map(|entry| {
+            let (range, decl) = entry.split_once('|')?;
+            let decl = decl.trim();
+            let defines = match lang {
+                Language::Json => data::json_key(decl).is_some_and(|(key, _)| key == symbol),
+                Language::Markdown => has_word_match(decl, symbol),
+                _ if decl.starts_with("//") || decl.starts_with("# ") => false,
+                _ => has_word_match(before_params(decl, lang), symbol),
+            };
+            defines.then(|| parse_outline_range(range.trim()))?
+        })
+        .collect()
 }
 
 /// The part of a declaration that names it, before its parameters and return type. A Go
@@ -299,6 +277,14 @@ fn before_params(decl: &str, lang: Language) -> &str {
         0
     };
     let end = decl[from..].find('(').map_or(decl.len(), |at| from + at);
+    // `it("adds one", …)`, and `TEST(Suite, Name)` or `API(char *) name(…)`
+    let titled = decl[end..]
+        .strip_prefix('(')
+        .is_some_and(|args| args.starts_with(['"', '\'', '`']));
+    let is_macro = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    if titled || lang == Language::CLike && decl[..end].chars().all(is_macro) {
+        return decl;
+    }
     &decl[..end]
 }
 
@@ -309,12 +295,9 @@ fn pointer_name(decl: &str) -> Option<&str> {
     Some(&decl[at..=at + end])
 }
 
-/// Find exact YAML paths without fuzzy matching or comma splitting.
+/// Find exact YAML keys and paths, a root key before a nested one.
 pub fn find_yaml_path_ranges(lines: &[&str], path: &str) -> Vec<(usize, usize)> {
-    find_yaml_path_in_entries(&data::yaml_entries(lines), path)
-}
-
-fn find_yaml_path_in_entries(entries: &[data::YamlEntry], path: &str) -> Vec<(usize, usize)> {
+    let entries = data::yaml_entries(lines);
     let exact_roots: Vec<_> = entries
         .iter()
         .filter(|entry| entry.parent.is_none() && (entry.raw_key == path || entry.key == path))
@@ -325,7 +308,7 @@ fn find_yaml_path_in_entries(entries: &[data::YamlEntry], path: &str) -> Vec<(us
     }
     entries
         .iter()
-        .filter(|entry| entry.parent.is_some() && entry.path == path)
+        .filter(|entry| entry.parent.is_some() && (entry.path == path || entry.key == path))
         .map(|entry| (entry.start, entry.end))
         .collect()
 }
@@ -717,12 +700,15 @@ void second() {
         let expected = [
             ("parse", (2, 6)),
             ("below", (7, 11)),
-            ("A(int", (12, 17)),
             ("last", (18, 20)),
-            ("first", (22, 23)),
+            ("program", (22, 23)),
             ("second", (24, 25)),
         ];
         assert_symbols(&lines, Language::CLike, &expected);
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::CLike, "A"),
+            [(1, 21), (12, 17)]
+        );
     }
 
     #[test]
@@ -901,14 +887,11 @@ function user(id) {
     }
 }"#;
         let lines: Vec<&str> = cs.lines().collect();
-        let expected = [
-            ("NotFound(int", (3, 10)),
-            ("NotFound(string", (11, 16)),
-            ("NotFound(long", (17, 24)),
-            ("NotFound(char", (25, 34)),
-            ("Last", (35, 38)),
-        ];
-        assert_symbols(&lines, Language::CSharp, &expected);
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::CSharp, "NotFound"),
+            [(1, 39), (3, 10), (11, 16), (17, 24), (25, 34)]
+        );
+        assert_symbols(&lines, Language::CSharp, &[("Last", (35, 38))]);
         // A function that is itself in the code of a string ends there
         let ts = "class Page extends Base(`
   ${items.map((item) => {
@@ -961,8 +944,9 @@ function last() {
             "  }",
             "};",
         ];
-        let expected = [("Loader(", (2, 7)), ("Text(", (10, 13))];
-        assert_symbols(&cpp, Language::CLike, &expected);
+        let find = |name| find_symbol_ranges(&cpp, Language::CLike, name);
+        assert_eq!(find("Loader"), [(1, 8), (2, 7)]);
+        assert_eq!(find("Text"), [(9, 14), (10, 13)]);
     }
 
     #[test]
@@ -985,13 +969,14 @@ function last() {
             ")\");",
         ];
         let expected = [
-            ("main", (1, 3)),
-            ("third", (5, 7)),
+            ("two", (1, 3)),
             ("fourth", (8, 9)),
-            ("fifth", (11, 12)),
+            ("three", (11, 12)),
             ("sixth", (13, 14)),
         ];
         assert_symbols(&cpp, Language::CLike, &expected);
+        let third = &extract_outline(&cpp, Language::CLike)[2];
+        assert_eq!(third.trim(), "L5-7| )\" R\"(void third()");
     }
 
     #[test]
@@ -1514,7 +1499,7 @@ export class DataService {
     }
 
     #[test]
-    fn yaml_hidden_children_remain_jumpable_and_suggestable() {
+    fn every_yaml_child_is_listed_jumpable_and_suggestable() {
         let mut owned = vec!["jobs:".to_string()];
         for index in 0..10 {
             owned.push(format!("  job{index}:"));
@@ -1522,8 +1507,7 @@ export class DataService {
         }
         let lines: Vec<_> = owned.iter().map(String::as_str).collect();
         let outline = extract_outline(&lines, Language::Yaml).join("\n");
-        assert!(outline.contains("jobs.job7"), "{outline}");
-        assert!(!outline.contains("jobs.job8"), "{outline}");
+        assert!(outline.contains("L20-21|   jobs.job9"), "{outline}");
         assert_eq!(
             find_symbol_ranges(&lines, Language::Yaml, "jobs.job9"),
             vec![(20, 21)]
@@ -1694,11 +1678,6 @@ export class DataService {
         assert!(!has_word_match("fn foo_α() {}", "α"));
         assert!(has_word_match("fn foo_α() {} fn α() {}", "α"));
         assert!(!has_word_match("# aé", "é"));
-        // Falls back to a substring match; what matters is that it returns
-        assert_eq!(
-            find_symbol_ranges(&["fn foo_α() {}"], Language::Rust, "α"),
-            vec![(1, 1)]
-        );
     }
 
     #[test]
@@ -3079,6 +3058,94 @@ export class DataService {
     }
 
     #[test]
+    fn lines_outside_every_entry_get_a_row_for_each_run() {
+        let py =
+            "\u{feff}LIMIT = 5\n\nimport os\nos.x = '1'\ndef f():\n    pass\n\nif x:\n    f()\n\n";
+        // A group is one row, and lone brackets are none
+        let go = "package p\n\nconst (\n\tA = 1\n\n\tB = 2\n)\nvar c = 3\n\nfunc f() {\n}\n)\n";
+        let md = "Never run on prod.\n\n# A\ntext\n";
+        for (text, lang, (start, end), expected) in [
+            (
+                py,
+                Language::Python,
+                (1, 10),
+                "L1| LIMIT = 5;L3| # 1 imports;L4| os.x = '1';L5-6| def f():;L8-9| if x:",
+            ),
+            // Only what the range asked for holds
+            (py, Language::Python, (6, 8), "L5-6| def f():;L8| if x:"),
+            (
+                go,
+                Language::Go,
+                (1, 12),
+                "L1| package p;L3-8| const (;L10-11| func f()",
+            ),
+            (
+                md,
+                Language::Markdown,
+                (1, 4),
+                "L1| Never run on prod.;L3-4| # A",
+            ),
+        ] {
+            let lines: Vec<&str> = text.lines().collect();
+            let entries = outline_overlapping(&lines, lang, start, end);
+            let shown = with_uncovered(&lines, entries, start, end);
+            let shown: Vec<&str> = shown.iter().map(|row| row.trim_start()).collect();
+            assert_eq!(shown.join(";"), expected);
+        }
+    }
+
+    #[test]
+    fn a_title_a_macro_and_a_child_key_can_be_looked_up() {
+        let js: &[&str] = &[
+            "describe(\"cart\", () => {",
+            "  it('adds one', () => {",
+            "    f();",
+            "  });",
+            "});",
+        ];
+        let cpp: &[&str] = &[
+            "TEST_F(ParserTest, HandlesEmpty) {",
+            "  f();",
+            "}",
+            "API(char *) print(int a) {",
+            "  f();",
+            "}",
+        ];
+        let yaml: &[&str] = &[
+            "env:",
+            "  RELEASE_TAG: 1",
+            "jobs:",
+            "  release:",
+            "    a: 1",
+        ];
+        for (lines, lang, name, range) in [
+            (js, Language::JavaScript, "adds one", (2, 4)),
+            (cpp, Language::CLike, "HandlesEmpty", (1, 3)),
+            (cpp, Language::CLike, "print", (4, 6)),
+            (yaml, Language::Yaml, "release", (4, 5)),
+        ] {
+            assert_eq!(find_symbol_ranges(lines, lang, name), [range], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_nothing_declares_is_not_found() {
+        let rs: &[&str] = &["fn prune(a: [u8; LIMIT]) {}", "const run: u8 = 1;"];
+        let json = &["{", "  \"abcdeeperx\": 3", "}"];
+        let yaml = &["volumes:", "  a: 1"];
+        for (lines, lang, name, closest) in [
+            (rs, Language::Rust, "run", "[L1-L1] fn prune"),
+            (rs, Language::Rust, "LIMIT", "[L1-L1] fn prune"),
+            (json, Language::Json, "deeper", "[L2-L2] \"abcdeeperx"),
+            (yaml, Language::Yaml, "vol", "[L1-L2] volumes"),
+        ] {
+            assert_eq!(find_symbol_ranges(lines, lang, name), [], "{name}");
+            let suggestions = suggest_symbols(lines, lang, name, 3);
+            assert!(suggestions[0].starts_with(closest), "{suggestions:?}");
+        }
+    }
+
+    #[test]
     fn symbol_lookup_leaves_out_functions_that_only_use_the_name() {
         let rs = [
             "pub(crate) struct Kind;",
@@ -3097,11 +3164,7 @@ export class DataService {
             vec![(1, 1), (2, 6)]
         );
         // Nothing here defines `Elsewhere`, so its uses are still the best answer
-        assert_symbols(
-            &rs,
-            Language::Rust,
-            &[("show", (7, 8)), ("Elsewhere", (9, 10))],
-        );
+        assert_symbols(&rs, Language::Rust, &[("show", (7, 8))]);
 
         let go = [
             "type T struct {",

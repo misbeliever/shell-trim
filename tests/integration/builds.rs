@@ -49,6 +49,7 @@ fn untrimmed_and_raw_build_commands_are_the_native_tool() {
             "build --show-bin-path",
         ),
         (&["swift", "test", "--raw"], "test"),
+        (&["swift", "test", "list"], "test list"),
         (&["swiftc", "--raw", "a.swift"], "a.swift"),
     ] {
         let mut child = trm_command()
@@ -182,18 +183,7 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
         .args(["cargo", "test", "--offline", "--lib"])
         .output()
         .unwrap();
-    // A name that matches no test is said, not only `0 passed`
-    let none = trm_command()
-        .current_dir(&project)
-        .env("CARGO_TARGET_DIR", project.join("target"))
-        .args(["cargo", "test", "--offline", "--lib", "nosuchtest"])
-        .output()
-        .unwrap();
     fs::remove_dir_all(&project).unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&none.stdout).trim(),
-        "test result: ok. 0 passed; 0 failed; 4 filtered out"
-    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -202,9 +192,13 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
         out.status
     );
     assert!(out.status.success(), "{diagnostics}");
+    let (shown, time) = stdout.trim().rsplit_once(' ').unwrap();
+    assert!(time.ends_with('s'), "{diagnostics}");
     assert_eq!(
-        stdout.trim(),
-        "test result: ok. 1 passed; 0 failed; 3 ignored\n  2 ignored: needs network",
+        shown,
+        "running 4 tests\ntest fetches ... ignored, needs network\n\
+         test uploads ... ignored, needs network\ntest waits ... ignored\n\n\
+         test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in",
         "{diagnostics}"
     );
     assert!(!stderr.contains("Compiling "), "{diagnostics}");
@@ -333,7 +327,8 @@ fn a_stalled_build_has_already_shown_its_diagnostics() {
         "echo '   Compiling dep v1.0.0' >&2\necho '[1/2] Compiling Dep' >&2\n\
          echo 'error: broken here' >&2\necho '  --> src/lib.rs:1:1' >&2\n\
          echo 'running 2 tests'\necho 'test a ... ok'\necho 'test b ... FAILED'\n\
-         while [ ! -e go ]; do sleep 0.05; done\nexit 7\n",
+         while [ ! -e go ]; do sleep 0.05; done\n\
+         echo 'test result: FAILED. 1 passed; 1 failed'\nexit 7\n",
     );
     for args in [
         &["cargo", "build"][..],
@@ -508,11 +503,10 @@ fn the_quiet_notice_never_splits_a_stderr_line() {
 
 #[cfg(unix)]
 #[test]
-fn the_totals_start_a_new_line_after_a_very_long_unfinished_one() {
+fn passing_tests_without_a_result_start_a_new_line_after_an_unfinished_one() {
     let (dir, path) = fake_build_tools(
-        "build_totals",
-        "printf 'running 1 test\\ntest a ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'\n\
-         head -c 200000 /dev/zero | tr '\\0' x\n",
+        "build_held",
+        "printf 'running 1 test\\ntest a ... ok\\n'\nhead -c 200000 /dev/zero | tr '\\0' x\n",
     );
     let out = trm_command()
         .args(["cargo", "test"])
@@ -521,10 +515,7 @@ fn the_totals_start_a_new_line_after_a_very_long_unfinished_one() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    let expected = format!(
-        "{}\ntest result: ok. 1 passed; 0 failed\n",
-        "x".repeat(200000)
-    );
+    let expected = format!("running 1 test\n{}\ntest a ... ok\n", "x".repeat(200000));
     assert!(out.stdout == expected.as_bytes());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -624,41 +615,29 @@ fn a_build_ends_with_the_tool_and_not_with_what_it_left_running() {
 /// Such a line is printed as it comes, but what it ends with still counts.
 #[cfg(unix)]
 #[test]
-fn a_very_long_line_ends_or_begins_a_test_run_like_any_other() {
-    let long = "head -c 200000 /dev/zero | tr '\\0' x\n";
-    for (script, lost) in [
-        (
-            format!(
-                "echo '◇ Test run started.'\necho '◇ Test a() started.'\n{long}\
-                 echo '✔ Test run with 1 test in 0 suites passed after 0.001 seconds.'\n"
-            ),
-            false,
-        ),
-        (
-            format!(
-                "{long}echo '◇ Test run started.'\necho '◇ Test a() started.'\n\
-                 echo 'T.swift:6: Fatal error: t'\nexit 1\n"
-            ),
-            true,
-        ),
-    ] {
-        let (dir, path) = fake_build_tools("build_long_line", &script);
-        let out = trm_command()
-            .args(["swift", "test"])
-            .current_dir(&dir)
-            .env("PATH", &path)
-            .output()
-            .unwrap();
-        let shown = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(shown.matches('x').count(), 200000);
-        assert_eq!(
-            shown.contains("1 Swift Testing test began in a run without a total"),
-            lost,
-            "{}",
-            shown.replace('x', "")
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
+fn a_very_long_line_begins_a_test_run_like_any_other() {
+    let (dir, path) = fake_build_tools(
+        "build_long_line",
+        "echo '◇ Test run started.'\necho '◇ Test a() started.'\n\
+         head -c 200000 /dev/zero | tr '\\0' x\n\
+         echo '◇ Test run started.'\necho '◇ Test b() started.'\n\
+         echo '✔ Test run with 1 test in 0 suites passed after 0.001 seconds.'\n",
+    );
+    let out = trm_command()
+        .args(["swift", "test"])
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let shown = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(shown.matches('x').count(), 200000);
+    // The first run has no total, the second does
+    assert!(
+        shown.contains("◇ Test a() started.\n") && !shown.contains("b()"),
+        "{}",
+        shown.replace('x', "")
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Build tools print most of their output on stderr, so a saved or counted stderr is
@@ -703,91 +682,28 @@ fn a_saved_stderr_is_the_tools_own() {
 fn cargo_forms_of_test_are_shortened_unless_the_tests_print_their_output() {
     let (dir, path) = fake_build_tools(
         "cargo_forms",
-        "test \"$CARGO_TERM_QUIET\" = true && line=. || line='test a ... ok'\nprintf '\\nrunning 1 test\\n%s\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n\\n' \"$line\"\n",
+        "printf 'running 1 test\\ntest a ... ok\\n\\ntest result: ok. 1 passed; 0 failed\\n'\n",
     );
-    let (project, home) = (dir.join("project/sub"), dir.join("home"));
-    fs::create_dir_all(project.join("other")).unwrap();
-    fs::create_dir_all(&home).unwrap();
-    let run = |args: &[&str], quiet: &str| {
+    let shortened = "running 1 test\n\ntest result: ok. 1 passed; 0 failed\n";
+    let native = "running 1 test\ntest a ... ok\n\ntest result: ok. 1 passed; 0 failed\n";
+    for (args, expected) in [
+        (&["test"][..], shortened),
+        (&["t"], shortened),
+        (&["+nightly", "test"], shortened),
+        (&["--locked", "--color", "never", "test"], shortened),
+        (&["-C", "other", "t", "--", "--test-threads=1"], shortened),
+        (&["test", "--", "--fail-fast"], shortened),
+        (&["test", "--", "--nocapture"], native),
+        (&["--unknown", "test"], native),
+    ] {
         let out = trm_command()
             .arg("cargo")
             .args(args)
-            .current_dir(&project)
+            .current_dir(&dir)
             .env("PATH", &path)
-            .env("CARGO_HOME", &home)
-            .env("CARGO_TERM_QUIET", quiet)
-            .env_remove("RUST_TEST_NOCAPTURE")
             .output()
             .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let stdout = |args: &[&str]| run(args, "false");
-    let hook = |agent: &str, input: &str| {
-        let file = dir.join("input.json");
-        fs::write(&file, input).unwrap();
-        let out = trm_command()
-            .args(["hook", agent])
-            .current_dir(&project)
-            .env("CARGO_HOME", &home)
-            .env_remove("RUST_TEST_NOCAPTURE")
-            .stdin(fs::File::open(&file).unwrap())
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let total = "test result: ok. 1 passed; 0 failed\n";
-    // As with `-q`, the tests have marks instead of names
-    assert_eq!(run(&["test"], "true"), total);
-    for args in [
-        &["test"][..],
-        &["t"],
-        &["+nightly", "test"],
-        &["--locked", "--color", "never", "test"],
-        &["-C", "other", "t", "--", "--test-threads=1"],
-    ] {
-        assert_eq!(stdout(args), total, "{args:?}");
-    }
-    let native = stdout(&["--raw", "test"]);
-    let extra = "env.RUST_TEST_NOCAPTURE = \"1\"\n";
-    fs::write(project.join("extra.toml"), extra).unwrap();
-    for args in [
-        &["test", "--", "--fail-fast"][..],
-        &["--config", "env.RUST_TEST_NOCAPTURE='1'", "test"],
-        &["--unknown", "test"],
-        &["--config", "extra.toml", "test"],
-        &["--config=extra.toml", "test"],
-        &["test", "--config", "../sub/extra.toml"],
-        // Not a file that can be read twice
-        &["test", "--config", "/dev/null"],
-    ] {
-        assert_eq!(stdout(args), native, "{args:?}");
-    }
-    // Cargo sets the variables of its configuration for the tests
-    for (folder, args) in [
-        (dir.join("project/.cargo"), &["test"][..]),
-        (home.clone(), &["test"]),
-        (project.join("other/.cargo"), &["-C", "other", "test"]),
-    ] {
-        for name in ["config.toml", "config"] {
-            fs::create_dir_all(&folder).unwrap();
-            let file = folder.join(name);
-            fs::write(&file, "[env]\nRUST_TEST_NOCAPTURE = \"1\"\n").unwrap();
-            assert_eq!(stdout(args), native, "{file:?}");
-            // The hooks add `trm` in vain there, but not where that has a price
-            let command = format!("cargo {}", args.join(" "));
-            for (mode, rewrites) in [("default", true), ("auto", false)] {
-                let input = format!(
-                    r#"{{"permission_mode":"{mode}","tool_input":{{"command":"{command}"}}}}"#
-                );
-                assert_eq!(hook("claude", &input).contains("trm cargo"), rewrites);
-            }
-            let input = format!(
-                r#"{{"toolCall":{{"name":"run_command","args":{{"CommandLine":"{command}"}}}}}}"#
-            );
-            assert!(!hook("agy", &input).contains("trm cargo"), "{file:?}");
-            fs::remove_file(&file).unwrap();
-            assert_eq!(stdout(args), total, "{file:?}");
-        }
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -827,79 +743,59 @@ fn only_the_subcommand_of_a_build_tool_is_recorded() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Tests that start their own program again, or print what looks like a run, with the real
-/// Cargo, from two pipes and from one.
+/// A test program that aborts prints no result, and a test's child prints past the harness:
+/// with the real Cargo, from two pipes and from one.
 #[cfg(unix)]
 #[test]
-fn what_a_tests_child_prints_is_shown_and_not_counted_live() {
-    let project = temp_dir("cargo_child_fixture");
+fn a_crash_and_what_a_tests_child_prints_are_shown_live() {
+    let project = temp_dir("cargo_crash_fixture");
     fs::create_dir_all(project.join("tests")).unwrap();
     fs::create_dir(project.join("src")).unwrap();
     fs::write(
         project.join("Cargo.toml"),
-        "[package]\nname = \"child-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"crash-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
     fs::write(project.join("src/lib.rs"), "").unwrap();
+    let text = "running 3 tests\ntest x ... ok\ntest result: FAILED. 0 passed; 1 failed\n....\n";
     fs::write(
-        project.join("tests/again.rs"),
-        "#[test]\nfn a() {\n\
-         \x20   if std::env::var(\"CHILD\").is_ok() { panic!(\"inner\") }\n\
-         \x20   let program = std::env::current_exe().unwrap();\n\
-         \x20   let out = std::process::Command::new(program).args([\"--exact\", \"a\"]).env(\"CHILD\", \"1\").output().unwrap();\n\
-         \x20   panic!(\"child:\\n{}\\nline 1\\n\\nline 2\", String::from_utf8_lossy(&out.stdout));\n}\n",
-    )
-    .unwrap();
-    let text = "running 3 tests\ntest result: FAILED. 0 passed; 1 failed\n....\n";
-    fs::write(
-        project.join("tests/print.rs"),
+        project.join("tests/a_print.rs"),
         format!("#[test]\nfn a() {{\n    assert!(std::process::Command::new(\"printf\").arg({text:?}).status().unwrap().success());\n}}\n"),
     )
     .unwrap();
-    let run = |test: &str, merged: bool| {
-        let redirect = if merged { " 2>&1" } else { "" };
-        let out = common::test_command("sh")
+    fs::write(
+        project.join("tests/b_abort.rs"),
+        "#[test]\nfn a() {}\n#[test]\nfn b() { std::process::abort() }\n",
+    )
+    .unwrap();
+    let outputs = ["", " 2>&1"].map(|redirect| {
+        common::test_command("sh")
             .current_dir(&project)
             .env("CARGO_TARGET_DIR", project.join("target"))
             .env_remove("RUST_TEST_NOCAPTURE")
             .args([
                 "-c",
                 &format!(
-                    "'{}' cargo test --offline --test {test}{redirect}",
+                    "'{}' cargo test --offline --test a_print --test b_abort -- --test-threads=1{redirect}",
                     trm_bin()
                 ),
             ])
             .output()
-            .unwrap();
-        (out.status.success(), String::from_utf8(out.stdout).unwrap())
-    };
-    let results: Vec<_> = [
-        ("again", false),
-        ("again", true),
-        ("print", false),
-        ("print", true),
-    ]
-    .map(|(test, merged)| run(test, merged))
-    .into();
+            .unwrap()
+    });
     fs::remove_dir_all(&project).unwrap();
-    for (success, out) in &results[..2] {
-        assert!(!success, "{out}");
-        assert!(
-            out.contains("    a\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;"),
-            "{out}"
-        );
-        assert!(out.contains("\nline 1\n\nline 2\n"), "{out}");
-        assert!(
-            out.ends_with("\ntest result: FAILED. 0 passed; 1 failed\n"),
-            "{out}"
-        );
-    }
-    for (success, out) in &results[2..] {
-        assert!(success, "{out}");
-        assert!(out.contains(text), "{out}");
-        assert!(
-            out.ends_with("\ntest result: ok. 1 passed; 0 failed\n"),
-            "{out}"
-        );
+    for out in outputs {
+        let shown = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert_eq!(out.status.code(), Some(101), "{shown}");
+        for line in [
+            text,
+            "\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+            "\nrunning 2 tests\n",
+            "\ntest a ... ok\n",
+            "\ntest b ... ",
+            "error: test failed, to rerun pass `--test b_abort`\n",
+        ] {
+            assert!(shown.contains(line), "{line:?}:\n{shown}");
+        }
     }
 }

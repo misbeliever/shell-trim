@@ -2,6 +2,7 @@
        L4-7| pub trait Backend<'a>
          L6|   fn get(&self, key: &'a str) -> Option<&str>;
       L9-15| pub enum Status
+        L17| // Plain comment.
      L18-20| pub struct Registry<'a>
      L22-36| impl<'a> Registry<'a>
      L23-28|   pub fn new() -> Self

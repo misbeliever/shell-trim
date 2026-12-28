@@ -1,170 +1,5 @@
 use super::*;
 
-#[cfg(unix)]
-#[test]
-fn compact_status_skips_git_dir_lookup_at_a_normal_repo_root() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = temp_dir("git_status_lookup");
-    let repo = dir.join("repo");
-    fs::create_dir_all(repo.join("nested")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&repo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    fs::write(repo.join(".git/BISECT_LOG"), "").unwrap();
-    let blocked = repo.join("blocked");
-    let fake_git = blocked.join(".git");
-    fs::create_dir_all(fake_git.join("objects")).unwrap();
-    fs::create_dir_all(fake_git.join("refs")).unwrap();
-    fs::write(fake_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    fs::set_permissions(fake_git.join("refs"), fs::Permissions::from_mode(0o000)).unwrap();
-
-    let trace = dir.join("trace");
-    let git = dir.join("git");
-    fs::write(&git, "#!/bin/sh\nverb=$1\n[ \"$1\" = -c ] && verb=$3\nprintf '%s\\n' \"$verb\" >> \"$TRM_TEST_GIT_TRACE\"\nPATH=\"$TRM_TEST_NATIVE_PATH\" exec git \"$@\"\n").unwrap();
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
-    let native_path = std::env::var("PATH").unwrap();
-    for (cwd, explicit_git_dir, expected) in [
-        (repo.clone(), false, "status\nconfig\n"),
-        (repo.join("nested"), false, "status\nconfig\nrev-parse\n"),
-        (repo.clone(), true, "status\nconfig\nrev-parse\n"),
-        (blocked.clone(), false, "status\nconfig\nrev-parse\n"),
-    ] {
-        // A privileged process can traverse the fixture despite its mode.
-        if cwd == blocked && fs::metadata(fake_git.join("refs/.")).is_ok() {
-            continue;
-        }
-        fs::write(&trace, "").unwrap();
-        let mut cmd = trm_command();
-        for (key, _) in std::env::vars_os() {
-            if key.as_encoded_bytes().starts_with(b"GIT_") {
-                cmd.env_remove(key);
-            }
-        }
-        if explicit_git_dir {
-            cmd.env("GIT_DIR", repo.join(".git"));
-        }
-        let out = cmd
-            .args(["git", "status"])
-            .current_dir(cwd)
-            .env("PATH", format!("{}:{native_path}", dir.display()))
-            .env("TRM_TEST_NATIVE_PATH", &native_path)
-            .env("TRM_TEST_GIT_TRACE", &trace)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{:?}", out.stderr);
-        assert!(String::from_utf8_lossy(&out.stdout).contains("bisect in progress"));
-        // The settings are read while the status runs
-        let trace = fs::read_to_string(&trace).unwrap();
-        let trace = trace.replace("config\nstatus\n", "status\nconfig\n");
-        assert_eq!(trace, expected);
-    }
-    fs::set_permissions(fake_git.join("refs"), fs::Permissions::from_mode(0o700)).unwrap();
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn git_summaries_keep_operation_state_modes_and_requested_commits() {
-    let dir = temp_dir("git_state");
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .current_dir(&dir)
-            .env("GIT_EDITOR", "true")
-            .output()
-            .unwrap()
-    };
-    let ours = |args: &[&str]| {
-        let out = trm_command().args(args).current_dir(&dir).output().unwrap();
-        assert!(out.status.success(), "{args:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let commit = |file: &str, text: &str, message: &str| {
-        fs::write(dir.join(file), text).unwrap();
-        git(&["add", file]);
-        assert!(
-            git(&["commit", "-qm", message, "-m", "the body"])
-                .status
-                .success()
-        );
-    };
-    git(&["init", "-q", "-b", "main"]);
-    git(&["config", "user.email", "a@b"]);
-    git(&["config", "user.name", "a"]);
-    git(&["config", "commit.gpgsign", "false"]);
-    commit("f", "base\n", "base");
-    commit("Cargo.lock", "lock\n", "lock");
-    git(&["checkout", "-qb", "side"]);
-    commit("f", "side\n", "side change");
-    git(&["checkout", "-q", "main"]);
-    commit("f", "main\n", "main change");
-    assert!(!ours(&["git", "status"]).contains("in progress"));
-
-    for (start, abort, state) in [
-        (&["merge", "side"][..], "merge", "merge in progress"),
-        (&["rebase", "side"], "rebase", "rebase in progress"),
-        (
-            &["cherry-pick", "side"],
-            "cherry-pick",
-            "cherry-pick in progress",
-        ),
-        (&["revert", "side"], "revert", "revert in progress"),
-    ] {
-        if abort == "revert" {
-            // Reverting an older change to the same line conflicts
-            commit("f", "newer\n", "newer");
-            git(&["revert", "HEAD~1"]);
-        } else {
-            assert!(!git(start).status.success(), "{start:?} should conflict");
-        }
-        let status = ours(&["git", "status"]);
-        assert!(status.contains(state), "{abort}: {status}");
-        // Still reported once the conflict is resolved
-        fs::write(dir.join("f"), "resolved\n").unwrap();
-        git(&["add", "f"]);
-        assert!(ours(&["git", "status"]).contains(state), "{abort}");
-        assert!(git(&[abort, "--abort"]).status.success(), "{abort}");
-    }
-    git(&["bisect", "start"]);
-    assert!(ours(&["git", "status"]).contains("bisect in progress"));
-    git(&["bisect", "reset"]);
-
-    // A mode change stays visible, lockfiles included
-    use std::os::unix::fs::PermissionsExt;
-    for file in ["f", "Cargo.lock"] {
-        fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let diff = ours(&["git", "diff"]);
-    assert_eq!(diff.matches("old mode 100644").count(), 2, "{diff}");
-    assert_eq!(diff.matches("new mode 100755").count(), 2, "{diff}");
-
-    for args in [
-        &["log", "-1"][..],
-        &["log", "-n", "1"],
-        &["log", "-n1"],
-        &["log", "--max-count=1"],
-        &["log", "--max-count", "2"],
-    ] {
-        let mut trm = vec!["git"];
-        trm.extend_from_slice(args);
-        let real = String::from_utf8(git(args).stdout).unwrap();
-        assert!(real.contains("the body"), "{real}");
-        let short = ours(&trm);
-        assert!(short.contains("\nthe body"), "{args:?}: {short}");
-        assert!(short.contains("[trm: short commit headers"), "{short}");
-        assert!(short.len() < real.len(), "{args:?}: {short}");
-    }
-    let short = ours(&["git", "log"]);
-    assert!(!short.contains("the body"), "{short}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn compact_status_and_log_count_as_use_but_claim_no_savings() {
     let dir = temp_dir("git_no_guesses");
@@ -224,7 +59,10 @@ fn compact_status_and_log_count_as_use_but_claim_no_savings() {
             rest.split([',', '}']).next().unwrap().to_string()
         };
         assert_eq!(field("raw_bytes"), field("out_bytes"), "{line}");
-        assert_ne!(field("out_bytes"), "0", "{line}");
+        // The log leaves something out, and a raw one after it says that it was missed
+        if field("path") == "\"git:log\"" {
+            assert_eq!(field("eff_mode"), "\"trimmed\"", "{line}");
+        }
     }
 
     // The diff is compared with the output git really produced
@@ -232,47 +70,6 @@ fn compact_status_and_log_count_as_use_but_claim_no_savings() {
     let diffed = stats();
     assert!(diffed.contains(r#""events":5"#), "{diffed}");
     assert!(!diffed.contains(r#""gross_saved_tokens":0"#), "{diffed}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn empty_porcelain_status_still_says_clean_and_empty_log_stays_silent() {
-    let dir = temp_dir("empty_summaries");
-    let log = dir.join("events.jsonl");
-    let repo = dir.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    for args in [
-        &["init", "-q"][..],
-        &["config", "user.email", "a@b"],
-        &["config", "user.name", "a"],
-        &["config", "commit.gpgsign", "false"],
-        &["commit", "-qm", "base", "--allow-empty"],
-    ] {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}");
-    }
-    let run = |args: &[&str]| {
-        let out = telemetry_command(&log)
-            .args(args)
-            .current_dir(&repo)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let events = || fs::read_to_string(&log).unwrap_or_default().lines().count();
-
-    // Without the branch line, a clean tree gives git nothing to print
-    assert_eq!(run(&["git", "status", "--no-branch"]), "clean\n");
-    assert_eq!(events(), 1);
-
-    assert_eq!(run(&["git", "log", "--grep=no-such-commit"]), "");
-    // A log with arguments is git itself: its use is recorded, whatever it prints
-    assert_eq!(events(), 2);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -533,6 +330,7 @@ fn git_logs_that_are_not_shortened_become_git_itself() {
     for args in [
         &["git", "log", "--color=auto", "--oneline", "-1"][..],
         &["git", "log", "main..HEAD"],
+        &["git", "log", "-5"],
         &["git", "--raw", "log"],
         &["git", "--all", "log"],
         &["git", "-C", ".", "log"],
@@ -559,7 +357,7 @@ fn git_logs_that_are_not_shortened_become_git_itself() {
     }
     // Usage is recorded, without sizes
     let events = fs::read_to_string(&log).unwrap();
-    assert_eq!(events.lines().count(), 10, "{events}");
+    assert_eq!(events.lines().count(), 11, "{events}");
     for event in events.lines() {
         assert!(event.contains("\"path\":\"git:log\""), "{event}");
         assert!(event.contains("\"raw_bytes\":0,\"out_bytes\":0"), "{event}");
@@ -592,6 +390,8 @@ fn git_forms_that_are_not_shortened_become_git_itself() {
         &["git", "diff", "--stat"],
         &["git", "show", "-s"],
         &["git", "status", "-sb"],
+        // Git leaves out its hints itself
+        &["git", "status"],
     ] {
         let child = trm_command()
             .args(args)
@@ -612,7 +412,6 @@ fn git_forms_that_are_not_shortened_become_git_itself() {
     for args in [
         &["git", "diff"][..],
         &["git", "show"],
-        &["git", "status"],
         &["git", "-C", ".", "diff"],
     ] {
         let out = trm_command()
@@ -902,114 +701,6 @@ fn a_cut_diff_names_the_command_that_shows_it_whole() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn git_status_does_not_call_unlisted_files_clean() {
-    let dir = temp_dir("git_status_unlisted");
-    let run = |program: &str, args: &[&str]| {
-        let mut command = common::test_command(program);
-        if program == "git" {
-            command.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        }
-        let out = command
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_GLOBAL", dir.join("none"))
-            .current_dir(&dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}: {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let trm = |args: &[&str]| run(trm_bin(), &[&["git", "status"], args].concat());
-    let git = |args: &[&str]| run("git", args);
-    git(&["init", "-q", "-b", "main"]);
-    git(&["config", "user.email", "a@b"]);
-    git(&["config", "user.name", "a"]);
-    git(&["config", "commit.gpgsign", "false"]);
-    fs::write(dir.join("a"), "a\n").unwrap();
-    git(&["add", "a"]);
-    git(&["commit", "-qm", "one"]);
-    fs::write(dir.join("new"), "x").unwrap();
-
-    let unlisted = "branch: main (no tracked changes)\nuntracked: not listed\n";
-    let listed = "branch: main\nuntracked (1): new\n";
-    let off = [
-        &["-uno"][..],
-        &["--untracked-files=no"],
-        &["--untracked=false"],
-        &["-u0"],
-        &["-buno"],
-        &["-uall", "-uno"],
-        &["-u00"],
-        &["-uOff"],
-        &["--untracked-files="],
-    ];
-    let on = [
-        &[][..],
-        &["-u"],
-        &["-uno", "-uall"],
-        &["-uno", "--untracked-files"],
-        &["-uno", "--no-untracked-files"],
-        &["-unormal"],
-        &["-u1"],
-    ];
-    for args in off {
-        assert_eq!(trm(args), unlisted, "{args:?}");
-    }
-    for args in on {
-        assert_eq!(trm(args), listed, "{args:?}");
-    }
-    // A setting hides them as well, unless the command says otherwise
-    for value in ["no", "false", "Off", "0", "0x0", ""] {
-        git(&["config", "status.showUntrackedFiles", value]);
-        assert_eq!(trm(&[]), unlisted, "{value}");
-        // This one goes back to the setting
-        assert_eq!(trm(&["-uall", "--no-untracked-files"]), unlisted, "{value}");
-        assert_eq!(trm(&["-unormal"]), listed, "{value}");
-    }
-    git(&["config", "status.showUntrackedFiles", "all"]);
-    assert_eq!(trm(&[]), listed);
-    fs::write(dir.join("a"), "b\n").unwrap();
-    assert_eq!(
-        trm(&["-uno"]),
-        "branch: main\nmodified (1): M a\nuntracked: not listed\n"
-    );
-    fs::remove_file(dir.join("new")).unwrap();
-    git(&["checkout", "-q", "a"]);
-    assert_eq!(trm(&[]), "branch: main (clean)\n");
-
-    let path_after = &["--end-of-options", "-uno"];
-    assert_eq!(trm(path_after), "branch: main (clean)\n");
-
-    // A setting asks for the stash count
-    git(&["config", "status.showStash", "true"]);
-    assert_eq!(trm(&[]), "branch: main (clean)\n");
-    fs::write(dir.join("a"), "stashed\n").unwrap();
-    git(&["stash", "-q"]);
-    assert_eq!(trm(&[]), "branch: main (clean)\nstash: 1\n");
-    assert_eq!(trm(&["--no-show-stash"]), "branch: main (clean)\n");
-    git(&["config", "status.showStash", "false"]);
-    assert_eq!(trm(&[]), "branch: main (clean)\n");
-
-    // What the short form cannot show comes from git itself
-    fs::write(dir.join("a"), "staged\n").unwrap();
-    git(&["add", "a"]);
-    for (args, shown) in [
-        (&["-v"][..], "+staged"),
-        (&["-vv"], "+staged"),
-        (&["--verbose"], "+staged"),
-        (&["--verb"], "+staged"),
-        (&["-buno", "-v"], "+staged"),
-        (&["--show-stash"], "stash currently has 1 entry"),
-        (&["--show-st"], "stash currently has 1 entry"),
-    ] {
-        let native = git(&[&["status"], args].concat());
-        assert!(native.contains(shown), "{args:?}: {native}");
-        assert_eq!(trm(args), native, "{args:?}");
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
 /// A repository of a test, where `git`, and `trm` as a shell finds it, run on their own.
 #[cfg(unix)]
 struct Repo(PathBuf);
@@ -1104,108 +795,71 @@ impl Drop for Repo {
     }
 }
 
+/// Git leaves out its hints itself, so what it says in any state is there.
 #[cfg(unix)]
 #[test]
-fn git_status_names_a_cherry_pick_or_revert_between_two_of_its_commits() {
-    let repo = Repo::new("git_sequence");
+fn git_status_leaves_out_nothing_but_hints() {
+    let repo = Repo::new("git_status_hints");
     repo.write("f", "base\n");
     repo.commit("base");
-    repo.git(&["checkout", "-qb", "top"]);
-    for word in ["one", "two", "three"] {
-        repo.write("f", word);
-        repo.commit(word);
-    }
-    repo.git(&["checkout", "-q", "main"]);
-    for word in ["main", "newer"] {
-        repo.write("f", word);
-        repo.commit(word);
-    }
-    for (args, state) in [
-        (&["cherry-pick", "top~2", "top~1", "top"][..], "cherry-pick"),
-        (&["revert", "--no-edit", "main~1", "main"], "revert"),
-    ] {
-        assert!(!repo.run("git", args).status.success(), "{args:?}");
-        repo.write("f", "resolved\n");
-        repo.commit("resolved");
-        let native = repo.git(&["status"]);
-        assert!(native.contains("currently in progress"), "{native}");
-        assert_eq!(
-            repo.trm(&["status"]),
-            format!("branch: main (clean)\nstate: {state} in progress\n")
-        );
-        repo.git(&[state, "--quit"]);
-        assert_eq!(repo.trm(&["status"]), "branch: main (clean)\n");
-        repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn git_status_names_a_cherry_pick_or_revert_when_refs_are_not_files() {
-    let repo = Repo(temp_dir("git_reftable"));
-    // Git before 2.45 has no other storage
-    if !repo
-        .run(
-            "git",
-            &["init", "-q", "-b", "main", "--ref-format=reftable"],
-        )
-        .status
-        .success()
-    {
-        return;
-    }
-    // Not `init` again: Git 2.56 then takes the refs for files
-    repo.configure();
-    repo.write("f", "base\n");
-    repo.commit("base");
-    // Only the name of a branch
-    repo.git(&["branch", "CHERRY_PICK_HEAD"]);
     repo.git(&["checkout", "-qb", "side"]);
-    repo.write("f", "side\n");
-    repo.commit("side");
+    for word in ["side", "more"] {
+        repo.write("f", word);
+        repo.commit(word);
+    }
     repo.git(&["checkout", "-q", "main"]);
     repo.write("f", "main\n");
     repo.commit("main");
-    assert_eq!(repo.trm(&["status"]), "branch: main (clean)\n");
-    for (args, state) in [
-        (&["cherry-pick", "side"][..], "cherry-pick"),
-        (&["revert", "--no-commit", "HEAD"], "revert"),
-    ] {
-        repo.run("git", args);
-        repo.write("f", "resolved\n");
-        repo.git(&["add", "f"]);
-        assert_eq!(
-            repo.trm(&["status"]),
-            format!("branch: main\nstaged (1): M f\nstate: {state} in progress\n")
-        );
-        repo.git(&["reset", "-q", "--hard"]);
+    let check = |shown: &str| {
+        let native = repo.git(&["status"]);
+        assert!(native.contains(shown), "{shown}: {native}");
+        for args in [&["status"][..], &["-C", ".", "status"]] {
+            let ours = repo.trm(args);
+            for line in native.lines() {
+                let line = line.split(" (use ").next().unwrap();
+                let is_hint = line.starts_with("  (") && line.ends_with(')');
+                assert!(is_hint || ours.contains(line), "{line}: {ours}");
+            }
+            assert!(!ours.contains("(use "), "{ours}");
+        }
+    };
+    check("nothing to commit, working tree clean");
+    for operation in ["merge", "rebase", "cherry-pick"] {
+        repo.run("git", &[operation, "side"]);
+        for i in 0..30 {
+            repo.write(&format!("new{i}"), "");
+        }
+        check("both modified:");
+        repo.git(&[operation, "--abort"]);
+        repo.git(&["clean", "-qfd"]);
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn git_status_tells_what_changed_in_a_submodule() {
-    let repo = Repo::new("git_status_submodule");
+    repo.git(&["checkout", "-q", "--detach"]);
+    check("HEAD detached at ");
     let lib = repo.nested("lib");
-    lib.write("f", "one\n");
     lib.commit("one");
     repo.commit("lib");
-    lib.write("new", "");
-    let status = |entry: &str| format!("branch: main\nmodified (1): M lib{entry}\n");
-    assert_eq!(repo.trm(&["status"]), status(" (untracked content)"));
-    lib.write("f", "two\n");
-    assert_eq!(repo.trm(&["status"]), status(" (modified content)"));
     lib.commit("two");
-    assert_eq!(repo.trm(&["status"]), status(""));
+    lib.write("new", "");
+    check("lib (new commits, untracked content)");
+}
 
-    // A summary the user asked for has no short form
-    repo.git(&["config", "status.submoduleSummary", "true"]);
+/// Then only a hint says that untracked files are not listed.
+#[cfg(unix)]
+#[test]
+fn git_status_keeps_the_hints_where_untracked_files_are_not_listed() {
+    let repo = Repo::new("git_status_untracked_setting");
+    repo.commit("first");
+    repo.git(&["config", "status.showUntrackedFiles", "no"]);
+    repo.write("new", "");
     let native = repo.git(&["status"]);
-    assert!(native.contains("> two"), "{native}");
+    assert!(
+        native.contains("(use -u to show untracked files)"),
+        "{native}"
+    );
     assert_eq!(repo.trm(&["status"]), native);
-    assert_eq!(repo.trm(&["--all", "status"]), native);
-    repo.git(&["config", "status.submoduleSummary", "false"]);
-    assert_eq!(repo.trm(&["status"]), status(""));
+    let dir = repo.0.to_str().unwrap();
+    let out = trm_command().args(["git", "-C", dir, "status"]).output();
+    assert_eq!(String::from_utf8(out.unwrap().stdout).unwrap(), native);
 }
 
 /// The name is in the index only: not every disk takes it.
@@ -1217,114 +871,49 @@ fn git_status_does_not_change_a_staged_name_that_is_not_utf8() {
     let script = r#"printf "100644 $(git hash-object -w --stdin </dev/null)\tcaf\351.txt\0" |
         git update-index -z --index-info"#;
     repo.text("sh", &["-c", script]);
-    let native = repo.run("git", &["status"]).stdout;
+    let native = repo.run("git", &["-c", "advice.statusHints=false", "status"]);
+    let native = native.stdout;
     assert!(native.windows(5).any(|w| w == b"caf\xe9."));
     assert_eq!(repo.run("trm", &["git", "status"]).stdout, native);
 }
 
 #[cfg(unix)]
 #[test]
-fn notices_of_status_and_log_name_commands_that_work_as_printed() {
-    let repo = Repo::new("git_notices");
-    for i in 0..30 {
-        repo.write(&format!("a b/{i}"), "");
-    }
-    for args in [
-        &["status", "-uall"][..],
-        &["status", "-uall", "--", "a b"],
-        &["status", "-u", "a b/*"],
-    ] {
-        let cut = repo.trm(args);
-        assert!(cut.contains("(+10 more)"), "{args:?}: {cut}");
-        let whole = &repo.named(&cut)[0];
-        assert!(whole.contains("untracked (30): "), "{args:?}: {whole}");
-        assert!(!whole.contains("more)"), "{args:?}: {whole}");
-    }
-    repo.commit("one");
-    repo.commit("two");
-    for args in [&["log", "-2"][..], &["log", "-n", "1"]] {
-        let short = repo.trm(args);
-        assert_eq!(repo.named(&short), [repo.git(args)], "{short}");
-    }
+fn a_plain_git_log_names_the_command_that_shows_the_rest() {
+    let repo = Repo::new("git_log_notice");
+    repo.commit("first\n\nthe reason");
+    let log = repo.trm(&["log"]);
+    assert_eq!(repo.named(&log), [repo.git(&["log"])], "{log}");
 }
 
+/// What git printed before it failed is there, and its error once.
 #[cfg(unix)]
 #[test]
-fn a_plain_git_log_says_when_messages_are_left_out() {
-    let repo = Repo::new("git_log_subjects");
-    repo.commit("first");
-    let oneline = || repo.git(&["log", "--oneline", "-20"]);
-    // Nothing but subjects: nothing to say
-    assert_eq!(repo.trm(&["log"]), oneline());
-    repo.git(&["notes", "add", "-m", "a note"]);
-    let notice = "[trm: subjects only — `trm git log -20` for whole messages]\n";
-    assert_eq!(repo.trm(&["log"]), oneline() + notice);
-    assert!(repo.named(&repo.trm(&["log"]))[0].contains("\na note\n"));
-    repo.git(&["notes", "remove"]);
-    repo.commit("second\n\nthe reason");
-    assert_eq!(repo.trm(&["log"]), oneline() + notice);
-    // A format can hold neither, and a command with only `--notes` would print none
-    repo.git(&["config", "format.pretty", "format:%h"]);
-    repo.git(&["notes", "add", "-m", "a note"]);
-    assert!(repo.named(&repo.trm(&["log"]))[0].contains("a note"));
-    repo.git(&["notes", "remove"]);
-    // Whatever format is set, the command prints the message
-    for format in ["fuller", "oneline", "short", "format:%h"] {
-        repo.git(&["config", "format.pretty", format]);
-        let short = repo.trm(&["log"]);
-        assert!(short.starts_with(&oneline()), "{format}: {short}");
-        assert!(repo.named(&short)[0].contains("the reason"), "{format}");
+fn a_git_command_that_fails_keeps_what_it_printed() {
+    let repo = Repo::new("git_fails");
+    for word in ["one", "two", "three"] {
+        repo.write("a", word);
+        repo.write("b", word);
+        repo.commit(word);
     }
-    repo.git(&["config", "--unset", "format.pretty"]);
-    for i in 0..19 {
-        repo.commit(&format!("c{i}"));
+    repo.write(".git/info/attributes", "b diff=broken\n");
+    repo.git(&["config", "diff.broken.command", "false"]);
+    for args in [&["diff", "HEAD~1"][..], &["show", "--ext-diff"]] {
+        let native = repo.run("git", args);
+        assert!(!native.status.success() && !native.stdout.is_empty());
+        let ours = repo.run("trm", &[&["git"], args].concat());
+        assert_eq!(ours, native, "{args:?}");
     }
-    let short = repo.trm(&["log"]);
-    assert!(
-        short.ends_with(
-            "[trm: the newest 20 commits, subjects only — `trm git log -20` for whole messages, `trm git --raw log` for the full list]\n"
-        ),
-        "{short}"
-    );
-    let commands = repo.named(&short);
-    assert!(commands[0].contains("the reason"), "{}", commands[0]);
-    assert_eq!(commands[1], repo.git(&["log"]));
-    // The message is not of one of the commits shown
-    repo.commit("c19");
-    let short = repo.trm(&["log"]);
-    assert!(short.contains("[trm: the newest 20 commits — "), "{short}");
-}
 
-#[cfg(unix)]
-#[test]
-fn a_counted_git_log_marks_notes_and_names_authors_as_git_does() {
-    let repo = Repo::new("git_log_notes");
-    repo.commit("one\n\nbody");
-    repo.git(&["notes", "add", "-m", "a note\n\nof two lines"]);
-    // A message without a newline at its end
-    let commit = repo.text(
-        "sh",
-        &["-c", "printf two | git commit-tree -p HEAD 'HEAD^{tree}'"],
-    );
-    repo.git(&["reset", "-q", "--soft", commit.trim()]);
-    repo.git(&["notes", "add", "-m", "short"]);
-    repo.commit("three");
-    let log = repo.trm(&["log", "-3"]);
-    let (three, rest) = log.split_once("\ncommit ").unwrap();
-    let (two, one) = rest.split_once("\ncommit ").unwrap();
-    assert!(three.ends_with(" a\nthree\n"), "{log}");
-    assert!(two.ends_with(" a\ntwo\nNotes:\nshort\n"), "{log}");
-    assert!(
-        one.contains(" a\none\n\nbody\nNotes:\na note\n\nof two lines\n\n[trm: "),
-        "{log}"
-    );
-    assert!(!log.contains('\0'), "{log:?}");
-
-    repo.write(".mailmap", "New Name <a@b>\n");
-    assert!(repo.trm(&["log", "-1"]).contains(" New Name\n"));
-    repo.git(&["config", "log.mailmap", "false"]);
-    assert!(repo.git(&["log", "-1"]).contains("Author: a <a@b>"));
-    assert!(repo.trm(&["log", "-1"]).contains(" a\nthree\n"));
+    let oldest = repo.git(&["rev-parse", "HEAD~2"]);
+    let (folder, file) = oldest.trim().split_at(2);
+    fs::remove_file(repo.0.join(format!(".git/objects/{folder}/{file}"))).unwrap();
+    let native = repo.run("git", &["log", "--oneline"]);
+    assert!(!native.status.success() && !native.stdout.is_empty());
+    let ours = repo.run("trm", &["git", "log"]);
+    assert!(ours.stdout.starts_with(&native.stdout), "{ours:?}");
+    assert_eq!(ours.stderr, native.stderr);
+    assert_eq!(ours.status, native.status);
 }
 
 #[cfg(unix)]
@@ -1546,7 +1135,6 @@ fn lockfiles_are_left_out_whatever_way_git_writes_their_name() {
     assert!(repo.named(&diff)[0].contains("\n+new 59\n"));
 }
 
-/// Without a summary git runs again, and prints its warnings itself.
 #[test]
 fn git_status_prints_a_warning_once() {
     use std::os::unix::fs::PermissionsExt;
@@ -1557,11 +1145,8 @@ fn git_status_prints_a_warning_once() {
     fs::create_dir(&folder).unwrap();
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
     let native = repo.run("git", &["status"]).stderr;
-    for setting in ["false", "true"] {
-        repo.git(&["config", "status.submoduleSummary", setting]);
-        let out = repo.run(trm_bin(), &["git", "status"]);
-        assert_eq!(out.stderr, native, "{setting}: {out:?}");
-    }
+    let out = repo.run(trm_bin(), &["git", "status"]);
+    assert_eq!(out.stderr, native, "{out:?}");
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
 }
 

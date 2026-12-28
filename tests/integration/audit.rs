@@ -581,7 +581,7 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         "trm git --raw diff --quiet -p",
         "git -C 'another checkout' diff --check -p",
         // Global Git options do not make a native call an adoption opportunity.
-        "git -C repo status",
+        "git -C repo log",
         "git --no-pager log",
         // These still request a patch or treat the option as a path.
         "git diff --exit-code",
@@ -594,9 +594,10 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         "git status --show-stash",
         "git log -p",
         "git log --stat -5",
+        "git log -5",
         "git diff --raw",
         // The file is the shell's, not an argument
-        "git log -5 </dev/null",
+        "git log </dev/null",
     ];
     let rows: String = commands
         .iter()
@@ -1303,7 +1304,7 @@ fn audit_counts_output_no_one_reads_apart_from_adoption() {
         "rg x 2>/dev/null",
         "git diff 2> err",
         "git log 2>/dev/null",
-        "git log -5 2> err",
+        "git log 2> err",
         "git status 2>&1",
         "cargo test 2>&1",
         "cargo test >&2",

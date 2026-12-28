@@ -409,13 +409,10 @@ fn run_single(
             ReadMode::Raw => format_raw(slice_lines, slice_start_1based, opts.line_numbers),
             ReadMode::Minimal => shortened(&mut eff_mode),
             ReadMode::Outline => {
+                let lines = strip_cr_lines(&all_lines);
                 let outlined = match whole_file_range {
-                    Some((start, end)) => {
-                        outline::outline_overlapping(&strip_cr_lines(&all_lines), lang, start, end)
-                    }
-                    None => byte_outline.unwrap_or_else(|| {
-                        outline::extract_outline(&strip_cr_lines(slice_lines), lang)
-                    }),
+                    Some((start, end)) => outline::outline_overlapping(&lines, lang, start, end),
+                    None => byte_outline.unwrap_or_else(|| outline::extract_outline(&lines, lang)),
                 };
                 let scope = match whole_file_range {
                     Some((start, end)) => format!("lines {start}-{end} of {total_lines}"),
@@ -439,7 +436,9 @@ fn run_single(
                     };
                     vec![Row::footer(format!("[trm: {reason} — use --raw]"))]
                 } else {
-                    let mut v: Vec<Row> = outlined.into_iter().map(Row::unnumbered).collect();
+                    let (start, end) = whole_file_range.unwrap_or((1, lines.len()));
+                    let rows = outline::with_uncovered(&lines, outlined, start, end);
+                    let mut v: Vec<Row> = rows.into_iter().map(Row::unnumbered).collect();
                     let (target, result) = match lang {
                         Language::Markdown => ("heading", "section text"),
                         Language::Json | Language::Yaml => ("key", "a key's lines"),
@@ -450,13 +449,9 @@ fn run_single(
                         lang.name(),
                         path_argument(path)
                     )));
-                    if mode == ReadMode::Auto
-                        && outline_by_bytes
-                        && !opts.line_numbers
-                        && printed_bytes(&v) >= baseline_bytes
-                    {
+                    if mode == ReadMode::Auto && printed_bytes(&v) >= baseline_bytes {
                         eff_mode = ReadMode::Raw;
-                        format_raw(slice_lines, slice_start_1based, false)
+                        format_raw(slice_lines, slice_start_1based, opts.line_numbers)
                     } else {
                         v
                     }
@@ -1168,8 +1163,8 @@ fn run_symbol_read(
     }
 
     if ranges.is_empty() {
-        // It can still be in the file: a local variable, say, is in no outline
-        let mut msg = format!("symbol '{sym}' not found in the outline of '{path}'");
+        // It can still be in the file: a constant or a local variable, say
+        let mut msg = format!("-s has no entry for '{sym}' in '{path}'");
         let argument = path_argument(path);
         let suggestions = outline::suggest_symbols(
             &clean_lines,
@@ -1185,7 +1180,7 @@ fn run_symbol_read(
                 msg.push('\n');
             }
             msg.push_str(&format!(
-                "(use `trm read {argument} -r START-END` or `-s <name>`)"
+                "(use `trm read {argument} -r START-END` or `-s <name>`, or search with `trm rg`)"
             ));
         } else {
             msg.push_str(&format!(
@@ -1209,12 +1204,10 @@ fn run_symbol_read(
     for m in missing {
         let sugg = outline::suggest_symbols(&clean_lines, lang, m, 2);
         if sugg.is_empty() {
-            rows.push(Row::footer(format!(
-                "[trm: symbol '{m}' not found in the outline]"
-            )));
+            rows.push(Row::footer(format!("[trm: -s has no entry for '{m}']")));
         } else {
             rows.push(Row::footer(format!(
-                "[trm: symbol '{m}' not found in the outline — closest: {}]",
+                "[trm: -s has no entry for '{m}' — closest: {}]",
                 sugg.join(" | ")
             )));
         }

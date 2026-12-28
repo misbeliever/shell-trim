@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ```
 
 ### ![After](https://img.shields.io/badge/AFTER-trm%20read%20src%2Ftelemetry.rs-10B981?style=flat-square)
-Auto-selects `outline` (> 260 lines) — **~40 lines (~550 tokens)** with exact line ranges:
+Auto-selects `outline` (> 260 lines) — **~40 lines (~550 tokens)** with exact line ranges. Constants and other lines outside a declaration get a row too:
 ```text
        L1-8| // 7 imports (std::collections::BTreeMap, std::env, std::fs::{self,, std::io::Write, +3 more)
      L11-28| pub struct Event
@@ -74,7 +74,7 @@ Single JSONL lines often exceed 5,000–30,000 characters and flood context.
 ## 4. Code Search &nbsp; ![90% saved](https://img.shields.io/badge/saved-~90%25-10B981?style=flat-square) ![trm rg](https://img.shields.io/badge/cmd-trm%20rg-F97316?style=flat-square)
 
 ### ![Before](https://img.shields.io/badge/BEFORE-rg%20--n%20%22pub%20fn%22%20src%2F-DC2626?style=flat-square)
-Repeats the full file path and leading indentation on every single match, with no cap on match floods or wide lines:
+Repeats the full file path on every single match, with no cap on match floods or wide lines:
 ```text
 src/cli.rs:11:    pub fn as_str(&self) -> &'static str {
 src/cli.rs:21:    pub fn parse(s: &str) -> Result<Self, String> {
@@ -87,13 +87,13 @@ src/swift.rs:171:pub fn trim_swift_test(raw: &str, success: bool) -> String {
 ```
 
 ### ![After](https://img.shields.io/badge/AFTER-trm%20rg%20%22pub%20fn%22%20src%2F-10B981?style=flat-square)
-Groups by file, strips indentation noise, caps at 6/file & 50 total (with overflow summary + `--all` escape hatch):
+Groups by file, caps at 6/file & 50 total (with overflow summary + `--all` escape hatch):
 ```text
 src/cli.rs (5)
-11:pub fn as_str(&self) -> &'static str {
-21:pub fn parse(s: &str) -> Result<Self, String> {
-42:pub fn parse(s: &str) -> Result<Self, String> {
-92:pub fn format(&self) -> String {
+11:    pub fn as_str(&self) -> &'static str {
+21:    pub fn parse(s: &str) -> Result<Self, String> {
+42:    pub fn parse(s: &str) -> Result<Self, String> {
+92:    pub fn format(&self) -> String {
 246:pub fn parse(args: &[String]) -> Result<Command, String> {
 src/search.rs:14:pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
 src/swift.rs (3)
@@ -153,7 +153,7 @@ Executed 82 tests, with 1 failure (0 unexpected) in 0.142 (0.155) seconds
 
 ---
 
-## 7. Rust Build & Test &nbsp; ![96% saved](https://img.shields.io/badge/saved-~96%25-10B981?style=flat-square) ![trm cargo](https://img.shields.io/badge/cmd-trm%20cargo-F97316?style=flat-square)
+## 7. Rust Build & Test &nbsp; ![84% saved](https://img.shields.io/badge/saved-~84%25-10B981?style=flat-square) ![trm cargo](https://img.shields.io/badge/cmd-trm%20cargo-F97316?style=flat-square)
 
 ### ![Before](https://img.shields.io/badge/BEFORE-cargo%20test-DC2626?style=flat-square)
 ```text
@@ -178,7 +178,15 @@ test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 ### ![After](https://img.shields.io/badge/AFTER-trm%20cargo%20test-10B981?style=flat-square)
 ```text
-test result: ok. 19 passed; 0 failed
+
+running 2 tests
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 17 tests
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 ```
 
 ---

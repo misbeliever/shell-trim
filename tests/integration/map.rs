@@ -109,7 +109,9 @@ fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
     let small = run(&["map", "--budget=64"]);
     assert!((small.len() * 10).div_ceil(42) <= 64, "{small}");
 
-    for args in [&["init", "-q"][..], &["add", "src/main.rs"][..]] {
+    fs::create_dir_all(dir.join("src/dist")).unwrap();
+    fs::write(dir.join("src/dist/index.js"), "export function dist() {}\n").unwrap();
+    for args in [&["init", "-q"][..], &["add", "src/main.rs", "src/dist"][..]] {
         assert!(
             Command::new("git")
                 .current_dir(&dir)
@@ -122,6 +124,12 @@ fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
     let tracked = run(&["map", "src"]);
     assert!(
         tracked.contains("PublicType") && !tracked.contains("worker_entry"),
+        "{tracked}"
+    );
+    // The name of a folder does not make a tracked file build output
+    assert!(tracked.contains("src/dist/index.js:1"), "{tracked}");
+    assert!(
+        tracked.find("Entry: src/main.rs") < tracked.find("Entry: src/dist/index.js"),
         "{tracked}"
     );
     assert_eq!(

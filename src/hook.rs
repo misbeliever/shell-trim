@@ -135,7 +135,7 @@ fn shortens_a_lot(command: &str) -> bool {
     }
     match tool.as_str() {
         // Without `fmt --check`, which prints little
-        "cargo" => crate::cargo_cmd::streams(args) && crate::cargo_cmd::filters_here(args),
+        "cargo" => crate::cargo_cmd::streams(args) && crate::cargo_cmd::filters(args),
         "swift" | "swiftc" => crate::swift::filters(tool, args),
         "git" => matches!(
             args.get(crate::git_cmd::chdir_prefix_len(args))
@@ -440,9 +440,8 @@ pub(crate) fn shell_words(text: &str) -> Option<Vec<String>> {
 /// Whether `trm` shortens what this command prints, by the test each wrapper applies to its
 /// own arguments. What it would only pass on stays as written: that saves nothing, and an
 /// alias such as `cat=bat`, which the shell looks up for the first word alone, may know
-/// options the system's program does not. With `surely`, what depends on the output, or on
-/// the folder and the environment, is left too: the audit asks without it about commands
-/// that ran elsewhere.
+/// options the system's program does not. With `surely`, what depends on the output is left
+/// too: the audit asks without it about commands that ran elsewhere.
 fn should_wrap(seg: &str, surely: bool) -> bool {
     // Where an argument would need expanding to know what it becomes, the command stays as
     // written
@@ -455,9 +454,6 @@ fn should_wrap(seg: &str, surely: bool) -> bool {
     // A quoted name may still be a function of the shell. `trm` would take its own flags
     // (`--raw`) and not pass them on
     if !seg.starts_with(program.as_str()) || crate::cli::has_trm_flag(args) {
-        return false;
-    }
-    if surely && program == "cargo" && !crate::cargo_cmd::filters_here(args) {
         return false;
     }
     match program.as_str() {
@@ -574,9 +570,7 @@ mod tests {
             ("git diff --word-diff", false),
             ("git show --color-words", false),
             ("git diff --binary", false),
-            ("git log -5", true),
-            ("git log -n 20", true),
-            ("git log --max-count=3", true),
+            ("git log -5", false),
             ("git log -5 --stat", false),
             ("git log -n 5 HEAD", false),
             ("git log main..HEAD", false),
@@ -584,8 +578,7 @@ mod tests {
             ("git log ''", false),
             ("git log \"\"", false),
             ("git status", true),
-            ("git status --branch", true),
-            ("git status -uno", true),
+            ("git status -uno", false),
             ("git status -s", false),
             ("git status -sb", false),
             ("git status -z", false),
@@ -640,7 +633,7 @@ mod tests {
             ("git show --format=%H", false),
             ("git show $REV", false),
             ("git branch", false),
-            ("git -C dir status", false),
+            ("git -C dir status", true),
             ("git -C dir diff", true),
             ("git -C dir log", false),
             ("git statusx", false),

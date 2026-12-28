@@ -28,6 +28,8 @@ pub fn test_command(program: &str) -> Command {
         .env_remove("TRM_AUDIT_DIR")
         .env_remove("RIPGREP_CONFIG_PATH")
         .env_remove("CARGO_TERM_QUIET")
+        // CI asks for color
+        .env_remove("CARGO_TERM_COLOR")
         // Setup would write to the folders these name
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")

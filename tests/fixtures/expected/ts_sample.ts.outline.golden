@@ -1,6 +1,7 @@
          L1| // 1 imports (express)
        L3-9| export interface UserRecord
         L11| export type Role = "admin" | "member";
+        L13| // Regular line comment.
      L14-16| function Injectable()
      L18-20| function Get(_path: string)
      L22-37| export class UserController

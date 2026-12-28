@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::{self, Read};
 
 use crate::cli::PipeOptions;
@@ -7,7 +6,7 @@ use crate::telemetry;
 
 pub fn run(opts: &PipeOptions) -> Result<(), String> {
     let mut stdin = io::stdin().lock();
-    // Enough to recognize binary input before printing anything
+    // Enough for the statistics to tell JSON from text
     let mut raw_bytes_vec = Vec::new();
     (&mut stdin)
         .take(8192)
@@ -16,12 +15,10 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     if raw_bytes_vec.is_empty() {
         return Ok(());
     }
-    let is_binary = raw_bytes_vec.contains(&0);
 
-    // Nothing to change: copy it through as it arrives, so memory does not grow with it.
-    // Binary input is only counted, whatever trimming was asked for
-    if opts.raw || opts.all || is_binary || (!opts.summary && !opts.logs) {
-        return pass_through(opts, &raw_bytes_vec, stdin, is_binary);
+    // Nothing to change: copy it through as it arrives, so memory does not grow with it
+    if opts.raw || opts.all || (!opts.summary && !opts.logs) {
+        return pass_through(opts, &raw_bytes_vec, stdin);
     }
     stdin.read_to_end(&mut raw_bytes_vec).map_err(read_failed)?;
     let raw_bytes = raw_bytes_vec.len();
@@ -60,18 +57,10 @@ fn read_failed(e: io::Error) -> String {
     format!("failed to read stdin: {e}")
 }
 
-/// Print stdin unchanged, or only say it is binary when no full output was asked for.
-fn pass_through(
-    opts: &PipeOptions,
-    head: &[u8],
-    mut rest: impl Read,
-    is_binary: bool,
-) -> Result<(), String> {
-    let full = opts.raw || opts.all;
-    let kind = if is_binary {
-        "binary"
-    } else if head.trim_ascii_start().starts_with(b"{") || head.trim_ascii_start().starts_with(b"[")
-    {
+/// Print stdin unchanged.
+fn pass_through(opts: &PipeOptions, head: &[u8], mut rest: impl Read) -> Result<(), String> {
+    let start = head.trim_ascii_start();
+    let kind = if start.starts_with(b"{") || start.starts_with(b"[") {
         "json"
     } else {
         "text"
@@ -83,9 +72,7 @@ fn pass_through(
         raw_bytes += chunk.len();
         newlines += chunk.iter().filter(|&&b| b == b'\n').count();
         last = chunk.last().copied().unwrap_or(last);
-        if full || !is_binary {
-            crate::output::write(chunk)?;
-        }
+        crate::output::write(chunk)?;
         let n = loop {
             match rest.read(&mut buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -97,13 +84,9 @@ fn pass_through(
         }
         chunk = &buf[..n];
     }
-    if !full && is_binary {
-        let msg = format!("[trm: binary stdin ({raw_bytes} B) — skipped]\n");
-        return crate::output::write(msg.as_bytes());
-    }
     if opts.log_stats {
         // As `str::lines` counts them for text: a last line without a newline counts too
-        let total_lines = if full {
+        let total_lines = if opts.raw || opts.all {
             newlines
         } else {
             newlines + usize::from(last != b'\n')
@@ -163,8 +146,9 @@ fn trim_piped(raw: &[u8], opts: &PipeOptions) -> (Vec<u8>, &'static str, &'stati
     {
         return (table, "sql", "trimmed");
     }
-    // Plain text, CSV and logs can look identical, so only a request changes them
-    if !opts.logs {
+    // Plain text, CSV and logs can look identical, so only a request changes them, and
+    // never what is not all text
+    if !opts.logs || raw.contains(&0) {
         return (raw.to_vec(), "text", "raw");
     }
 
@@ -253,7 +237,7 @@ fn format_json_brief(val: &JsonValue, depth: usize) -> String {
     }
 }
 
-/// A preview of one MySQL-style box table: its header, 13 intact rows, a count of
+/// A preview of one MySQL-style box table: its header, 13 intact lines, a count of
 /// the others and any footer. Any other shape is left to be shown whole.
 fn try_trim_table(lines: &[&[u8]]) -> Option<Vec<u8>> {
     let border = |l: &[u8]| {
@@ -269,9 +253,9 @@ fn try_trim_table(lines: &[&[u8]]) -> Option<Vec<u8>> {
     if data.len() <= 15 || !border(rest[0]) || !footer_is_text {
         return None;
     }
-    let omitted = format!("| ... (+{} rows omitted) ... |", data.len() - 13);
+    let omitted = format!("| ... (+{} lines omitted) ... |", data.len() - 13);
     let summary = format!(
-        "[trm: table of {} rows, a preview, not every row (13 shown) — run without --summary or with --raw for the full table]",
+        "[trm: table of {} lines, a preview, not every line (13 shown) — run without --summary or with --raw for the full table]",
         data.len()
     );
     let mut out = lines[..3].to_vec();
@@ -293,137 +277,32 @@ fn joined(lines: &[impl AsRef<[u8]>]) -> Vec<u8> {
     out
 }
 
-/// How many distinct error and warning lines a cut keeps from the middle.
-const MAX_MIDDLE_DIAGNOSTICS: usize = 25;
-
+/// Merges equal neighbours only, as a differing digit or timestamp is data. Over the limit,
+/// the first and last lines stay.
 fn trim_logs(lines: &[&[u8]], opts: &PipeOptions) -> Vec<u8> {
-    // Pass 1: merge identical neighbours only. A differing digit or timestamp is data
-    let mut collapsed: Vec<(&[u8], usize, bool)> = Vec::new();
-
-    for &raw_line in lines {
-        let important = is_important_log_line(&String::from_utf8_lossy(raw_line));
-        if !important
-            && let Some(last) = collapsed.last_mut()
-            && last.0 == raw_line
-        {
-            last.1 += 1;
-            continue;
-        }
-        collapsed.push((raw_line, 1, important));
-    }
-
-    // (printed line, important, original lines it stands for)
-    let formatted: Vec<(Vec<u8>, bool, usize)> = collapsed
-        .into_iter()
-        .map(|(line, cnt, imp)| {
-            let mut line = line.to_vec();
-            if cnt > 1 {
-                line.extend(format!(" (x{cnt})").bytes());
-            }
-            (line, imp, cnt)
-        })
-        .collect();
-
+    let merged: Vec<&[&[u8]]> = lines.chunk_by(|a, b| a == b).collect();
     let cap = opts.max_lines.unwrap_or(120);
-    if formatted.len() <= cap {
-        let changed = formatted.len() < lines.len();
-        let mut out: Vec<Vec<u8>> = formatted.into_iter().map(|(l, _, _)| l).collect();
-        if changed {
-            out.push(
-                format!(
-                    "[trm: collapsed duplicate lines ({} lines total) — use --raw for full]",
-                    lines.len()
-                )
-                .into_bytes(),
-            );
-        }
-        return joined(&out);
-    }
+    let cut = merged.len().saturating_sub(cap);
+    let (head, rest) = merged.split_at(if cut == 0 { merged.len() } else { cap / 2 });
+    let (middle, tail) = rest.split_at(cut);
 
-    let head = cap / 2;
-    let tail = cap - head;
-    let mid_end = formatted.len() - tail;
-    let mut seen = HashSet::new();
-    let mut diagnostics = Vec::new();
-    let mut omitted = 0;
-    // Keep FAIL evidence independently so it cannot displace existing diagnostics.
-    // Start just before the cut in case the header is already in the head.
-    let mut failures = HashSet::new();
-    let mut keep_until = 0;
-    for (i, (line, important, count)) in formatted[..mid_end]
-        .iter()
-        .enumerate()
-        .skip(head.saturating_sub(2))
-    {
-        let text = String::from_utf8_lossy(line);
-        if failures.len() < MAX_MIDDLE_DIAGNOSTICS
-            && text
-                .trim_start()
-                .split([' ', '\t', ':'])
-                .next()
-                .is_some_and(|word| word.eq_ignore_ascii_case("fail"))
-        {
-            // Compare the entire block, even when its last lines fall in the tail.
-            let context = formatted[i + 1..]
-                .iter()
-                .take(2)
-                .take_while(|(line, _, _)| {
-                    let text = String::from_utf8_lossy(line);
-                    text.trim_start().split_once(':').is_some_and(|(key, _)| {
-                        key.eq_ignore_ascii_case("input") || key.eq_ignore_ascii_case("contract")
-                    })
-                })
-                .count();
-            let end = i + 1 + context;
-            if i < head || failures.insert(&formatted[i..end]) {
-                keep_until = end;
-            }
-        }
-        if i < head {
-            continue;
-        }
-        let diagnostic = *important && seen.insert(line) && seen.len() <= MAX_MIDDLE_DIAGNOSTICS;
-        if diagnostic || i < keep_until {
-            diagnostics.push(line.clone());
-        } else {
-            omitted += count;
-        }
-    }
-
-    let mut out: Vec<Vec<u8>> = formatted[..head].iter().map(|f| f.0.clone()).collect();
-    let shown = diagnostics.len();
-    let notice = if diagnostics.is_empty() {
-        format!("... ({omitted} lines omitted) ...")
-    } else if shown > seen.len().min(MAX_MIDDLE_DIAGNOSTICS) {
-        format!(
-            "... ({omitted} lines omitted; showing {shown} diagnostic and context lines — use --raw for all) ..."
-        )
-    } else {
-        format!(
-            "... ({omitted} lines omitted; showing {shown} of {} distinct error/warn lines — use --raw for all) ...",
-            seen.len()
-        )
+    let shown = |same: &&[&[u8]]| match same.len() {
+        1 => same[0].to_vec(),
+        count => [same[0], format!(" (x{count})").as_bytes()].concat(),
     };
-    out.push(notice.into_bytes());
-    out.extend(diagnostics);
-    out.extend(formatted[mid_end..].iter().map(|f| f.0.clone()));
-    let summary = format!(
-        "[trm: piped log ({} lines, {omitted} omitted) — use --raw or --all for full]",
-        lines.len()
-    );
-    out.push(summary.into_bytes());
+    let mut out: Vec<Vec<u8>> = head.iter().map(shown).collect();
+    let total = lines.len();
+    if cut > 0 {
+        let omitted: usize = middle.iter().map(|same| same.len()).sum();
+        let notice = format!("[trm: {omitted} of {total} lines left out here — use --raw for all]");
+        out.push(notice.into_bytes());
+        out.extend(tail.iter().map(shown));
+    } else if merged.len() < total {
+        let notice =
+            format!("[trm: collapsed duplicate lines ({total} lines total) — use --raw for full]");
+        out.push(notice.into_bytes());
+    }
     joined(&out)
-}
-
-fn is_important_log_line(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    lower.contains("error")
-        || lower.contains("warn")
-        || lower.contains("fatal")
-        || lower.contains("panic")
-        || lower.contains("exception")
-        || lower.contains("traceback")
-        || lower.contains("failed")
 }
 
 #[cfg(test)]
@@ -468,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn collapses_repeated_logs_and_preserves_errors() {
+    fn collapses_repeated_logs_around_a_line_of_its_own() {
         let mut lines = Vec::new();
         for i in 0..160 {
             if i == 80 {
@@ -514,6 +393,9 @@ mod tests {
             .map(|i| format!("2026-12-01T10:00:{i:02}Z heartbeat\n"))
             .collect();
         assert_untouched(&ticks);
+        // Text that is not all text is shown as it is
+        let (out, _, mode) = trim_piped(&format!("{}\0", "a\n".repeat(40)), &logs());
+        assert_eq!((out.len(), mode), (81, "raw"));
     }
 
     #[test]
@@ -544,113 +426,36 @@ mod tests {
     }
 
     #[test]
-    fn cut_logs_keep_fail_headers_and_only_adjacent_evidence() {
-        let noise: String = (0..150)
-            .map(|i| format!("INFO {i:03} fixture processed successfully\n"))
-            .collect();
-        let evidence =
-            "FAIL retry-recovery: got 2, expected 0\ninput: a|bad\ncontract: count final states\n";
-        let raw = format!("{noise}{evidence}{noise}");
-        let (out, _, _) = trim_piped(&raw, &logs());
-        assert!(out.contains(evidence), "{out}");
-        assert!(out.contains("303 lines, 180 omitted"), "{out}");
-
-        let errors: String = (0..25).map(|i| format!("ERROR {i}\n")).collect();
-        let raw = format!("{noise}FAILOVER complete\ninput: unrelated\n{errors}{evidence}{noise}");
-        let (out, _, _) = trim_piped(&raw, &logs());
-        assert!(out.contains(&errors) && out.contains(evidence));
-        assert!(!out.contains("FAILOVER") && !out.contains("unrelated"));
-
-        let distinct: String = (0..26)
-            .map(|i| format!("FAIL case {i}\ninput: a\ncontract: b\n"))
-            .collect();
-        let raw = format!("{noise}{distinct}{noise}");
-        let (out, _, _) = trim_piped(&raw, &logs());
-        assert_eq!(out.matches("FAIL case ").count(), 25);
-        assert!(!out.contains("FAIL case 25"));
-        assert!(out.contains("378 lines, 183 omitted"), "{out}");
-    }
-
-    #[test]
-    fn repeated_failures_leave_room_for_distinct_headers_and_evidence() {
-        let noise: String = (0..100).map(|i| format!("INFO record {i}\n")).collect();
-        let repeated = "FAIL retry\ninput: failed\ncontract: expected\n";
-        let distinct = "FAIL unique\ninput: failed\ncontract: expected\n\
-                        FAIL retry\ninput: other\ncontract: expected\n\
-                        FAIL retry\ninput: failed\ncontract: changed\n";
-        let raw = format!("{noise}{}{distinct}{noise}", repeated.repeat(25));
-        let (out, _, _) = trim_piped(&raw, &logs());
-        assert_eq!(out.matches(repeated).count(), 1);
-        assert!(out.contains(distinct), "{out}");
-        assert!(out.contains("284 lines, 152 omitted"), "{out}");
-    }
-
-    #[test]
-    fn fail_context_crosses_the_cut_but_stops_at_unrelated_lines() {
-        let noise: String = (0..100).map(|i| format!("INFO record {i}\n")).collect();
-        let raw = format!(
-            "head\n  Fail: check\nInput: sample\nContract: exact\n{noise}FAIL\nother\ninput: unrelated\n{noise}"
-        );
-        let (out, _, _) = trim_piped(
-            &raw,
-            &PipeOptions {
-                max_lines: Some(4),
-                ..logs()
-            },
-        );
-        assert!(out.contains("  Fail: check\n"));
-        assert!(out.contains("Input: sample\nContract: exact\nFAIL\n"));
-        assert!(!out.contains("unrelated"));
-        assert!(out.contains("207 lines, 200 omitted"), "{out}");
-    }
-
-    #[test]
-    fn cut_log_notices_account_for_every_original_line() {
+    fn a_cut_log_keeps_its_first_and_last_lines_and_counts_the_rest() {
         let numbered = |prefix: &str, n: usize| -> String {
             (0..n).map(|i| format!("{prefix} {i}\n")).collect()
         };
-        let around =
-            |middle: &str| format!("{}{middle}{}", numbered("head", 80), numbered("tail", 80));
-        for (middle, errors_shown, notice) in [
-            (
-                numbered("ERROR", 40),
-                25,
-                "showing 25 of 40 distinct error/warn lines",
-            ),
-            (
-                numbered("ERROR", 3),
-                3,
-                "showing 3 of 3 distinct error/warn lines",
-            ),
-            // Identical errors are shown once; the repeats count as omitted
-            ("ERROR disk full\n".repeat(50), 1, "showing 1 of 1 distinct"),
-            // Merged neighbours stand for all their lines
-            ("same line\n".repeat(100), 0, "lines omitted) ..."),
+        // Merged neighbours count as all the lines they stand for, whatever they say
+        for (middle, omitted) in [
+            (numbered("ERROR", 40), 80),
+            ("ERROR disk full\n".repeat(50), 90),
         ] {
-            let raw = around(&middle);
+            let raw = format!("{}{middle}{}", numbered("head", 80), numbered("tail", 80));
             let (out, _, _) = trim_piped(&raw, &logs());
-            assert!(out.contains(notice), "{notice}:\n{out}");
-            let (mut represented, mut omitted, mut errors) = (0, 0, 0);
-            for line in out.lines() {
-                if let Some(rest) = line.strip_prefix("... (") {
-                    omitted = rest.split(' ').next().unwrap().parse::<usize>().unwrap();
-                } else if !line.starts_with("[trm:") {
-                    errors += usize::from(line.starts_with("ERROR"));
-                    represented += line
-                        .rsplit_once(" (x")
-                        .map_or(1, |(_, n)| n.trim_end_matches(')').parse().unwrap());
-                }
-            }
+            let tail: String = (20..80).map(|i| format!("tail {i}\n")).collect();
             let total = raw.lines().count();
-            assert_eq!(errors, errors_shown, "{out}");
-            assert_eq!(represented + omitted, total, "{out}");
-            assert!(
-                out.contains(&format!(
-                    "[trm: piped log ({total} lines, {omitted} omitted)"
-                )),
-                "{out}"
+            assert_eq!(
+                out,
+                format!(
+                    "{}[trm: {omitted} of {total} lines left out here — use --raw for all]\n{tail}",
+                    numbered("head", 60)
+                )
             );
         }
+        let limit = PipeOptions {
+            max_lines: Some(3),
+            ..logs()
+        };
+        let (out, _, _) = trim_piped(&("same\n".repeat(9) + &numbered("n", 90)), &limit);
+        assert_eq!(
+            out,
+            "same (x9)\n[trm: 88 of 99 lines left out here — use --raw for all]\nn 88\nn 89\n"
+        );
     }
 
     #[test]
@@ -696,7 +501,7 @@ mod tests {
         assert_eq!(kind, "sql");
         let shown = out.lines().filter(|l| rows.iter().any(|r| r == l)).count();
         assert_eq!(shown, 13, "{out}");
-        assert!(out.contains("(+17 rows omitted)"), "{out}");
+        assert!(out.contains("(+17 lines omitted)"), "{out}");
         assert!(out.contains("30 rows in set"), "{out}");
     }
 
@@ -714,7 +519,7 @@ mod tests {
         let raw = lines.join("\n");
         let (out, kind, _) = trim_piped(&raw, &SUMMARY);
         assert_eq!(kind, "sql");
-        assert!(out.contains("(+17 rows omitted)"));
+        assert!(out.contains("(+17 lines omitted)"));
         assert!(out.contains("| 29 | row29 |"));
     }
 

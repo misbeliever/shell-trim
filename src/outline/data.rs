@@ -507,7 +507,6 @@ fn preview(value: &str, width: usize) -> String {
 }
 
 const YAML_CHILD_SECTION_MIN_LINES: usize = 20;
-const YAML_CHILD_LIMIT: usize = 8;
 
 #[derive(Clone)]
 pub(super) struct YamlEntry {
@@ -619,12 +618,8 @@ pub(super) fn yaml_entries(lines: &[&str]) -> Vec<YamlEntry> {
     entries
 }
 
+/// The root keys, and the child paths of each large one.
 pub(super) fn outline_yaml(lines: &[&str]) -> Vec<String> {
-    outline_yaml_children(lines, YAML_CHILD_LIMIT)
-}
-
-/// The YAML outline, listing up to `child_limit` child paths of each large root key.
-pub(super) fn outline_yaml_children(lines: &[&str], child_limit: usize) -> Vec<String> {
     let entries = yaml_entries(lines);
     let mut out = Vec::new();
     let mut idx = 0;
@@ -646,18 +641,16 @@ pub(super) fn outline_yaml_children(lines: &[&str], child_limit: usize) -> Vec<S
         let show_children =
             entry.end.saturating_sub(entry.start).saturating_add(1) >= YAML_CHILD_SECTION_MIN_LINES;
         idx += 1;
-        let mut shown = 0;
         while let Some(child) = entries
             .get(idx)
             .filter(|child| child.parent_start == Some(entry.start))
         {
-            if show_children && shown < child_limit {
+            if show_children {
                 out.push(format!(
                     "{:>11}|   {}",
                     yaml_range(child.start, child.end),
                     child.path
                 ));
-                shown += 1;
             }
             idx += 1;
         }
