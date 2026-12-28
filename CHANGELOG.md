@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.42 — Complete Test Totals and Whole Python Functions
 
 ### Fixes
 
