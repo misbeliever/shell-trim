@@ -511,7 +511,7 @@ fn the_quiet_notice_never_splits_a_stderr_line() {
 fn the_totals_start_a_new_line_after_a_very_long_unfinished_one() {
     let (dir, path) = fake_build_tools(
         "build_totals",
-        "echo 'test result: ok. 1 passed; 0 failed; 0 ignored'\n\
+        "printf 'running 1 test\\ntest a ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'\n\
          head -c 200000 /dev/zero | tr '\\0' x\n",
     );
     let out = trm_command()
@@ -695,4 +695,181 @@ fn a_saved_stderr_is_the_tools_own() {
         assert_eq!(String::from_utf8(shown).unwrap(), expected, "{form}");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_forms_of_test_are_shortened_unless_the_tests_print_their_output() {
+    let (dir, path) = fake_build_tools(
+        "cargo_forms",
+        "printf '\\nrunning 1 test\\ntest a ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n\\n'\n",
+    );
+    let (project, home) = (dir.join("project/sub"), dir.join("home"));
+    fs::create_dir_all(project.join("other")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let stdout = |args: &[&str]| {
+        let out = trm_command()
+            .arg("cargo")
+            .args(args)
+            .current_dir(&project)
+            .env("PATH", &path)
+            .env("CARGO_HOME", &home)
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let total = "test result: ok. 1 passed; 0 failed\n";
+    for args in [
+        &["test"][..],
+        &["t"],
+        &["+nightly", "test"],
+        &["--locked", "--color", "never", "test"],
+        &["-C", "other", "t", "--", "--test-threads=1"],
+    ] {
+        assert_eq!(stdout(args), total, "{args:?}");
+    }
+    let native = stdout(&["--raw", "test"]);
+    let extra = "env.RUST_TEST_NOCAPTURE = \"1\"\n";
+    fs::write(project.join("extra.toml"), extra).unwrap();
+    for args in [
+        &["test", "--", "--fail-fast"][..],
+        &["--config", "env.RUST_TEST_NOCAPTURE='1'", "test"],
+        &["--unknown", "test"],
+        &["--config", "extra.toml", "test"],
+        &["--config=extra.toml", "test"],
+        &["test", "--config", "../sub/extra.toml"],
+        // Not a file that can be read twice
+        &["test", "--config", "/dev/null"],
+    ] {
+        assert_eq!(stdout(args), native, "{args:?}");
+    }
+    // Cargo sets the variables of its configuration for the tests
+    for (folder, args) in [
+        (dir.join("project/.cargo"), &["test"][..]),
+        (home.clone(), &["test"]),
+        (project.join("other/.cargo"), &["-C", "other", "test"]),
+    ] {
+        for name in ["config.toml", "config"] {
+            fs::create_dir_all(&folder).unwrap();
+            let file = folder.join(name);
+            fs::write(&file, "[env]\nRUST_TEST_NOCAPTURE = \"1\"\n").unwrap();
+            assert_eq!(stdout(args), native, "{file:?}");
+            fs::remove_file(&file).unwrap();
+            assert_eq!(stdout(args), total, "{file:?}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_subcommand_of_a_build_tool_is_recorded() {
+    let (dir, path) = fake_build_tools("build_event", "echo done\n");
+    let log = dir.join("events.jsonl");
+    for (args, key) in [
+        (
+            &["cargo", "--config=registries.x.token=\"SECRET\"", "build"][..],
+            "cargo:build",
+        ),
+        (
+            &["cargo", "--config", "x.token=\"SECRET\"", "+SECRET"],
+            "cargo:other",
+        ),
+        (&["cargo", "+nightly", "--locked", "test"], "cargo:test"),
+        (&["cargo", "--SECRET", "build"], "cargo:other"),
+        (&["cargo", "my-tool", "SECRET"], "cargo:my-tool"),
+        (&["swift", "-DSECRET"], "swift:other"),
+        (&["swift", "build"], "swift:build"),
+    ] {
+        let _ = fs::remove_file(&log);
+        let out = telemetry_command(&log)
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        let event = fs::read_to_string(&log).unwrap();
+        assert!(event.contains(&format!("\"path\":\"{key}\"")), "{event}");
+        assert!(!event.contains("SECRET"), "{event}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Tests that start their own program again, or print what looks like a run, with the real
+/// Cargo, from two pipes and from one.
+#[cfg(unix)]
+#[test]
+fn what_a_tests_child_prints_is_shown_and_not_counted_live() {
+    let project = temp_dir("cargo_child_fixture");
+    fs::create_dir_all(project.join("tests")).unwrap();
+    fs::create_dir(project.join("src")).unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"child-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(project.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        project.join("tests/again.rs"),
+        "#[test]\nfn a() {\n\
+         \x20   if std::env::var(\"CHILD\").is_ok() { panic!(\"inner\") }\n\
+         \x20   let program = std::env::current_exe().unwrap();\n\
+         \x20   let out = std::process::Command::new(program).args([\"--exact\", \"a\"]).env(\"CHILD\", \"1\").output().unwrap();\n\
+         \x20   panic!(\"child:\\n{}\\nline 1\\n\\nline 2\", String::from_utf8_lossy(&out.stdout));\n}\n",
+    )
+    .unwrap();
+    let text = "running 3 tests\ntest result: FAILED. 0 passed; 1 failed\n....\n";
+    fs::write(
+        project.join("tests/print.rs"),
+        format!("#[test]\nfn a() {{\n    assert!(std::process::Command::new(\"printf\").arg({text:?}).status().unwrap().success());\n}}\n"),
+    )
+    .unwrap();
+    let run = |test: &str, merged: bool| {
+        let redirect = if merged { " 2>&1" } else { "" };
+        let out = common::test_command("sh")
+            .current_dir(&project)
+            .env("CARGO_TARGET_DIR", project.join("target"))
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .args([
+                "-c",
+                &format!(
+                    "'{}' cargo test --offline --test {test}{redirect}",
+                    trm_bin()
+                ),
+            ])
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    let results: Vec<_> = [
+        ("again", false),
+        ("again", true),
+        ("print", false),
+        ("print", true),
+    ]
+    .map(|(test, merged)| run(test, merged))
+    .into();
+    fs::remove_dir_all(&project).unwrap();
+    for (success, out) in &results[..2] {
+        assert!(!success, "{out}");
+        assert!(
+            out.contains("    a\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;"),
+            "{out}"
+        );
+        assert!(out.contains("\nline 1\n\nline 2\n"), "{out}");
+        assert!(
+            out.ends_with("\ntest result: FAILED. 0 passed; 1 failed\n"),
+            "{out}"
+        );
+    }
+    for (success, out) in &results[2..] {
+        assert!(success, "{out}");
+        assert!(out.contains(text), "{out}");
+        assert!(
+            out.ends_with("\ntest result: ok. 1 passed; 0 failed\n"),
+            "{out}"
+        );
+    }
 }

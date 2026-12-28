@@ -219,10 +219,9 @@ fn merged_streams(part: &str) -> (&str, bool) {
 /// Whether this is a cargo command `trm` filters as its output arrives.
 fn streams_cargo(command: &str) -> bool {
     let mut words = command.split([' ', '\t']).filter(|w| !w.is_empty());
-    words.next() == Some("cargo")
-        && words
-            .next()
-            .is_some_and(|sub| crate::cargo_cmd::STREAMED.contains(&sub))
+    let cargo = words.next() == Some("cargo");
+    let args: Vec<String> = words.map(str::to_string).collect();
+    cargo && crate::cargo_cmd::streams(&args)
 }
 
 /// Commands that cannot give another command's name a new meaning: the wrapped tools,

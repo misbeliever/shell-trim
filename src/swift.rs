@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
@@ -16,7 +17,7 @@ pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         program: bin,
         command,
         opts,
-        event: Some(("swift", format!("{bin}:{subcmd}"), "swift")),
+        event: Some(("swift", crate::cargo_cmd::event_key(bin, subcmd), "swift")),
     };
     if opts.raw || !filters(bin, &opts.args) {
         return tool.passthrough();
@@ -49,6 +50,21 @@ fn has_swift_payload_flag(args: &[String]) -> bool {
     })
 }
 
+/// What follows `[12/54]` in SwiftPM's older build system and with `swift test --parallel`.
+const NATIVE_STEPS: &[&str] = &[
+    " Applying ",
+    " Archiving ",
+    " Compiling ",
+    " Copying ",
+    " Emitting module ",
+    " Linking ",
+    " Merging module ",
+    " Planning build",
+    " Testing ",
+    " Wrapping AST ",
+    " Write ",
+];
+
 /// SwiftPM's own progress, as it lays it out. A line that only starts with the same word,
 /// such as `Copy failed: …` from a build plugin or `Fetching user 42 …` from a test, is
 /// not: anything unknown is shown.
@@ -56,27 +72,34 @@ fn is_build_noise(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    // `[12/54] Compiling ...`, `[27 / 50] Demo`, `[Planning ...]`
-    if let Some((inside, _)) = trimmed.strip_prefix('[').and_then(|r| r.split_once(']')) {
+    // `[27 / 50] Demo`, or `[12/54] Compiling ...` from the older build system. A build plugin
+    // numbers its steps as well, so after `[12/54]` only SwiftPM's own words count
+    if let Some((inside, rest)) = trimmed.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        let named = rest.is_empty()
+            && matches!(
+                inside,
+                "Starting"
+                    | "Computing dependencies"
+                    | "Constructing description"
+                    | "Using on-disk description"
+            );
         let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
-        let ratio = inside
-            .split_once('/')
-            .is_some_and(|(done, all)| number(done.trim()) && number(all.trim()));
-        if ratio || inside.starts_with("Planning ") || inside.starts_with("Pre-planning ") {
-            return true;
-        }
+        let ratio = inside.split_once('/').is_some_and(|(done, all)| {
+            let spaced =
+                done.ends_with(char::is_whitespace) && all.starts_with(char::is_whitespace);
+            number(done.trim())
+                && number(all.trim())
+                && (spaced || NATIVE_STEPS.iter().any(|step| rest.starts_with(step)))
+        });
+        return named
+            || ratio
+            || inside.starts_with("Planning ")
+            || inside.starts_with("Pre-planning ");
     }
-    if trimmed == "Planning build" {
-        return true;
-    }
-    // `Building for debugging...`
-    if let Some(mode) = trimmed
-        .strip_prefix("Building for ")
-        .and_then(|rest| rest.strip_suffix("..."))
-    {
-        return !mode.is_empty() && !mode.contains(' ');
-    }
-    false
+    matches!(
+        trimmed,
+        "Planning build" | "Building for debugging..." | "Building for production..."
+    )
 }
 
 /// SwiftPM fetching and resolving a dependency: `Fetching <url>`, `Fetched <url> from
@@ -120,20 +143,31 @@ struct SwiftFilter {
     passed: usize,
     /// The total of each XCTest run: there is one for every test target
     totals: Vec<String>,
-    /// A suite has just ended, so its total comes next, and whether it is the outermost one,
-    /// whose total is that of the run
-    ended: Option<bool>,
-    /// The last total of any suite, for output without an outermost one
-    last_total: Option<String>,
+    /// A suite has just ended, so its total comes next
+    ended: Option<End>,
     xctest: Runs,
     swift_testing: Runs,
+    /// In a Swift Testing event for a test whose name goes on in the next line
+    split_name: bool,
+    /// The last hidden lines of the build, for one that fails and does not say why
+    held: VecDeque<String>,
+    explained: bool,
+}
+
+const HELD: usize = 5;
+
+/// What an XCTest total counts.
+enum End {
+    /// The outermost suite: all tests of the run
+    Run,
+    /// Another suite, in which this many tests began
+    Suite(usize),
 }
 
 /// The runs of a test framework that have begun and have no total so far: a test that ends
 /// its whole program leaves none.
 #[derive(Default)]
 struct Runs {
-    any: bool,
     open: Vec<Began>,
 }
 
@@ -143,24 +177,26 @@ struct Began {
     started: usize,
     /// Swift Testing counts these in its total, but they never start
     skipped: usize,
+    /// The names of those that have not ended
+    running: Vec<String>,
+    /// The XCTest suites that have not ended, and how many tests had started before each
+    suites: Vec<(String, usize)>,
 }
 
 impl Runs {
     fn begin(&mut self) {
-        self.any = true;
         self.open.push(Began::default());
     }
 
-    fn end(&mut self, tests: usize) {
-        // A test can start another run. The total then tells which of the two has ended
+    /// Ends the run a total is from. `false` if none has that many tests: a test printed
+    /// the total. A test can also start another run, and the number tells which has ended.
+    fn end(&mut self, tests: usize) -> bool {
         let same = |run: &Began| run.started + run.skipped == tests;
         let at = self.open.iter().rposition(same);
-        if let Some(at) = at.or(self.open.len().checked_sub(1)) {
-            self.open.remove(at);
-        }
+        at.map(|at| self.open.remove(at)).is_some()
     }
 
-    /// `4 XCTest tests began in a run without a total`.
+    /// `4 XCTest tests began in a run without a total; not finished: -[D.T testB]`.
     fn without_total(&self, framework: &str) -> Option<String> {
         let runs = self.open.len();
         let tests: usize = self.open.iter().map(|run| run.started).sum();
@@ -172,10 +208,51 @@ impl Runs {
             (_, 1) => ("s", "a run"),
             _ => ("s", "runs"),
         };
-        Some(format!(
-            "  {tests} {framework} test{plural} began in {what} without a total\n"
-        ))
+        let mut line =
+            format!("  {tests} {framework} test{plural} began in {what} without a total");
+        // Often nothing else says which test ended the program
+        let running: Vec<&str> = self
+            .open
+            .iter()
+            .flat_map(|run| run.running.iter().map(String::as_str))
+            .collect();
+        if !running.is_empty() {
+            let named = running.len().min(NAMES);
+            line.push_str(&format!("; not finished: {}", running[..named].join(", ")));
+            if running.len() > named {
+                line.push_str(&format!(" and {} more", running.len() - named));
+            }
+        }
+        line.push('\n');
+        Some(line)
     }
+}
+
+/// How many unfinished tests are named: Swift Testing starts many at once.
+const NAMES: usize = 5;
+
+/// The marks of Swift Testing: the usual one, then that of Apple's SF Symbols font, which it
+/// uses where the font is installed.
+const STARTED: [char; 2] = ['\u{25C7}', '\u{1007C8}'];
+const PASSED: [char; 2] = ['\u{2714}', '\u{10105B}'];
+const SKIPPED: [char; 2] = ['\u{279C}', '\u{10065F}'];
+
+/// A line of Swift Testing: what stands before it, its mark, and the event, such as
+/// `Test f() started.` One space follows the mark, or two after an SF Symbol. A test can
+/// print text without a newline, so it begins anywhere in a line.
+fn event(line: &str) -> Option<(&str, char, &str)> {
+    line.char_indices().find_map(|(at, mark)| {
+        if mark.is_ascii() || mark.is_alphanumeric() {
+            return None;
+        }
+        let rest = line[at + mark.len_utf8()..].strip_prefix(' ')?;
+        let event = rest.strip_prefix(' ').unwrap_or(rest);
+        (event.starts_with("Test ") || event.starts_with("Suite ")).then_some((
+            &line[..at],
+            mark,
+            event,
+        ))
+    })
 }
 
 /// The number that follows `before` in `line`, and what follows it. A test can print text
@@ -208,73 +285,164 @@ impl SwiftFilter {
         }
     }
 
-    /// Counts the runs and their tests, wherever their lines begin.
-    fn count(&mut self, line: &str) {
-        if let Some((_, suite)) = line.split_once("Test Suite '") {
-            let whole = ["All tests' ", "Selected tests' "]
-                .iter()
-                .find_map(|name| suite.strip_prefix(name));
-            if whole.is_some_and(|event| event.starts_with("started at ")) {
+    /// Follows the XCTest suites, wherever their lines begin. `false` for an end that no suite
+    /// can have now: a test printed it.
+    fn suite(&mut self, line: &str) -> bool {
+        let Some((_, suite)) = line.rsplit_once("Test Suite '") else {
+            return true;
+        };
+        let Some((name, event)) = suite.split_once("' ") else {
+            return true;
+        };
+        let whole = matches!(name, "All tests" | "Selected tests");
+        if event.starts_with("started at ") {
+            if whole {
                 self.testing = true;
                 self.xctest.begin();
             }
-            if suite.contains("' passed at ") || suite.contains("' failed at ") {
-                self.ended = Some(whole.is_some());
+            if let Some(run) = self.xctest.open.last_mut() {
+                run.suites.push((name.to_string(), run.started));
             }
+        } else if event.starts_with("passed at ") || event.starts_with("failed at ") {
+            // A suite ends after its last test
+            let ended = self.xctest.open.iter_mut().rev().find_map(|run| {
+                let idle = run.running.is_empty();
+                let at = run
+                    .suites
+                    .iter()
+                    .rposition(|(open, _)| open == name && idle)?;
+                if whole {
+                    return Some(End::Run);
+                }
+                let tests = run.started - run.suites[at].1;
+                run.suites.truncate(at);
+                Some(End::Suite(tests))
+            });
+            self.ended = ended;
+            return self.ended.is_some();
         }
-        if let Some((_, case)) = line.split_once("Test Case '")
-            && (case.ends_with("' started.") || case.contains("' started at "))
+        true
+    }
+
+    /// Counts the tests of XCTest, wherever their lines begin.
+    fn case(&mut self, line: &str) {
+        let Some((_, case)) = line.rsplit_once("Test Case '") else {
+            return;
+        };
+        if let Some((name, _)) = case
+            .split_once("' started")
+            .filter(|(_, rest)| *rest == "." || rest.starts_with(" at "))
         {
             self.testing = true;
             if let Some(run) = self.xctest.open.last_mut() {
                 run.started += 1;
+                // XCTest runs one test after another
+                run.running = vec![name.to_string()];
+            }
+        } else if let Some((name, _)) = case.split_once("' ") {
+            let mut runs = self.xctest.open.iter_mut().rev();
+            if let Some(run) = runs.find(|run| run.running.iter().any(|open| open == name)) {
+                run.running.clear();
             }
         }
+    }
+
+    /// Counts the runs and tests of Swift Testing, wherever their lines begin.
+    fn event(&mut self, line: &str) {
         let testing = &mut self.swift_testing;
-        if let Some((_, event)) = line.split_once("\u{25C7} Test ") {
-            if event == "run started." {
-                self.testing = true;
-                testing.begin();
-            // One test can have several cases
-            } else if event.ends_with(" started.")
-                && !event.starts_with("case ")
-                && let Some(run) = testing.open.last_mut()
+        let Some((_, mark, event)) = event(line) else {
+            // The end of a name with a newline in it, and what became of the test
+            if self.split_name
+                && let Some((_, event)) = line.split_once("\" ")
             {
-                run.started += 1;
+                self.split_name = false;
+                if let Some(run) = testing.open.last_mut() {
+                    run.started += usize::from(event == "started.");
+                    run.skipped += usize::from(event.starts_with("skipped"));
+                }
             }
+            return;
+        };
+        self.split_name = false;
+        let Some(test) = event.strip_prefix("Test ") else {
+            return;
+        };
+        if test == "run started." && STARTED.contains(&mark) {
+            self.testing = true;
+            testing.begin();
+            return;
         }
-        if let Some((_, event)) = line.split_once("\u{279C} Test ")
-            && (event.ends_with(" skipped.") || event.contains(" skipped: "))
-            && let Some(run) = testing.open.last_mut()
-        {
-            run.skipped += 1;
-        }
-        if let Some((tests, rest)) = number_after(line, " Test run with ")
+        if let Some((tests, rest)) = number_after(test, "run with ")
             && (rest.contains(" passed after ") || rest.contains(" failed after "))
         {
             testing.end(tests);
+            return;
+        }
+        let Some(run) = testing.open.last_mut() else {
+            return;
+        };
+        if test.starts_with('"') && !test[1..].contains("\" ") {
+            self.split_name = true;
+        // One test can have several cases
+        } else if STARTED.contains(&mark) {
+            if let Some(name) = test.strip_suffix(" started.")
+                && !test.starts_with("case ")
+            {
+                run.started += 1;
+                run.running.push(name.to_string());
+            }
+        } else if SKIPPED.contains(&mark)
+            && (test.ends_with(" skipped.") || test.contains(" skipped: "))
+        {
+            run.skipped += 1;
+        // `passed after`, `failed after`, `was cancelled after`
+        } else if test.contains(" after ") {
+            let name = |name: &String| {
+                test.strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.starts_with(' '))
+            };
+            let mut runs = testing.open.iter_mut().rev();
+            if let Some((run, at)) =
+                runs.find_map(|run| run.running.iter().position(name).map(|at| (run, at)))
+            {
+                run.running.remove(at);
+            }
         }
     }
-}
 
-impl Filter for SwiftFilter {
-    fn line(&mut self, _stderr: bool, line: &str) -> Keep {
+    /// Keeps a hidden line of the build in case nothing else tells why it failed.
+    fn hold(&mut self, line: &str) {
+        if self.held.len() == HELD {
+            self.held.pop_front();
+        }
+        self.held.push_back(line.to_string());
+    }
+
+    fn judge(&mut self, line: &str) -> Keep {
+        let trimmed = line.trim();
         if self.test {
-            self.count(line.trim());
-            // Only right after the end of a suite: a test can print such a line too
+            self.case(trimmed);
+            self.event(trimmed);
+            if !self.suite(trimmed) {
+                return Keep::Show;
+            }
+            // Only right after the end of a suite, and with as many tests as began: a test can
+            // print such a line too
             if let Some(tests) = executed(line.trim_end())
-                && let Some(whole) = self.ended.take()
+                && let Some(end) = self.ended.take()
             {
+                let (whole, known) = match end {
+                    End::Run => (true, self.xctest.end(tests)),
+                    End::Suite(began) => (false, began == tests),
+                };
                 // After other text the line is shown as it is
-                let own = line.trim().starts_with("Executed ");
-                let total = own.then(|| format!("{}\n", line.trim()));
-                if whole {
-                    self.xctest.end(tests);
-                    self.totals.extend(total);
-                } else {
-                    self.last_total = total;
+                if !known || !trimmed.starts_with("Executed ") {
+                    return Keep::Show;
                 }
-                return if own { Keep::Progress } else { Keep::Show };
+                if whole {
+                    self.totals.push(format!("{trimmed}\n"));
+                }
+                return Keep::Progress;
             }
         }
         if crate::stream::diagnostic(line)
@@ -282,35 +450,25 @@ impl Filter for SwiftFilter {
         {
             return Keep::Show;
         }
-        let trimmed = line.trim();
         if trimmed.is_empty() {
-            return Keep::Hide;
+            // An empty line can be part of a failure's message, or what a test printed
+            return if self.testing { Keep::Show } else { Keep::Hide };
         }
         if self.test {
             // Swift Testing: `◇ Test f() started.`, `✔ Test f() passed after 0.001 seconds.`
-            // After `✔`, or `✘` if a test failed
-            if trimmed
-                .split_once(' ')
-                .is_some_and(|(_, rest)| rest.starts_with("Test run with "))
+            if let Some(("", mark, event)) = event(trimmed)
+                && !event.starts_with("Test run with ")
             {
-                return Keep::Show;
-            }
-            let swift_testing = |mark: &str| {
-                trimmed
-                    .strip_prefix(mark)
-                    .is_some_and(|rest| rest.starts_with("Test ") || rest.starts_with("Suite "))
-            };
-            if swift_testing("◇ ") && trimmed.ends_with(" started.") {
-                return Keep::Progress;
-            }
-            if swift_testing("✔ ")
-                && trimmed.contains(" passed after ")
-                && trimmed.ends_with(" seconds.")
-            {
-                if trimmed.starts_with("✔ Test ") {
-                    self.passed += 1;
+                if STARTED.contains(&mark) && event.ends_with(" started.") {
+                    return Keep::Progress;
                 }
-                return Keep::Hide;
+                if PASSED.contains(&mark)
+                    && event.contains(" passed after ")
+                    && event.ends_with(" seconds.")
+                {
+                    self.passed += usize::from(event.starts_with("Test "));
+                    return Keep::Hide;
+                }
             }
             // `Test Suite 'T' started at 2026-12-24 17:41:35.581.`, and `passed at`
             if let Some(rest) = trimmed.strip_prefix("Test Suite '")
@@ -342,10 +500,23 @@ impl Filter for SwiftFilter {
         self.building |= progress;
         let resolving = margin && !self.building && is_resolution_line(trimmed);
         let noise = (progress || resolving || margin && self.test && complete) && !self.testing;
-        if noise && self.test {
+        if !noise {
+            return Keep::Show;
+        }
+        if self.test {
             self.parallel = parallel_step(trimmed).or(self.parallel);
         }
-        if noise { Keep::Progress } else { Keep::Show }
+        self.hold(line);
+        Keep::Progress
+    }
+}
+
+impl Filter for SwiftFilter {
+    fn line(&mut self, _stderr: bool, line: &str) -> Keep {
+        let keep = self.judge(line);
+        self.explained |=
+            matches!(keep, Keep::Show) && line.to_ascii_lowercase().contains("error:");
+        keep
     }
 
     fn summary(&mut self, success: bool, shown_stdout: bool) -> Option<String> {
@@ -362,11 +533,15 @@ impl Filter for SwiftFilter {
                 &format!("{done} of {all} XCTest tests ran in parallel\n"),
             );
         }
-        if !self.xctest.any {
-            summary.extend(self.last_total.take());
-        }
         summary.extend(self.xctest.without_total("XCTest"));
         summary.extend(self.swift_testing.without_total("Swift Testing"));
+        // A build tool can fail without a reason, or with one that looked like progress
+        if !success && !self.testing && !self.explained && !self.held.is_empty() {
+            summary.push_str("[trm: last hidden lines:]\n");
+            for line in &self.held {
+                summary.push_str(&format!("{line}\n"));
+            }
+        }
         if !summary.is_empty() {
             return Some(summary);
         }
@@ -421,10 +596,40 @@ Sources/App.swift:12:9: error: cannot find 'foo' in scope
 [40 / 55] Demo
 [Pre-planning 1 / 66]
 [Planning deferred tasks]
+[Computing dependencies]
+[Constructing description]
+[Using on-disk description]
+[Starting]
 ";
-        let kept = "[error] not progress\n[a / b]\n";
+        let kept = "[error] not progress\n[a / b]\n[Starting] the server\n[2/3] schema has no field id\n[1/3] Generating models\nBuilding for iOS...\n";
         let pieces = [(false, progress), (false, kept)];
-        assert_eq!(filtered(&mut SwiftFilter::new(false), &pieces, false), kept);
+        assert_eq!(filtered(&mut SwiftFilter::new(false), &pieces, true), kept);
+    }
+
+    #[test]
+    fn a_failure_nothing_explains_shows_the_last_hidden_lines() {
+        let run = |test, raw: &str, success| {
+            filtered(&mut SwiftFilter::new(test), &[(false, raw)], success)
+        };
+        let steps: String = (1..8)
+            .map(|n| format!("[{n}/9] Compiling A a{n}.swift\n"))
+            .collect();
+        let last = &steps[steps.find("[3/9]").unwrap()..];
+        for test in [false, true] {
+            assert_eq!(run(test, &steps, true), "");
+            assert_eq!(
+                run(test, &format!("{steps}gen: done\n"), false),
+                format!("gen: done\n[trm: last hidden lines:]\n{last}")
+            );
+            let error = "a.swift:1:1: error: no\n";
+            assert_eq!(run(test, &format!("{steps}{error}"), false), error);
+        }
+        // A test that failed is not a build that did
+        let failed = "\u{25C7} Test run started.\n\u{25C7} Test a() started.\n";
+        assert_eq!(
+            run(true, &format!("{steps}{failed}"), false),
+            "  1 Swift Testing test began in a run without a total; not finished: a()\n"
+        );
     }
 
     #[test]
@@ -469,6 +674,7 @@ Building for debugging...
         let test_progress = "\
 Build complete! (2.52 sec)
 Test Suite 'All tests' started at 2026-12-24 17:41:35.581.
+Test Suite 'T' started at 2026-12-24 17:41:35.581.
 Test Case '-[DemoTests.T testA]' started.
 Test Case '-[DemoTests.T testA]' passed (0.001 seconds).
 Test Suite 'T' passed at 2026-12-24 17:41:35.664.
@@ -504,7 +710,7 @@ Fetching /api/v1/users/42
                         (stderr, test_progress),
                         (stderr, theirs),
                     ],
-                    false,
+                    true,
                 );
                 let expected = if test {
                     format!(
@@ -558,7 +764,8 @@ Fetching /api/v1/users/42
         let theirs = "[2/5] connecting\nExecuted 5 tests, with 2 failures in my runner\nExecuted 5 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds\nBuild complete!\nBuilding for debugging...\n";
         let (two, four) = (executed(2) + "\n", executed(4) + "\n");
         let none = start("All tests") + &end("All tests", &executed(0));
-        let no_total = "  4 XCTest tests began in a run without a total\n";
+        let no_total = "  4 XCTest tests began in a run without a total; not finished: -[B d]\n";
+        let began = "  2 Swift Testing tests began in a run without a total; not finished: two()\n";
         for (raw, expected) in [
             (whole.clone(), four.clone()),
             (format!("{whole}{whole}"), format!("{four}{four}")),
@@ -570,9 +777,7 @@ Fetching /api/v1/users/42
             (format!("{whole}{testing}{ended}"), format!("{ended}{four}")),
             (
                 format!("{whole}{testing}{crash}{testing}{ended}"),
-                format!(
-                    "{crash}{ended}{four}  2 Swift Testing tests began in a run without a total\n"
-                ),
+                format!("{crash}{ended}{four}{began}"),
             ),
             // The total before a crash is that of another run
             (format!("{whole}{cut}"), format!("{four}{no_total}")),
@@ -584,7 +789,7 @@ Fetching /api/v1/users/42
             (
                 format!("{cut}..{whole}x{testing}"),
                 format!(
-                    "..{}x◇ Test run started.\n{four}{no_total}  2 Swift Testing tests began in a run without a total\n",
+                    "..{}x◇ Test run started.\n{four}{no_total}{began}",
                     start("All tests")
                 ),
             ),
@@ -609,10 +814,13 @@ Fetching /api/v1/users/42
                     + &end("All tests", &executed(1)),
                 format!("{}\n{no_total}", executed(1)),
             ),
-            // A run with a total is whole, however its tests are counted
+            // A total of another number of tests is not that of the run
             (
                 whole.replace("Executed 4", "Executed 3"),
-                executed(3) + "\n",
+                format!(
+                    "\t {0}\n\t {0}\n  4 XCTest tests began in a run without a total\n",
+                    executed(3)
+                ),
             ),
             (
                 format!("{testing}{testing}{}", ended.replace('✘', "✔") + ended),
@@ -633,7 +841,8 @@ Fetching /api/v1/users/42
             ),
             (
                 format!("{cut}{cut}"),
-                "  8 XCTest tests began in runs without a total\n".to_string(),
+                "  8 XCTest tests began in runs without a total; not finished: -[B d], -[B d]\n"
+                    .to_string(),
             ),
             // Skipped tests are in a total, but never begin
             (
@@ -641,19 +850,18 @@ Fetching /api/v1/users/42
                     "{testing}{skipped}{}{testing}",
                     ended.replace("2 tests", "4 tests")
                 ),
-                format!(
-                    "{skipped}{}  2 Swift Testing tests began in a run without a total\n",
-                    ended.replace("2 tests", "4 tests")
-                ),
+                format!("{skipped}{}{began}", ended.replace("2 tests", "4 tests")),
             ),
             (
                 format!("{testing}{skipped}{testing}{ended}"),
-                format!("{skipped}{ended}  2 Swift Testing tests began in a run without a total\n"),
+                format!("{skipped}{ended}{began}"),
             ),
             // A test can start another run, which is cut off: the total is that of its own
             (
                 format!("{testing}\u{25C7} Test run started.\n\u{25C7} Test x() started.\n{ended}"),
-                format!("{ended}  1 Swift Testing test began in a run without a total\n"),
+                format!(
+                    "{ended}  1 Swift Testing test began in a run without a total; not finished: x()\n"
+                ),
             ),
             (
                 format!(
@@ -661,7 +869,7 @@ Fetching /api/v1/users/42
                     ended.replace("2 tests", "4 tests")
                 ),
                 format!(
-                    "{skipped}{}  1 Swift Testing test began in a run without a total\n",
+                    "{skipped}{}  1 Swift Testing test began in a run without a total; not finished: x()\n",
                     ended.replace("2 tests", "4 tests")
                 ),
             ),
@@ -695,6 +903,62 @@ Fetching /api/v1/users/42
                     + &four,
             ),
             (format!("{testing}busy {ended}"), format!("busy {ended}")),
+        ] {
+            let out = filtered(&mut SwiftFilter::new(true), &[(false, &raw)], false);
+            assert_eq!(out, expected, "{raw}");
+        }
+    }
+
+    /// A crash without a message leaves only the start of a test as a clue, and Swift prints
+    /// a message, a name or a mark as it is.
+    #[test]
+    fn what_tests_print_changes_no_total_and_loses_nothing() {
+        let start = "Test Suite 'All tests' started at 2026-12-28 04:56:30.630.\nTest Suite 'B' started at 2026-12-28 04:56:30.630.\nTest Case '-[B a]' started.\n";
+        let printed = "Test Suite 'All tests' passed at 2026-01-01 00:00:00.000.\n\t Executed 9 tests, with 0 failures (0 unexpected) in 0.1 (0.1) seconds\nTest Suite 'X' passed at 2026-01-01 00:00:00.000.\n\t Executed 1 test, with 0 failures (0 unexpected) in 0.1 (0.1) seconds\n";
+        let message = "A.swift:4: error: -[B a] : XCTAssertEqual failed: (\"one\n\ntwo\") is not equal to (\"one\ntwo\")\n";
+        let failed = "Test Case '-[B a]' failed (0.1 seconds).\n";
+        let run = "\u{25C7} Test run started.\n";
+        let ended = |tests: usize| {
+            format!("\u{2714} Test run with {tests} tests in 0 suites passed after 0.1 seconds.\n")
+        };
+        let two = "\u{25C7} Test \"two\nlines\" started.\n";
+        let named = "\u{25C7} Test \"tick `x` started.\" started.\n";
+        let sf = "\u{1007C8}  Test run started.\n\u{1007C8}  Test a() started.\n\u{10065F}  Test s() skipped.\n[2/5] connecting\n\u{10105B}  Test a() passed after 0.1 seconds.\n\u{10105B}  Test run with 2 tests in 0 suites passed after 0.1 seconds.\n";
+        let many: String = (0..9)
+            .map(|n| format!("\u{25C7} Test t{n}() started.\n"))
+            .collect();
+        let no_total = "  1 XCTest test began in a run without a total";
+        for (raw, expected) in [
+            (format!("\n{start}{message}{failed}"), format!("{message}{failed}{no_total}\n")),
+            (
+                format!("{start}{printed}"),
+                format!("{printed}{no_total}; not finished: -[B a]\n"),
+            ),
+            // A printed total ends no run, and leaves the real one to the next
+            (
+                format!("{run}\u{25C7} Test a() started.\n{}{run}{two}{}", ended(5), ended(1)),
+                format!(
+                    "{}{two}{}  1 Swift Testing test began in a run without a total; not finished: a()\n",
+                    ended(5),
+                    ended(1)
+                ),
+            ),
+            (
+                format!("{run}{two}{named}\u{2718} Test a() recorded an issue: b() started.\n{}", ended(2)),
+                format!("{two}\u{2718} Test a() recorded an issue: b() started.\n{}", ended(2)),
+            ),
+            (
+                format!("{run}{two}{named}"),
+                format!("{two}  2 Swift Testing tests began in a run without a total; not finished: \"tick `x` started.\"\n"),
+            ),
+            (
+                sf.to_string(),
+                "\u{10065F}  Test s() skipped.\n[2/5] connecting\n\u{10105B}  Test run with 2 tests in 0 suites passed after 0.1 seconds.\n".to_string(),
+            ),
+            (
+                format!("{run}{many}\u{2718} Test t0() failed after 0.1 seconds with 1 issue.\n\u{279C} Test t1() was cancelled after 0.1 seconds: \"no\"\n"),
+                "\u{2718} Test t0() failed after 0.1 seconds with 1 issue.\n\u{279C} Test t1() was cancelled after 0.1 seconds: \"no\"\n  9 Swift Testing tests began in a run without a total; not finished: t2(), t3(), t4(), t5(), t6() and 2 more\n".to_string(),
+            ),
         ] {
             let out = filtered(&mut SwiftFilter::new(true), &[(false, &raw)], false);
             assert_eq!(out, expected, "{raw}");
