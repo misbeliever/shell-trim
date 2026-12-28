@@ -775,7 +775,9 @@ fn the_tool_gets_one_ctrl_c() {
         while not os.path.exists('up'): time.sleep(0.02)\n\
         time.sleep(0.2)\n\
         os.write(tty, b'\\x03')\n\
-        time.sleep(1)\n\
+        end = time.time() + 10\n\
+        read = lambda name: os.path.exists(name) and open(name).read()\n\
+        while time.time() < end and not (read('code') and read('log')): time.sleep(0.02)\n\
         print(open('code').read() + open('log').read(), end='')\n\
         open('end', 'w')\n";
     let out = common::test_command("python3")
