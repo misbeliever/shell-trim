@@ -48,7 +48,14 @@ pub(crate) fn streams(args: &[String]) -> bool {
     subcommand(args).is_some_and(|sub| STREAMED.contains(&sub))
 }
 
-/// Whether `trm cargo` with these arguments filters the output.
+/// Whether `trm cargo` with these arguments filters the output here, where the environment
+/// and Cargo's configuration files can also make the tests show what they print.
+pub(crate) fn filters_here(args: &[String]) -> bool {
+    filters(args) && !(is_test(subcommand(args)) && tests_print_here(args))
+}
+
+/// The same as far as the arguments tell, which is all that is known of a command that ran
+/// in another folder.
 pub(crate) fn filters(args: &[String]) -> bool {
     let subcommand = subcommand(args);
     if is_test(subcommand) {
@@ -78,7 +85,7 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         opts,
         event: Some(("cargo", event_key("cargo", subcmd.unwrap_or("-")), "rust")),
     };
-    if opts.raw || !filters(&opts.args) {
+    if opts.raw || !filters_here(&opts.args) {
         return tool.passthrough();
     }
     if streams(&opts.args) {
@@ -221,19 +228,26 @@ fn is_status_line(line: &str) -> bool {
 /// Whether the output of the tests cannot be told from the lines about them: they print it
 /// as they run, or the run can end before all of its tests did.
 fn shows_test_output(args: &[String]) -> bool {
-    const VARIABLE: &str = "RUST_TEST_NOCAPTURE";
     args.iter().any(|a| {
         matches!(
             a.as_str(),
             "--nocapture" | "--no-capture" | "--show-output" | "--fail-fast"
-        ) || a.contains(VARIABLE)
-    }) || std::env::var(VARIABLE).is_ok_and(|v| v != "0")
+        ) || a.contains(PRINT_VARIABLE)
+    })
+}
+
+/// With any value but `0`, tests print as they do with `--nocapture`.
+const PRINT_VARIABLE: &str = "RUST_TEST_NOCAPTURE";
+
+/// Whether this environment or a configuration file sets that variable for the tests.
+fn tests_print_here(args: &[String]) -> bool {
+    std::env::var(PRINT_VARIABLE).is_ok_and(|v| v != "0")
         || configs(args).iter().any(|path| {
             // Cargo sets the variables of `[env]` for the tests. The name in a comment
             // brings Cargo's own output, which is never wrong
             let named = || {
                 std::fs::read(path)
-                    .is_ok_and(|text| String::from_utf8_lossy(&text).contains(VARIABLE))
+                    .is_ok_and(|text| String::from_utf8_lossy(&text).contains(PRINT_VARIABLE))
             };
             // Reading a pipe, as from `<(…)`, would take its text away from Cargo
             std::fs::metadata(path).is_ok_and(|file| !file.is_dir() && (!file.is_file() || named()))

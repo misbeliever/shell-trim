@@ -159,10 +159,11 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                 not_started.push(describe_skipped(&srv, defined));
                 McpProbeResult::unmeasured("skipped: project server, not approved".into())
             } else {
-                // Your own servers start with your home folder as the working
-                // directory. They still inherit this environment, `PATH` included
-                let folder = if srv.is_project_command() { &cwd } else { home };
-                probe_mcp_server(&srv, folder)
+                // Your own servers start in the folder you saved them for, or else in your
+                // home folder. They still inherit this environment, `PATH` included
+                let project = srv.is_project_command();
+                let usual = if project { &cwd } else { home };
+                probe_mcp_server(&srv, srv.folder.as_ref().unwrap_or(usual))
             };
             for (tname, tok) in &res.tools {
                 top_tools.push((format!("{}/{tname}", srv.name), *tok));

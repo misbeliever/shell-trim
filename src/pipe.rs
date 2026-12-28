@@ -26,18 +26,14 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     stdin.read_to_end(&mut raw_bytes_vec).map_err(read_failed)?;
     let raw_bytes = raw_bytes_vec.len();
 
-    // Read as text, lines that differ only in such bytes would look the same
-    let Ok(raw_str) = std::str::from_utf8(&raw_bytes_vec) else {
-        return pass_through(opts, &raw_bytes_vec, io::empty(), false);
-    };
-    let total_lines = raw_str.lines().count().max(1);
+    let total_lines = lines(&raw_bytes_vec).len().max(1);
 
-    let (rendered, kind, eff_mode) = trim_piped(raw_str, opts);
+    let (rendered, kind, eff_mode) = trim_piped(&raw_bytes_vec, opts);
     let (out_bytes, final_mode) = if rendered.len() >= raw_bytes {
         crate::output::write(&raw_bytes_vec)?;
         (raw_bytes, "raw")
     } else {
-        crate::output::write(rendered.as_bytes())?;
+        crate::output::write(&rendered)?;
         (rendered.len(), eff_mode)
     };
 
@@ -135,21 +131,32 @@ fn pass_through(
     Ok(())
 }
 
-pub(crate) fn trim_piped(raw: &str, opts: &PipeOptions) -> (String, &'static str, &'static str) {
-    let trimmed_start = raw.trim();
-    if (trimmed_start.starts_with('{') || trimmed_start.starts_with('['))
-        && let Ok(val) = JsonParser::parse(trimmed_start)
+/// The lines as `str::lines` gives them, but as bytes: read as text, lines that differ only
+/// in bytes that are not UTF-8 would look the same.
+fn lines(raw: &[u8]) -> Vec<&[u8]> {
+    let without_end = |line| match <[u8]>::strip_suffix(line, b"\n") {
+        Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+        None => line,
+    };
+    raw.split_inclusive(|&b| b == b'\n')
+        .map(without_end)
+        .collect()
+}
+
+fn trim_piped(raw: &[u8], opts: &PipeOptions) -> (Vec<u8>, &'static str, &'static str) {
+    let lines = lines(raw);
+    if let Ok(text) = std::str::from_utf8(raw)
+        && text.trim_start().starts_with(['{', '['])
+        && let Ok(val) = JsonParser::parse(text.trim())
     {
-        let line_cnt = raw.lines().count();
         // A sample cannot say whether a row it leaves out is the one that matters
-        if opts.summary && (raw.len() > 2048 || line_cnt > 40) {
+        if opts.summary && (raw.len() > 2048 || lines.len() > 40) {
             let summary = summarize_json_root(&val, raw.len());
-            return (summary, "json", "summary");
+            return (summary.into_bytes(), "json", "summary");
         }
-        return (raw.to_string(), "json", "raw");
+        return (raw.to_vec(), "json", "raw");
     }
 
-    let lines: Vec<&str> = raw.lines().collect();
     // A preview cannot say whether a row it leaves out is the one that matters
     if opts.summary
         && let Some(table) = try_trim_table(&lines)
@@ -158,14 +165,14 @@ pub(crate) fn trim_piped(raw: &str, opts: &PipeOptions) -> (String, &'static str
     }
     // Plain text, CSV and logs can look identical, so only a request changes them
     if !opts.logs {
-        return (raw.to_string(), "text", "raw");
+        return (raw.to_vec(), "text", "raw");
     }
 
     let log_trimmed = trim_logs(&lines, opts);
     if log_trimmed.len() < raw.len() {
         (log_trimmed, "text", "trimmed")
     } else {
-        (raw.to_string(), "text", "raw")
+        (raw.to_vec(), "text", "raw")
     }
 }
 
@@ -248,9 +255,11 @@ fn format_json_brief(val: &JsonValue, depth: usize) -> String {
 
 /// A preview of one MySQL-style box table: its header, 13 intact rows, a count of
 /// the others and any footer. Any other shape is left to be shown whole.
-fn try_trim_table(lines: &[&str]) -> Option<String> {
-    let border = |l: &str| l.starts_with('+') && l.contains("---") && l.ends_with('+');
-    let row = |l: &str| l.starts_with('|') && l.ends_with('|');
+fn try_trim_table(lines: &[&[u8]]) -> Option<Vec<u8>> {
+    let border = |l: &[u8]| {
+        l.starts_with(b"+") && l.windows(3).any(|part| part == b"---") && l.ends_with(b"+")
+    };
+    let row = |l: &[u8]| l.starts_with(b"|") && l.ends_with(b"|");
     if lines.len() < 4 || !(border(lines[0]) && row(lines[1]) && border(lines[2])) {
         return None;
     }
@@ -267,59 +276,68 @@ fn try_trim_table(lines: &[&str]) -> Option<String> {
     );
     let mut out = lines[..3].to_vec();
     out.extend(&data[..10]);
-    out.push(&omitted);
+    out.push(omitted.as_bytes());
     out.extend(&data[data.len() - 3..]);
     out.extend(rest);
-    out.push(&summary);
-    Some(out.join("\n") + "\n")
+    out.push(summary.as_bytes());
+    Some(joined(&out))
+}
+
+/// The lines, each with its end.
+fn joined(lines: &[impl AsRef<[u8]>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in lines {
+        out.extend_from_slice(line.as_ref());
+        out.push(b'\n');
+    }
+    out
 }
 
 /// How many distinct error and warning lines a cut keeps from the middle.
 const MAX_MIDDLE_DIAGNOSTICS: usize = 25;
 
-fn trim_logs(lines: &[&str], opts: &PipeOptions) -> String {
+fn trim_logs(lines: &[&[u8]], opts: &PipeOptions) -> Vec<u8> {
     // Pass 1: merge identical neighbours only. A differing digit or timestamp is data
-    let mut collapsed: Vec<(String, usize, bool)> = Vec::new();
+    let mut collapsed: Vec<(&[u8], usize, bool)> = Vec::new();
 
-    for raw_line in lines {
-        let important = is_important_log_line(raw_line);
+    for &raw_line in lines {
+        let important = is_important_log_line(&String::from_utf8_lossy(raw_line));
         if !important
             && let Some(last) = collapsed.last_mut()
-            && last.0 == *raw_line
+            && last.0 == raw_line
         {
             last.1 += 1;
             continue;
         }
-        collapsed.push(((*raw_line).to_string(), 1, important));
+        collapsed.push((raw_line, 1, important));
     }
 
-    // (printed text, important, original lines it stands for)
-    let formatted: Vec<(String, bool, usize)> = collapsed
+    // (printed line, important, original lines it stands for)
+    let formatted: Vec<(Vec<u8>, bool, usize)> = collapsed
         .into_iter()
         .map(|(line, cnt, imp)| {
+            let mut line = line.to_vec();
             if cnt > 1 {
-                (format!("{line} (x{cnt})"), imp, cnt)
-            } else {
-                (line, imp, cnt)
+                line.extend(format!(" (x{cnt})").bytes());
             }
+            (line, imp, cnt)
         })
         .collect();
 
     let cap = opts.max_lines.unwrap_or(120);
     if formatted.len() <= cap {
-        let mut s = formatted
-            .into_iter()
-            .map(|(l, _, _)| l)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if formatted_changed(lines.len(), &s) {
-            s.push_str(&format!(
-                "\n[trm: collapsed duplicate lines ({} lines total) — use --raw for full]",
-                lines.len()
-            ));
+        let changed = formatted.len() < lines.len();
+        let mut out: Vec<Vec<u8>> = formatted.into_iter().map(|(l, _, _)| l).collect();
+        if changed {
+            out.push(
+                format!(
+                    "[trm: collapsed duplicate lines ({} lines total) — use --raw for full]",
+                    lines.len()
+                )
+                .into_bytes(),
+            );
         }
-        s.push('\n');
-        return s;
+        return joined(&out);
     }
 
     let head = cap / 2;
@@ -337,9 +355,10 @@ fn trim_logs(lines: &[&str], opts: &PipeOptions) -> String {
         .enumerate()
         .skip(head.saturating_sub(2))
     {
-        let text = line.trim_start();
+        let text = String::from_utf8_lossy(line);
         if failures.len() < MAX_MIDDLE_DIAGNOSTICS
             && text
+                .trim_start()
                 .split([' ', '\t', ':'])
                 .next()
                 .is_some_and(|word| word.eq_ignore_ascii_case("fail"))
@@ -349,7 +368,8 @@ fn trim_logs(lines: &[&str], opts: &PipeOptions) -> String {
                 .iter()
                 .take(2)
                 .take_while(|(line, _, _)| {
-                    line.trim_start().split_once(':').is_some_and(|(key, _)| {
+                    let text = String::from_utf8_lossy(line);
+                    text.trim_start().split_once(':').is_some_and(|(key, _)| {
                         key.eq_ignore_ascii_case("input") || key.eq_ignore_ascii_case("contract")
                     })
                 })
@@ -370,31 +390,29 @@ fn trim_logs(lines: &[&str], opts: &PipeOptions) -> String {
         }
     }
 
-    let mut out: Vec<String> = formatted[..head].iter().map(|f| f.0.clone()).collect();
+    let mut out: Vec<Vec<u8>> = formatted[..head].iter().map(|f| f.0.clone()).collect();
     let shown = diagnostics.len();
-    out.push(if diagnostics.is_empty() {
+    let notice = if diagnostics.is_empty() {
         format!("... ({omitted} lines omitted) ...")
     } else if shown > seen.len().min(MAX_MIDDLE_DIAGNOSTICS) {
-        format!("... ({omitted} lines omitted; showing {shown} diagnostic and context lines — use --raw for all) ...")
+        format!(
+            "... ({omitted} lines omitted; showing {shown} diagnostic and context lines — use --raw for all) ..."
+        )
     } else {
         format!(
             "... ({omitted} lines omitted; showing {shown} of {} distinct error/warn lines — use --raw for all) ...",
             seen.len()
         )
-    });
+    };
+    out.push(notice.into_bytes());
     out.extend(diagnostics);
     out.extend(formatted[mid_end..].iter().map(|f| f.0.clone()));
-    out.push(format!(
+    let summary = format!(
         "[trm: piped log ({} lines, {omitted} omitted) — use --raw or --all for full]",
         lines.len()
-    ));
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
-}
-
-fn formatted_changed(raw_lines: usize, rendered: &str) -> bool {
-    rendered.lines().count() < raw_lines
+    );
+    out.push(summary.into_bytes());
+    joined(&out)
 }
 
 fn is_important_log_line(line: &str) -> bool {
@@ -411,6 +429,11 @@ fn is_important_log_line(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn trim_piped(raw: &str, opts: &PipeOptions) -> (String, &'static str, &'static str) {
+        let (out, kind, mode) = super::trim_piped(raw.as_bytes(), opts);
+        (String::from_utf8(out).unwrap(), kind, mode)
+    }
 
     const SUMMARY: PipeOptions = PipeOptions {
         logs: false,

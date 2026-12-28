@@ -774,10 +774,8 @@ pub(super) fn read_command(cmd: &str) -> Simple {
 /// Where the quotes, `${…}`, parentheses or backticks that open at `start` end, with all that
 /// is nested in them: a `$(…)` inside double quotes has quotes of its own. `in_double` tells
 /// that `start` is inside double quotes. The end of the command if nothing closes them, or if
-/// a `case` in them makes that unclear, which the second value says. `None` where nothing opens.
-///
-/// The `)` after a pattern of a `case` closes the pattern, not the substitution. The word alone
-/// makes it unclear, also in a harmless `$(rg case src)`.
+/// a `case` in them makes that unclear, which the second value says: the `)` after one of its
+/// patterns closes the pattern, not the substitution. `None` where nothing opens.
 fn nested(bytes: &[u8], start: usize, in_double: bool) -> Option<(usize, bool)> {
     // What closes each open part. `{` stands for the `}` of a `${…}` inside double quotes,
     // where a `'` is an ordinary character
@@ -824,10 +822,9 @@ fn nested(bytes: &[u8], start: usize, in_double: bool) -> Option<(usize, bool)> 
             b'c' | b'e'
                 if top == Some(b')')
                     && separates(Some(&bytes[i - 1]))
-                    && [b"case", b"esac"]
-                        .iter()
-                        .any(|word| bytes[i..].starts_with(word.as_slice()))
-                    && separates(bytes.get(i + 4)) =>
+                    && separates(bytes.get(i + 4))
+                    && (bytes[i..].starts_with(b"esac")
+                        || bytes[i..].starts_with(b"case") && starts_command(&bytes[..i])) =>
             {
                 return Some((bytes.len(), false));
             }
@@ -844,6 +841,19 @@ fn nested(bytes: &[u8], start: usize, in_double: bool) -> Option<(usize, bool)> 
         }
     }
     Some((bytes.len(), true))
+}
+
+/// Whether the word after these bytes can be a keyword such as `case`, and is not only an
+/// argument, as in `rg case src`. Yes where that is not certain, as after a `)`. A backtick
+/// here is always a closing one, so part of a word.
+fn starts_command(before: &[u8]) -> bool {
+    const KEYWORDS: &[&[u8]] = &[
+        b"if", b"then", b"elif", b"else", b"while", b"until", b"do", b"{", b"!", b"time",
+    ];
+    let blanks = before.iter().rev().take_while(|b| b" \t".contains(b));
+    let before = &before[..before.len() - blanks.count()];
+    let word = before.rsplit(|b| b" \t\n;&|()".contains(b)).next();
+    word.is_none_or(|word| word.is_empty() || KEYWORDS.contains(&word))
 }
 
 /// The telemetry a run of `trm` with these words would leave.

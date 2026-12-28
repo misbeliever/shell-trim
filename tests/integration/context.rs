@@ -1448,29 +1448,56 @@ fn mcp_probe_reads_every_page_of_tools() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A server that asks for another page with a long request, but reads no more, is stopped.
+#[cfg(unix)]
+#[test]
+fn mcp_probe_stops_a_server_that_reads_no_more() {
+    let dir = temp_dir("mcp_unread_request");
+    put(
+        dir.join("s.sh"),
+        r#"read a; read b; read c
+printf '{"id":2,"result":{"tools":[{"name":"t"}],"nextCursor":"%0300000d"}}\n' 0
+sleep 30
+"#,
+    );
+    put(
+        dir.join(".claude.json"),
+        r#"{"mcpServers":{"s":{"command":"/bin/sh","args":["s.sh"]}}}"#,
+    );
+    let start = std::time::Instant::now();
+    let row = server_row(&context_json(&dir, &dir, &["--probe-mcp"]), "s");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert!(row.contains("timeout 3s after 1 tools"), "{row}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
 #[test]
 fn context_audit_finds_the_servers_claude_saved_for_one_folder() {
     let dir = temp_dir("mcp_local_scope");
     let (repo, inside) = (dir.join("p"), dir.join("p/src"));
+    // The same relative paths name other files in the home folder
+    let servers = [&dir, &repo].map(|folder| mock_server(folder.join("here")));
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir_all(&inside).unwrap();
     let folder = fs::canonicalize(&repo).unwrap();
     put(
         dir.join(".claude.json"),
         &format!(
-            r#"{{"mcpServers":{{"loc":{{"command":"/usual"}},"all":{{"command":"b-mcp"}}}},"projects":{{"{}":{{"mcpServers":{{"loc":{{"type":"stdio","command":"./here","args":[]}}}}}},"/other":{{"mcpServers":{{"not":{{"command":"x"}}}}}}}}}}"#,
+            r#"{{"mcpServers":{{"loc":{{"command":"/usual"}},"all":{{"command":"b-mcp"}}}},"projects":{{"{}":{{"mcpServers":{{"loc":{{"type":"stdio","command":"./here","args":[]}},"sh":{{"command":"/bin/sh","args":["here"]}}}}}},"/other":{{"mcpServers":{{"not":{{"command":"x"}}}}}}}}}}"#,
             folder.display()
         ),
     );
     for cwd in [&repo, &inside] {
         let json = context_json(&dir, cwd, &["--probe-mcp"]);
-        let row = server_row(&json, "loc");
-        assert!(row.contains("\"read_by\": [\"claude\"]"), "{row}");
-        // The one for this folder, whose program would be another file in the home folder
-        assert!(
-            row.contains("skipped: its command is a relative path"),
-            "{row}"
-        );
+        for name in ["loc", "sh"] {
+            let row = server_row(&json, name);
+            assert!(row.contains("\"read_by\": [\"claude\"]"), "{row}");
+            assert!(row.contains("\"tools\": 1"), "{row}");
+        }
+        assert_eq!(mock_log(&servers[0]), None, "{json}");
+        let log = mock_log(&servers[1]).expect(&json);
+        assert_eq!(log, ["", "TOKEN=", &*folder.to_string_lossy()], "{json}");
         server_row(&json, "all");
         assert_eq!(json.matches("\"name\": \"loc\"").count(), 1, "{json}");
         assert!(!json.contains("\"name\": \"not\""), "{json}");

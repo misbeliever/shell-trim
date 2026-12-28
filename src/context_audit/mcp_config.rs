@@ -82,12 +82,13 @@ where
             continue;
         };
         let first = out.len();
-        for (name, transport) in read_servers(agent, &raw, ancestors) {
+        for (name, folder, transport) in read_servers(agent, &raw, ancestors) {
             out.push(McpServerConfig {
                 agent: agent.to_string(),
                 readers: readers.clone(),
                 name,
                 source: path.to_string_lossy().into_owned(),
+                folder,
                 transport,
             });
         }
@@ -97,19 +98,20 @@ where
     out
 }
 
-/// The servers that a configuration file of this agent turns on.
+/// The servers that a configuration file of this agent turns on, each with the folder it was
+/// saved for, if not for all.
 pub(super) fn read_servers(
     agent: &str,
     raw: &[u8],
     ancestors: &[PathBuf],
-) -> Vec<(String, McpTransport)> {
+) -> Vec<(String, Option<PathBuf>, McpTransport)> {
     let table = if agent == "codex" {
         "mcp_servers"
     } else {
         "mcpServers"
     };
     // One entry stands for servers that the file has and this could not tell apart
-    let unread = |why: String| vec![(table.to_string(), McpTransport::Unread(why))];
+    let unread = |why: String| vec![(table.to_string(), None, McpTransport::Unread(why))];
     let mentions = raw.windows(table.len()).any(|w| w == table.as_bytes());
     let parsed = match std::str::from_utf8(raw) {
         Ok(text) if agent == "codex" => toml::parse(text),
@@ -122,35 +124,37 @@ pub(super) fn read_servers(
         Err(why) if mentions => return unread(format!("cannot read this file, {why}")),
         Err(_) => return Vec::new(),
     };
-    let mut entries: Vec<(&String, &JsonValue)> = Vec::new();
-    let everywhere = root.get(table);
+    let mut entries: Vec<(&String, Option<PathBuf>, &JsonValue)> = Vec::new();
+    let everywhere = root.get(table).map(|servers| (None, servers));
     let here = (agent == "claude").then(|| own_project_servers(&root, ancestors));
-    for servers in here.into_iter().flatten().chain(everywhere) {
+    for (folder, servers) in here.into_iter().flatten().chain(everywhere) {
         let Some(servers) = servers.as_object() else {
             return unread(format!("cannot read this file, {table:?} is not a table"));
         };
         // One for this project replaces one of the same name for all of them
-        let more = servers.iter().map(|(name, entry)| (name, entry));
         let known = entries.len();
-        for (name, entry) in more {
-            if !entries[..known].iter().any(|(other, _)| *other == name) {
-                entries.push((name, entry));
+        for (name, entry) in servers.iter() {
+            if !entries[..known].iter().any(|(other, ..)| *other == name) {
+                entries.push((name, folder.clone(), entry));
             }
         }
     }
     entries
         .into_iter()
-        .filter(|(_, entry)| !is_off(agent, entry))
-        .map(|(name, entry)| {
+        .filter(|(.., entry)| !is_off(agent, entry))
+        .map(|(name, folder, entry)| {
             let transport = read_server(agent, entry).unwrap_or_else(McpTransport::Unread);
-            (name.clone(), transport)
+            (name.clone(), folder, transport)
         })
         .collect()
 }
 
 /// `claude mcp add` without a scope saves a server for one folder, which is the working folder
-/// or the root of its repository.
-fn own_project_servers<'a>(root: &'a JsonValue, ancestors: &[PathBuf]) -> Vec<&'a JsonValue> {
+/// or the root of its repository. Gives that folder with them.
+fn own_project_servers<'a>(
+    root: &'a JsonValue,
+    ancestors: &[PathBuf],
+) -> Vec<(Option<PathBuf>, &'a JsonValue)> {
     let folder = ancestors.first();
     let repo = ancestors.last().filter(|dir| dir.join(".git").exists());
     let mut names: Vec<PathBuf> = Vec::new();
@@ -161,8 +165,11 @@ fn own_project_servers<'a>(root: &'a JsonValue, ancestors: &[PathBuf]) -> Vec<&'
     }
     let projects = root.get("projects");
     names
-        .iter()
-        .filter_map(|name| projects?.get(name.to_str()?)?.get("mcpServers"))
+        .into_iter()
+        .filter_map(|name| {
+            let servers = projects?.get(name.to_str()?)?.get("mcpServers")?;
+            Some((Some(name), servers))
+        })
         .collect()
 }
 

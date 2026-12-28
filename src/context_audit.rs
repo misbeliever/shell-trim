@@ -107,6 +107,8 @@ struct McpServerConfig {
     readers: Vec<&'static str>,
     name: String,
     source: String,
+    /// The folder it was saved for, if not for all of them
+    folder: Option<PathBuf>,
     transport: McpTransport,
 }
 
@@ -339,6 +341,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
             readers: vec!["codex"],
             name: "mock".into(),
             source: String::new(),
+            folder: None,
             transport,
         };
         let res = probe_mcp_server(&server, &std::env::temp_dir());

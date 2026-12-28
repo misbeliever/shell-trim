@@ -159,13 +159,46 @@ fn json_string_len(line: &str, at: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// Words that a value follows, so a `/` after one opens a pattern.
+const BEFORE_VALUE: &[&str] = &[
+    "await",
+    "case",
+    "delete",
+    "do",
+    "else",
+    "in",
+    "instanceof",
+    "new",
+    "of",
+    "return",
+    "throw",
+    "typeof",
+    "void",
+    "yield",
+];
+
 /// The commands written out in a program: `cmd:"…"`, and what it gives a saved helper.
 /// Reads only these forms, not all of JavaScript, so anything else is left out.
+///
+/// A quote or a `/` that nothing closes is no string or pattern but was misread: the scan
+/// goes on right after it, so that it does not hide the commands behind it.
 fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
     let bytes = js.as_bytes();
     let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii();
     // The last byte that was code and not blank. A key follows `{` or `,`
     let mut before = b';';
+    // Where the last name in the code ends, and the name, unless it is that of a property
+    let mut name_end = 0;
+    let name = |end: usize| match bytes[..end].iter().rposition(|&b| !is_name(b)) {
+        Some(at) if bytes[at] == b'.' => "",
+        Some(at) => &js[at + 1..end],
+        None => &js[..end],
+    };
+    // Whether each open `(` holds a condition, and whether the last closed one did: what
+    // follows that is a statement, not an operator
+    let (mut conditions, mut after_condition) = (Vec::new(), false);
+    // Nothing on the line up to here closes a pattern
+    let mut no_pattern = 0;
     // For each `${` of a template that is open, how many braces are open in it
     let mut templates: Vec<usize> = Vec::new();
     let mut pos = 0;
@@ -187,10 +220,22 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
             continue;
         }
         // `/` after a value divides; anywhere else it opens a pattern
-        if b == b'/' && !(is_name(before) || matches!(before, b')' | b']' | b'}' | b'"')) {
-            pos = pattern_end(bytes, pos);
-            before = b'"';
-            continue;
+        if b == b'/' && pos >= no_pattern {
+            let divides = match before {
+                b')' => !after_condition,
+                b']' | b'}' | b'"' => true,
+                b'+' => js[..pos].trim_end().ends_with("++"),
+                b'-' => js[..pos].trim_end().ends_with("--"),
+                _ => is_name(before) && !BEFORE_VALUE.contains(&name(name_end)),
+            };
+            if !divides {
+                if let Some(end) = pattern_end(bytes, pos) {
+                    pos = end;
+                    before = b'"';
+                    continue;
+                }
+                no_pattern = line_end(bytes, pos);
+            }
         }
         if matches!(before, b'{' | b',')
             && let Some(value) = after_cmd_key(js, pos)
@@ -203,15 +248,21 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
                 before = b'"';
             }
         } else if matches!(b, b'"' | b'\'') {
-            pos = string_end(bytes, pos);
+            pos = string_end(bytes, pos).unwrap_or(pos + 1);
             before = b'"';
         } else if b == b'`' || b == b'}' && templates.last() == Some(&0) {
             // The text of a template, up to its end or to the next code in it
             if b == b'}' {
                 templates.pop();
             }
-            pos = template_text_end(bytes, pos + 1);
             before = b'"';
+            let Some(end) = template_text_end(bytes, pos + 1) else {
+                // Nor does anything close the templates around this one
+                templates.clear();
+                pos += 1;
+                continue;
+            };
+            pos = end;
             if bytes[..pos].ends_with(b"${") {
                 templates.push(0);
                 before = b'(';
@@ -219,6 +270,7 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
         } else if starts_name && rest.starts_with(b"store(") {
             pos += 6;
             before = b'(';
+            conditions.push(false);
             let Some((name, end)) = js_string(js, pos) else {
                 continue;
             };
@@ -238,6 +290,7 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
         } else if starts_name && rest.starts_with(b"eval(") {
             pos += 5;
             before = b'(';
+            conditions.push(false);
             let Some((name, end)) = loaded_name(js, pos) else {
                 continue;
             };
@@ -263,6 +316,17 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
                     _ => {}
                 }
             }
+            match b {
+                b'(' => {
+                    let word = if is_name(before) { name(name_end) } else { "" };
+                    conditions.push(matches!(word, "if" | "for" | "while" | "with"));
+                }
+                b')' => after_condition = conditions.pop() == Some(true),
+                // Outside a string only misread code has one: its quote was escaped there
+                b'\\' => pos += 1,
+                _ if is_name(b) => name_end = pos + 1,
+                _ => {}
+            }
             before = b;
             pos += 1;
         }
@@ -281,21 +345,20 @@ fn line_end(bytes: &[u8], at: usize) -> usize {
     line.map_or(bytes.len(), |len| at + len)
 }
 
-/// Where the text after the string at `at` starts. One that its line does not close is no
-/// string this scan understands, so the rest of that line is left out.
-fn string_end(bytes: &[u8], at: usize) -> usize {
+/// Where the text after the string at `at` starts, if its line closes it.
+fn string_end(bytes: &[u8], at: usize) -> Option<usize> {
     let mut end = at + 1;
     while end < bytes.len() && bytes[end] != b'\n' {
         if bytes[end] == bytes[at] {
-            return end + 1;
+            return Some(end + 1);
         }
         end += 1 + usize::from(bytes[end] == b'\\');
     }
-    end.min(bytes.len())
+    None
 }
 
-/// Where the text after the pattern `/…/` at `at` starts, or the rest of its line.
-fn pattern_end(bytes: &[u8], at: usize) -> usize {
+/// Where the text after the pattern `/…/` at `at` starts, if its line closes it.
+fn pattern_end(bytes: &[u8], at: usize) -> Option<usize> {
     let mut in_class = false;
     let mut end = at + 1;
     while end < bytes.len() && bytes[end] != b'\n' {
@@ -303,28 +366,28 @@ fn pattern_end(bytes: &[u8], at: usize) -> usize {
             b'\\' => end += 1,
             b'[' => in_class = true,
             b']' => in_class = false,
-            b'/' if !in_class => return end + 1,
+            b'/' if !in_class => return Some(end + 1),
             _ => {}
         }
         end += 1;
     }
-    end.min(bytes.len())
+    None
 }
 
 /// Where the text of a template ends that starts at `at`: after its last `` ` ``, or after
 /// the `${` of the next code in it.
-fn template_text_end(bytes: &[u8], at: usize) -> usize {
+fn template_text_end(bytes: &[u8], at: usize) -> Option<usize> {
     let mut end = at;
     while end < bytes.len() {
         match bytes[end] {
             b'\\' => end += 1,
-            b'`' => return end + 1,
-            b'$' if bytes.get(end + 1) == Some(&b'{') => return end + 2,
+            b'`' => return Some(end + 1),
+            b'$' if bytes.get(end + 1) == Some(&b'{') => return Some(end + 2),
             _ => {}
         }
         end += 1;
     }
-    bytes.len()
+    None
 }
 
 /// Where the text after `token` starts, if that is what comes next.
@@ -450,6 +513,39 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_in_a_pattern_or_a_division_hides_no_command() {
+        for code in [
+            "return /'/.test(x);",
+            "x = typeof /'/;",
+            "for (const x of /'/[y](z)) {}",
+            "if (a && (b)) /'/.test(x);",
+            "while(store('a','b'))/'/.exec(x);",
+            // Divisions, some with a quote after them on the line
+            "a = b / 2; c = 'd' / 2;",
+            "a = (b) / 2; c = 'd / 2';",
+            "a = o.return / 2; c = 'd / 2';",
+            "a = o.if(b) / 2; c = 'd / 2';",
+            "a = b++ / 2; c = 'd / 2';",
+            "a = b[0] / 2; c = 'd / 2';",
+            // Misread, and closed by nothing before the command
+            "a = {} /'/;",
+            "a = + / 2;",
+            "a = \\'`;",
+        ] {
+            let js = format!("{code} tools.exec_command({{cmd:\"rg a\"}})");
+            assert_eq!(cmds(&js), ["rg a"], "{js}");
+        }
+        // Not where it is text
+        for js in [
+            "return /{cmd:'ls'}/;",
+            "if (a) /{cmd:'ls'}/.test(b)",
+            "(a) / b; '{cmd:\"ls\"}'",
+        ] {
+            assert!(cmds(js).is_empty(), "{js}");
+        }
+    }
+
+    #[test]
     fn unfinished_and_unusual_programs_do_not_panic() {
         assert_eq!(cmds("{cmd:é, cmd:'ls'}"), ["ls"]);
         let program = r#"store("r",`async(cmd)=>tools.exec_command({cmd})`);eval(load("r"))(String.raw`é \` b`); eval(load('r'))('ls é')"#;
@@ -471,6 +567,13 @@ mod tests {
             "/*",
             "/[",
             "\\",
+            "\\\"",
+            "\"\\'",
+            "+/",
+            "return/",
+            "if(",
+            "`${}",
+            "}",
         ] {
             let start = std::time::Instant::now();
             cmds(&word.repeat(50_000));

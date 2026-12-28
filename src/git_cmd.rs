@@ -226,8 +226,8 @@ pub(crate) fn is_diff_check(args: &[String]) -> bool {
     quiet || check || (exit_code && no_output)
 }
 
-/// Summaries, binary patches, diffs whose lines do not start with what was done to them, and
-/// options that change only the header lines a trimmed diff leaves out.
+/// Summaries, binary patches, diffs whose lines do not start with what was done to them, as in
+/// color, and options that change only the header lines a trimmed diff leaves out.
 fn is_already_compact_diff(args: &[String]) -> bool {
     options(args).any(|a| {
         matches!(
@@ -239,7 +239,12 @@ fn is_already_compact_diff(args: &[String]) -> bool {
             || a.starts_with("--abbrev=")
             || matches!(
                 a.as_str(),
-                "--binary" | "--abbrev" | "--full-index" | "--combined-all-paths"
+                "--color"
+                    | "--color=always"
+                    | "--binary"
+                    | "--abbrev"
+                    | "--full-index"
+                    | "--combined-all-paths"
             )
     })
 }
@@ -1411,6 +1416,12 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
             ("diff", true),
             ("diff --stat", false),
             ("diff --stat -- a", false),
+            // Colored lines are not read, so they come out as they are
+            ("diff --color", false),
+            ("show --color=always HEAD", false),
+            ("diff --color=never", true),
+            ("diff --color=auto", true),
+            ("diff -- --color", true),
             // After `--` a name is a path, even one that looks like an option
             ("diff -- --stat", true),
             ("show -- a:b", true),

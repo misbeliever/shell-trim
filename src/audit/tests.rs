@@ -572,9 +572,15 @@ fn a_case_inside_a_substitution_is_left_unclassified() {
         "trm cargo test -- $(case x in x) printf smoke | head -n 1;; esac)",
         "trm cargo test -- $(echo a; case x in x) echo b;; esac)",
         "trm cargo test -- $(a | case x in x) echo b;; esac)",
-        // An unquoted `case` anywhere in a substitution: left out rather than guessed
-        "trm cargo test -- $(rg case src | head -n 1)",
-        "trm cargo test -- $(echo case)",
+        "trm cargo test -- \"$( case x in x) echo b;; esac)\"",
+        "trm cargo test -- $(\ncase x in x) echo b;; esac)",
+        "trm cargo test -- $(a && case x in x) echo b;; esac)",
+        "trm cargo test -- $(if a; then case x in x) echo b;; esac; fi)",
+        "trm cargo test -- $(for f in a; do  case x in x) echo b;; esac; done)",
+        "trm cargo test -- $({ case x in x) echo b;; esac; })",
+        "trm cargo test -- $(f() case x in x) echo b;; esac; f)",
+        // Not certain
+        "trm cargo test -- $(echo $(a) case)",
         "trm cargo test -- $(echo a; echo esac)",
     ] {
         assert_eq!(found(cmd), 0, "{cmd}");
@@ -584,6 +590,11 @@ fn a_case_inside_a_substitution_is_left_unclassified() {
         "trm cargo test -- `case x in x) echo b;; esac`",
         "trm cargo test -- $(echo 'case x in x) y;; esac')",
         "trm cargo test -- $(echo \"case\")",
+        // Only an argument
+        "trm cargo test -- $(rg case src | head -n 1)",
+        "trm cargo test -- \"$(git log --grep  case)\"",
+        "trm cargo test -- $(echo undo case)",
+        "trm cargo test -- $(echo `a; b` case)",
         "trm cargo test case",
         "trm cargo test -- $(printf '%s' a | head)",
     ] {
@@ -604,6 +615,7 @@ fn a_long_command_is_read_in_linear_time() {
         format!("rg a{}", " ((".repeat(60_000)),
         format!("rg a{}", " \"$(".repeat(40_000)),
         format!("rg a{}", " \"$(b)\"".repeat(20_000)),
+        format!("rg a $(b{}", " case".repeat(40_000)),
     ] {
         let start = Instant::now();
         let found = classify_shell_command(&command).len();
@@ -1298,6 +1310,8 @@ fn the_audit_agrees_with_the_hook_on_what_trm_shortens() {
                 "diff HEAD -- src",
                 "diff --word-diff",
                 "diff --color=always",
+                "diff --color=never",
+                "show --color",
                 "show",
                 "show HEAD",
                 "show --stat",

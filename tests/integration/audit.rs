@@ -1622,6 +1622,8 @@ fn audit_asks_the_wrappers_what_they_shorten() {
             "trm cargo run",
             "cargo run",
             "trm cargo fmt",
+            "git diff --color",
+            "trm git show --color=always",
             "swiftc a.swift",
             "swift test --list-tests",
             "cargo test -- --nocapture",
@@ -1637,8 +1639,8 @@ fn audit_asks_the_wrappers_what_they_shorten() {
         &[
             "\"adopted\":1,\"bypasses\":1,\"total\":2",
             "\"trm_git\":1,\"git\":1",
-            // Seven through `trm`; a plain command that `trm` would not change is in no count
-            "\"exact\":7",
+            // Eight through `trm`; a plain command that `trm` would not change is in no count
+            "\"exact\":8",
         ],
     );
 }
@@ -1680,6 +1682,39 @@ fn audit_counts_a_pi_command_once_whatever_its_length_and_neighbors() {
 }
 
 /// A row of a Codex session with this item.
+/// The commands ran in other folders, so what holds where the audit runs says nothing.
+#[test]
+fn audit_reports_the_same_from_every_folder() {
+    let dir = temp_dir("audit_any_folder");
+    fs::create_dir_all(dir.join("p")).unwrap();
+    put_bytes(
+        &dir.join("p/.cargo/config.toml"),
+        b"[env]\nRUST_TEST_NOCAPTURE = \"1\"\n",
+    );
+    let rows = claude_call("a", 5, "cargo test", "")
+        + &claude_call("b", 6, "trm cargo test", "")
+        // Made by the hook, going by its event
+        + &claude_call("c", 500, "cargo test -p x", "");
+    put_bytes(&dir.join("t/p/s.jsonl"), rows.as_bytes());
+    let log = dir.join("events.jsonl");
+    let events = logged("s", 7, "cargo", "cargo:test") + &logged("s", 501, "cargo", "cargo:test");
+    fs::write(&log, events).unwrap();
+    for (folder, print) in [("t", None), ("p", None), ("t", Some("1"))] {
+        let mut command = telemetry_command(&log);
+        command
+            .env(
+                "TRM_AUDIT_DIR",
+                format!("claude:{}", dir.join("t").display()),
+            )
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .envs(print.map(|value| ("RUST_TEST_NOCAPTURE", value)))
+            .current_dir(dir.join(folder));
+        let json = audit_of(&mut command, &[]);
+        has(&json, &["\"adopted\":2,\"bypasses\":1", "\"exact\":0"]);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn codex_row(item: &str) -> String {
     format!(
         "{{\"timestamp\":\"2026-12-20T10:00:00Z\",\"type\":\"response_item\",\"payload\":{item}}}\n"
@@ -1751,6 +1786,15 @@ fn audit_reads_the_command_key_of_a_script_as_javascript_does() {
             r#"text(`${(await tools.exec_command({cmd:"rg x"})).output}`); s.split(/["'`]/); f({url:"http://a", 'cmd':'git diff'})"#,
             ["\"git\":1", "\"rg\":1"],
         ),
+        // A pattern where a value is due, which a word or a condition says
+        (
+            "return /'/.test(x)||tools.exec_command({cmd:'rg a'})",
+            ["\"rg\":1", "\"total\":1"],
+        ),
+        (
+            r#"if(a)/"/.test(b);tools.exec_command({cmd:"rg a"})"#,
+            ["\"rg\":1", "\"total\":1"],
+        ),
     ]
     .iter()
     .enumerate()
@@ -1816,6 +1860,17 @@ fn audit_keeps_quotes_inside_a_quoted_substitution_apart() {
             "audit_nested_c",
             r#"echo "$(date "+(%H")" ; cargo test"#,
             ["\"cargo\":1", "\"total\":1"],
+        ),
+        // The word `case` as an argument
+        (
+            "audit_nested_d",
+            r#"out="$(rg -n case src)"; git diff"#,
+            ["\"git\":1", "\"total\":1"],
+        ),
+        (
+            "audit_nested_e",
+            r#"rg "$(echo case)" ; cargo test"#,
+            ["\"rg\":1", "\"cargo\":1"],
         ),
     ] {
         has(&commands_audit(name, &[command]), &counts);

@@ -48,8 +48,9 @@ fn launch(server: &McpServerConfig, folder: &Path) -> Result<Command, String> {
     let fill = |text: &String| fill_variables(server, text);
     let skipped = |why: &str| Err(format!("skipped: {why}"));
     let program = fill(command)?;
-    // Your own servers start in your home folder, where the name would mean another file
-    if program.contains('/') && !Path::new(&program).is_absolute() && !server.is_project_command() {
+    // Those of no folder start in your home folder, where the name would mean another file
+    let of_a_folder = server.is_project_command() || server.folder.is_some();
+    if program.contains('/') && !Path::new(&program).is_absolute() && !of_a_folder {
         return skipped("its command is a relative path");
     }
     let folder = match cwd {
@@ -129,10 +130,9 @@ pub(super) fn probe_mcp_server(server: &McpServerConfig, folder: &Path) -> McpPr
         Err(e) => return McpProbeResult::unmeasured(format!("spawn err: {e}")),
     };
 
-    let mut stdin = child.stdin.take();
-    let Some(stdout) = child.stdout.take() else {
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         stop(&mut child);
-        return McpProbeResult::unmeasured("no stdout".into());
+        return McpProbeResult::unmeasured("no stdin or stdout".into());
     };
 
     // Every message with an id, until the output ends
@@ -151,19 +151,24 @@ pub(super) fn probe_mcp_server(server: &McpServerConfig, folder: &Path) -> McpPr
         }
     });
 
-    let mut send = |text: &str| {
-        if let Some(w) = &mut stdin {
-            let _ = w.write_all(text.as_bytes());
-            let _ = w.flush();
+    // Requests go through a thread of their own: a server that stops reading would block the
+    // write, and nothing here would look at the time. Stopping the server ends it
+    let (send, requests) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        for request in requests {
+            if stdin.write_all(request.as_bytes()).is_err() {
+                break;
+            }
         }
-    };
+    });
+    let send = |request: String| _ = send.send(request);
     send(concat!(
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"trm\",\"version\":\"",
         env!("CARGO_PKG_VERSION"),
         "\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
-    ));
+    ).to_string());
 
     let started = Instant::now();
     let mut tools: Vec<(String, usize)> = Vec::new();
@@ -207,12 +212,11 @@ pub(super) fn probe_mcp_server(server: &McpServerConfig, folder: &Path) -> McpPr
             break Ok(());
         };
         page += 1;
-        send(&format!(
+        send(format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{page},\"method\":\"tools/list\",\"params\":{{\"cursor\":{}}}}}\n",
             json_string(cursor)
         ));
     };
-    drop(stdin);
     stop(&mut child);
 
     match result {

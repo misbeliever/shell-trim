@@ -134,7 +134,7 @@ fn shortens_a_lot(command: &str) -> bool {
         return false;
     }
     match tool.as_str() {
-        "cargo" => crate::cargo_cmd::filters(args),
+        "cargo" => crate::cargo_cmd::filters_here(args),
         "swift" | "swiftc" => crate::swift::filters(tool, args),
         "git" => matches!(
             args.get(crate::git_cmd::chdir_prefix_len(args))
@@ -439,8 +439,9 @@ pub(crate) fn shell_words(text: &str) -> Option<Vec<String>> {
 /// Whether `trm` shortens what this command prints, by the test each wrapper applies to its
 /// own arguments. What it would only pass on stays as written: that saves nothing, and an
 /// alias such as `cat=bat`, which the shell looks up for the first word alone, may know
-/// options the system's program does not. With `surely`, what depends on the output is left
-/// too.
+/// options the system's program does not. With `surely`, what depends on the output, or on
+/// the folder and the environment, is left too: the audit asks without it about commands
+/// that ran elsewhere.
 fn should_wrap(seg: &str, surely: bool) -> bool {
     // Where an argument would need expanding to know what it becomes, the command stays as
     // written
@@ -453,6 +454,9 @@ fn should_wrap(seg: &str, surely: bool) -> bool {
     // A quoted name may still be a function of the shell. `trm` would take its own flags
     // (`--raw`) and not pass them on
     if !seg.starts_with(program.as_str()) || crate::cli::has_trm_flag(args) {
+        return false;
+    }
+    if surely && program == "cargo" && !crate::cargo_cmd::filters_here(args) {
         return false;
     }
     match program.as_str() {

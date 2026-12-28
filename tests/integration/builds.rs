@@ -722,6 +722,19 @@ fn cargo_forms_of_test_are_shortened_unless_the_tests_print_their_output() {
         String::from_utf8(out.stdout).unwrap()
     };
     let stdout = |args: &[&str]| run(args, "false");
+    let hook = |agent: &str, input: &str| {
+        let file = dir.join("input.json");
+        fs::write(&file, input).unwrap();
+        let out = trm_command()
+            .args(["hook", agent])
+            .current_dir(&project)
+            .env("CARGO_HOME", &home)
+            .env_remove("RUST_TEST_NOCAPTURE")
+            .stdin(fs::File::open(&file).unwrap())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
     let total = "test result: ok. 1 passed; 0 failed\n";
     // As with `-q`, the tests have marks instead of names
     assert_eq!(run(&["test"], "true"), total);
@@ -760,6 +773,18 @@ fn cargo_forms_of_test_are_shortened_unless_the_tests_print_their_output() {
             let file = folder.join(name);
             fs::write(&file, "[env]\nRUST_TEST_NOCAPTURE = \"1\"\n").unwrap();
             assert_eq!(stdout(args), native, "{file:?}");
+            // The hooks add `trm` in vain there, but not where that has a price
+            let command = format!("cargo {}", args.join(" "));
+            for (mode, rewrites) in [("default", true), ("auto", false)] {
+                let input = format!(
+                    r#"{{"permission_mode":"{mode}","tool_input":{{"command":"{command}"}}}}"#
+                );
+                assert_eq!(hook("claude", &input).contains("trm cargo"), rewrites);
+            }
+            let input = format!(
+                r#"{{"toolCall":{{"name":"run_command","args":{{"CommandLine":"{command}"}}}}}}"#
+            );
+            assert!(!hook("agy", &input).contains("trm cargo"), "{file:?}");
             fs::remove_file(&file).unwrap();
             assert_eq!(stdout(args), total, "{file:?}");
         }

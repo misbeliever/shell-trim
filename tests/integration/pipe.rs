@@ -326,12 +326,44 @@ fn logs_that_are_not_utf8_keep_lines_that_differ_apart() {
         input.extend(b"open caf\xe9.txt\nopen caf\xe8.txt\nopen caf\xea.txt\n");
     }
     input.extend(b"end\n");
+    assert_eq!(pipe(&["--logs"], &input), input);
+    // Equal ones merge, and every byte of a line that is shown is as it was
+    let same = [b"a\n".to_vec(), b"open caf\xe9.txt\n".repeat(20)].concat();
+    let out = pipe(&["--logs"], &same);
+    assert!(out.starts_with(b"a\nopen caf\xe9.txt (x20)\n[trm: "));
+}
+
+#[test]
+fn the_limits_hold_for_input_that_is_not_utf8() {
+    let mut input: Vec<u8> = (0..500)
+        .flat_map(|i| format!("line {i}\n").into_bytes())
+        .collect();
+    input.extend(b"FAIL caf\xe9\nInput: \xe8\nbad \xe9\nerror \xea\n");
+    input.extend(b"line\n".repeat(20));
+    input.extend(b"last \xff\n");
+    let out = pipe(&["--max-lines", "4"], &input);
+    let shown = b"line 0\nline 1\n... (499 lines omitted; showing 3 diagnostic and context lines \xe2\x80\x94 use --raw for all) ...\nFAIL caf\xe9\nInput: \xe8\nerror \xea\nline (x20)\nlast \xff\n[trm: ";
+    assert!(out.starts_with(shown), "{}", String::from_utf8_lossy(&out));
+
+    let table = [
+        b"+----+\n|id|\n+----+\n".to_vec(),
+        b"|\xe9 |\n".repeat(100),
+        b"+----+\n".to_vec(),
+    ]
+    .concat();
+    let out = pipe(&["--summary"], &table);
+    assert!(out.starts_with(b"+----+\n|id|\n+----+\n|\xe9 |\n") && out.len() < table.len());
+    assert!(String::from_utf8_lossy(&out).contains("(+87 rows omitted)"));
+}
+
+fn pipe(args: &[&str], input: &[u8]) -> Vec<u8> {
     let mut child = trm_command()
-        .args(["pipe", "--logs"])
+        .arg("pipe")
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::io::Write::write_all(&mut child.stdin.take().unwrap(), &input).unwrap();
-    assert_eq!(child.wait_with_output().unwrap().stdout, input);
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), input).unwrap();
+    child.wait_with_output().unwrap().stdout
 }
