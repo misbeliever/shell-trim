@@ -489,3 +489,43 @@ fn audit_and_export_share_an_inclusive_rollout_cutoff() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_anonymous_report_names_reads_and_searches_and_inspect_shows_every_row() {
+    let dir = temp_dir("export_labels");
+    let log = dir.join("events.jsonl");
+    let event = |ts: u64, cmd: &str, path: &str, modes: [&str; 2], lang: &str| {
+        format!(
+            "{{\"ts\":{ts},\"cmd\":\"{cmd}\",\"path\":\"{path}\",\"lang\":\"{lang}\",\"req_mode\":\"{}\",\"eff_mode\":\"{}\",\"fp\":\"f\",\"raw_bytes\":4000,\"out_bytes\":1000,\"raw_tokens\":1000,\"out_tokens\":250,\"total_lines\":300}}\n",
+            modes[0], modes[1]
+        )
+    };
+    let mut records = event(100, "read", "/secret/a.rs", ["auto", "outline"], "rust")
+        + &event(105, "read", "/secret/a.rs", ["raw", "raw"], "rust")
+        + &event(110, "rg", "rg", ["auto", "grouped"], "search")
+        + &event(115, "rg", "rg", ["all", "all"], "search");
+    let languages: Vec<String> = (0..12).map(|n| format!("language-{n:02}")).collect();
+    for language in &languages {
+        records.push_str(&event(500, "read", "/b", ["auto", "minimal"], language));
+    }
+    fs::write(&log, records).unwrap();
+    let report = dir.join("report.json");
+    let out = telemetry_command(&log)
+        .env("TRM_HOME", &dir)
+        .args(["export", "-s", "all", "-o", report.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json = fs::read_to_string(&report).unwrap();
+    assert!(json.contains("\"cmd\": \"read\""), "{json}");
+    assert!(json.contains("\"cmd\": \"rg\", \"path\": \"rg\""), "{json}");
+    assert!(!json.contains("\"cmd\": \"cmd\"") && !json.contains("secret"));
+
+    let shown = trm_command().arg("inspect").arg(&report).output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    for language in &languages {
+        assert!(shown.contains(language), "{language}: {shown}");
+    }
+    assert!(shown.contains("in 5s  rg\n"), "{shown}");
+    let _ = fs::remove_dir_all(&dir);
+}

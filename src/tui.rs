@@ -12,12 +12,11 @@ mod recommendations;
 mod render;
 mod tabs;
 
-use recommendations::{page_down_offset, recommendation_detail_lines};
-use render::{render_frame, render_kpi_header, render_loading_frame};
+use render::{is_wide, render_frame, render_loading_frame};
 
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-const WINDOWS: &[(&str, Option<u64>)] = &[
+pub(crate) const WINDOWS: &[(&str, Option<u64>)] = &[
     ("1h", Some(3_600)),
     ("24h", Some(86_400)),
     ("7d", Some(7 * 86_400)),
@@ -68,16 +67,13 @@ impl Drop for RawTermGuard {
 }
 
 pub fn run(opts: &UiOptions) -> Result<(), String> {
-    let mut win_idx = match opts.since_label.as_deref() {
-        Some("1h") => 0,
-        Some("7d") => 2,
-        Some("30d") => 3,
-        Some("all") => 4,
-        _ => 1, // default 24h
-    };
+    let since = opts.since_label.as_deref().unwrap_or("24h");
+    let mut win_idx = WINDOWS
+        .iter()
+        .position(|(label, _)| *label == since)
+        .ok_or_else(|| format!("unknown window '{since}'"))?;
     let mut tab: usize = 0; // Overview, Agents, Misses, Live, Context, Recommendations
-    let mut scroll: usize = 0;
-    let mut selected_recommendation = 0usize;
+    let mut place = Place::default();
     let mut recommendation_detail = false;
     let mut paused = false;
 
@@ -94,8 +90,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             tab,
             label,
             None,
-            scroll,
-            selected_recommendation,
+            place.scroll,
+            place.selected,
             recommendation_detail,
             paused,
             cols,
@@ -104,12 +100,13 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             &aud,
             &ctx,
         );
-        crate::output::write_flush(frame.as_bytes())?;
+        crate::output::write_flush(frame.text.as_bytes())?;
         return Ok(());
     }
 
-    let _guard = RawTermGuard::enter();
-    let theme = Theme { color: true };
+    crate::sys::note_ending_signals();
+    let guard = RawTermGuard::enter();
+    let theme = Theme::detect();
 
     let mut stats = StatsSnapshot::default();
     let mut aud = AuditSummary::default();
@@ -158,9 +155,12 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let mut discard_refresh = false;
 
     let mut stdin = io::stdin();
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 64];
+    let mut typed: Vec<u8> = Vec::new();
+    let mut typed_at = Instant::now();
+    let mut typed_together = 0;
 
-    loop {
+    while crate::sys::ending_signal().is_none() {
         while let Ok((resp_win, new_stats, new_aud, new_ctx)) = res_rx.try_recv() {
             refresh_in_flight = false;
             // Context audit has no time window — always apply it even if the user switched windows.
@@ -173,28 +173,17 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 continue;
             }
             if resp_win == win_idx {
-                let previous_recommendation = stats
-                    .recommendations
-                    .actions
-                    .get(selected_recommendation)
-                    .cloned();
+                let selected = |stats: &StatsSnapshot, place: &Place| {
+                    // The evidence changes with every call that agents make
+                    let selected = stats.recommendations.actions.get(place.selected);
+                    selected.map(|rec| rec.title.clone())
+                };
+                let before = selected(&stats, &place);
                 stats = new_stats;
-                let next_selection = selected_recommendation
-                    .min(stats.recommendations.actions.len().saturating_sub(1));
-                select_recommendation(
-                    &mut selected_recommendation,
-                    &mut scroll,
-                    next_selection,
-                    stats.recommendations.actions.len(),
-                );
-                if previous_recommendation
-                    != stats
-                        .recommendations
-                        .actions
-                        .get(selected_recommendation)
-                        .cloned()
-                {
-                    scroll = 0;
+                let last = stats.recommendations.actions.len().saturating_sub(1);
+                place.selected = place.selected.min(last);
+                if before != selected(&stats, &place) {
+                    place.scroll = 0;
                 }
                 if stats.recommendations.actions.is_empty() {
                     recommendation_detail = false;
@@ -248,13 +237,13 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 )
             } else {
                 let pending_win = (data_win_idx != win_idx).then_some(WINDOWS[win_idx].0);
-                render_frame(
+                let frame = render_frame(
                     &theme,
                     tab,
                     WINDOWS[data_win_idx].0,
                     pending_win,
-                    scroll,
-                    selected_recommendation,
+                    place.scroll,
+                    place.selected,
                     recommendation_detail,
                     paused,
                     cols,
@@ -262,7 +251,10 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                     &stats,
                     &aud,
                     &ctx,
-                )
+                );
+                // Further would only have to be scrolled back unseen
+                place.scroll = place.scroll.min(frame.max_scroll);
+                frame.text
             };
             if !initial_loading
                 && tab == 5
@@ -271,7 +263,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             {
                 frame = format!(
                     "{body}\n{}\n",
-                    render::truncate(&action_message, cols.saturating_sub(1))
+                    style::truncate_ansi(&action_message, cols.saturating_sub(1))
                 );
             }
             if frame != last_frame {
@@ -300,240 +292,258 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             needs_redraw = false;
         }
 
-        match stdin.read(&mut buf) {
-            Ok(0) => {
-                let wait = if initial_loading || refresh_in_flight {
-                    Duration::from_millis(16)
-                } else {
-                    Duration::from_millis(50)
-                };
-                std::thread::sleep(wait);
-            }
-            Ok(n) => {
-                let slice = &buf[..n];
-                // Ctrl+C may arrive together with other keys; ESC alone, as arrows start with it
-                if slice == b"q" || slice == b"Q" || slice.contains(&3) || slice == [27] {
-                    break;
+        // One key per turn, so each meets the screen that the one before it led to
+        let Some(key) = next_key(&mut typed) else {
+            match stdin.read(&mut buf) {
+                Ok(0) => {
+                    // The rest of an arrow key follows at once: what still waits is Esc alone
+                    if typed == b"\x1b" && typed_at.elapsed() >= ESC_WAIT {
+                        break;
+                    }
+                    if typed_at.elapsed() >= ESC_WAIT {
+                        typed.clear();
+                    }
+                    let wait = if initial_loading || refresh_in_flight || !typed.is_empty() {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_millis(50)
+                    };
+                    std::thread::sleep(wait);
                 }
-                match slice {
-                    b"1" => {
-                        tab = 0;
-                        scroll = 0;
-                        needs_redraw = true;
+                Ok(n) => {
+                    typed.extend_from_slice(&buf[..n]);
+                    typed_at = Instant::now();
+                    typed_together = n;
+                    // Ctrl+C also ends when many keys wait before it
+                    if buf[..n].contains(&3) {
+                        break;
                     }
-                    b"2" => {
-                        tab = 1;
-                        scroll = 0;
-                        needs_redraw = true;
-                    }
-                    b"3" => {
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+            continue;
+        };
+        let slice = key.as_slice();
+        if matches!(slice, b"q" | b"Q" | b"\x1b") {
+            break;
+        }
+        if !action_message.is_empty() {
+            action_message.clear();
+            needs_redraw = true;
+        }
+        let wide = is_wide(last_size.0);
+        // The arrow and page keys move the selection only where there is a list
+        let items = if tab == 5 && (wide || !recommendation_detail) {
+            stats.recommendations.actions.len()
+        } else {
+            0
+        };
+        match slice {
+            b"1" => {
+                tab = 0;
+                place.scroll = 0;
+                needs_redraw = true;
+            }
+            b"2" => {
+                tab = 1;
+                place.scroll = 0;
+                needs_redraw = true;
+            }
+            b"3" => {
+                tab = 2;
+                place.scroll = 0;
+                needs_redraw = true;
+            }
+            b"4" => {
+                tab = 3;
+                place.scroll = 0;
+                needs_redraw = true;
+            }
+            b"5" => {
+                tab = 4;
+                place.scroll = 0;
+                recommendation_detail = false;
+                needs_redraw = true;
+            }
+            b"6" => {
+                tab = 5;
+                place.scroll = 0;
+                recommendation_detail = false;
+                needs_redraw = true;
+            }
+            b"\t" | b"l" | b"\x1b[C" | b"\x1bOC" => {
+                tab = (tab + 1) % NUM_TABS;
+                place.scroll = 0;
+                recommendation_detail = false;
+                needs_redraw = true;
+            }
+            b"h" | b"\x1b[D" | b"\x1bOD" | b"\x1b[Z" => {
+                tab = (tab + NUM_TABS - 1) % NUM_TABS;
+                place.scroll = 0;
+                recommendation_detail = false;
+                needs_redraw = true;
+            }
+            b"j" | b"\x1b[B" | b"\x1bOB" => {
+                place.step(1, items, wide);
+                needs_redraw = true;
+            }
+            b"k" | b"\x1b[A" | b"\x1bOA" => {
+                place.step(-1, items, wide);
+                needs_redraw = true;
+            }
+            b"b" | [127] | [8] if tab == 5 && recommendation_detail => {
+                recommendation_detail = false;
+                place.scroll = 0;
+                needs_redraw = true;
+            }
+            b"\r" | b"\n" | b"R" if tab == 5 => {
+                if (wide || recommendation_detail)
+                    && let Some(action) = stats
+                        .recommendations
+                        .actions
+                        .get(place.selected)
+                        .and_then(|rec| rec.action.as_ref())
+                    && (slice != b"R" || action.can_choose_raw())
+                {
+                    if matches!(action, telemetry::RecommendationAction::InspectMisses) {
                         tab = 2;
-                        scroll = 0;
+                        place.scroll = 0;
                         needs_redraw = true;
+                        continue;
                     }
-                    b"4" => {
-                        tab = 3;
-                        scroll = 0;
+                    // Pasted text, or a key pressed before its screen was seen, edits no file
+                    if typed_together > 1 {
+                        action_message = "Press the key again to apply.".into();
                         needs_redraw = true;
+                        continue;
                     }
-                    b"5" => {
-                        tab = 4;
-                        scroll = 0;
+                    let result = action.apply(slice == b"R");
+                    let refresh = result.is_ok()
+                        || matches!(
+                            action,
+                            telemetry::RecommendationAction::Config(_)
+                                | telemetry::RecommendationAction::Preference(_)
+                        );
+                    action_message = match result {
+                        Ok(()) => match action.follow_up() {
+                            Some(next) => format!("Applied. {next}"),
+                            None => "Recommendation applied.".into(),
+                        },
+                        Err(error) => error.chars().filter(|c| !c.is_control()).collect(),
+                    };
+                    if refresh {
+                        // Ignore an in-flight snapshot built before the config was checked.
+                        discard_refresh = refresh_in_flight;
+                        stats = telemetry::load_snapshot(WINDOWS[win_idx].1);
+                        data_win_idx = win_idx;
+                        place.selected = place
+                            .selected
+                            .min(stats.recommendations.actions.len().saturating_sub(1));
                         recommendation_detail = false;
-                        needs_redraw = true;
+                        place.scroll = 0;
                     }
-                    b"6" => {
-                        tab = 5;
-                        scroll = 0;
-                        recommendation_detail = false;
-                        needs_redraw = true;
-                    }
-                    b"\t" | b"l" | b"\x1b[C" => {
-                        tab = (tab + 1) % NUM_TABS;
-                        scroll = 0;
-                        recommendation_detail = false;
-                        needs_redraw = true;
-                    }
-                    b"h" | b"\x1b[D" | b"\x1b[Z" => {
-                        tab = (tab + NUM_TABS - 1) % NUM_TABS;
-                        scroll = 0;
-                        recommendation_detail = false;
-                        needs_redraw = true;
-                    }
-                    b"j" | b"\x1b[B" => {
-                        if tab == 5
-                            && recommendation_detail
-                            && last_size.0.saturating_sub(1).max(20) < 108
-                        {
-                            scroll = scroll.saturating_add(1);
-                        } else if tab == 5 {
-                            let next_selection = selected_recommendation.saturating_add(1);
-                            select_recommendation(
-                                &mut selected_recommendation,
-                                &mut scroll,
-                                next_selection,
-                                stats.recommendations.actions.len(),
-                            );
-                        } else {
-                            scroll = scroll.saturating_add(1);
-                        }
-                        needs_redraw = true;
-                    }
-                    b"k" | b"\x1b[A" => {
-                        if tab == 5
-                            && recommendation_detail
-                            && last_size.0.saturating_sub(1).max(20) < 108
-                        {
-                            scroll = scroll.saturating_sub(1);
-                        } else if tab == 5 {
-                            let next_selection = selected_recommendation.saturating_sub(1);
-                            select_recommendation(
-                                &mut selected_recommendation,
-                                &mut scroll,
-                                next_selection,
-                                stats.recommendations.actions.len(),
-                            );
-                        } else {
-                            scroll = scroll.saturating_sub(1);
-                        }
-                        needs_redraw = true;
-                    }
-                    b"b" | [127] | [8] if tab == 5 && recommendation_detail => {
-                        recommendation_detail = false;
-                        scroll = 0;
-                        action_message.clear();
-                        needs_redraw = true;
-                    }
-                    b"\r" | b"\n" | b"R" if tab == 5 => {
-                        let narrow = last_size.0.saturating_sub(1).max(20) < 108;
-                        if (!narrow || recommendation_detail)
-                            && let Some(action) = stats
-                                .recommendations
-                                .actions
-                                .get(selected_recommendation)
-                                .and_then(|rec| rec.action.as_ref())
-                            && (slice != b"R" || action.can_choose_raw())
-                        {
-                            if matches!(action, telemetry::RecommendationAction::InspectMisses) {
-                                tab = 2;
-                                scroll = 0;
-                                needs_redraw = true;
-                                continue;
-                            }
-                            let result = action.apply(slice == b"R");
-                            let refresh = result.is_ok()
-                                || matches!(
-                                    action,
-                                    telemetry::RecommendationAction::Config(_)
-                                        | telemetry::RecommendationAction::Preference(_)
-                                );
-                            action_message = match result {
-                                Ok(()) => match action.follow_up() {
-                                    Some(next) => format!("Applied. {next}"),
-                                    None => "Recommendation applied.".into(),
-                                },
-                                Err(error) => error.chars().filter(|c| !c.is_control()).collect(),
-                            };
-                            if refresh {
-                                // Ignore an in-flight snapshot built before the config was checked.
-                                discard_refresh = refresh_in_flight;
-                                stats = telemetry::load_snapshot(WINDOWS[win_idx].1);
-                                data_win_idx = win_idx;
-                                selected_recommendation = selected_recommendation
-                                    .min(stats.recommendations.actions.len().saturating_sub(1));
-                                recommendation_detail = false;
-                                scroll = 0;
-                            }
-                            needs_redraw = true;
-                        } else if slice != b"R"
-                            && narrow
-                            && !stats.recommendations.actions.is_empty()
-                        {
-                            recommendation_detail = !recommendation_detail;
-                            scroll = 0;
-                            needs_redraw = true;
-                        }
-                    }
-                    b"\x1b[6~" | [4] => {
-                        if tab == 5
-                            && !recommendation_detail
-                            && last_size.0.saturating_sub(1).max(20) < 108
-                        {
-                            let next_selection = selected_recommendation.saturating_add(10);
-                            select_recommendation(
-                                &mut selected_recommendation,
-                                &mut scroll,
-                                next_selection,
-                                stats.recommendations.actions.len(),
-                            );
-                        } else if tab == 5 && last_size.0.saturating_sub(1).max(20) >= 108 {
-                            let w = last_size.0.saturating_sub(1).max(20);
-                            let list_w = (w / 3).clamp(32, 44);
-                            let detail_w = w.saturating_sub(list_w + 3);
-                            let detail_lines = stats
-                                .recommendations
-                                .actions
-                                .get(selected_recommendation)
-                                .map(|rec| recommendation_detail_lines(&theme, rec, detail_w).len())
-                                .unwrap_or(1);
-                            let header_rows =
-                                3 + render_kpi_header(&theme, w, &stats, &aud, &ctx).len();
-                            let viewport = last_size.1.saturating_sub(header_rows + 2).max(4);
-                            scroll = page_down_offset(scroll, detail_lines, viewport);
-                        } else {
-                            scroll = scroll.saturating_add(10);
-                        }
-                        needs_redraw = true;
-                    }
-                    b"\x1b[5~" | [21] => {
-                        if tab == 5
-                            && !recommendation_detail
-                            && last_size.0.saturating_sub(1).max(20) < 108
-                        {
-                            let next_selection = selected_recommendation.saturating_sub(10);
-                            select_recommendation(
-                                &mut selected_recommendation,
-                                &mut scroll,
-                                next_selection,
-                                stats.recommendations.actions.len(),
-                            );
-                        } else {
-                            scroll = scroll.saturating_sub(10);
-                        }
-                        needs_redraw = true;
-                    }
-                    b"g" | b"\x1b[H" => {
-                        scroll = 0;
-                        needs_redraw = true;
-                    }
-                    b"p" | b"P" => {
-                        paused = !paused;
-                        needs_redraw = true;
-                    }
-                    b"w" | b"W" => {
-                        win_idx = (win_idx + 1) % WINDOWS.len();
-                        scroll = 0;
-                        if req_tx.send((win_idx, !ctx_loaded)).is_ok() {
-                            refresh_in_flight = true;
-                        }
-                        last_refresh = Instant::now();
-                        needs_redraw = true;
-                    }
-                    b"r" | b"R" => {
-                        if req_tx.send((win_idx, true)).is_ok() {
-                            refresh_in_flight = true;
-                        }
-                        last_refresh = Instant::now();
-                        needs_redraw = true;
-                    }
-                    _ => {}
+                    needs_redraw = true;
+                } else if slice != b"R" && !wide && !stats.recommendations.actions.is_empty() {
+                    recommendation_detail = !recommendation_detail;
+                    place.scroll = 0;
+                    needs_redraw = true;
                 }
             }
-            Err(_) => break,
+            b"\x1b[6~" | [4] => {
+                place.step(10, items, wide);
+                needs_redraw = true;
+            }
+            b"\x1b[5~" | [21] => {
+                place.step(-10, items, wide);
+                needs_redraw = true;
+            }
+            b"g" | b"\x1b[H" => {
+                place.scroll = 0;
+                needs_redraw = true;
+            }
+            b"p" | b"P" => {
+                paused = !paused;
+                needs_redraw = true;
+            }
+            b"w" | b"W" => {
+                win_idx = (win_idx + 1) % WINDOWS.len();
+                place.scroll = 0;
+                if req_tx.send((win_idx, !ctx_loaded)).is_ok() {
+                    refresh_in_flight = true;
+                }
+                last_refresh = Instant::now();
+                needs_redraw = true;
+            }
+            b"r" | b"R" => {
+                if req_tx.send((win_idx, true)).is_ok() {
+                    refresh_in_flight = true;
+                }
+                last_refresh = Instant::now();
+                needs_redraw = true;
+            }
+            _ => {}
         }
     }
 
+    drop(guard);
+    if let Some(signal) = crate::sys::ending_signal() {
+        crate::sys::end_by_signal(signal);
+    }
     Ok(())
+}
+
+/// How long the rest of a key's bytes may take, as over a slow connection.
+const ESC_WAIT: Duration = Duration::from_millis(50);
+
+/// Take the first key from the bytes typed so far: one byte, or a whole escape sequence.
+/// `None` if there is none, or only the start of a sequence.
+fn next_key(typed: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let len = match typed.as_slice() {
+        [] | [27] => return None,
+        // Esc twice, or Esc and a character, as Alt sends
+        [27, 27, ..] => 1,
+        [27, b'O'] => return None,
+        [27, b'O', ..] => 3,
+        [27, b'[', rest @ ..] => {
+            let end = rest.iter().position(|byte| !(0x20..0x40).contains(byte))?;
+            // Anything but a letter or a sign such as `~` is no end: it is a key of its own
+            2 + end + usize::from((0x40..0x7f).contains(&rest[end]))
+        }
+        [27, ..] => 2,
+        _ => 1,
+    };
+    Some(typed.drain(..len).collect())
+}
+
+/// Where the user is in a tab: the selected recommendation, and how far the view is scrolled
+/// from where that puts it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Place {
+    selected: usize,
+    scroll: usize,
+}
+
+impl Place {
+    /// Move by an arrow key, or by a page key for more than one step. In a list of `items`
+    /// the selection moves; past its last one the view scrolls on, and back the same way.
+    /// On a `wide` screen the page keys always scroll, for the details beside the list.
+    fn step(&mut self, by: isize, items: usize, wide: bool) {
+        let page = by.unsigned_abs() > 1;
+        let on_last = self.selected + 1 >= items;
+        let selects = items > 0 && !(wide && page) && (!on_last || (by < 0 && self.scroll == 0));
+        if !selects {
+            self.scroll = self.scroll.saturating_add_signed(by);
+            return;
+        }
+        let next = self.selected.saturating_add_signed(by).min(items - 1);
+        if next != self.selected {
+            *self = Self {
+                selected: next,
+                scroll: 0,
+            };
+        }
+    }
 }
 
 fn term_size() -> (usize, usize) {
@@ -559,19 +569,6 @@ fn term_size() -> (usize, usize) {
     (100, 30)
 }
 
-fn select_recommendation(
-    selected: &mut usize,
-    detail_scroll: &mut usize,
-    requested: usize,
-    count: usize,
-) {
-    let next = requested.min(count.saturating_sub(1));
-    if next != *selected {
-        *selected = next;
-        *detail_scroll = 0;
-    }
-}
-
 fn parse_stty_size(stdout: &[u8]) -> Option<(usize, usize)> {
     let s = String::from_utf8_lossy(stdout);
     let mut it = s.split_whitespace();
@@ -580,11 +577,12 @@ fn parse_stty_size(stdout: &[u8]) -> Option<(usize, usize)> {
     if r == 0 || c == 0 {
         return None;
     }
-    Some((c.max(20), r.max(12)))
+    Some((c, r))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::recommendations::recommendation_detail_lines;
     use super::tabs::render_live_tab;
     use super::*;
 
@@ -643,7 +641,8 @@ mod tests {
                 &stats,
                 &AuditSummary::default(),
                 &ContextSnapshot::default(),
-            );
+            )
+            .text;
             assert!(tab.contains(expected), "{tab}");
             assert_eq!(tab.contains("None detected"), misses_count == 0, "{tab}");
         }
@@ -700,7 +699,8 @@ mod tests {
                     &stats,
                     &aud,
                     &ctx,
-                );
+                )
+                .text;
                 for line in frame.lines() {
                     if line.chars().any(char::is_control) || line.starts_with("\u{9b}") {
                         found.push(format!("tab {tab}: {line:?}"));
@@ -742,7 +742,8 @@ mod tests {
                 &StatsSnapshot::default(),
                 &aud,
                 &ContextSnapshot::default(),
-            );
+            )
+            .text;
             for expected in [
                 "Piped commands",
                 "native: cargo 3, grep 2, cat 1 (+2 more)",
@@ -776,7 +777,8 @@ mod tests {
             &StatsSnapshot::default(),
             &AuditSummary::default(),
             &ContextSnapshot::default(),
-        );
+        )
+        .text;
         assert!(!quiet.contains("Piped commands"), "{quiet}");
     }
 
@@ -808,7 +810,8 @@ mod tests {
             &stats,
             &aud,
             &ctx,
-        );
+        )
+        .text;
         assert!(overview.contains("EST. NET REDUCTION"));
         assert!(overview.contains("INITIAL CONTEXT"));
         assert!(overview.contains("agy: 3.0K tok"));
@@ -817,7 +820,8 @@ mod tests {
 
         let context = render_frame(
             &t, 4, "24h", None, 0, 0, false, true, 120, 30, &stats, &aud, &ctx,
-        );
+        )
+        .text;
         assert!(context.contains("[PAUSED]"));
         assert!(context.contains("Initial context by agent"));
         assert!(context.contains("node_repl"));
@@ -831,7 +835,8 @@ mod tests {
         };
         let narrow = render_frame(
             &t, 4, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &wide_ctx,
-        );
+        )
+        .text;
         let narrow_lines: Vec<&str> = narrow.lines().collect();
         assert!(
             narrow_lines.len() <= 20,
@@ -856,7 +861,8 @@ mod tests {
         assert_eq!((c40, r20), (40, 20));
         let tiny = render_frame(
             &t, 4, "24h", None, 0, 0, false, false, c40, r20, &stats, &aud, &wide_ctx,
-        );
+        )
+        .text;
         for (idx, line) in tiny.lines().enumerate() {
             let vw = style::visible_width(line);
             assert!(vw < 40, "line {idx} overflowed 40 cols ({vw}): {line:?}");
@@ -888,12 +894,14 @@ mod tests {
 
         let overview = render_frame(
             &t, 0, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,
-        );
+        )
+        .text;
         assert!(overview.contains("Recommendations: 1"), "got: {overview}");
 
         let list = render_frame(
             &t, 5, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,
-        );
+        )
+        .text;
         assert!(list.contains("Inspect YAML trim misses"), "got: {list}");
         assert!(list.contains("Enter"), "got: {list}");
         assert!(!list.contains("1 of 5 trimmed YAML reads"), "got: {list}");
@@ -906,7 +914,8 @@ mod tests {
 
         let detail = render_frame(
             &t, 5, "24h", None, 0, 0, true, false, 60, 20, &stats, &aud, &ctx,
-        );
+        )
+        .text;
         assert!(
             detail.contains("1 of 5 trimmed YAML reads"),
             "got: {detail}"
@@ -924,7 +933,8 @@ mod tests {
 
         let wide = render_frame(
             &t, 5, "24h", None, 0, 0, false, false, 140, 30, &stats, &aud, &ctx,
-        );
+        )
+        .text;
         assert!(wide.contains("1 of 5 trimmed YAML reads"), "got: {wide}");
         assert!(
             wide.contains("Run: trm stats --by-lang --misses"),
@@ -945,18 +955,20 @@ mod tests {
                 next_step: Some(format!("Run: command-{idx}")),
             })
             .collect();
-        let mut selected = 6;
-        let mut detail_scroll = 7;
-        select_recommendation(&mut selected, &mut detail_scroll, 7, 8);
-        assert_eq!((selected, detail_scroll), (7, 0));
+        let mut place = Place {
+            selected: 6,
+            scroll: 7,
+        };
+        place.step(1, 8, true);
+        assert_eq!((place.selected, place.scroll), (7, 0));
 
         let frame = render_frame(
             &t,
             5,
             "24h",
             None,
-            detail_scroll,
-            selected,
+            place.scroll,
+            place.selected,
             false,
             false,
             120,
@@ -964,7 +976,8 @@ mod tests {
             &stats,
             &AuditSummary::default(),
             &ContextSnapshot::default(),
-        );
+        )
+        .text;
         assert!(frame.contains("Recommendation 7"), "got: {frame}");
         assert!(
             frame.contains("distinctive evidence for recommendation 7"),
@@ -993,12 +1006,207 @@ mod tests {
         );
     }
 
+    /// Every screen that keys can lead to, from the top to where nothing moves any more.
+    fn walk(cols: usize, rows: usize, stats: &StatsSnapshot, page: isize) -> Vec<String> {
+        let mut place = Place::default();
+        let mut screens = Vec::new();
+        for step in [1, page] {
+            loop {
+                let frame = render_frame(
+                    &Theme { color: false },
+                    5,
+                    "24h",
+                    None,
+                    place.scroll,
+                    place.selected,
+                    false,
+                    false,
+                    cols,
+                    rows,
+                    stats,
+                    &AuditSummary::default(),
+                    &ContextSnapshot::default(),
+                );
+                place.scroll = place.scroll.min(frame.max_scroll);
+                screens.push(frame.text);
+                let before = place.clone();
+                place.step(step, stats.recommendations.actions.len(), is_wide(cols));
+                place.scroll = place.scroll.min(frame.max_scroll);
+                if place == before {
+                    break;
+                }
+            }
+        }
+        // The way back needs no step more than the way there
+        for _ in 0..screens.len() {
+            place.step(-1, stats.recommendations.actions.len(), is_wide(cols));
+        }
+        assert_eq!(place, Place::default(), "{cols}x{rows}");
+        screens
+    }
+
     #[test]
-    fn page_down_clamps_recommendation_details_to_last_full_page() {
-        let first_page = page_down_offset(0, 6, 4);
-        assert_eq!(first_page, 2);
-        assert_eq!(page_down_offset(first_page, 6, 4), 2);
-        assert_eq!(page_down_offset(0, 3, 4), 0);
+    fn every_line_of_the_recommend_tab_can_be_reached() {
+        let item = |name: String| telemetry::Recommendation {
+            title: name.clone(),
+            evidence: "long evidence ".repeat(40) + &name + "ends",
+            action: None,
+            next_step: None,
+        };
+        for actions in [0, 1, 30] {
+            let mut stats = StatsSnapshot::default();
+            let report = &mut stats.recommendations;
+            report.actions = (0..actions).map(|n| item(format!("action-{n}."))).collect();
+            report.working_well = (0..9).map(|n| item(format!("well-{n}."))).collect();
+            report.collecting = (0..20).map(|n| format!("trial-{n}.")).collect();
+            report.completed = (0..9).map(|n| format!("result-{n}.")).collect();
+            for (cols, rows) in [(80, 24), (120, 24), (120, 30), (200, 60), (40, 8), (130, 7)] {
+                let seen = walk(cols, rows, &stats, 10).concat();
+                let mut wanted: Vec<String> =
+                    (0..actions).map(|n| format!("action-{n}.")).collect();
+                if is_wide(cols) && actions > 0 {
+                    wanted.push(format!("action-{}.ends", actions - 1));
+                }
+                wanted.extend((0..9).map(|n| format!("well-{n}.")));
+                wanted.extend((0..20).map(|n| format!("trial-{n}.")));
+                wanted.extend((0..9).map(|n| format!("result-{n}.")));
+                for line in wanted {
+                    assert!(seen.contains(&line), "{cols}x{rows}, {actions}: {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_fits_every_screen_and_names_its_window() {
+        let mut stats = StatsSnapshot::default();
+        let bucket = |name: &str| (name.to_string(), telemetry::Bucket::default());
+        stats.events_count = 1_234_567;
+        stats.by_agent = [bucket("codex"), bucket("漢字漢字漢字漢字漢字漢字漢字漢字")].into();
+        stats.by_cmd = [bucket("read")].into();
+        stats.misses_count = 40;
+        stats.recent_misses = vec!["漢字 🚀 ".repeat(30); 40];
+        stats.recent_events = vec![
+            (
+                0,
+                "漢字エージェント漢字エージェント".into(),
+                "git:raw".into(),
+                format!("git:diff · /x/{}", "ファイル/".repeat(30)),
+                4,
+                3
+            );
+            60
+        ];
+        stats.daily_saved = vec![1, 2, 3, 4, 5, 6, 7];
+        for cols in (1..=26)
+            .chain((30..=170).step_by(9))
+            .chain([79, 80, 81, 92, 93, 109])
+        {
+            for rows in [1, 5, 6, 8, 12, 13, 24, 50] {
+                for tab in 0..6 {
+                    let color = (cols / 2 + tab) % 2 == 0;
+                    let paused = cols % 2 == 0;
+                    let pending = (cols % 3 == 0).then_some("30d");
+                    let screen = render_frame(
+                        &Theme { color },
+                        tab,
+                        "24h",
+                        pending,
+                        0,
+                        0,
+                        false,
+                        paused,
+                        cols,
+                        rows,
+                        &stats,
+                        &AuditSummary::default(),
+                        &ContextSnapshot::default(),
+                    )
+                    .text;
+                    let at = format!("{cols}x{rows}, tab {tab}:\n{screen}");
+                    assert!(screen.lines().count() <= rows, "{at}");
+                    for line in screen.lines() {
+                        assert!(style::visible_width(line) < cols.max(2), "{at}");
+                    }
+                    let top = screen.lines().next().unwrap_or_default();
+                    if cols < 20 || rows < 6 {
+                        assert!(!screen.contains("[24h]"), "{at}");
+                        continue;
+                    }
+                    assert_eq!(screen.lines().count(), rows, "{at}");
+                    assert!(top.contains("[24h]"), "{at}");
+                    assert_eq!(top.contains("30d…"), pending.is_some(), "{at}");
+                    assert_eq!(top.contains("[P"), paused, "{at}");
+                    // At the usual size no figure is cut
+                    let mut parts = screen.split('\u{1b}');
+                    let mut screen = parts.next().unwrap_or_default().to_string();
+                    for part in parts {
+                        screen.push_str(part.split_once('m').map_or("", |(_, text)| text));
+                    }
+                    if cols >= 80 && rows >= 24 {
+                        assert!(
+                            screen.contains("▁▂▃▄▅▆▇") || screen.contains("▂▃▄▅▆▇█"),
+                            "{at}"
+                        );
+                        assert!(
+                            screen.contains("Context: 0 tok") || screen.contains("INITIAL CONTEXT"),
+                            "{at}"
+                        );
+                        assert!(
+                            screen.contains("+0 piped") || screen.contains("logs, 0 piped"),
+                            "{at}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_bytes_are_taken_key_by_key() {
+        let keys = |typed: &[u8]| {
+            let mut typed = typed.to_vec();
+            let mut keys = Vec::new();
+            while let Some(key) = next_key(&mut typed) {
+                keys.push(String::from_utf8_lossy(&key).replace('\x1b', "^"));
+            }
+            (keys, typed)
+        };
+        for (typed, expected, waiting) in [
+            (&b"jj"[..], &["j", "j"][..], &b""[..]),
+            (b"\x1b[B\x1b[B\x1b[B", &["^[B", "^[B", "^[B"], b""),
+            (b"\x1b[6~w\x1bOA", &["^[6~", "w", "^OA"], b""),
+            // The end of a sequence can come with the next read
+            (b"j\x1b", &["j"], b"\x1b"),
+            (b"j\x1b[", &["j"], b"\x1b["),
+            (b"\x1b[1;5", &[], b"\x1b[1;5"),
+            (b"\x1b[1;5B1", &["^[1;5B", "1"], b""),
+            (b"\x1b\x1b[A", &["^", "^[A"], b""),
+            (b"\x1bj", &["^j"], b""),
+            (b"\x1b[\x1b[A", &["^[", "^[A"], b""),
+        ] {
+            let (found, rest) = keys(typed);
+            assert_eq!(found, expected, "{typed:?}");
+            assert_eq!(rest, waiting, "{typed:?}");
+        }
+        // Whatever arrives, every byte is taken once and nothing hangs
+        let mut seed = 7u32;
+        for _ in 0..20_000 {
+            let bytes: Vec<u8> = (0..8)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    b"\x1b[OAB~;1jq\x03\xe6"[(seed >> 16) as usize % 12]
+                })
+                .collect();
+            let mut typed = bytes.clone();
+            let mut taken = Vec::new();
+            while let Some(key) = next_key(&mut typed) {
+                assert!(!key.is_empty());
+                taken.extend(key);
+            }
+            taken.extend(&typed);
+            assert_eq!(taken, bytes);
+        }
     }
 
     #[test]
@@ -1014,9 +1222,7 @@ mod tests {
                     "overflow ({cols}x{rows}): {line}"
                 );
             }
-            if cols >= 84 {
-                assert!(lines[0].contains(&format!("[{win}]")), "{frame}");
-            }
+            assert!(lines[0].contains(&format!("[{win}]")), "{frame}");
             assert!(frame.contains('⠋'), "{frame}");
             assert!(
                 frame.contains(&format!("Loading telemetry and session logs ({win})")),

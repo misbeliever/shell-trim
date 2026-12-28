@@ -1,9 +1,11 @@
 use crate::audit::AuditSummary;
 use crate::context_audit::ContextSnapshot;
-use crate::style::{self, Cell, Theme, escape_controls};
+use crate::style::{
+    self, Cell, Theme, escape_controls, pad_right, plain_width, split_at_width, truncate_ansi,
+};
 use crate::telemetry::{self, StatsSnapshot};
 
-use super::render::{join_columns, truncate};
+use super::render::join_columns;
 
 pub(super) fn render_overview_tab(
     t: &Theme,
@@ -112,7 +114,7 @@ pub(super) fn render_overview_tab(
                     false,
                 );
                 vec![
-                    Cell::left(truncate(name, col_name_w)),
+                    Cell::left(truncate_ansi(&escape_controls(name), col_name_w)),
                     Cell::right(format!("{adopted}/{total}")),
                     bar_cell,
                 ]
@@ -134,7 +136,7 @@ pub(super) fn render_overview_tab(
             aud.piped.total()
         )));
         for line in aud.piped.breakdown(Some(3)) {
-            right_col.push(t.dim(&format!("  {}", truncate(&line, width - 2))));
+            right_col.push(t.dim(&format!("  {}", truncate_ansi(&line, width - 2))));
         }
     }
 
@@ -226,7 +228,7 @@ pub(super) fn render_agents_tab(
                 false,
             );
             vec![
-                Cell::left(truncate(model, name_w)),
+                Cell::left(truncate_ansi(&escape_controls(model), name_w)),
                 Cell::right(b.reads.to_string()),
                 Cell::right(style::fmt_compact_signed(net)),
                 bar_cell,
@@ -252,7 +254,7 @@ pub(super) fn render_misses_tab(
             body.push(format!(
                 "  {} {}",
                 t.dim("?"),
-                truncate(&escape_controls(m), w.saturating_sub(6))
+                truncate_ansi(&escape_controls(m), w.saturating_sub(6))
             ));
         }
         if let Some(note) = unlisted {
@@ -260,7 +262,12 @@ pub(super) fn render_misses_tab(
         }
     }
     body.push(String::new());
-    body.push(t.bold("Detected bypasses (from session logs):"));
+    let latest = if aud.recent_bypasses.len() < aud.bypass_samples.len() {
+        format!(", latest {}", aud.recent_bypasses.len())
+    } else {
+        String::new()
+    };
+    body.push(t.bold(&format!("Detected bypasses (from session logs{latest}):")));
     if aud.recent_bypasses.is_empty() {
         body.push(t.green("  No bypasses detected in this window."));
     } else {
@@ -268,7 +275,7 @@ pub(super) fn render_misses_tab(
             body.push(format!(
                 "  {} {}",
                 t.amber("!"),
-                truncate(&escape_controls(b), w.saturating_sub(6))
+                truncate_ansi(&escape_controls(b), w.saturating_sub(6))
             ));
         }
     }
@@ -291,10 +298,14 @@ pub(super) fn render_misses_tab(
                 escape_controls(&lp.cmd),
                 escape_controls(&lp.lang)
             );
-            let path_budget = max_line.saturating_sub(prefix.chars().count()).max(16);
+            let path_budget = max_line.saturating_sub(plain_width(&prefix)).max(16);
             let target = compact_target(&escape_controls(&lp.path), path_budget);
             let line = format!("{prefix}{target}");
-            body.push(format!("  {} {}", t.amber("·"), truncate(&line, max_line)));
+            body.push(format!(
+                "  {} {}",
+                t.amber("·"),
+                truncate_ansi(&line, max_line)
+            ));
         }
     }
 }
@@ -312,6 +323,13 @@ pub(super) fn render_live_tab(
         "Live events. Refreshes every 2s. Press 'p' to pause."
     };
     body.push(t.bold(hdr));
+    if stats.recent_events.len() < stats.events_count {
+        body.push(t.dim(&format!(
+            "  The latest {} of {} events in this window.",
+            stats.recent_events.len(),
+            stats.events_count
+        )));
+    }
     if stats.recent_events.is_empty() {
         body.push(t.dim("  No trm events in this window."));
     } else {
@@ -337,10 +355,10 @@ pub(super) fn render_live_tab(
             let age = telemetry::fmt_age(*ts, now);
             let continued = path.split_once(" · ").filter(|(command, _)| {
                 (command.starts_with("git:") || command.starts_with("cargo:"))
-                    && path.chars().count() > w.saturating_sub(fixed_w)
+                    && plain_width(path) > w.saturating_sub(fixed_w)
             });
             let command_fits = continued
-                .is_none_or(|(command, _)| command.chars().count() <= w.saturating_sub(fixed_w));
+                .is_none_or(|(command, _)| plain_width(command) <= w.saturating_sub(fixed_w));
             let target = continued.map_or_else(
                 || compact_target(path, target_w),
                 |(command, _)| {
@@ -352,22 +370,20 @@ pub(super) fn render_live_tab(
                 },
             );
             body.push(format!(
-                "  {} {:<agent_w$} {:<mode_w$} {:>6}->{:<6} {}  {}",
+                "  {} {} {} {:>6}->{:<6} {}  {}",
                 t.dim(&format!("{age:>7}")),
-                truncate(&agent, agent_w),
-                truncate(&mode, mode_w),
+                pad_right(&truncate_ansi(&agent, agent_w), agent_w),
+                pad_right(&truncate_ansi(&mode, mode_w), mode_w),
                 style::fmt_compact(*rtok),
                 style::fmt_compact(*otok),
                 t.pct_color(p, &format!("{p:>5.1}%")),
-                truncate(&target, target_w)
+                truncate_ansi(&target, target_w)
             ));
             if let Some((_, location)) = continued {
-                let mut chars = if command_fits { location } else { path }.chars();
-                loop {
-                    let line: String = chars.by_ref().take(w.saturating_sub(4).max(1)).collect();
-                    if line.is_empty() {
-                        break;
-                    }
+                let mut rest = if command_fits { location } else { path };
+                while !rest.is_empty() {
+                    let line;
+                    (line, rest) = split_at_width(rest, w.saturating_sub(4));
                     body.push(t.dim(&format!("    {line}")));
                 }
             }
@@ -466,7 +482,7 @@ pub(super) fn render_context_tab(t: &Theme, ctx: &ContextSnapshot, body: &mut Ve
 }
 
 fn compact_target(s: &str, max_w: usize) -> String {
-    if s.chars().count() <= max_w {
+    if plain_width(s) <= max_w {
         return s.to_string();
     }
     if !s.contains('/')
@@ -475,16 +491,16 @@ fn compact_target(s: &str, max_w: usize) -> String {
         || s.starts_with("cargo:")
         || s.starts_with("swift")
     {
-        return truncate(s, max_w);
+        return truncate_ansi(s, max_w);
     }
     let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 1 {
-        return truncate(s, max_w);
+        return truncate_ansi(s, max_w);
     }
     let mut kept: Vec<&str> = Vec::new();
     let mut used = 1usize; // leading "…"
     for seg in parts.iter().rev() {
-        let seg_len = 1 + seg.chars().count(); // "/seg"
+        let seg_len = 1 + plain_width(seg); // "/seg"
         if !kept.is_empty() && used + seg_len > max_w {
             break;
         }
@@ -493,5 +509,5 @@ fn compact_target(s: &str, max_w: usize) -> String {
     }
     kept.reverse();
     let candidate = format!("…/{}", kept.join("/"));
-    truncate(&candidate, max_w)
+    truncate_ansi(&candidate, max_w)
 }

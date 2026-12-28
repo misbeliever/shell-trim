@@ -293,7 +293,10 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
     {
         out.push_str(&format!(
             "\n{}\n",
-            theme.bold("Repeated operations by output tokens")
+            theme.bold(&format!(
+                "Repeated operations by output tokens ({} total)",
+                operations.len()
+            ))
         ));
         for op in operations.iter().take(10) {
             let text = |key| op.get(key).and_then(|v| v.as_str());
@@ -397,7 +400,7 @@ fn render_bucket_section(out: &mut String, title: &str, val: Option<&JsonValue>,
     rows.sort_by_key(|r| std::cmp::Reverse(r.2));
 
     out.push_str(&format!("\n{}\n", theme.bold(title)));
-    for (name, ev, raw, saved, pct) in rows.into_iter().take(8) {
+    for (name, ev, raw, saved, pct) in rows {
         out.push_str(&format!(
             "  {:<14} {:>4} ev   {:>6} raw   {:>6} saved ({})\n",
             truncate_chars(name, 14),

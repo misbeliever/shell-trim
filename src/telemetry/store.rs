@@ -26,12 +26,13 @@ pub(super) use maintenance::{maintain_logs, move_fallback, reset_logs};
 #[cfg(test)]
 pub(super) use maintenance::{prune_logs, reset_telemetry_files};
 
-use crate::config::{Config, ConfigSnapshot};
+use crate::config::{Config, ConfigSnapshot, env_path};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Index of logged `trm` executions keyed by `(session_id, cmd)` -> sorted `(ts, identity)`
 /// entries: the search fingerprint for `rg`, otherwise the logged path.
@@ -40,7 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) fn load_session_cmd_timestamps(
     since: u64,
 ) -> std::collections::HashMap<(String, String), Vec<(u64, String)>> {
-    maintain_logs();
+    maintain_logs(Wait::UntilFree);
     let history = read_history(Query {
         cutoff: Some(since),
         detail_from: 0,
@@ -68,12 +69,23 @@ pub(crate) fn load_session_cmd_timestamps(
     index
 }
 
-pub(super) fn primary_log_path() -> PathBuf {
-    if let Ok(p) = env::var("TRM_LOG_PATH") {
-        return PathBuf::from(p);
+/// The single log that `TRM_LOG_PATH` names, if it does.
+fn named_log() -> Option<PathBuf> {
+    env_path("TRM_LOG_PATH")
+}
+
+/// The user does not want records, or no place for them is known.
+fn records_nothing() -> bool {
+    env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1")
+        || (named_log().is_none() && env_path("TRM_TELEMETRY_DIR").is_none() && !Config::has_home())
+}
+
+pub(crate) fn primary_log_path() -> PathBuf {
+    if let Some(path) = named_log() {
+        return path;
     }
-    if let Some(dir) = env::var_os("TRM_TELEMETRY_DIR") {
-        return PathBuf::from(dir).join("primary/events.jsonl");
+    if let Some(dir) = env_path("TRM_TELEMETRY_DIR") {
+        return dir.join("primary/events.jsonl");
     }
     Config::home_dir()
         .join(".local")
@@ -83,14 +95,14 @@ pub(super) fn primary_log_path() -> PathBuf {
 }
 
 fn fallback_log_path() -> Option<PathBuf> {
-    if env::var("TRM_LOG_PATH").is_ok() {
+    if named_log().is_some() {
         return None;
     }
-    if let Some(dir) = env::var_os("TRM_TELEMETRY_DIR") {
-        return Some(PathBuf::from(dir).join("fallback/events.jsonl"));
+    if let Some(dir) = env_path("TRM_TELEMETRY_DIR") {
+        return Some(dir.join("fallback/events.jsonl"));
     }
     // The shared folder holds the events of the user's own home
-    if env::var_os("TRM_HOME").is_some() {
+    if env_path("TRM_HOME").is_some() {
         return Some(Config::home_dir().join(".local/share/trm-fallback/events.jsonl"));
     }
     Some(
@@ -105,7 +117,7 @@ fn fallback_log_path() -> Option<PathBuf> {
 fn legacy_fallback_log_path() -> Option<PathBuf> {
     if ["TRM_LOG_PATH", "TRM_TELEMETRY_DIR", "TRM_HOME"]
         .iter()
-        .any(|key| env::var_os(key).is_some())
+        .any(|key| env_path(key).is_some())
     {
         return None;
     }
@@ -147,10 +159,7 @@ fn claimed_fallback_paths() -> Vec<PathBuf> {
 }
 
 fn migrated_log_paths() -> Vec<PathBuf> {
-    migrated_log_paths_for(
-        primary_log_path().parent(),
-        env::var("TRM_LOG_PATH").is_err(),
-    )
+    migrated_log_paths_for(primary_log_path().parent(), named_log().is_none())
 }
 
 pub(super) fn migrated_log_paths_for(dir: Option<&Path>, enabled: bool) -> Vec<PathBuf> {
@@ -177,7 +186,7 @@ pub(super) fn migrated_log_paths_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn prepare_log_path(path: &Path) -> bool {
-    if env::var("TRM_LOG_PATH").is_err()
+    if named_log().is_none()
         && path == primary_log_path()
         && let Some(default_dir) = path.parent()
     {
@@ -186,7 +195,7 @@ fn prepare_log_path(path: &Path) -> bool {
     if fallback_log_path().as_deref() == Some(path) {
         return path.parent().is_some_and(prepare_private_dir);
     }
-    if env::var("TRM_LOG_PATH").is_ok()
+    if named_log().is_some()
         && let Some(parent) = path.parent()
         && create_missing_dirs(parent).is_err()
     {
@@ -316,14 +325,21 @@ fn owned_regular_file(path: &Path) -> bool {
 }
 
 pub(super) fn append_line(path: &Path, line: &str) -> bool {
-    let shared_lock = telemetry_lock(false);
+    let shared_lock = telemetry_lock(false, Wait::Briefly);
     // A process that cannot reach the shared lock prunes the main log under the main
     // log's own lock alone, so every writer of the main log takes that one too
-    let primary_lock = (path == primary_log_path()
-        && (shared_lock.is_none() || fallback_log_path().is_some()))
-    .then(|| primary_telemetry_lock(false))
-    .flatten();
-    if shared_lock.is_none() && primary_lock.is_none() {
+    let primary_lock =
+        if path == primary_log_path() && (shared_lock.is_err() || fallback_log_path().is_some()) {
+            primary_telemetry_lock(false, Wait::Briefly)
+        } else {
+            Err(Unlocked::Unreachable)
+        };
+    // With a lock that stays taken, write all the same: a stopped report must not stop every
+    // command. One write appends the whole record, which at worst is lost if the log is moved
+    // or shortened at that moment
+    let taken = [&shared_lock, &primary_lock].map(|lock| matches!(lock, Err(Unlocked::Taken)));
+    let (shared_lock, primary_lock) = (shared_lock.ok(), primary_lock.ok());
+    if shared_lock.is_none() && primary_lock.is_none() && taken == [false; 2] {
         return false;
     }
     // Keep the JSON and its delimiter together even when writers use different locks.
@@ -347,7 +363,7 @@ pub(super) fn append_line(path: &Path, line: &str) -> bool {
     let oversized = file.metadata().is_ok_and(|meta| meta.len() > limit);
     drop((shared_lock, primary_lock));
     if oversized {
-        maintain_logs();
+        maintain_logs(Wait::Briefly);
     }
     true
 }
@@ -361,51 +377,98 @@ impl Drop for TelemetryLock {
     }
 }
 
-fn telemetry_lock(shared: bool) -> Option<TelemetryLock> {
-    let primary = primary_log_path();
-    let Some(fallback) = fallback_log_path() else {
-        return primary_telemetry_lock_for(&primary, env::var("TRM_LOG_PATH").is_err(), shared);
-    };
-    let dir = fallback.parent()?;
-    if !prepare_private_dir(dir) {
-        return None;
-    }
-    lock_file(dir.join(".telemetry.lock"), shared)
+/// Why a lock was not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unlocked {
+    /// Its folder is missing, belongs to someone else or cannot be written, as in a sandbox
+    Unreachable,
+    /// Another trm holds it
+    Taken,
 }
 
-fn primary_telemetry_lock(shared: bool) -> Option<TelemetryLock> {
-    let primary = primary_log_path();
-    primary_telemetry_lock_for(&primary, env::var("TRM_LOG_PATH").is_err(), shared)
+/// How long to wait for a lock that another trm holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wait {
+    /// For a command: [`COMMAND_WAIT`] in all, however many locks it asks for
+    Briefly,
+    /// For a report, whose figures must not miss records
+    UntilFree,
+}
+
+/// Locks are held for milliseconds, unless the holder was stopped with Ctrl+Z.
+const COMMAND_WAIT: Duration = Duration::from_millis(200);
+
+fn telemetry_lock(shared: bool, wait: Wait) -> Result<TelemetryLock, Unlocked> {
+    let Some(fallback) = fallback_log_path() else {
+        return primary_telemetry_lock(shared, wait);
+    };
+    let dir = fallback.parent().ok_or(Unlocked::Unreachable)?;
+    if !prepare_private_dir(dir) {
+        return Err(Unlocked::Unreachable);
+    }
+    lock_file(dir.join(".telemetry.lock"), shared, wait)
+}
+
+/// For a report: every lock it can reach, or `None` without one.
+fn report_lock() -> Option<TelemetryLock> {
+    telemetry_lock(true, Wait::UntilFree)
+        .or_else(|_| primary_telemetry_lock(true, Wait::UntilFree))
+        .ok()
+}
+
+/// Both locks, to change what is filed.
+fn filing_locks() -> Option<[TelemetryLock; 2]> {
+    let shared = telemetry_lock(false, Wait::UntilFree).ok()?;
+    Some([shared, primary_telemetry_lock(false, Wait::UntilFree).ok()?])
+}
+
+fn primary_telemetry_lock(shared: bool, wait: Wait) -> Result<TelemetryLock, Unlocked> {
+    primary_telemetry_lock_for(&primary_log_path(), named_log().is_none(), shared, wait)
 }
 
 pub(super) fn primary_telemetry_lock_for(
     primary: &Path,
     private_default_dir: bool,
     shared: bool,
-) -> Option<TelemetryLock> {
-    let parent = primary.parent()?;
+    wait: Wait,
+) -> Result<TelemetryLock, Unlocked> {
+    let parent = primary.parent().ok_or(Unlocked::Unreachable)?;
     let ready = if private_default_dir {
         prepare_private_dir(parent)
     } else {
         create_missing_dirs(parent).is_ok()
     };
     if !ready {
-        return None;
+        return Err(Unlocked::Unreachable);
     }
-    lock_file(parent.join(".events.lock"), shared)
+    lock_file(parent.join(".events.lock"), shared, wait)
 }
 
-fn lock_file(path: PathBuf, shared: bool) -> Option<TelemetryLock> {
+fn lock_file(path: PathBuf, shared: bool, wait: Wait) -> Result<TelemetryLock, Unlocked> {
     let file = if shared {
-        open_log_readonly(&path).or_else(|| open_log(&path))?
+        open_log_readonly(&path).or_else(|| open_log(&path))
     } else {
-        open_log(&path)?
+        open_log(&path)
     };
+    let file = file.ok_or(Unlocked::Unreachable)?;
     #[cfg(unix)]
-    if !crate::sys::lock_file(&file, shared) {
-        return None;
+    {
+        static WAITING_SINCE: OnceLock<Instant> = OnceLock::new();
+        loop {
+            match crate::sys::lock_file(&file, shared, wait == Wait::UntilFree) {
+                Ok(()) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if WAITING_SINCE.get_or_init(Instant::now).elapsed() >= COMMAND_WAIT {
+                        return Err(Unlocked::Taken);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return Err(Unlocked::Unreachable),
+            }
+        }
     }
-    Some(TelemetryLock(file))
+    Ok(TelemetryLock(file))
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -430,7 +493,7 @@ pub struct ReadEvent<'a> {
 
 impl ReadEvent<'_> {
     pub fn log(self) {
-        if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+        if records_nothing() {
             return;
         }
         let (provider, model) = detect_provider_and_model();
@@ -498,7 +561,7 @@ pub struct SearchEvent<'a> {
 
 impl SearchEvent<'_> {
     pub fn log(self) {
-        if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+        if records_nothing() {
             return;
         }
         let key = fingerprint_key();
@@ -522,7 +585,7 @@ impl SearchEvent<'_> {
         let mut marker = primary_log_path().into_os_string();
         marker.push(".search-text-removed");
         let marker = PathBuf::from(marker);
-        if !marker.exists() && maintain_logs() {
+        if !marker.exists() && maintain_logs(Wait::Briefly) {
             let _ = write_private_new(&marker, b"");
         }
         // The search text is never written: the engine labels the event, and retries are
@@ -568,7 +631,7 @@ impl CommandEvent<'_> {
     }
 
     fn log_with_tuning(self, search_tuning: u8, config_profiles: Option<[String; 2]>) {
-        if env::var("TRM_NO_TELEMETRY").as_deref() == Ok("1") {
+        if records_nothing() {
             return;
         }
         let (provider, model) = detect_provider_and_model();

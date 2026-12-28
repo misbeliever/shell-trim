@@ -7,9 +7,10 @@
 
 use super::maintenance::{remove_if_present, unfiled_logs, without_search_text};
 use super::{
-    Event, fallback_log_path, migrated_log_paths_in, move_fallback, now_secs, open_log,
-    open_log_readonly, owned_regular_file, parse_event, prepare_private_dir, primary_log_path,
-    primary_telemetry_lock, read_log, telemetry_lock, write_private_new,
+    Event, Wait, fallback_log_path, filing_locks, migrated_log_paths_in, move_fallback, now_secs,
+    open_log, open_log_readonly, owned_regular_file, parse_event, prepare_private_dir,
+    primary_log_path, primary_telemetry_lock, read_log, report_lock, telemetry_lock,
+    write_private_new,
 };
 use crate::json::{JsonParser, JsonValue, json_string};
 use std::collections::BTreeMap;
@@ -489,13 +490,13 @@ fn days_in(history: &Path) -> Vec<Day> {
 }
 
 pub(in crate::telemetry) fn days() -> Vec<Day> {
-    let _lock = telemetry_lock(true).or_else(|| primary_telemetry_lock(true));
+    let _lock = report_lock();
     history_dir().map_or_else(Vec::new, |dir| days_in(&dir))
 }
 
 /// Records of `day`, and separately those of the day after it.
 pub(in crate::telemetry) fn day_with_next(number: u64) -> Option<(Vec<Event>, Vec<Event>)> {
-    let _lock = telemetry_lock(true).or_else(|| primary_telemetry_lock(true));
+    let _lock = report_lock();
     let history = history_dir()?;
     let days = days_in(&history);
     let load = |number| {
@@ -507,8 +508,7 @@ pub(in crate::telemetry) fn day_with_next(number: u64) -> Option<(Vec<Event>, Ve
 
 /// Save the totals of a day. `false` if they cannot be saved here.
 pub(in crate::telemetry) fn write_totals(day: &Day, rows: &Rows) -> bool {
-    let (Some(_lock), Some(_primary_lock)) = (telemetry_lock(false), primary_telemetry_lock(false))
-    else {
+    let Some(_locks) = filing_locks() else {
         return false;
     };
     history_dir().is_some_and(|history| replace_totals(&history, day, rows))
@@ -548,8 +548,7 @@ pub(in crate::telemetry) fn expire_records(oldest: u64) {
     if !days().iter().any(expired) {
         return;
     }
-    let (Some(_lock), Some(_primary_lock)) = (telemetry_lock(false), primary_telemetry_lock(false))
-    else {
+    let Some(_locks) = filing_locks() else {
         return;
     };
     if !primary_log_path()
@@ -566,16 +565,16 @@ pub(in crate::telemetry) fn expire_records(oldest: u64) {
 /// Everything `query` asks for, plus records not filed under a day yet. Those can be
 /// from any time, so callers still compare each timestamp with the cutoff.
 pub(in crate::telemetry) fn read_history(query: Query) -> History {
-    let shared = telemetry_lock(true);
-    let include_fallback = shared.is_some();
-    let lock = shared.or_else(|| primary_telemetry_lock(true));
+    let shared = telemetry_lock(true, Wait::UntilFree);
+    let include_fallback = shared.is_ok();
+    let lock = shared.or_else(|_| primary_telemetry_lock(true, Wait::UntilFree));
     let dir = history_dir();
     let dir = dir.as_deref();
     let mut before = layout(dir, unfiled_logs(include_fallback));
     // Without a lock, records can move while they are read: look again if they did
     for _ in 0..2 {
         let history = read_layout(dir, &before, query);
-        if lock.is_some() {
+        if lock.is_ok() {
             return history;
         }
         let after = layout(dir, unfiled_logs(include_fallback));
@@ -669,9 +668,9 @@ pub(super) fn reset_history(logs: &Path) -> Result<(), String> {
 
 /// How many records are stored and still readable in full.
 pub(crate) fn recorded_events() -> usize {
-    let lock = telemetry_lock(true);
+    let lock = telemetry_lock(true, Wait::UntilFree);
     let history = history_dir();
-    let layout = layout(history.as_deref(), unfiled_logs(lock.is_some()));
+    let layout = layout(history.as_deref(), unfiled_logs(lock.is_ok()));
     let filed = layout.days.iter().filter(|day| day.records.is_some());
     filed
         .filter_map(|day| Some(records_path(history.as_deref()?, day.number)))

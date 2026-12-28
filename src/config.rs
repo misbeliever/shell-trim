@@ -4,7 +4,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 /// User configuration loaded lazily from `~/.config/trm/config.toml` (or `$TRM_CONFIG`).
-/// Zero external crates: parses flat `key = value` pairs and optional `[read]` / `[rg]` / `[stats]` headers.
+/// Zero external crates: parses `key = value` pairs with the flat names of `Config`, below any of
+/// the optional `[read]` / `[rg]` / `[stats]` headers; `[rg]` also takes them without `rg_`.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub small_lines: usize,
@@ -131,17 +132,21 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The home folder, or without one [`NO_HOME`]: never the current folder, which can be
+    /// a project that would then hold trm's logs.
     pub fn home_dir() -> PathBuf {
-        PathBuf::from(
-            env::var("TRM_HOME")
-                .or_else(|_| env::var("HOME"))
-                .unwrap_or_else(|_| ".".into()),
-        )
+        env_path("TRM_HOME")
+            .or_else(|| env_path("HOME").filter(|home| home.is_absolute()))
+            .unwrap_or_else(|| NO_HOME.into())
+    }
+
+    pub(crate) fn has_home() -> bool {
+        Self::home_dir() != std::path::Path::new(NO_HOME)
     }
 
     pub fn path() -> PathBuf {
-        if let Ok(p) = env::var("TRM_CONFIG") {
-            return PathBuf::from(p);
+        if let Some(path) = env_path("TRM_CONFIG") {
+            return path;
         }
         Self::home_dir()
             .join(".config")
@@ -156,11 +161,28 @@ impl Config {
     /// How many days of full records to keep. Records are deleted by this number, so a
     /// config that exists but cannot be read, as in a sandbox, keeps everything.
     pub fn history_days() -> Option<u64> {
-        match fs::read_to_string(Self::path()) {
-            Ok(content) => Self::parse(&content).history_days,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default().history_days,
+        match Self::text() {
+            Ok(Some(content)) => Self::parse(&content).history_days,
+            Ok(None) => Self::default().history_days,
             Err(_) => None,
         }
+    }
+
+    /// The config file, `None` if there is none. A link that leads nowhere is an error: it
+    /// stands for settings that are out of reach, as on a disk that is not mounted.
+    fn text() -> io::Result<Option<String>> {
+        let path = Self::path();
+        match fs::read_to_string(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && trial_path(&path).is_some() => {
+                Ok(None)
+            }
+            text => text.map(Some),
+        }
+    }
+
+    /// What the config file holds that has no effect, one line each; `None` without a file.
+    pub(crate) fn problems() -> io::Result<Option<Vec<String>>> {
+        Ok(Self::text()?.map(|content| Self::parse_with_problems(&content).1))
     }
 
     fn load_from(path: &std::path::Path) -> Self {
@@ -209,10 +231,18 @@ impl Config {
     }
 
     fn parse(content: &str) -> Self {
-        let mut cfg = Self::default();
+        Self::parse_with_problems(content).0
+    }
 
+    fn parse_with_problems(content: &str) -> (Self, Vec<String>) {
+        fn set<T: std::str::FromStr>(setting: &mut T, value: &str) -> bool {
+            value.parse().map(|value| *setting = value).is_ok()
+        }
+        let mut cfg = Self::default();
+        let mut problems = Vec::new();
+        let mut history = Vec::new();
         let mut section = String::new();
-        for raw_line in content.lines() {
+        for (index, raw_line) in without_byte_order_mark(content).lines().enumerate() {
             let line = raw_line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
@@ -221,86 +251,111 @@ impl Config {
                 section = line[1..line.len() - 1].trim().to_lowercase();
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let key = k.trim().to_lowercase();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
-            let full_key = if section.is_empty() {
-                key.clone()
-            } else {
-                format!("{section}.{key}")
-            };
-
-            match full_key.as_str() {
-                "small_lines" | "read.small_lines" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.small_lines = n;
-                    }
-                }
-                "outline_lines" | "read.outline_lines" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.outline_lines = n;
-                    }
-                }
-                "outline_bytes"
-                | "read.outline_bytes"
-                | "markdown_outline_bytes"
-                | "read.markdown_outline_bytes" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.outline_bytes = n;
-                    }
-                }
-                "delta_ranges" | "read.delta_ranges" => {
-                    if let Ok(enabled) = val.parse() {
-                        cfg.delta_ranges = enabled;
-                    }
-                }
-                "delta" | "read.delta" => {
-                    if let Ok(enabled) = val.parse() {
-                        cfg.delta = enabled;
-                    }
-                }
-                "minified_bytes" | "read.minified_bytes" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.minified_bytes = n;
-                    }
-                }
-                "rg_max_total" | "rg.max_total" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.rg_max_total = n;
-                    }
-                }
-                "rg_per_file" | "rg.per_file" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.rg_per_file = n;
-                    }
-                }
-                "rg_max_chars" | "rg.max_chars" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.rg_max_chars = n;
-                    }
-                }
-                "rg_auto_block" | "rg.auto_block" => {
-                    if let Ok(enabled) = val.parse() {
-                        cfg.rg_auto_block = enabled;
-                    }
-                }
-                "reread_window_secs" | "stats.reread_window_secs" => {
-                    if let Ok(n) = val.parse() {
-                        cfg.reread_window_secs = n;
-                    }
-                }
+            let (key, val) = line.split_once('=').unwrap_or((line, ""));
+            let key = key.trim().to_lowercase();
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            let name = setting_name(&section, &key);
+            let known = match name {
+                Some("small_lines") => set(&mut cfg.small_lines, val),
+                Some("outline_lines") => set(&mut cfg.outline_lines, val),
+                Some("outline_bytes") => set(&mut cfg.outline_bytes, val),
+                Some("minified_bytes") => set(&mut cfg.minified_bytes, val),
+                Some("delta") => set(&mut cfg.delta, val),
+                Some("delta_ranges") => set(&mut cfg.delta_ranges, val),
+                Some("rg_max_total") => set(&mut cfg.rg_max_total, val),
+                Some("rg_per_file") => set(&mut cfg.rg_per_file, val),
+                Some("rg_max_chars") => set(&mut cfg.rg_max_chars, val),
+                Some("rg_auto_block") => set(&mut cfg.rg_auto_block, val),
+                Some("reread_window_secs") => set(&mut cfg.reread_window_secs, val),
                 // 0, or a value that cannot be read, deletes nothing
-                "history_days" | "stats.history_days" => {
-                    cfg.history_days = val.parse().ok().filter(|days| *days > 0);
+                Some("history_days") => {
+                    let days = val.parse::<u64>();
+                    history.extend(days.as_ref().map(|days| Some(*days).filter(|n| *n > 0)));
+                    days.is_ok()
                 }
-                _ => {}
+                _ => false,
+            };
+            if known {
+                continue;
+            }
+            let table = if section.is_empty() { "" } else { "." };
+            let full = format!("{section}{table}{key}");
+            let mut problem = match name.filter(|name| SETTINGS.contains(name)) {
+                Some(name) => format!("line {}: '{val}' is not a value for {name}", index + 1),
+                None if line.contains('=') => {
+                    format!("line {}: '{full}' is not a setting of trm", index + 1)
+                }
+                None => format!("line {}: not a 'name = value' line", index + 1),
+            };
+            // Whatever it was meant to say, it was about keeping records
+            if format!("{section} {line}")
+                .to_lowercase()
+                .contains("history")
+            {
+                history.push(None);
+                problem.push_str(", so no record is deleted for its age");
+            }
+            problems.push(problem);
+        }
+        // Given twice, the longer time counts: the other would delete what it keeps
+        if let Some(longest) = history.iter().max() {
+            cfg.history_days = longest.filter(|_| !history.contains(&None));
+            if history.iter().any(|days| days != longest) {
+                problems.push("history_days is set more than once: the longest time counts".into());
             }
         }
-        cfg
+        (cfg, problems)
     }
 }
+
+/// The flat names of all settings.
+const SETTINGS: [&str; 12] = [
+    "small_lines",
+    "outline_lines",
+    "outline_bytes",
+    "minified_bytes",
+    "delta",
+    "delta_ranges",
+    "rg_max_total",
+    "rg_per_file",
+    "rg_max_chars",
+    "rg_auto_block",
+    "reread_window_secs",
+    "history_days",
+];
+
+/// The flat name of a setting, as in `rg_max_total`. trm adds the tables `[read]` and `[rg]`
+/// itself, and a flat name written below one of them means the same as above it.
+fn setting_name<'a>(section: &'a str, key: &'a str) -> Option<&'a str> {
+    let (section, key) = match key.split_once('.') {
+        Some(dotted) if section.is_empty() => dotted,
+        _ => (section, key),
+    };
+    match (section, key) {
+        ("rg", "max_total") => Some("rg_max_total"),
+        ("rg", "per_file") => Some("rg_per_file"),
+        ("rg", "max_chars") => Some("rg_max_chars"),
+        ("rg", "auto_block") => Some("rg_auto_block"),
+        ("" | "read" | "rg" | "stats", "markdown_outline_bytes") => Some("outline_bytes"),
+        ("" | "read" | "rg" | "stats", name) => Some(name),
+        _ => None,
+    }
+}
+
+/// Windows editors put one at the start of a file.
+fn without_byte_order_mark(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
+}
+
+/// A folder or file named by an environment variable. An empty one names nothing.
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Stands for the home folder when there is none: below a device, nothing can be read or made.
+const NO_HOME: &str = "/dev/null/no-home";
 
 pub fn run_delta(enabled: Option<bool>) -> Result<(), String> {
     let path = Config::path();
@@ -570,7 +625,8 @@ fn edit_setting(
     let mut section = "";
     let mut table_header_end = None;
     let mut value_range = None;
-    let mut offset = 0;
+    let settings = without_byte_order_mark(content);
+    let mut offset = content.len() - settings.len();
     let mut dotted_table = false;
     let mut first_header = None;
     let unsupported = "cannot safely edit this config layout";
@@ -580,7 +636,7 @@ fn edit_setting(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
     };
-    for raw in content.split_inclusive('\n') {
+    for raw in settings.split_inclusive('\n') {
         let body = raw.split('#').next().unwrap_or_default();
         let line = body.trim();
         if !line.is_empty() {
@@ -614,10 +670,7 @@ fn edit_setting(
                 }
                 let root_dotted = section.is_empty() && normalized.starts_with(&table_prefix);
                 dotted_table |= root_dotted;
-                if ((section.is_empty() && normalized == legacy)
-                    || (in_table && normalized == field))
-                    || (root_dotted && normalized == dotted)
-                {
+                if setting_name(&section.to_ascii_lowercase(), &normalized) == Some(legacy) {
                     let trimmed = value.trim();
                     if matches!(field, "delta" | "delta_ranges")
                         && !matches!(trimmed.trim_matches(['"', '\'']), "true" | "false")
@@ -701,6 +754,81 @@ mod tests {
         // On leaves the range setting as it is
         let on = edit_delta("read.delta_ranges = true\n", true).unwrap();
         assert_eq!(on, "read.delta_ranges = true\nread.delta = true\n");
+    }
+
+    #[test]
+    fn a_flat_name_counts_below_a_table_that_trm_added() {
+        let content = "[read]\ndelta = true\nhistory_days = 0\nrg_max_total = 60\n";
+        let (config, problems) = Config::parse_with_problems(content);
+        assert_eq!((config.history_days, config.rg_max_total), (None, 60));
+        assert!(problems.is_empty(), "{problems:?}");
+        // An edit changes the line that counts, and adds no second one
+        let edited = edit_setting(content, "rg", "max_total", "rg_max_total", "100").unwrap();
+        assert_eq!(edited, content.replace("60", "100"));
+        // A table trm does not know can mean anything
+        let (config, problems) = Config::parse_with_problems("[old]\ndelta = true\n");
+        assert!(!config.delta);
+        assert_eq!(problems, ["line 2: 'old.delta' is not a setting of trm"]);
+    }
+
+    #[test]
+    fn unclear_words_about_history_keep_every_record() {
+        for (content, days) in [
+            ("", Some(90)),
+            ("history_days = 30", Some(30)),
+            ("[stats]\nhistory_days = 30", Some(30)),
+            ("stats.history_days = \"30\"", Some(30)),
+            ("# history_days = 0", Some(90)),
+            ("history_days = 0", None),
+            ("history_days = 0.5", None),
+            ("history_days = -1", None),
+            ("history_days", None),
+            ("history_days: 0", None),
+            ("history-days = 5", None),
+            ("\"history_days\" = 5", None),
+            ("stats = { history_days = 0 }", None),
+            ("[history]\ndays = 5", None),
+            ("[other]\nhistory_days = 5", None),
+            // The longer time counts, in whatever order
+            ("history_days = 0\n[read]\nhistory_days = 5", None),
+            ("history_days = 5\n[stats]\nhistory_days = 0", None),
+            ("history_days = 5\n[stats]\nhistory_days = 9", Some(9)),
+            ("history_days = 9\n[stats]\nhistory_days = 5", Some(9)),
+        ] {
+            assert_eq!(Config::parse(content).history_days, days, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_hides_no_setting() {
+        let content = "\u{feff}delta = true\nrg_max_total = 60\n";
+        let (config, problems) = Config::parse_with_problems(content);
+        assert!(config.delta && problems.is_empty(), "{problems:?}");
+        let edited = edit_setting(content, "read", "delta", "delta", "false").unwrap();
+        assert_eq!(edited, content.replace("true", "false"));
+        let added = edit_setting(content, "rg", "per_file", "rg_per_file", "12").unwrap();
+        assert_eq!(added, format!("{content}[rg]\nper_file = 12\n"));
+    }
+
+    #[test]
+    fn everything_without_effect_is_named() {
+        let content = "garbage [[[\noutline_lines = \"abc\"\n[rg]\nmax_matches = 3\nhistory_days = x\nmax_total = 60\n";
+        assert_eq!(
+            Config::parse_with_problems(content).1,
+            [
+                "line 1: not a 'name = value' line",
+                "line 2: 'abc' is not a value for outline_lines",
+                "line 4: 'rg.max_matches' is not a setting of trm",
+                "line 5: 'x' is not a value for history_days, so no record is deleted for its age",
+            ]
+        );
+        // The documented file has no problem
+        let reference = include_str!("../REFERENCE.md");
+        let start = reference.find("```toml\n").unwrap() + 8;
+        let end = start + reference[start..].find("```").unwrap();
+        let (config, problems) = Config::parse_with_problems(&reference[start..end]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(format!("{config:?}"), format!("{:?}", Config::default()));
     }
 
     #[cfg(unix)]

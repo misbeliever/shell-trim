@@ -81,7 +81,8 @@ pub(in crate::telemetry) fn collect_recommendations(
         };
         report.collecting.push(format!("Delta · {evidence}"));
     }
-    let (bursts, eligible_sessions, repos) = discovery_bursts(events, &snap.earlier_maps);
+    let (bursts, eligible_sessions, repos) =
+        discovery_bursts(events, &snap.earlier_maps, &snap.session_starts);
     if bursts >= 3 {
         for (root, count) in repos {
             let Some(preference) = PreferenceSnapshot::load(&root, "map")
@@ -125,7 +126,8 @@ pub(in crate::telemetry) fn collect_recommendations(
 
     // 2. Model-level high miss rate
     for (model, b) in &snap.by_model {
-        if model == "unknown" {
+        // An event without a model is counted under its agent, which has its own entry above
+        if model == "unknown" || snap.by_agent.contains_key(model) {
             continue;
         }
         if b.reads >= 5 && b.misses > 0 {
@@ -871,6 +873,7 @@ fn eligible_full_reads<'a>(events: impl Iterator<Item = &'a Event>) -> usize {
 fn discovery_bursts(
     events: &[Event],
     earlier_maps: &[Event],
+    starts: &BTreeMap<(String, String), u64>,
 ) -> (usize, usize, BTreeMap<PathBuf, usize>) {
     let mut prior_roots = BTreeMap::<_, BTreeSet<_>>::new();
     for map in earlier_maps {
@@ -890,8 +893,10 @@ fn discovery_bursts(
         };
         let key = (e.agent.as_str(), session);
         let (start, calls, files, early_map_roots) = sessions.entry(key).or_insert_with(|| {
+            // A session can be older than the first of its calls in the window
+            let start = starts.get(&(key.0.into(), key.1.into()));
             (
-                e.ts,
+                start.copied().unwrap_or(e.ts),
                 0,
                 BTreeSet::new(),
                 prior_roots.remove(&key).unwrap_or_default(),

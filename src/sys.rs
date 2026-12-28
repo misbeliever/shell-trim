@@ -86,7 +86,7 @@ extern "C" fn pass_on(sig: i32) {
 fn on_stop_signals(action: usize) {
     const SIG_IGN: usize = 1;
     for sig in STOP_SIGNALS {
-        // SAFETY: the action is the default or `pass_on`.
+        // SAFETY: the action is the default, `pass_on`, or a function that stores a number.
         unsafe {
             // Ignored since before trm started, as by `nohup`: the child ignores it too
             if signal(sig, action) == SIG_IGN {
@@ -137,8 +137,7 @@ pub(crate) fn end_like_child() {
     let sig = ENDED_BY.load(Ordering::SeqCst);
     if sig != 0 {
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        // SAFETY: raise takes a plain integer.
-        unsafe { raise(sig) };
+        end_by_signal(sig);
     }
 }
 
@@ -182,6 +181,48 @@ pub(crate) fn readable(
         .find(|&stream| fds[stream].revents != 0))
 }
 
+/// The stop signal that was only noted, or 0.
+#[cfg(unix)]
+static ENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// From now on, note a signal that asks the program to end instead of ending at once, so
+/// that it can restore the terminal first.
+#[cfg(unix)]
+pub(crate) fn note_ending_signals() {
+    extern "C" fn note(sig: i32) {
+        ENDING_SIGNAL.store(sig, Ordering::SeqCst);
+    }
+    on_stop_signals(note as extern "C" fn(i32) as usize);
+}
+
+/// The signal noted since [`note_ending_signals`], if one came.
+#[cfg(unix)]
+pub(crate) fn ending_signal() -> Option<i32> {
+    let sig = ENDING_SIGNAL.load(Ordering::SeqCst);
+    (sig != 0).then_some(sig)
+}
+
+/// End by a signal that was only noted, so that whoever sent or waits for it sees that.
+#[cfg(unix)]
+pub(crate) fn end_by_signal(sig: i32) {
+    // SAFETY: both calls take plain integers.
+    unsafe {
+        signal(sig, SIG_DFL);
+        raise(sig);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn note_ending_signals() {}
+
+#[cfg(not(unix))]
+pub(crate) fn ending_signal() -> Option<i32> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(crate) fn end_by_signal(_: i32) {}
+
 /// Kill every process in the group a child led, such as a server an `npx` wrapper started.
 #[cfg(unix)]
 pub(crate) fn kill_process_group(leader: u32) {
@@ -205,11 +246,18 @@ pub(crate) fn effective_uid() -> u32 {
     0
 }
 
+/// Without `wait`, a lock that another process holds is an error of the kind `WouldBlock`.
 #[cfg(unix)]
-pub(crate) fn lock_file(file: &File, shared: bool) -> bool {
+pub(crate) fn lock_file(file: &File, shared: bool, wait: bool) -> std::io::Result<()> {
     const LOCK_SH: i32 = 1;
     const LOCK_EX: i32 = 2;
-    file_lock(file, if shared { LOCK_SH } else { LOCK_EX })
+    const LOCK_NB: i32 = 4;
+    let kind = if shared { LOCK_SH } else { LOCK_EX };
+    if file_lock(file, if wait { kind } else { kind | LOCK_NB }) {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 #[cfg(unix)]

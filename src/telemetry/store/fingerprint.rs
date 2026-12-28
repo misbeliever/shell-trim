@@ -1,7 +1,7 @@
 //! Command and search fingerprints and the local search key.
 
 use super::{
-    create_missing_dirs, fallback_log_path, open_log_readonly, prepare_private_dir,
+    create_missing_dirs, fallback_log_path, named_log, open_log_readonly, prepare_private_dir,
     primary_log_path, write_private_new,
 };
 use std::env;
@@ -102,7 +102,7 @@ pub(super) fn fingerprint_key() -> Option<[u8; 16]> {
     let mut key = [0u8; 16];
     File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
     fingerprint_key_paths().iter().find_map(|path| {
-        let ready = if env::var("TRM_LOG_PATH").is_ok() {
+        let ready = if named_log().is_some() {
             create_missing_dirs(path.parent()?).is_ok()
         } else {
             prepare_private_dir(path.parent()?)

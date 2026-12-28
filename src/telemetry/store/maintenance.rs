@@ -1,13 +1,14 @@
 //! Collect fallback logs, remove old search text, and limit logs that cannot be filed.
 
+use super::super::stats::model_cache_path;
 use super::{
-    claimed_fallback_paths, fallback_log_path, history, legacy_fallback_log_path,
-    migrated_log_paths, open_log_readonly, owned_regular_file, parse_event, primary_log_path,
-    primary_telemetry_lock, read_log, serialize_event, telemetry_lock, write_private_new,
+    Unlocked, Wait, claimed_fallback_paths, fallback_log_path, filing_locks, history,
+    legacy_fallback_log_path, migrated_log_paths, named_log, open_log_readonly, owned_regular_file,
+    parse_event, primary_log_path, primary_telemetry_lock, read_log, serialize_event,
+    telemetry_lock, write_private_new,
 };
-use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,17 +34,17 @@ fn fallback_logs() -> Vec<PathBuf> {
 /// Delete every local log copy and return the main log's path.
 pub(in crate::telemetry) fn reset_logs() -> Result<PathBuf, String> {
     let primary = primary_log_path();
-    let Some(_lock) = telemetry_lock(false) else {
-        return Err("could not lock telemetry logs for reset".into());
-    };
-    // Writers that cannot reach the shared lock hold only the main log's
-    let _primary_lock = match fallback_log_path() {
-        Some(_) => {
-            Some(primary_telemetry_lock(false).ok_or("could not lock telemetry logs for reset")?)
-        }
-        None => None,
-    };
+    // Writers that cannot reach the shared lock hold only the main log's. A named log has one
+    let _locks = match fallback_log_path() {
+        Some(_) => filing_locks().map(Vec::from),
+        None => telemetry_lock(false, Wait::UntilFree)
+            .ok()
+            .map(|lock| vec![lock]),
+    }
+    .ok_or("could not lock telemetry logs for reset")?;
     reset_telemetry_files(&primary, fallback_log_path().as_deref())?;
+    // Which session used which model, as `trm stats` read it from the transcripts
+    remove_if_present(&model_cache_path())?;
     Ok(primary)
 }
 
@@ -125,20 +126,24 @@ fn finish_old_compaction(dir: &Path) -> bool {
 /// Move records into day files when it is time, remove search text that older versions
 /// stored, and limit logs that cannot be filed.
 /// `true` only if every existing copy was reached and is now clean.
-pub(in crate::telemetry) fn maintain_logs() -> bool {
+pub(in crate::telemetry) fn maintain_logs(wait: Wait) -> bool {
     // The same locks writers use. Without a fallback both names are one file.
-    let shared_lock = telemetry_lock(false);
+    let shared_lock = telemetry_lock(false, wait);
     let primary = primary_log_path();
     if fallback_log_path().is_none() {
-        return shared_lock.is_some()
+        return shared_lock.is_ok()
             && listable(&primary)
             && prune_logs(&[primary], MAX_NAMED_LOG_BYTES as usize);
     }
-    let primary_lock = primary_telemetry_lock(false);
-    if shared_lock.is_none() && primary_lock.is_none() {
+    let primary_lock = primary_telemetry_lock(false, wait);
+    let taken = |lock: &Result<_, Unlocked>| matches!(lock, Err(Unlocked::Taken));
+    if (shared_lock.is_err() && primary_lock.is_err())
+        || taken(&shared_lock)
+        || taken(&primary_lock)
+    {
         return false;
     }
-    let mut ready = shared_lock.is_some() && primary_lock.is_some();
+    let mut ready = shared_lock.is_ok() && primary_lock.is_ok();
     if ready && let Some(logs) = primary.parent() {
         ready = finish_old_compaction(logs);
         let today = history::today();
@@ -163,14 +168,14 @@ pub(in crate::telemetry) fn maintain_logs() -> bool {
     }
     // A folder that cannot be listed may hide older copies
     let listed = listable(&primary) && fallback_log_path().is_none_or(|log| listable(&log));
-    let logs = unfiled_logs(shared_lock.is_some());
+    let logs = unfiled_logs(shared_lock.is_ok());
     prune_logs(&logs, MAX_UNFILED_BYTES as usize) && ready && listed
 }
 
 fn listable(log: &Path) -> bool {
     log.parent().is_none_or(|dir| match fs::read_dir(dir) {
         Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Err(e) => e.kind() == ErrorKind::NotFound,
     })
 }
 
@@ -200,7 +205,7 @@ pub(in crate::telemetry) fn prune_logs(paths: &[PathBuf], limit: usize) -> bool 
         let mut bytes = Vec::new();
         match fs::symlink_metadata(path) {
             Err(e) => {
-                complete &= e.kind() == std::io::ErrorKind::NotFound;
+                complete &= e.kind() == ErrorKind::NotFound;
                 continue;
             }
             // A link or another user's file is not a log trm writes
@@ -275,7 +280,7 @@ pub(in crate::telemetry) fn reset_telemetry_files(
     if fallback.is_none() {
         return Ok(());
     }
-    if !env::var("TRM_LOG_PATH").is_ok()
+    if named_log().is_none()
         && let Some(dir) = primary.parent()
     {
         match fs::read_dir(dir) {
@@ -292,7 +297,7 @@ pub(in crate::telemetry) fn reset_telemetry_files(
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("could not list telemetry logs: {e}")),
         }
         history::reset_history(dir)?;
@@ -315,7 +320,7 @@ pub(super) fn remove_if_present(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(_) => fs::remove_file(path)
             .map_err(|e| format!("could not remove telemetry log {}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(()),
         Err(e) => Err(format!(
             "could not inspect telemetry log {}: {e}",
             path.display()

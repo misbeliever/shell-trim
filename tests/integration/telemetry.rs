@@ -2883,3 +2883,340 @@ fn another_home_keeps_its_unsaved_events_to_itself() {
     assert!(!log.exists(), "{stats}");
     let _ = fs::remove_dir_all(&home);
 }
+
+/// A read that was trimmed, `ts` seconds from now.
+#[cfg(unix)]
+fn trimmed_read(ago: u64, extra: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    format!(
+        "{{\"ts\":{},\"cmd\":\"read\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"outline\",\"raw_bytes\":4000,\"out_bytes\":1000,\"raw_tokens\":1000,\"out_tokens\":250,\"total_lines\":300{extra}}}\n",
+        now - ago
+    )
+}
+
+/// The same with the full read that followed it.
+#[cfg(unix)]
+fn missed_read(ago: u64, path: &str, extra: &str) -> String {
+    let named = format!(",\"path\":\"{path}\"{extra}");
+    let raw = trimmed_read(ago - 5, &named)
+        .replace("\"auto\"", "\"raw\"")
+        .replace("\"outline\"", "\"raw\"")
+        .replace("\"out_bytes\":1000", "\"out_bytes\":4000")
+        .replace("\"out_tokens\":250", "\"out_tokens\":1000");
+    trimmed_read(ago, &named) + &raw
+}
+
+#[cfg(unix)]
+#[test]
+fn a_flat_setting_below_a_table_of_trm_keeps_its_records() {
+    let store = Store::new("telemetry_flat_setting");
+    fs::write(store.logs.join("events.jsonl"), busy_day(100)).unwrap();
+    store.run(&["delta", "on"]);
+    let config = store.home.join(".config/trm/config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text + "history_days = 0\nrg_max_total = 100\n").unwrap();
+    store.run(&["stats"]);
+    let records = |store: &Store| store.days().iter().any(|day| !day.ends_with(".totals"));
+    assert!(records(&store), "{:?}", store.days());
+    let doctor = store.run(&["doctor"]);
+    assert!(doctor.contains("[ok ] config:"), "{doctor}");
+    assert!(doctor.contains("rg max=100/6"), "{doctor}");
+
+    // A config that leads nowhere may ask to keep everything
+    fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink(store.home.join("not-mounted.toml"), &config).unwrap();
+    store.run(&["stats"]);
+    assert!(records(&store), "{:?}", store.days());
+    let doctor = store.run(&["doctor"]);
+    assert!(doctor.contains("[fix] config:"), "{doctor}");
+    assert!(doctor.contains("cannot be read"), "{doctor}");
+
+    fs::remove_file(&config).unwrap();
+    store.run(&["stats"]);
+    assert!(!records(&store), "{:?}", store.days());
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_what_a_config_does_not_do_and_the_log_in_use() {
+    let store = Store::new("telemetry_doctor");
+    let config = store.config("");
+    for (text, shown) in [
+        (&b"garbage [[["[..], "line 1: not a 'name = value' line"),
+        (
+            b"outline_lines = \"abc\"",
+            "'abc' is not a value for outline_lines",
+        ),
+        (
+            b"[rg]\nmax_\x1b[2J = 3",
+            "'rg.max_\\u{1b}[2j' is not a setting",
+        ),
+        (b"# caf\xe9\ndelta = true", "cannot be read"),
+        (b"\xff\xfed\0", "cannot be read"),
+    ] {
+        fs::write(&config, text).unwrap();
+        let doctor = store.run(&["doctor"]);
+        assert!(doctor.contains("[fix] config:"), "{doctor}");
+        assert!(doctor.contains(shown), "{shown}: {doctor}");
+    }
+    fs::write(&config, "x = 1\n".repeat(40)).unwrap();
+    assert!(store.run(&["doctor"]).contains("and 30 more"));
+    fs::write(&config, "\u{feff}delta = true\n").unwrap();
+    assert!(store.run(&["doctor"]).contains("[ok ] config:"));
+    assert!(store.run(&["delta", "status"]).contains("Delta: on"));
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap();
+    assert!(store.run(&["doctor"]).contains("cannot be read"));
+
+    let log = store.logs.join("events.jsonl");
+    fs::write(&log, missed_read(60, "/a.rs", "")).unwrap();
+    let doctor = store.run(&["doctor"]);
+    let line = format!("telemetry: {} (2 events)", log.display());
+    assert!(doctor.contains(&line), "{doctor}");
+    let named = store.home.join("my.jsonl");
+    let doctor = telemetry_command(&named).arg("doctor").output().unwrap();
+    let doctor = String::from_utf8(doctor.stdout).unwrap();
+    let line = format!("telemetry: not created yet ({})", named.display());
+    assert!(doctor.contains(&line), "{doctor}");
+    let doctor = trm_command()
+        .env("TRM_TELEMETRY_DIR", store.home.join("telemetry"))
+        .env("TRM_HOME", "")
+        .env("HOME", "")
+        .env_remove("TRM_CONFIG")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let doctor = String::from_utf8(doctor.stdout).unwrap();
+    assert!(doctor.contains("because HOME names no folder"), "{doctor}");
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+/// The bars always show the last seven days, less what was wasted on them.
+#[cfg(unix)]
+#[test]
+fn the_weekly_bars_do_not_depend_on_the_window() {
+    let store = Store::new("telemetry_bars_window");
+    let records: String = (0..7)
+        .map(|day| {
+            let ago = day * 86_400 + 3600;
+            if day == 3 {
+                // Two reads that saved 750 each, and wasted 250 each on the way
+                missed_read(ago, "/a.rs", "") + &missed_read(ago - 300, "/b.rs", "")
+            } else {
+                trimmed_read(ago, ",\"path\":\"/a.rs\"")
+            }
+        })
+        .collect();
+    fs::write(store.logs.join("events.jsonl"), records).unwrap();
+    for window in ["1h", "24h", "7d", "30d", "all"] {
+        let screen = store.run(&["ui", "--once", "-s", window]);
+        assert!(screen.contains("7d: ▆▆▆█▆▆▆"), "{window}: {screen}");
+    }
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_dashboard_takes_only_its_own_windows() {
+    let ui = trm_command()
+        .args(["ui", "--once", "-s", "2d"])
+        .output()
+        .unwrap();
+    assert_eq!(ui.status.code(), Some(2));
+    let error = String::from_utf8(ui.stderr).unwrap();
+    assert!(error.contains("1h, 24h, 7d, 30d, all"), "{error}");
+}
+
+/// Reads in the middle of a long session are no start without a map.
+#[cfg(unix)]
+#[test]
+fn a_session_does_not_start_with_the_window() {
+    let store = Store::new("telemetry_session_start");
+    let repo = store.home.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let mut records = String::new();
+    for session in 0..4 {
+        let at = |ago: u64, file: usize| {
+            let path = repo.join(format!("{file}.rs"));
+            let extra = format!(
+                ",\"agent\":\"codex\",\"session\":\"s{session}\",\"path\":\"{}\"",
+                path.display()
+            );
+            trimmed_read(ago, &extra)
+        };
+        records.push_str(&at(3 * 3600, 0));
+        records.extend((0..5).map(|file| at(1800 - file as u64, file)));
+    }
+    fs::write(store.logs.join("events.jsonl"), records).unwrap();
+    for window in ["1h", "all"] {
+        let report = store.run(&["stats", "--recommend", "-s", window]);
+        assert!(report.contains("No changes recommended"), "{report}");
+    }
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cut_lists_say_so_and_the_json_has_what_was_asked_for() {
+    let store = Store::new("telemetry_cut_lists");
+    let agent = ",\"agent\":\"codex\",\"session\":\"s\"";
+    let records: String = (0..24)
+        .map(|n| missed_read(9000 - n * 20, &format!("/{n}.rs"), agent))
+        .collect();
+    fs::write(store.logs.join("events.jsonl"), records).unwrap();
+    let misses = store.run(&["stats", "--misses"]);
+    assert_eq!(misses.matches("outline -> raw(full)").count(), 20);
+    assert!(misses.contains("  4 more not shown"), "{misses}");
+    let recommend = store.run(&["stats", "--recommend"]);
+    assert!(recommend.contains("  14 more not shown"), "{recommend}");
+    // The model is unknown, so its events are known by their agent alone
+    let title = "Review codex retry patterns";
+    assert_eq!(recommend.matches(title).count(), 1, "{recommend}");
+
+    let plain = store.run(&["stats", "--json"]);
+    assert!(!plain.contains("\"by_agent\"") && !plain.contains("\"misses\""));
+    let json = store.run(&[
+        "stats",
+        "-a",
+        "-m",
+        "-l",
+        "--misses",
+        "--recommend",
+        "--json",
+    ]);
+    assert!(json.starts_with(&plain[..plain.len() - 2]), "{json}");
+    for field in [
+        "\"by_agent\":{\"codex\":{\"reads\": 48,",
+        "\"by_model\":{\"codex\":{\"reads\": 48,",
+        "\"by_lang\":{\"rust\":{\"reads\": 48,",
+        "\"repeated_read_overlap_total\":0",
+        "\"recommendations\":[{\"title\":\"Review codex retry patterns\"",
+        "\"collecting\":[]",
+    ] {
+        assert!(json.contains(field), "{field}: {json}");
+    }
+    assert_eq!(json.matches("\"followup_mode\": \"raw\"").count(), 24);
+    let none = store.run(&["stats", "--agent", "pi", "-a", "--misses", "--json"]);
+    assert!(
+        none.ends_with(",\"by_agent\":{},\"misses\":[]}\n"),
+        "{none}"
+    );
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn without_a_home_nothing_is_written_into_the_project() {
+    let dir = temp_dir("telemetry_no_home");
+    fs::write(dir.join("a.txt"), "one\n").unwrap();
+    for home in [None, Some(""), Some("."), Some("home")] {
+        for telemetry in [None, Some("")] {
+            let mut read = trm_command();
+            read.env_remove("TRM_NO_TELEMETRY")
+                .env_remove("HOME")
+                .env("TRM_HOME", "")
+                .env("TRM_SESSION", "s")
+                .current_dir(&dir)
+                .args(["read", "a.txt"]);
+            if let Some(home) = home {
+                read.env("HOME", home);
+            }
+            if let Some(telemetry) = telemetry {
+                read.env("TRM_TELEMETRY_DIR", telemetry);
+            }
+            let out = read.output().unwrap();
+            assert_eq!(out.stdout, b"one\n");
+            assert!(out.stderr.is_empty(), "{out:?}");
+            let names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["a.txt"], "HOME={home:?}");
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// As when `trm stats` was stopped with Ctrl+Z while it read the logs.
+#[cfg(unix)]
+#[test]
+fn a_lock_that_is_never_released_stops_no_command() {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    let store = Store::new("telemetry_stuck_lock");
+    let sample = store.home.join("a.txt");
+    fs::write(&sample, "one\n").unwrap();
+    let read = ["read", sample.to_str().unwrap()];
+    store.run(&read);
+    let locks = [
+        store.logs.join(".events.lock"),
+        store.home.join("telemetry/fallback/.telemetry.lock"),
+    ]
+    .map(|path| fs::File::open(path).unwrap());
+    for lock in &locks {
+        // SAFETY: the file keeps its descriptor open for the call.
+        assert_eq!(unsafe { flock(lock.as_raw_fd(), LOCK_EX) }, 0);
+    }
+    let started = std::time::Instant::now();
+    store.run(&read);
+    store.run(&["ls", "-la"]);
+    assert!(started.elapsed().as_secs() < 10);
+    drop(locks);
+    // Nor is their record lost
+    let stats = store.run(&["stats", "--json"]);
+    assert!(stats.starts_with("{\"events\":3,"), "{stats}");
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_saved_models_survive_damage_and_go_with_a_reset() {
+    let store = Store::new("telemetry_model_cache");
+    let sessions = store.home.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let transcript = sessions.join("rollout-s1.jsonl");
+    // Claude Code names no model for a message that it wrote itself
+    fs::write(
+        &transcript,
+        "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"model\":\"gpt-5\"}\n{\"timestamp\":\"2026-01-01T00:01:00Z\",\"model\":\"<synthetic>\"}\n",
+    )
+    .unwrap();
+    let extra = ",\"agent\":\"codex\",\"session\":\"s1\",\"path\":\"/a.rs\"";
+    fs::write(store.logs.join("events.jsonl"), trimmed_read(60, extra)).unwrap();
+    let cache = store.home.join(".cache/trm/model-timelines-v1");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    let meta = fs::metadata(&transcript).unwrap();
+    let modified = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let (path, len) = (transcript.display(), meta.len());
+    for saved in [
+        // Nanoseconds that carry past the last second
+        format!("codex\ts1\t{path}\t1\t1\t18446744073709551615.4294967295\t1\t\n"),
+        // As an older version saved it
+        format!(
+            "codex\ts1\t{path}\t{len}\t{len}\t{}.{}\t1\t\t1\tunknown\t<synthetic>\n",
+            modified.as_secs(),
+            modified.subsec_nanos()
+        ),
+    ] {
+        fs::write(&cache, saved).unwrap();
+        let stats = store.run(&["stats", "-m", "--json"]);
+        assert!(stats.contains("/gpt-5\":"), "{stats}");
+        assert!(!stats.contains("synthetic"), "{stats}");
+    }
+    assert!(fs::read_to_string(&cache).unwrap().contains("s1"));
+    store.run(&["stats", "--reset"]);
+    assert!(!cache.exists());
+    fs::remove_dir_all(&store.home).unwrap();
+}

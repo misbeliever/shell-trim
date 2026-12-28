@@ -216,16 +216,16 @@ trm find . -name "*.swift"
 
 ### Terminal dashboard
 
-Run `trm ui` or `trm top` for a dashboard that refreshes every two seconds. Without a terminal it prints one frame and exits.
+Run `trm ui` or `trm top` for a dashboard that refreshes every two seconds. Without a terminal it prints one frame and exits. It needs a screen of at least 20x6, and shows its figures without cards on narrow or low ones and with `NO_COLOR`.
 
-- **KPI Header Cards**: Net saved + 7d sparkline, Adoption %, Health (misses/waste/1-call `rg`), and Turn-0 Tax
+- **KPI Header Cards**: Net saved + net savings of the last seven days, whatever the window, Adoption %, Health (misses/waste/1-call `rg`), and Turn-0 Tax
 - **`[1] Overview`**: 2-column wide layout with Command breakdown & Agent/Model adoption
 - **`[2] Agents`**: Per-agent and per-provider/model token savings
 - **`[3] Misses`**: Possible trim misses, bypassed legacy commands & large passthroughs
 - **`[4] Live`**: Recent TRM commands and their locations. Shows the Git checkout, Cargo project folder, and explicit grep and ripgrep search paths when available. Git and Cargo paths wrap on narrow terminals. Press `p` to pause or resume.
 - **`[5] Context`**: Turn-0 tax by agent, enabled skills by source & configured MCP servers
 - **`[6] Recommend`**: Select actionable recommendations and inspect their evidence and next steps
-- Keys: `1–6` / `←→` / `Tab` switch views · `w` cycle window (`1h`/`24h`/`7d`/`all`) · `↑↓` / `j`/`k` / `PgUp`/`PgDn` navigate or scroll · `Enter` opens recommendation details on narrow terminals · `p` pause · `r` refresh · `q` quit
+- Keys: `1–6` / `←→` / `Tab` switch views · `w` cycle window (`1h`/`24h`/`7d`/`30d`/`all`) · `↑↓` / `j`/`k` / `PgUp`/`PgDn` navigate or scroll; past the last recommendation they scroll to the rest of the tab · `Enter` opens recommendation details on narrow terminals · `p` pause · `r` refresh · `q` quit
 
 ```bash
 trm ui              # interactive dashboard
@@ -264,9 +264,10 @@ trm stats -s 7d -a -m -l --misses --recommend
 
 - `-s, --since <window>` — duration, `YYYY-MM-DD` at midnight UTC, `YYYY-MM-DDTHH:MM:SSZ`, or `all` (default)
 - `-a, --by-agent` / `-m, --by-model` / `-l, --by-lang` — compare savings and miss rates across agents, models, and languages
-- `-j, --json` — output stats as JSON
+- `-j, --json` — output stats as JSON; the options above and below add `by_agent`, `by_model`, `by_lang`, `misses`, `recommendations`, `working_well`, `collecting` and `trial_results`
 - `--misses` — list possible misses from raw or full follow-ups
 - `--recommend` — rank repeated operations by cumulative output tokens and suggest tuning or narrower commands
+- `--reset` — delete the recorded telemetry, the history and the saved model names
 - **Sandbox-safe logging:** writes to `~/.local/share/trm/events.jsonl` when writable, spills to `/tmp/trm-telemetry-<uid>/events.jsonl` inside sandboxed agent shells (with `TRM_HOME` set, to `.local/share/trm-fallback/` in that home), and auto-merges into the persistent log when you run `trm stats`. Records older than today's log are kept by day in `~/.local/share/trm/history/`
 - **Another location:** `TRM_TELEMETRY_DIR=<dir>` keeps both logs under one folder, `<dir>/primary/events.jsonl` and, when that cannot be written, `<dir>/fallback/events.jsonl`. `TRM_LOG_PATH=<file>` names a single log with no fallback and takes precedence
 
@@ -326,7 +327,7 @@ Claude Code ignores a file that is empty or holds only HTML comments. Claude Cod
 
 The context audit flags always-on rule files of about 1,000 estimated tokens or more and skill bodies of about 2,000 tokens or more. Skill bodies are loaded on demand and are reported separately from startup metadata. The audit also lists repeated global and repo rule blocks for the same agent. It matches text after normalizing whitespace and shows file paths and line numbers. Review the matches before consolidating instructions. Use `--all` for the full list or `--json` for structured findings.
 
-**Reports are anonymous by default.** Paths are hashed (only common extensions such as `.rs` or `.md` are kept), and commands are reduced to known command names and subcommands; flags and operands are omitted. `--with-text` includes real paths and command text; only some secret forms (common token prefixes, `*_KEY=`/`*_TOKEN=`/`*_SECRET=`/password assignments, `Bearer`) are masked, so database addresses and other keys can remain. `--no-redact` masks nothing. With either, a regular file selected with `-o` is written to a new owner-only (`0600`) file that replaces any existing one (hard links and already open handles keep the old contents); a shell redirect (`> report.json`) or explicit descriptor such as `-o /dev/stdout` uses the destination's permissions. Review either before sharing. Path hashes are not keyed, so a guessed path can be confirmed.
+**Reports are anonymous by default.** Paths are hashed (only common extensions such as `.rs` or `.md` are kept), and commands are reduced to known command names and subcommands; flags and operands are omitted. `--with-text` includes real paths and command text; only some secret forms (common token prefixes, assignments to names that end in a word such as `KEY`, `TOKEN`, `SECRET`, `PASS`, `PASSWORD` or `PWD`, `Bearer`) are masked, so database addresses and other keys can remain. `--no-redact` masks nothing. With either, a regular file selected with `-o` is written to a new owner-only (`0600`) file that replaces any existing one (hard links and already open handles keep the old contents); a shell redirect (`> report.json`) or explicit descriptor such as `-o /dev/stdout` uses the destination's permissions. Review either before sharing. Path hashes are not keyed, so a guessed path can be confirmed.
 
 Audit and export default to the last seven days. Use `--since all` for retained history, `--since YYYY-MM-DD` for midnight UTC, or `--since YYYY-MM-DDTHH:MM:SSZ` for a specific UTC time. The cutoff is inclusive and appears in report JSON as `since_cutoff_unix_secs`. Transcript entries without their own timestamp can inherit the most recent timestamp in the session log. An explicit date or timestamp excludes commands with no usable timestamp. Duration windows and `all` keep their existing treatment of undated commands.
 
@@ -338,7 +339,7 @@ Adoption and bypasses come from local agent transcripts, which can predate your 
 
 **What the local log stores:** search patterns are never written. A search is labelled `rg` or `grep`, and retries are matched with a hash keyed by a random local `fingerprint.key`. For piped `rg` searches, the hash includes all matching rows before trimming. Inputs with identical matching rows can still look like retries. Piped `rg --raw` and piped `grep` retries cannot be verified because the native command writes directly to stdout, so they are excluded from retry matching. `trm audit` credits a hook-rewritten search only when that hash can be rebuilt from the transcript (Claude Code, which records the working folder); otherwise the call counts as not using `trm`. Text stored by older versions is removed on the first search or `trm stats` after upgrading; searches keep retrying until one cleanup of every log copy succeeds (marked by `<log file name>.search-text-removed` beside the log). `trm stats --reset` deletes all telemetry.
 
-**How long it is kept:** `trm stats`, `trm ui`, `trm export` and `trm audit` move records from the main log into `history/YYYY-MM-DD.jsonl`, one file per UTC day; a command does so itself once the main log passes 4 MB. Full records stay for 90 days (`history_days`; `0` keeps them all). Before they are deleted, the day's totals by command, agent, model, language and mode are saved in `history/YYYY-MM-DD.totals.jsonl`, which is kept for good and holds no paths or session names. Nothing is deleted when the config file cannot be read. One day holds at most 50 MB, so a runaway script cannot fill the disk or push out other days. Logs that cannot be moved there, as in a sandbox, are limited to 50 MB together, and a log named by `TRM_LOG_PATH` stays one file of at most 10 MB; both drop their oldest records first.
+**How long it is kept:** `trm stats`, `trm ui`, `trm export` and `trm audit` move records from the main log into `history/YYYY-MM-DD.jsonl`, one file per UTC day; a command does so itself once the main log passes 4 MB. Full records stay for 90 days (`history_days`; `0` keeps them all). Before they are deleted, the day's totals by command, agent, model, language and mode are saved in `history/YYYY-MM-DD.totals.jsonl`, which is kept for good and holds no paths or session names. Nothing is deleted for its age when the config file cannot be read, or when a line in it about history is not understood; if `history_days` is given twice, the longer time counts. One day holds at most 50 MB, so a runaway script cannot fill the disk or push out other days. Logs that cannot be moved there, as in a sandbox, are limited to 50 MB together, and a log named by `TRM_LOG_PATH` stays one file of at most 10 MB; both drop their oldest records first.
 
 A window shows what exists: `--since 30d` with six days of history covers six days. Sums always cover the whole window. To stay fast, `trm stats` and `trm ui` take days older than 14 days from their totals, so the median and lists of single calls cover the last 14 days; `--recommend`, `--misses` and `trm export` read every full record in the window. If a window starts partway through a day that only has totals, that day is left out. Totals count retries within `reread_window_secs` as set when they were saved; `--window` reads the full records again, so it changes only days that still have them.
 
@@ -359,6 +360,8 @@ rg_auto_block = false
 reread_window_secs = 180
 history_days = 90
 ```
+
+These names also count below a `[read]`, `[rg]` or `[stats]` header, which `trm` can add itself. `trm doctor` lists every line that has no effect.
 
 In automatic mode, Markdown, JSON, and YAML files of at least 10 KiB (10,240 bytes) can use an outline even below the small-file line limit. The outline needs at least three headings or key entries and must be smaller than the full text. Set `outline_bytes = 0` to disable the byte rule. The earlier `markdown_outline_bytes` setting is accepted as an alias. Agent instruction files such as `AGENTS.md`, `CLAUDE.md`, and `SKILL.md` stay full in automatic mode. Explicit read modes and ranges take precedence.
 

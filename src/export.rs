@@ -184,24 +184,8 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
         } else {
             ""
         };
-        let range_val = match m.followup_range.as_deref() {
-            Some(r) => jstr(r),
-            None => "null".to_string(),
-        };
-        out.push_str(&format!(
-            "    {{\"ts\": {}, \"agent\": {}, \"model\": {}, \"cmd\": {}, \"path\": {}, \"first_mode\": {}, \"followup_mode\": {}, \"followup_range\": {}, \"total_lines\": {}, \"delta_secs\": {}, \"wasted_tokens_est\": {}}}{comma}\n",
-            m.ts,
-            jstr(&m.agent),
-            jstr(&m.model_key),
-            jstr(&clean_cmd(&m.cmd)),
-            jstr(&clean_path(&m.path)),
-            jstr(&m.first_mode),
-            jstr(&m.followup_mode),
-            range_val,
-            m.total_lines,
-            m.delta_secs,
-            m.wasted_tokens,
-        ));
+        let path = clean_path(&m.path);
+        out.push_str(&format!("    {}{comma}\n", m.json(&path)));
     }
     out.push_str("  ],\n");
 
@@ -256,7 +240,7 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
             lp.ts,
             jstr(&lp.agent),
             jstr(&lp.model_key),
-            jstr(&clean_cmd(&lp.cmd)),
+            jstr(&lp.cmd),
             jstr(&lp.lang),
             jstr(&clean_path(&lp.path)),
             lp.total_lines,
@@ -315,19 +299,7 @@ fn push_buckets_json(out: &mut String, map: &BTreeMap<String, Bucket>, indent: u
     let len = map.len();
     for (idx, (k, b)) in map.iter().enumerate() {
         let comma = if idx + 1 < len { "," } else { "" };
-        let drilldown_pct = b
-            .outline_drilldown_pct()
-            .map_or_else(|| "null".to_string(), |pct| format!("{pct:.1}"));
-        out.push_str(&format!(
-            "{inner}{}: {{\"reads\": {}, \"raw_tokens_est\": {}, \"out_tokens_est\": {}, \"misses\": {}, \"wasted_tokens_est\": {}, \"drilldowns\": {}, \"outline_misses\": {}, \"outline_drilldown_pct\": {drilldown_pct}}}{comma}\n",
-            jstr(k),
-            b.reads,
-            b.raw_tokens,
-            b.out_tokens,
-            b.misses,
-            b.wasted_tokens,
-            b.drilldowns, b.outline_misses
-        ));
+        out.push_str(&format!("{inner}{}: {}{comma}\n", jstr(k), b.json()));
     }
     out.push_str(&format!("{pad}}}"));
 }
@@ -354,7 +326,7 @@ fn push_audit_rows_json(out: &mut String, rows: &[(String, usize, usize, f64)], 
 }
 
 /// Redacts `$HOME` prefixes and common inline secret patterns (Bearer tokens, API keys,
-/// `*_KEY=...` / `*_TOKEN=...` / `*_SECRET=...` / `PASSWORD=...`) for safe report sharing.
+/// and assignments such as `*_KEY=...` / `TOKEN=...` / `PGPASSWORD=...`) for safe report sharing.
 pub(crate) fn redact_text(input: &str, home: &str) -> String {
     let mut s = if !home.is_empty() && home != "/" && home != "." {
         input.replace(home, "~")
@@ -451,6 +423,11 @@ fn redact_env_assignments(s: &str) -> String {
                 };
                 let val_start = i;
                 while i < len {
+                    // An escaped quote or space does not end the value
+                    if bytes[i] == b'\\' && quote != Some(b'\'') {
+                        i += 2;
+                        continue;
+                    }
                     if let Some(q) = quote {
                         if bytes[i] == q {
                             break;
@@ -460,6 +437,11 @@ fn redact_env_assignments(s: &str) -> String {
                     {
                         break;
                     }
+                    i += 1;
+                }
+                // Past the end after a last backslash, or within a character it escaped
+                i = i.min(len);
+                while !s.is_char_boundary(i) {
                     i += 1;
                 }
                 if i > val_start {
@@ -484,14 +466,30 @@ fn redact_env_assignments(s: &str) -> String {
     out
 }
 
+/// Names such as `PGPASSWORD`, `MYSQL_PWD`, `apiKey` or plain `TOKEN`. One too many does less
+/// harm in a report than one too few.
 fn is_secret_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    upper.ends_with("_KEY")
-        || upper.ends_with("_TOKEN")
-        || upper.ends_with("_SECRET")
-        || upper == "PASSWORD"
-        || upper.ends_with("_PASSWORD")
-        || upper == "API_KEY"
+    // The current and the previous folder of the shell
+    if matches!(upper.as_str(), "PWD" | "OLDPWD") {
+        return false;
+    }
+    [
+        "PASSWORD",
+        "PASSWD",
+        "PASSPHRASE",
+        "PWD",
+        "TOKEN",
+        "SECRET",
+        "APIKEY",
+    ]
+    .iter()
+    .any(|end| upper.ends_with(end))
+        || ["KEY", "PASS"].iter().any(|end| {
+            upper
+                .strip_suffix(end)
+                .is_some_and(|before| before.is_empty() || before.ends_with('_'))
+        })
 }
 
 fn fnv1a_hex8(s: &str) -> String {
@@ -504,7 +502,11 @@ fn fnv1a_hex8(s: &str) -> String {
 }
 
 pub(crate) fn anonymize_path(path: &str) -> String {
-    if path == "<stdin>" || path.starts_with("git:") || path.starts_with("pipe:") {
+    // Labels of trm's own, not names of files
+    if matches!(path, "<stdin>" | "rg" | "grep" | "ls" | "find")
+        || path.starts_with("git:")
+        || path.starts_with("pipe:")
+    {
         return path.to_string();
     }
     if let Some((kind, _)) = path.split_once(':')
@@ -723,6 +725,51 @@ mod tests {
     }
 
     #[test]
+    fn redacts_every_common_name_of_a_secret() {
+        for name in [
+            "PGPASSWORD",
+            "PASSWORD",
+            "MYSQL_PWD",
+            "TOKEN",
+            "GITHUB_TOKEN",
+            "SECRET",
+            "KEY",
+            "api_key",
+            "apiKey",
+            "DB_PASS",
+            "GPG_PASSPHRASE",
+            "--password",
+            "--client-secret",
+        ] {
+            for (value, shown) in [
+                ("hunter2", "[REDACTED]"),
+                ("\"hunter2 x\"", "\"[REDACTED]\""),
+                ("'hunter2 x'", "'[REDACTED]'"),
+                (r#""a\"hunter2""#, "\"[REDACTED]\""),
+                (r"a\ hunter2", "[REDACTED]"),
+                (r"hunter2\", "[REDACTED]"),
+                (r"\éhunter2", "[REDACTED]"),
+            ] {
+                assert_eq!(
+                    redact_text(&format!("{name}={value}"), ""),
+                    format!("{name}={shown}")
+                );
+            }
+            let rest = redact_text(&format!("{name}=hunter2 rg foo src; ls"), "");
+            assert_eq!(rest, format!("{name}=[REDACTED] rg foo src; ls"));
+        }
+        for plain in [
+            "PWD=/tmp",
+            "OLDPWD=/tmp",
+            "monkey=1",
+            "max_tokens=5",
+            "bypass=1",
+        ] {
+            assert_eq!(redact_text(plain, ""), plain);
+        }
+    }
+
+    #[test]
     fn anonymizes_paths_deterministically_keeping_extensions() {
         let p = "/Users/alice/secret-project/src/auth.rs";
         let a1 = anonymize_path(p);
@@ -732,7 +779,9 @@ mod tests {
         assert!(a1.ends_with(".rs"));
         assert!(!a1.contains("secret-project"));
         assert!(!a1.contains("auth"));
-        assert_eq!(anonymize_path("git:diff"), "git:diff");
+        for label in ["git:diff", "rg", "grep", "ls", "find", "<stdin>"] {
+            assert_eq!(anonymize_path(label), label);
+        }
     }
 
     #[test]

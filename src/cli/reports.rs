@@ -306,16 +306,27 @@ pub(super) fn parse_ui(args: &[String]) -> Result<Command, String> {
             "-s" | "--since" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for -s/--since")?;
-                since_label = Some(v.to_lowercase());
+                since_label = Some(parse_ui_window(v)?);
             }
             s if s.starts_with("--since=") => {
-                since_label = Some(s["--since=".len()..].to_lowercase());
+                since_label = Some(parse_ui_window(&s["--since=".len()..])?);
             }
             other => return Err(format!("unknown ui option '{other}'")),
         }
         i += 1;
     }
     Ok(Command::Ui(UiOptions { since_label, once }))
+}
+
+/// The dashboard switches between fixed windows, so it takes no others.
+fn parse_ui_window(input: &str) -> Result<String, String> {
+    let label = input.trim().to_lowercase();
+    let known: Vec<&str> = crate::tui::WINDOWS.iter().map(|(name, _)| *name).collect();
+    if known.contains(&label.as_str()) {
+        return Ok(label);
+    }
+    let known = known.join(", ");
+    Err(format!("invalid --since '{input}' (use one of {known})"))
 }
 
 fn parse_report_since(input: &str) -> Result<ReportSince, String> {
@@ -454,5 +465,10 @@ mod tests {
             panic!("expected Ui");
         };
         assert_eq!(ui.since_label.as_deref(), Some("24h"));
+        for window in ["2d", "12h", "garbage", "", "2026-12-01"] {
+            let error = parse(&s(&["ui", "--once", "-s", window])).unwrap_err();
+            assert!(error.contains("1h, 24h, 7d, 30d, all"), "{error}");
+            assert!(parse(&s(&["ui", &format!("--since={window}")])).is_err());
+        }
     }
 }

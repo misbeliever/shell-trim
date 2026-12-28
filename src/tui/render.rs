@@ -1,6 +1,6 @@
 use crate::audit::AuditSummary;
 use crate::context_audit::ContextSnapshot;
-use crate::style::{self, Theme};
+use crate::style::{self, Theme, pad_right, plain_width, truncate_ansi};
 use crate::telemetry::StatsSnapshot;
 
 use super::WINDOWS;
@@ -8,6 +8,42 @@ use super::recommendations::{RecommendationView, render_recommendations_tab};
 use super::tabs::{
     render_agents_tab, render_context_tab, render_live_tab, render_misses_tab, render_overview_tab,
 };
+
+const TAB_NAMES: [&str; 6] = [
+    "1 Overview",
+    "2 Agents",
+    "3 Misses",
+    "4 Live",
+    "5 Context",
+    "6 Recommend",
+];
+const SHORT_TAB_NAMES: [&str; 6] = ["1 Over", "2 Agnt", "3 Miss", "4 Live", "5 Ctx", "6 Rec"];
+
+/// The smallest screen with room for the tabs, a line of content and the keys.
+const MIN_COLS: usize = 20;
+const MIN_ROWS: usize = 6;
+/// Lines of content to keep before the figures at the top get any.
+const MIN_BODY: usize = 4;
+
+/// From this width on, the Recommend tab shows the list and the details side by side.
+pub(super) fn is_wide(cols: usize) -> bool {
+    cols > 108
+}
+
+/// A screen, and how far its content can be scrolled.
+pub(super) struct Frame {
+    pub(super) text: String,
+    pub(super) max_scroll: usize,
+}
+
+fn too_small(cols: usize, rows: usize) -> Option<String> {
+    if cols >= MIN_COLS && rows >= MIN_ROWS {
+        return None;
+    }
+    let note = format!("trm ui needs at least {MIN_COLS}x{MIN_ROWS}");
+    let w = cols.saturating_sub(1);
+    Some(finish_frame(style::wrap_words(&note, w), w, rows))
+}
 
 fn push_top_bar(
     t: &Theme,
@@ -18,81 +54,72 @@ fn push_top_bar(
     w: usize,
     lines: &mut Vec<String>,
 ) {
-    // 1. Top navigation bar with highlighted active tab pill + window selector pills
-    let tabs: [&str; 6] = if w < 74 {
-        ["1 Over", "2 Agnt", "3 Miss", "4 Live", "5 Ctx", "6 Rec"]
-    } else {
-        [
-            "1 Overview",
-            "2 Agents",
-            "3 Misses",
-            "4 Live",
-            "5 Context",
-            "6 Recommend",
-        ]
+    // 1. Top navigation bar with highlighted active tab pill + window selector pills. The
+    // window and the pause say what the figures mean, so the tab names give way to them.
+    let tab_bar = |names: &[&str; 6], gap: &str| {
+        let tabs: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                if i == tab {
+                    t.pill(name)
+                } else {
+                    t.dim(&format!(" {name} "))
+                }
+            })
+            .collect();
+        format!("{}  {}", t.brand("trm"), tabs.join(gap))
     };
-    let tab_bar: Vec<String> = tabs
+    let long = tab_bar(&TAB_NAMES, " ");
+    let short = tab_bar(&SHORT_TAB_NAMES, "");
+    let mut numbers = ["1", "2", "3", "4", "5", "6"];
+    numbers[tab.min(5)] = SHORT_TAB_NAMES[tab.min(5)];
+    let numbers = tab_bar(&numbers, "");
+
+    let window = t.brand(&format!("[{win_label}]"));
+    let pills: Vec<String> = WINDOWS
         .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            if i == tab {
-                t.pill(name)
+        .map(|(label, _)| {
+            if *label == win_label {
+                window.clone()
             } else {
-                t.dim(&format!(" {name} "))
+                t.dim(label)
             }
         })
         .collect();
-    let win_pills: Vec<String> = if w < 78 {
-        vec![t.brand(&format!("[{win_label}]"))]
-    } else {
-        WINDOWS
-            .iter()
-            .map(|(lbl, _)| {
-                if *lbl == win_label {
-                    t.brand(&format!("[{lbl}]"))
-                } else {
-                    t.dim(lbl)
-                }
-            })
-            .collect()
-    };
-    let pending_badge = pending_win
+    let pending = pending_win
         .map(|p| format!(" {}", t.dim(&format!("→{p}…"))))
         .unwrap_or_default();
-    let pause_badge = if paused {
-        format!(" {}", t.amber("[PAUSED]"))
-    } else {
-        String::new()
+    let pause = |badge: &str| {
+        if paused {
+            format!(" {}", t.amber(badge))
+        } else {
+            String::new()
+        }
     };
-    let left_hdr = format!("{}  {}", t.brand("trm"), tab_bar.join(" "));
-    let right_hdr = if w >= 84 {
-        format!(
-            "{} {}{pending_badge}{pause_badge}",
-            t.dim("w:"),
-            win_pills.join(" ")
-        )
-    } else {
-        format!("{}{pending_badge}{pause_badge}", win_pills.join(" "))
-    };
-    let left_vis = style::visible_width(&left_hdr);
-    let right_vis = style::visible_width(&right_hdr);
-    if left_vis + right_vis + 2 <= w {
-        let gap = " ".repeat(w - left_vis - right_vis);
-        lines.push(format!("{left_hdr}{gap}{right_hdr}"));
-    } else if left_vis + right_vis < w {
-        lines.push(format!("{left_hdr} {right_hdr}"));
-    } else {
-        lines.push(left_hdr);
-    }
+    let state = format!("{pending}{}", pause("[PAUSED]"));
+    let all = format!("{}{state}", pills.join(" "));
+    let one = format!("{window}{state}");
+    let least = format!("{window}{pending}{}", pause("[P]"));
+    let candidates = [
+        (&long, format!("{} {all}", t.dim("w:"))),
+        (&long, all),
+        (&long, one.clone()),
+        (&short, one),
+        (&short, least.clone()),
+        (&numbers, least.clone()),
+    ];
+    let fitting = candidates.iter().find_map(|(left, right)| {
+        let gap = w.checked_sub(style::visible_width(left) + style::visible_width(right))?;
+        (gap > 0).then(|| format!("{left}{}{right}", " ".repeat(gap)))
+    });
+    lines.push(fitting.unwrap_or_else(|| format!("{least} {numbers}")));
     lines.push(t.dim(&"─".repeat(w)));
 }
 
 fn finish_frame(lines: Vec<String>, w: usize, rows: usize) -> String {
     // Clip every line to terminal width so no line can soft-wrap and scroll the header off-screen.
-    let mut clipped: Vec<String> = lines
-        .into_iter()
-        .map(|l| style::truncate_ansi(&l, w))
-        .collect();
+    let mut clipped: Vec<String> = lines.into_iter().map(|l| truncate_ansi(&l, w)).collect();
     clipped.truncate(rows);
 
     let mut out = clipped.join("\n");
@@ -100,7 +127,7 @@ fn finish_frame(lines: Vec<String>, w: usize, rows: usize) -> String {
     out
 }
 
-pub fn render_loading_frame(
+pub(super) fn render_loading_frame(
     t: &Theme,
     tab: usize,
     win_label: &str,
@@ -108,7 +135,10 @@ pub fn render_loading_frame(
     cols: usize,
     rows: usize,
 ) -> String {
-    let w = cols.saturating_sub(1).max(20);
+    if let Some(note) = too_small(cols, rows) {
+        return note;
+    }
+    let w = cols - 1;
     let mut lines: Vec<String> = Vec::new();
     push_top_bar(t, tab, win_label, None, false, w, &mut lines);
     lines.push(String::new());
@@ -128,7 +158,7 @@ pub fn render_loading_frame(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_frame(
+pub(super) fn render_frame(
     t: &Theme,
     tab: usize,
     win_label: &str,
@@ -142,21 +172,29 @@ pub fn render_frame(
     stats: &StatsSnapshot,
     aud: &AuditSummary,
     ctx: &ContextSnapshot,
-) -> String {
+) -> Frame {
+    if let Some(text) = too_small(cols, rows) {
+        return Frame {
+            text,
+            max_scroll: 0,
+        };
+    }
     // Always leave 1 trailing column free so no terminal's pending-wrap (`xenl`)
     // or `\x1b[K` can ever clip the rightmost character (even at <= 60 columns).
-    let w = cols.saturating_sub(1).max(20);
+    let w = cols - 1;
     let mut lines: Vec<String> = Vec::new();
 
     push_top_bar(t, tab, win_label, pending_win, paused, w, &mut lines);
 
-    // 2. KPI Header Cards (4 side-by-side cards on wide terminals, compact 2-line fallback on narrow)
-    let kpi_lines = render_kpi_header(t, w, stats, aud, ctx);
-    lines.extend(kpi_lines);
-    lines.push(t.dim(&"─".repeat(w)));
+    // 2. KPI Header Cards (4 side-by-side cards on wide terminals, compact lines on narrow)
+    let room = rows.saturating_sub(lines.len() + 1 + MIN_BODY + 2);
+    let kpi_lines = render_kpi_header(t, w, room, stats, aud, ctx);
+    if !kpi_lines.is_empty() {
+        lines.extend(kpi_lines);
+        lines.push(t.dim(&"─".repeat(w)));
+    }
 
-    let header_rows = lines.len();
-    let body_budget = rows.saturating_sub(header_rows + 2).max(4);
+    let body_budget = rows - lines.len() - 2;
     let bar_w = if w >= 150 {
         18
     } else if w >= 110 {
@@ -167,36 +205,41 @@ pub fn render_frame(
     let name_w = (w / 3).clamp(28, 64);
     let mut body: Vec<String> = Vec::new();
 
+    // Where the view starts by itself, and the steps that scroll only the details
+    let mut first = 0;
+    let mut inner = 0;
     match tab {
         0 => render_overview_tab(t, w, bar_w, name_w, stats, aud, &mut body),
         1 => render_agents_tab(t, bar_w, name_w, stats, &mut body),
         2 => render_misses_tab(t, w, stats, aud, &mut body),
         3 => render_live_tab(t, w, paused, stats, &mut body),
         4 => render_context_tab(t, ctx, &mut body),
-        _ => render_recommendations_tab(
-            t,
-            w,
-            RecommendationView {
-                selected: selected_recommendation,
-                detail_scroll: scroll,
-                show_detail: recommendation_detail,
-                viewport: body_budget,
-            },
-            &stats.recommendations,
-            &mut body,
-        ),
+        _ => {
+            inner = render_recommendations_tab(
+                t,
+                w,
+                RecommendationView {
+                    selected: selected_recommendation,
+                    scroll,
+                    show_detail: recommendation_detail,
+                    wide: is_wide(cols),
+                    viewport: body_budget,
+                },
+                &stats.recommendations,
+                &mut body,
+            );
+            if !is_wide(cols) && !recommendation_detail {
+                first = selected_recommendation;
+            }
+        }
     }
 
-    let total_body = body.len();
-    let max_scroll = total_body.saturating_sub(body_budget);
-    let offset = if tab == 5 && w < 108 && !recommendation_detail {
-        selected_recommendation.min(max_scroll)
-    } else if tab == 5 && w >= 108 {
-        0
-    } else {
-        scroll.min(max_scroll)
-    };
-    for line in body.into_iter().skip(offset).take(body_budget) {
+    let total_body = body.len() + inner;
+    let last = total_body.saturating_sub(body_budget);
+    let first = first.min(last);
+    let offset = first.saturating_add(scroll).min(last);
+    let skipped = offset.saturating_sub(inner);
+    for line in body.into_iter().skip(skipped).take(body_budget) {
         lines.push(line);
     }
 
@@ -205,14 +248,14 @@ pub fn render_frame(
     }
     lines.push(t.dim(&"─".repeat(w)));
 
-    let footer_left = if tab == 5 && w < 108 {
+    let footer_left = if tab == 5 && !is_wide(cols) {
         if recommendation_detail {
             "  [1-6/←→] view  [b] list  [↑↓/PgUp/Dn] scroll  [w] time  [q] quit"
         } else {
             "  [1-6/←→] view  [↑↓] select  [Enter] details  [w] time  [q] quit"
         }
     } else if tab == 5 {
-        "  [1-6/←→] view  [↑↓] select  [PgUp/Dn] details  [w] time  [r] refresh  [q] quit"
+        "  [1-6/←→] view  [↑↓] select  [PgUp/Dn] scroll  [w] time  [r] refresh  [q] quit"
     } else if tab == 3 {
         "  [1-6/←→] view  [w] time  [p] pause  [↑↓/PgUp/Dn] scroll  [r] refresh  [q] quit"
     } else {
@@ -225,77 +268,29 @@ pub fn render_frame(
     } else {
         String::new()
     };
-    let fl_w = footer_left.chars().count();
-    let fr_w = footer_right.chars().count();
-    if !footer_right.is_empty() && fl_w + fr_w < w {
-        let pad = " ".repeat(w - fl_w - fr_w);
-        lines.push(format!(
-            "{}{pad}{}",
-            t.dim(footer_left),
-            t.dim(&footer_right)
-        ));
-    } else {
-        lines.push(t.dim(footer_left));
-    }
+    let left_w = w.saturating_sub(plain_width(&footer_right) + 1);
+    let footer_left = pad_right(&truncate_ansi(footer_left, left_w), left_w);
+    lines.push(t.dim(&format!("{footer_left} {footer_right}")));
 
-    finish_frame(lines, w, rows)
+    Frame {
+        text: finish_frame(lines, w, rows),
+        max_scroll: last - first,
+    }
 }
 
-pub(super) fn render_kpi_header(
+/// At most `room` lines.
+fn render_kpi_header(
     t: &Theme,
     w: usize,
+    room: usize,
     stats: &StatsSnapshot,
     aud: &AuditSummary,
     ctx: &ContextSnapshot,
 ) -> Vec<String> {
-    if w < 92 || !t.color {
-        let net_str = format!(
-            "{} tok ({:.1}%)",
-            style::fmt_compact_signed(stats.net_saved),
-            stats.net_pct
-        );
-        let adopt_str = format!(
-            "{}/{} ({:.1}%) +{} piped",
-            aud.adopted,
-            aud.adopted + aud.bypasses,
-            aud.adoption_pct,
-            aud.piped.total()
-        );
-        let turn0_str = ctx
-            .by_agent
-            .first()
-            .map(|(a, _, _, tot)| format!("{a}: {} tok", style::fmt_compact(*tot)))
-            .unwrap_or_else(|| "0 tok".into());
-        return vec![
-            format!(
-                "  {} {}  {}    {} {}  {}",
-                t.dim("Est. net reduction:"),
-                t.pct_color(stats.net_pct, &net_str),
-                t.bar(stats.net_pct, 10),
-                t.dim("Non-piped adoption:"),
-                t.pct_color(aud.adoption_pct, &adopt_str),
-                t.bar(aud.adoption_pct, 10)
-            ),
-            format!(
-                "  {} {}   {} {}   {} {}   {} {}   {} {}   {} {}",
-                t.dim("TRM events:"),
-                stats.events_count,
-                t.dim("Possible misses:"),
-                if stats.misses_count > 0 {
-                    t.red(&stats.misses_count.to_string())
-                } else {
-                    t.green("0")
-                },
-                t.dim("Waste:"),
-                format!("{} tok", style::fmt_compact(stats.wasted_tokens)),
-                t.dim("1-call rg:"),
-                t.green(&stats.turns_saved.to_string()),
-                t.dim("Context:"),
-                t.cyan(&turn0_str),
-                t.dim("7d:"),
-                t.green(&sparkline(&stats.daily_saved))
-            ),
-        ];
+    if w < 92 || room < 4 || !t.color {
+        let mut lines = compact_figures(t, w, stats, aud, ctx);
+        lines.truncate(room);
+        return lines;
     }
 
     let card_w = ((w.saturating_sub(3)) / 4).max(20);
@@ -310,10 +305,11 @@ pub(super) fn render_kpi_header(
         t,
         card_w,
         "EST. NET REDUCTION",
-        &t.pct_color(stats.net_pct, &truncate(&net_val, inner)),
+        &t.pct_color(stats.net_pct, &truncate_ansi(&net_val, inner)),
         &format!(
-            "{} {}",
+            "{} {} {}",
             t.bar(stats.net_pct, 8),
+            t.dim("7d"),
             t.green(&sparkline(&stats.daily_saved))
         ),
     );
@@ -328,7 +324,7 @@ pub(super) fn render_kpi_header(
         t,
         card_w,
         "NON-PIPED ADOPTION",
-        &t.pct_color(aud.adoption_pct, &truncate(&adopt_val, inner)),
+        &t.pct_color(aud.adoption_pct, &truncate_ansi(&adopt_val, inner)),
         &format!(
             "{} {}",
             t.bar(aud.adoption_pct, 8),
@@ -380,6 +376,85 @@ pub(super) fn render_kpi_header(
     (0..card1.len())
         .map(|i| format!("{} {} {} {}", card1[i], card2[i], card3[i], card4[i]))
         .collect()
+}
+
+/// The figures of the cards one after another, the most important first. None is cut where
+/// a new line has room for it.
+fn compact_figures(
+    t: &Theme,
+    w: usize,
+    stats: &StatsSnapshot,
+    aud: &AuditSummary,
+    ctx: &ContextSnapshot,
+) -> Vec<String> {
+    let net = format!(
+        "{} tok ({:.1}%)",
+        style::fmt_compact_signed(stats.net_saved),
+        stats.net_pct
+    );
+    let adoption = format!(
+        "{}/{} ({:.1}%) +{} piped",
+        aud.adopted,
+        aud.adopted + aud.bypasses,
+        aud.adoption_pct,
+        aud.piped.total()
+    );
+    let context = ctx
+        .by_agent
+        .first()
+        .map(|(a, _, _, tot)| format!("{a}: {} tok", style::fmt_compact(*tot)))
+        .unwrap_or_else(|| "0 tok".into());
+    let misses = stats.misses_count.to_string();
+    let with_bar = |label: &str, pct: f64, value: &str| {
+        let figure = format!("{} {}", t.dim(label), t.pct_color(pct, value));
+        let barred = format!("{figure}  {}", t.bar(pct, 10));
+        if style::visible_width(&barred) + 2 <= w {
+            barred
+        } else {
+            figure
+        }
+    };
+    let figures = [
+        with_bar("Est. net reduction:", stats.net_pct, &net),
+        format!(
+            "{} {}",
+            t.dim("7d:"),
+            t.green(&sparkline(&stats.daily_saved))
+        ),
+        with_bar("Non-piped adoption:", aud.adoption_pct, &adoption),
+        format!("{} {}", t.dim("TRM events:"), stats.events_count),
+        format!(
+            "{} {}",
+            t.dim("Possible misses:"),
+            if stats.misses_count > 0 {
+                t.red(&misses)
+            } else {
+                t.green(&misses)
+            }
+        ),
+        format!(
+            "{} {} tok",
+            t.dim("Waste:"),
+            style::fmt_compact(stats.wasted_tokens)
+        ),
+        format!(
+            "{} {}",
+            t.dim("1-call rg:"),
+            t.green(&stats.turns_saved.to_string())
+        ),
+        format!("{} {}", t.dim("Context:"), t.cyan(&context)),
+    ];
+    let mut lines: Vec<String> = Vec::new();
+    for figure in figures {
+        match lines.last_mut() {
+            Some(line) if style::visible_width(line) + 3 + style::visible_width(&figure) <= w => {
+                line.push_str("   ");
+                line.push_str(&figure);
+            }
+            _ => lines.push(format!("  {figure}")),
+        }
+    }
+    lines
 }
 
 fn make_card(t: &Theme, width: usize, title: &str, line1: &str, line2: &str) -> Vec<String> {
@@ -440,16 +515,4 @@ fn sparkline(values: &[usize]) -> String {
             BARS[idx.min(7)]
         })
         .collect()
-}
-
-pub(super) fn truncate(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let take = max.saturating_sub(1);
-    let prefix: String = s.chars().take(take).collect();
-    format!("{prefix}…")
 }

@@ -223,7 +223,7 @@ fn primary_lock_creates_fresh_private_home_before_locking() {
     let home = env::temp_dir().join(format!("trm_fresh_home_{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     let primary = home.join(".local/share/trm/events.jsonl");
-    let _lock = primary_telemetry_lock_for(&primary, true, false).unwrap();
+    let _lock = primary_telemetry_lock_for(&primary, true, false, Wait::UntilFree).unwrap();
     assert_eq!(
         fs::metadata(primary.parent().unwrap())
             .unwrap()

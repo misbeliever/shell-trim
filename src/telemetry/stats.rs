@@ -2,6 +2,7 @@
 
 use super::store::*;
 use crate::cli::LineRange;
+use crate::json::json_string;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -54,6 +55,25 @@ impl TrimMiss {
     fn config_profile(&self, key: &str) -> Option<&str> {
         super::store::config_profile(&self.cmd, key, self.first_config_profiles.as_ref())
     }
+
+    /// As `trm export` and `trm stats --misses --json` write it, with `path` for its own.
+    pub fn json(&self, path: &str) -> String {
+        let range = self.followup_range.as_deref();
+        format!(
+            "{{\"ts\": {}, \"agent\": {}, \"model\": {}, \"cmd\": {}, \"path\": {}, \"first_mode\": {}, \"followup_mode\": {}, \"followup_range\": {}, \"total_lines\": {}, \"delta_secs\": {}, \"wasted_tokens_est\": {}}}",
+            self.ts,
+            json_string(&self.agent),
+            json_string(&self.model_key),
+            json_string(&self.cmd),
+            json_string(path),
+            json_string(&self.first_mode),
+            json_string(&self.followup_mode),
+            range.map_or_else(|| "null".into(), json_string),
+            self.total_lines,
+            self.delta_secs,
+            self.wasted_tokens,
+        )
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -71,6 +91,22 @@ impl Bucket {
     pub fn outline_drilldown_pct(&self) -> Option<f64> {
         let total = self.drilldowns + self.outline_misses;
         (total > 0).then_some(self.drilldowns as f64 * 100.0 / total as f64)
+    }
+
+    pub fn json(&self) -> String {
+        let drilldown_pct = self
+            .outline_drilldown_pct()
+            .map_or_else(|| "null".into(), |pct| format!("{pct:.1}"));
+        format!(
+            "{{\"reads\": {}, \"raw_tokens_est\": {}, \"out_tokens_est\": {}, \"misses\": {}, \"wasted_tokens_est\": {}, \"drilldowns\": {}, \"outline_misses\": {}, \"outline_drilldown_pct\": {drilldown_pct}}}",
+            self.reads,
+            self.raw_tokens,
+            self.out_tokens,
+            self.misses,
+            self.wasted_tokens,
+            self.drilldowns,
+            self.outline_misses
+        )
     }
 }
 
@@ -600,7 +636,7 @@ fn tally(
 }
 
 /// The tokens saved on each of the last 7 days, oldest first. A call can cost more than it
-/// saves, which counts against its day.
+/// saves, and a trimmed run that was repeated in full is wasted: both count against their day.
 #[derive(Default)]
 struct DailySaved([isize; 7]);
 
@@ -712,7 +748,7 @@ fn compute_stats_with_cache(
     let keep = crate::config::Config::history_days();
     let today = now / DAY_SECS;
     let recent = today.saturating_sub(keep.map_or(RECENT_DAYS, |days| days.min(RECENT_DAYS)));
-    maintain_logs();
+    maintain_logs(Wait::UntilFree);
     summarize_days(recent, now, usual_window, model_cache);
     if let Some(days) = keep {
         expire_records(today.saturating_sub(days));
@@ -756,16 +792,9 @@ fn compute_stats_with_cache(
         ..StatsSnapshot::default()
     };
     let mut rows = tally(&events, events.len(), now, reread_window_secs, &mut snap);
-    let mut daily = DailySaved::default();
-    for event in &events {
-        daily.add(now, event.ts, event.raw_tokens, event.out_tokens);
-    }
-    for (day, totals) in history.totals {
-        // Of a day known only as a whole: it goes where most of it lies
-        let noon = day * DAY_SECS + DAY_SECS / 2;
+    for (_, totals) in history.totals {
         for (group, counts) in totals {
             if wanted(&group.agent, &group.model_key) {
-                daily.add(now, noon, counts.raw_tokens, counts.out_tokens);
                 rows.entry(group).or_default().add(&counts);
             }
         }
@@ -774,8 +803,6 @@ fn compute_stats_with_cache(
         return StatsLoad::EmptyFiltered;
     }
     let (total_raw_bytes, total_out_bytes) = add_up(&rows, &mut snap);
-
-    snap.daily_saved = daily.bars();
 
     snap.recent_misses.reverse();
     snap.recent_events = events
@@ -841,12 +868,51 @@ pub fn load_snapshot_with_cache(
     since_secs: Option<u64>,
     model_cache: &mut ModelTimelineCache,
 ) -> StatsSnapshot {
-    let cutoff = since_secs.map(|d| now_secs().saturating_sub(d));
+    let now = now_secs();
+    let cutoff = since_secs.map(|d| now.saturating_sub(d));
     let window = crate::config::Config::load().reread_window_secs;
-    match compute_stats_with_cache(cutoff, None, None, window, true, false, model_cache) {
+    let load = compute_stats_with_cache(cutoff, None, None, window, true, false, model_cache);
+    let mut snap = match load {
         StatsLoad::Ready { snap, .. } => *snap,
         _ => StatsSnapshot::default(),
+    };
+    snap.daily_saved = saved_by_day(now, window);
+    snap
+}
+
+/// The net tokens saved on each of the last 7 days, oldest first, whatever window is shown.
+fn saved_by_day(now: u64, reread_window_secs: u64) -> Vec<usize> {
+    let history = read_history(Query {
+        cutoff: Some(now.saturating_sub(7 * DAY_SECS)),
+        detail_from: 0,
+        lookback: 0,
+    });
+    let mut events: Vec<Event> = history
+        .events
+        .iter()
+        .flat_map(|events| events.iter())
+        .filter(|event| now.saturating_sub(event.ts) < 7 * DAY_SECS)
+        .cloned()
+        .collect();
+    events.sort_by_key(|event| event.ts);
+    let mut daily = DailySaved::default();
+    for event in &events {
+        daily.add(now, event.ts, event.raw_tokens, event.out_tokens);
     }
+    let mut retries = StatsSnapshot::default();
+    tally(&events, events.len(), now, reread_window_secs, &mut retries);
+    for miss in &retries.misses {
+        daily.add(now, miss.ts, 0, miss.wasted_tokens);
+    }
+    for (day, totals) in history.totals {
+        // Of a day known only as a whole: it goes where most of it lies
+        let noon = day * DAY_SECS + DAY_SECS / 2;
+        for counts in totals.values() {
+            let spent = counts.out_tokens + counts.wasted_tokens;
+            daily.add(now, noon, counts.raw_tokens, spent);
+        }
+    }
+    daily.bars()
 }
 
 pub fn load_report_stats(cutoff: Option<u64>) -> (StatsSnapshot, Vec<Event>) {
@@ -900,7 +966,8 @@ impl ModelTimelineCache {
                 continue;
             }
             let modified = f[5].split_once('.').and_then(|(secs, nanos)| {
-                let since = Duration::new(secs.parse().ok()?, nanos.parse().ok()?);
+                let nanos = nanos.parse().ok().filter(|n| *n < 1_000_000_000)?;
+                let since = Duration::new(secs.parse().ok()?, nanos);
                 SystemTime::UNIX_EPOCH.checked_add(since)
             });
             let (Ok(len), Ok(offset), Ok(current_ts)) = (f[3].parse(), f[4].parse(), f[6].parse())
@@ -911,6 +978,8 @@ impl ModelTimelineCache {
                 .chunks(3)
                 .map(|c| Some((c[0].parse().ok()?, c[1].to_string(), c[2].to_string())))
                 .collect::<Option<SessionModelTimeline>>()
+                // Saved by a version that took a placeholder for a model: read it again
+                .filter(|timeline| timeline.iter().all(|(_, _, model)| names_a_model(model)))
             else {
                 continue;
             };
@@ -975,8 +1044,12 @@ impl ModelTimelineCache {
 
 fn enrich_models_from_sessions(events: &mut [Event], cache: &mut ModelTimelineCache) {
     let home = crate::config::Config::home_dir();
-    let saved = home.join(".cache/trm/model-timelines-v1");
-    enrich_models_with(&home, &saved, events, cache);
+    enrich_models_with(&home, &model_cache_path(), events, cache);
+}
+
+/// Where the timelines are saved between runs. They name sessions and transcripts.
+pub(super) fn model_cache_path() -> PathBuf {
+    crate::config::Config::home_dir().join(".cache/trm/model-timelines-v1")
 }
 
 fn enrich_models_with(
@@ -1222,8 +1295,7 @@ fn scan_model_timeline_line(line: &[u8], entry: &mut CachedModelTimeline) {
         entry.current_provider = Some(p.to_lowercase());
     }
     if let Some(m) = find_json_str_value_bytes(line, b"\"model\"")
-        && !m.is_empty()
-        && m != "unknown"
+        && names_a_model(&m)
     {
         let (prov, model) = if let Some((p, rest)) = m.split_once('/') {
             (
@@ -1248,6 +1320,11 @@ fn scan_model_timeline_line(line: &[u8], entry: &mut CachedModelTimeline) {
             entry.timeline.push((entry.current_ts, prov, model));
         }
     }
+}
+
+/// Claude Code writes `<synthetic>` for messages that it made itself.
+fn names_a_model(model: &str) -> bool {
+    !model.is_empty() && model != "unknown" && !model.starts_with('<')
 }
 
 fn find_file_containing(dir: &std::path::Path, needle: &str) -> Option<PathBuf> {

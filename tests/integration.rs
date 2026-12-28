@@ -30,6 +30,9 @@ mod scripts;
 mod search;
 #[path = "integration/telemetry.rs"]
 mod telemetry;
+#[cfg(unix)]
+#[path = "integration/ui.rs"]
+mod ui;
 
 mod common;
 use common::{trm_bin, trm_command};

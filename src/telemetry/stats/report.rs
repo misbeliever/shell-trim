@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
 use crate::cli::StatsOptions;
+use crate::json::json_string;
 use crate::style::{self, Cell, Theme};
 
 use super::{
-    Bucket, StatsLoad, compute_stats, fmt_age, fmt_num, now_secs, pct, primary_log_path,
-    repeated_operations, repeated_read_overlap, reset_logs, short_path,
+    Bucket, StatsLoad, StatsSnapshot, compute_stats, fmt_age, fmt_num, now_secs, pct,
+    primary_log_path, repeated_operations, repeated_read_overlap, reset_logs, short_path,
 };
 
 pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
@@ -24,21 +25,18 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         opts.recommend,
         opts.recommend || opts.misses,
     ) {
+        StatsLoad::EmptyLog | StatsLoad::EmptyFiltered if opts.json => {
+            let groups = groups_json(opts, &StatsSnapshot::default());
+            outln!("{{\"events\":0,\"gross_saved_tokens\":0,\"net_saved_tokens\":0{groups}}}");
+            return Ok(());
+        }
         StatsLoad::EmptyLog => {
-            if opts.json {
-                outln!("{{\"events\":0,\"gross_saved_tokens\":0,\"net_saved_tokens\":0}}");
-            } else {
-                outln!("No telemetry recorded yet ({}).", lp.display());
-                outln!("Run 'trm read <file>' to start tracking savings.");
-            }
+            outln!("No telemetry recorded yet ({}).", lp.display());
+            outln!("Run 'trm read <file>' to start tracking savings.");
             return Ok(());
         }
         StatsLoad::EmptyFiltered => {
-            if opts.json {
-                outln!("{{\"events\":0,\"gross_saved_tokens\":0,\"net_saved_tokens\":0}}");
-            } else {
-                outln!("No events in selected window/filter.");
-            }
+            outln!("No events in selected window/filter.");
             return Ok(());
         }
         StatsLoad::Ready {
@@ -71,15 +69,16 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                 .map_or_else(|| "null".into(), |n| format!("{n:.1}"))
         );
         let turn_json = turns.as_ref().map_or_else(String::new, |summary| {
-            let overlap_json = overlaps.iter().flatten().take(10).map(|(path, overlap)| {
+            let overlap_json = overlaps.iter().flatten().take(OVERLAP_ROWS).map(|(path, overlap)| {
                 format!("{{\"path\":{},\"overlapping_reads\":{},\"overlapping_lines\":{},\"early_overlapping_lines\":{}}}",
-                    crate::json::json_string(path), overlap.overlapping_reads,
+                    json_string(path), overlap.overlapping_reads,
                     overlap.overlapping_lines, overlap.early_overlapping_lines)
             }).collect::<Vec<_>>().join(",");
-            format!(",\"turn_savings\":{},\"repeated_read_overlap_basis\":\"requested_ranges\",\"repeated_read_overlap\":[{overlap_json}]", summary.json())
+            format!(",\"turn_savings\":{},\"repeated_read_overlap_basis\":\"requested_ranges\",\"repeated_read_overlap_total\":{},\"repeated_read_overlap\":[{overlap_json}]", summary.json(), overlaps.as_ref().map_or(0, Vec::len))
         });
+        let groups_json = groups_json(opts, &snap);
         outln!(
-            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"repeated_line_reads\":{},\"repeated_line_tokens\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}}}",
+            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"repeated_line_reads\":{},\"repeated_line_tokens\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}{groups_json}}}",
             snap.events_count,
             total_raw_bytes,
             total_out_bytes,
@@ -250,7 +249,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         if snap.misses.is_empty() && unlisted.is_none() {
             outln!("  None detected.");
         } else {
-            for m in snap.misses.iter().rev().take(20) {
+            for m in snap.misses.iter().rev().take(MISS_ROWS) {
                 let mut followup = m.followup_mode.clone();
                 if m.cmd == "read" {
                     let range = m.followup_range.as_deref().unwrap_or("full");
@@ -268,6 +267,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                     m.wasted_tokens
                 );
             }
+            note_more(snap.misses.len(), MISS_ROWS)?;
             if let Some(note) = unlisted {
                 outln!("  {note}");
             }
@@ -282,7 +282,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             let rows: Vec<Vec<Cell>> = turns
                 .leaks
                 .iter()
-                .take(5)
+                .take(LEAK_ROWS)
                 .map(|&(index, remaining, impact)| {
                     let miss = &snap.misses[index];
                     vec![
@@ -302,6 +302,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             for line in style::render_table(&theme, &headers, &rows) {
                 outln!("{line}");
             }
+            note_more(turns.leaks.len(), LEAK_ROWS)?;
         }
         if let Some(overlaps) = overlaps.filter(|rows| !rows.is_empty()) {
             print_title(&theme, "Requested-range overlap in the same session")?;
@@ -311,7 +312,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             );
             let rows: Vec<Vec<Cell>> = overlaps
                 .iter()
-                .take(10)
+                .take(OVERLAP_ROWS)
                 .map(|(path, overlap)| {
                     vec![
                         path_cell(&theme, path),
@@ -330,11 +331,12 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             for line in style::render_table(&theme, &headers, &rows) {
                 outln!("{line}");
             }
+            note_more(overlaps.len(), OVERLAP_ROWS)?;
         }
         let repeated = repeated_operations(&events);
         if !repeated.is_empty() {
             print_title(&theme, "Repeated operations by output tokens")?;
-            let top = &repeated[..repeated.len().min(10)];
+            let top = &repeated[..repeated.len().min(REPEATED_ROWS)];
             let rows: Vec<Vec<Cell>> = top
                 .iter()
                 .map(|op| {
@@ -361,6 +363,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             for line in style::render_table(&theme, &headers, &rows) {
                 outln!("{line}");
             }
+            note_more(repeated.len(), REPEATED_ROWS)?;
             let mut tips: Vec<&str> = Vec::new();
             for tip in top.iter().filter_map(|op| op.suggestion) {
                 if !tips.contains(&tip) {
@@ -425,6 +428,71 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// How many rows of a list are printed.
+const MISS_ROWS: usize = 20;
+const LEAK_ROWS: usize = 5;
+const OVERLAP_ROWS: usize = 10;
+const REPEATED_ROWS: usize = 10;
+
+/// Say below a list of at most `shown` rows how many it left out.
+fn note_more(total: usize, shown: usize) -> Result<(), String> {
+    if total > shown {
+        outln!("  {} more not shown", total - shown);
+    }
+    Ok(())
+}
+
+/// What `-a`, `-m`, `-l`, `--misses` and `--recommend` add to the JSON, as further fields.
+fn groups_json(opts: &StatsOptions, snap: &StatsSnapshot) -> String {
+    let mut out = String::new();
+    for (wanted, name, buckets) in [
+        (opts.by_agent, "by_agent", &snap.by_agent),
+        (opts.by_model, "by_model", &snap.by_model),
+        (opts.by_lang, "by_lang", &snap.by_lang),
+    ] {
+        if wanted {
+            let rows: Vec<String> = buckets
+                .iter()
+                .map(|(key, bucket)| format!("{}:{}", json_string(key), bucket.json()))
+                .collect();
+            out.push_str(&format!(",\"{name}\":{{{}}}", rows.join(",")));
+        }
+    }
+    if opts.misses {
+        let rows: Vec<String> = snap.misses.iter().map(|m| m.json(&m.path)).collect();
+        out.push_str(&format!(",\"misses\":[{}]", rows.join(",")));
+    }
+    if opts.recommend {
+        let report = &snap.recommendations;
+        for (name, items) in [
+            ("recommendations", &report.actions),
+            ("working_well", &report.working_well),
+        ] {
+            let rows: Vec<String> = items
+                .iter()
+                .map(|item| {
+                    let next = item.next_step.as_deref();
+                    format!(
+                        "{{\"title\":{},\"evidence\":{},\"next_step\":{}}}",
+                        json_string(&item.title),
+                        json_string(&item.evidence),
+                        next.map_or_else(|| "null".into(), json_string)
+                    )
+                })
+                .collect();
+            out.push_str(&format!(",\"{name}\":[{}]", rows.join(",")));
+        }
+        for (name, items) in [
+            ("collecting", &report.collecting),
+            ("trial_results", &report.completed),
+        ] {
+            let rows: Vec<String> = items.iter().map(|item| json_string(item)).collect();
+            out.push_str(&format!(",\"{name}\":[{}]", rows.join(",")));
+        }
+    }
+    out
 }
 
 fn print_bucket_table(

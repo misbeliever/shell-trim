@@ -2,7 +2,10 @@ use std::fs;
 
 use crate::config::Config;
 use crate::install::{Agent, CLAUDE_HOOK_SCRIPT, HookRun, agents, claude_hook_state};
-use crate::style::Theme;
+use crate::style::{Theme, escape_controls, truncate_chars};
+
+/// A file that is no config at all would fill the screen.
+const MAX_PROBLEMS: usize = 10;
 
 fn rule_status(agent: &str, path: &std::path::Path) -> &'static str {
     use crate::install::{RuleBlock, rule_block_state};
@@ -226,29 +229,51 @@ pub fn run() -> Result<(), String> {
     outln!("\n{}", t.bold("Config & Telemetry:"));
     let cfg_path = Config::path();
     let cfg = Config::load();
-    if cfg_path.exists() {
-        outln!(
-            "  [{}] config: {} (outline>{}L, rg max={}/{})",
-            t.green("ok "),
-            cfg_path.display(),
-            cfg.outline_lines,
-            cfg.rg_max_total,
-            cfg.rg_per_file
-        );
-    } else {
-        outln!(
-            "  [{}] config: defaults (outline>{}L, rg max={}/{}) — optional {}",
+    let values = format!(
+        "outline>{}L, rg max={}/{}",
+        cfg.outline_lines, cfg.rg_max_total, cfg.rg_per_file
+    );
+    match Config::problems() {
+        Ok(Some(problems)) => {
+            let badge = if problems.is_empty() {
+                t.green("ok ")
+            } else {
+                t.amber("fix")
+            };
+            outln!("  [{badge}] config: {} ({values})", cfg_path.display());
+            for problem in problems.iter().take(MAX_PROBLEMS) {
+                let problem = escape_controls(problem);
+                let problem = truncate_chars(&problem, 200).unwrap_or(problem);
+                outln!("        {problem}");
+            }
+            if problems.len() > MAX_PROBLEMS {
+                outln!("        and {} more", problems.len() - MAX_PROBLEMS);
+            }
+        }
+        Ok(None) => outln!(
+            "  [{}] config: defaults ({values}) — optional {}",
             t.dim("def"),
-            cfg.outline_lines,
-            cfg.rg_max_total,
-            cfg.rg_per_file,
             cfg_path.display()
-        );
+        ),
+        Err(_) if cfg_path.starts_with(&home) && !Config::has_home() => outln!(
+            "  [{}] config: defaults ({values}), because HOME names no folder",
+            t.amber("fix")
+        ),
+        Err(error) => outln!(
+            "  [{}] config: {} cannot be read, so its settings have no effect: {error}",
+            t.amber("fix"),
+            cfg_path.display()
+        ),
     }
 
-    let log_path = home.join(".local/share/trm/events.jsonl");
+    let log_path = crate::telemetry::primary_log_path();
     let lines = crate::telemetry::recorded_events();
-    if lines > 0 || log_path.exists() {
+    if log_path.starts_with(&home) && !Config::has_home() {
+        outln!(
+            "  [{}] telemetry: nothing is recorded, because HOME names no folder",
+            t.dim("---")
+        );
+    } else if lines > 0 || log_path.exists() {
         outln!(
             "  [{}] telemetry: {} ({lines} events)",
             t.green("ok "),

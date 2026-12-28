@@ -1,13 +1,14 @@
 use crate::style::Theme;
 use crate::telemetry;
 
-use super::render::{join_columns, truncate};
-use crate::style::wrap_words;
+use super::render::join_columns;
+use crate::style::{truncate_ansi, wrap_words};
 
 pub(super) struct RecommendationView {
     pub(super) selected: usize,
-    pub(super) detail_scroll: usize,
+    pub(super) scroll: usize,
     pub(super) show_detail: bool,
+    pub(super) wide: bool,
     pub(super) viewport: usize,
 }
 
@@ -53,27 +54,24 @@ pub(super) fn recommendation_detail_lines(
     detail
 }
 
-pub(super) fn page_down_offset(offset: usize, content_lines: usize, viewport: usize) -> usize {
-    offset
-        .saturating_add(10)
-        .min(content_lines.saturating_sub(viewport))
-}
-
+/// Returns the steps of the scroll that move only the details, before the whole tab moves.
 pub(super) fn render_recommendations_tab(
     t: &Theme,
     w: usize,
     view: RecommendationView,
     report: &telemetry::RecommendationReport,
     body: &mut Vec<String>,
-) {
+) -> usize {
     let RecommendationView {
         selected,
-        detail_scroll,
+        scroll,
         show_detail,
+        wide,
         viewport,
     } = view;
+    let mut inner = 0;
     let selected = selected.min(report.actions.len().saturating_sub(1));
-    if w >= 108 {
+    if wide {
         let list_w = (w / 3).clamp(32, 44);
         let detail_w = w.saturating_sub(list_w + 3);
         let mut list = vec![t.bold(&format!("Recommendations ({})", report.actions.len()))];
@@ -86,7 +84,7 @@ pub(super) fn render_recommendations_tab(
             } else {
                 " ".to_string()
             };
-            let title = truncate(&rec.title, list_w.saturating_sub(4));
+            let title = truncate_ansi(&rec.title, list_w.saturating_sub(4));
             let title = if idx == selected {
                 t.cyan(&title)
             } else {
@@ -94,7 +92,6 @@ pub(super) fn render_recommendations_tab(
             };
             list.push(format!(" {marker} {title}"));
         }
-        append_working_well(t, &mut list, &report.working_well, list_w);
 
         let detail = report
             .actions
@@ -102,13 +99,14 @@ pub(super) fn render_recommendations_tab(
             .map(|rec| recommendation_detail_lines(t, rec, detail_w))
             .unwrap_or_else(|| vec![t.dim("No recommendation selected.")]);
         let visible_list: Vec<String> = list.into_iter().skip(selected).take(viewport).collect();
-        let detail_scroll = detail_scroll.min(detail.len().saturating_sub(viewport));
+        inner = detail.len().saturating_sub(viewport);
         let visible_detail: Vec<String> = detail
             .into_iter()
-            .skip(detail_scroll)
+            .skip(scroll.min(inner))
             .take(viewport)
             .collect();
         body.extend(join_columns(&visible_list, &visible_detail, list_w, 3));
+        append_working_well(t, body, &report.working_well, w);
     } else if show_detail && let Some(rec) = report.actions.get(selected) {
         body.push(t.bold(&format!(
             "Recommendation {}/{}",
@@ -129,7 +127,7 @@ pub(super) fn render_recommendations_tab(
             } else {
                 " ".to_string()
             };
-            let title = truncate(&rec.title, w.saturating_sub(5));
+            let title = truncate_ansi(&rec.title, w.saturating_sub(5));
             let title = if idx == selected {
                 t.cyan(&title)
             } else {
@@ -153,6 +151,7 @@ pub(super) fn render_recommendations_tab(
             body.extend(wrap_words(trial, w.saturating_sub(2)));
         }
     }
+    inner
 }
 
 fn append_working_well(
