@@ -7,9 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::{JsonParser, JsonValue};
 
-use super::codex::{Output, Saved, extract_codex_cmds, extract_codex_output};
+use super::codex::{self, Output, Saved, extract_codex_cmds, extract_codex_output};
 use super::matching::{count_calls, has_hook};
 use super::{AuditBucket, BypassSample, Call, Calls, End, OutputTotals, mark_counted};
+
+/// A command, and an id that every copy of its call has, if the row gives one.
+pub(super) type Found = (Option<String>, String);
 
 pub(super) type ScanSessionsResult = (
     BTreeMap<String, AuditBucket>,
@@ -110,8 +113,8 @@ pub(super) fn scan_sessions_with_cache(
         }
     } else {
         let dirs: &[(&str, PathBuf)] = &[
-            ("codex", home_path.join(".codex").join("sessions")),
-            ("claude", home_path.join(".claude").join("projects")),
+            ("codex", crate::config::codex_home().join("sessions")),
+            ("claude", crate::config::claude_home().join("projects")),
             ("copilot", home_path.join(".copilot").join("session-state")),
             ("pi", home_path.join(".pi").join("agent").join("sessions")),
         ];
@@ -317,19 +320,19 @@ fn scan_file(
             let complete = buf.ends_with(b"\n");
             let line_bytes = buf.strip_suffix(b"\n").unwrap_or(buf);
             let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
-            if let Ok(line) = std::str::from_utf8(line_bytes) {
-                scan_audit_line(
-                    agent,
-                    line,
-                    exclude_undated,
-                    session_id.as_deref(),
-                    &mut cached.context,
-                    &mut cached.entries,
-                );
-                if agent == "codex" {
-                    let output = extract_codex_output(line, cached.context.ts);
-                    cached.outputs.extend(output);
-                }
+            // A stray byte in a tool's output does not undo the rest of the row
+            let line = String::from_utf8_lossy(line_bytes);
+            scan_audit_line(
+                agent,
+                &line,
+                exclude_undated,
+                session_id.as_deref(),
+                &mut cached.context,
+                &mut cached.entries,
+            );
+            if agent == "codex" {
+                let output = extract_codex_output(&line, cached.context.ts);
+                cached.outputs.extend(output);
             }
             if complete {
                 cached.complete_offset += n as u64;
@@ -366,13 +369,25 @@ fn scan_audit_line(
     context: &mut Context,
     entries: &mut Vec<(Option<String>, Call)>,
 ) {
-    if let Some(m) = extract_json_string_field(line, "\"model\"")
+    // Most rows run nothing, and finding that out is much faster than parsing them
+    let row = may_run_commands(agent, line)
+        .then(|| JsonParser::parse(line).ok())
+        .flatten();
+    // What a row that ran a command says itself, before anything in the text of its calls
+    let own = |key: &str| Some(row.as_ref()?.get(key)?.as_str()?.to_string());
+    let model = row.as_ref().and_then(|row| {
+        let model = row.get("message")?.get("model")?.as_str()?;
+        Some(model.to_string())
+    });
+    if let Some(m) = model.or_else(|| extract_json_string_field(line, "\"model\""))
         && !m.is_empty()
     {
         context.model = m;
     }
     let mut timed = false;
-    if let Some(ts_str) = extract_json_string_field(line, "\"timestamp\"")
+    if let Some(ts_str) = own("timestamp")
+        .or_else(|| own("created_at"))
+        .or_else(|| extract_json_string_field(line, "\"timestamp\""))
         .or_else(|| extract_json_string_field(line, "\"created_at\""))
     {
         if let Some(secs) = parse_iso8601_utc(&ts_str) {
@@ -382,37 +397,30 @@ fn scan_audit_line(
             context.ts = None;
         }
     }
-
-    // Claude names the session on each row; the path says it for the others
-    let mut row_session = None;
-    // Only Claude's calls are read with their IDs
-    let anonymous = |cmds: Vec<String>| cmds.into_iter().map(|cmd| (None, cmd)).collect();
-    let cmds: Vec<(Option<String>, String)> = match agent {
-        "agy" | "antigravity" => anonymous(extract_antigravity_cmds(line)),
-        "codex" => anonymous(extract_codex_cmds(line, &mut context.saved)),
-        "claude" => {
-            for (id, end) in extract_claude_ends(line) {
-                let known = context.ends.entry(id).or_insert(end);
-                *known = end.min(*known);
-            }
-            let (session, cmds) = extract_claude_cmds(line);
-            row_session = session;
-            cmds
+    if agent == "claude" {
+        for (id, end) in extract_claude_ends(line) {
+            let known = context.ends.entry(id).or_insert(end);
+            *known = end.min(*known);
         }
-        "copilot" => anonymous(extract_copilot_cmds(line)),
-        "pi" => anonymous(extract_pi_cmds(line)),
+    }
+
+    let Some(row) = &row else {
+        return;
+    };
+    let cmds = match agent {
+        "agy" | "antigravity" => extract_antigravity_cmds(row),
+        "codex" => extract_codex_cmds(row, &mut context.saved),
+        "claude" => extract_claude_cmds(row),
+        "copilot" => extract_copilot_cmds(row),
+        "pi" => extract_pi_cmds(row),
         _ => Vec::new(),
     };
 
-    if cmds.is_empty() {
-        return;
-    }
-
-    // Claude records the working folder on each line; other agents do not
-    let cwd = (agent == "claude")
-        .then(|| extract_json_string_field(line, "\"cwd\""))
-        .flatten();
-    let session = row_session.or_else(|| session_id.map(str::to_string));
+    // Claude records its session and the working folder on each line. The path says the
+    // session for others, and nothing says the folder
+    let of_claude = |key| own(key).filter(|value| agent == "claude" && !value.is_empty());
+    let cwd = of_claude("cwd");
+    let session = of_claude("sessionId").or_else(|| session_id.map(str::to_string));
     for (id, cmd) in cmds {
         let call = Call {
             agent: agent.to_string(),
@@ -430,66 +438,84 @@ fn scan_audit_line(
     }
 }
 
-fn extract_antigravity_cmds(line: &str) -> Vec<String> {
-    if !line.contains("\"run_command\"") {
-        return Vec::new();
+/// Whether a row can hold a shell command, by the words every such row has.
+fn may_run_commands(agent: &str, line: &str) -> bool {
+    match agent {
+        "agy" | "antigravity" => line.contains("\"run_command\""),
+        "codex" => codex::may_run_commands(line),
+        "claude" => line.contains("\"Bash\"") && line.contains("\"tool_use\""),
+        "copilot" => line.contains("\"tool.execution_start\""),
+        "pi" => line.contains("\"toolCall\"") && line.contains("\"bash\""),
+        _ => false,
     }
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while let Some(idx) = line[pos..].find("\"CommandLine\"") {
-        let abs = pos + idx + "\"CommandLine\"".len();
-        if let Some((val, next_pos)) = parse_json_value_after_colon(line, abs) {
-            // Antigravity sometimes double-quotes the string inside CommandLine
-            let unquoted = val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(&val)
-                .to_string();
-            out.push(unquoted);
-            pos = next_pos;
-        } else {
-            break;
-        }
-    }
-    out
 }
 
-/// The session one transcript row names, and its Bash commands with their call IDs. Claude
-/// stores a call again in `api-request-blob` rows, and a resumed session copies rows.
-fn extract_claude_cmds(line: &str) -> (Option<String>, Vec<(Option<String>, String)>) {
-    if !line.contains("\"Bash\"") || !line.contains("\"tool_use\"") {
-        return (None, Vec::new());
+/// Every object in `value`, however deep, in the order written.
+fn objects<'a>(value: &'a JsonValue, found: &mut Vec<&'a JsonValue>) {
+    match value {
+        JsonValue::Object(entries) => {
+            found.push(value);
+            for (_, value) in entries {
+                objects(value, found);
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                objects(item, found);
+            }
+        }
+        _ => {}
     }
-    let row = JsonParser::parse(line).ok();
-    let session = row
-        .as_ref()
-        .and_then(|row| row.get("sessionId")?.as_str())
-        .filter(|session| !session.is_empty())
-        .map(str::to_string);
-    let calls: Vec<_> = row
-        .as_ref()
-        .and_then(|row| row.get("message")?.get("content")?.as_array())
-        .into_iter()
-        .flatten()
-        .filter(|item| {
-            let is = |key, value| item.get(key).and_then(|v| v.as_str()) == Some(value);
-            is("type", "tool_use") && is("name", "Bash")
+}
+
+/// The objects of a row whose `keys` have these values.
+fn matching<'a>(row: &'a JsonValue, keys: &[(&str, &[&str])]) -> Vec<&'a JsonValue> {
+    let mut found = Vec::new();
+    objects(row, &mut found);
+    found.retain(|object| {
+        keys.iter().all(|(key, values)| {
+            let value = object.get(key).and_then(JsonValue::as_str);
+            value.is_some_and(|value| values.contains(&value))
         })
-        .collect();
-    // A row of another shape has no ids to tell calls apart
-    if calls.is_empty() {
-        let cmds = extract_all_command_fields(line);
-        return (session, cmds.into_iter().map(|cmd| (None, cmd)).collect());
+    });
+    found
+}
+
+fn extract_antigravity_cmds(row: &JsonValue) -> Vec<Found> {
+    let mut found = Vec::new();
+    objects(row, &mut found);
+    found
+        .into_iter()
+        .filter_map(|object| object.get("CommandLine")?.as_str())
+        .map(|cmd| (None, without_second_quotes(cmd)))
+        .collect()
+}
+
+/// Antigravity sometimes writes the command as JSON inside the JSON.
+fn without_second_quotes(cmd: &str) -> String {
+    if let Ok(JsonValue::Str(decoded)) = JsonParser::parse(cmd) {
+        return decoded;
     }
-    let cmds = calls
+    // Or only puts quotes around it. A quote between them is the command's own
+    cmd.strip_prefix('"')
+        .and_then(|cmd| cmd.strip_suffix('"'))
+        .filter(|cmd| !cmd.contains('"'))
+        .unwrap_or(cmd)
+        .to_string()
+}
+
+/// Claude stores a call again in `api-request-blob` rows and a subagent's calls also in the
+/// `progress` rows of its parent, and a resumed session copies rows: the ids tell. They are
+/// read wherever a row holds the call.
+fn extract_claude_cmds(row: &JsonValue) -> Vec<Found> {
+    matching(row, &[("type", &["tool_use"]), ("name", &["Bash"])])
         .into_iter()
         .filter_map(|call| {
             let cmd = call.get("input")?.get("command")?.as_str()?;
-            let id = call.get("id").and_then(|v| v.as_str());
+            let id = call.get("id").and_then(JsonValue::as_str);
             Some((id.map(str::to_string), cmd.to_string()))
         })
-        .collect();
-    (session, cmds)
+        .collect()
 }
 
 /// The calls that ended, if this row says so, and when. A call moved to the background gets
@@ -587,59 +613,32 @@ fn claude_notice_id(line: &str) -> Option<(String, Vec<String>)> {
     Some((row.get("timestamp")?.as_str()?.to_string(), vec![id]))
 }
 
-fn extract_copilot_cmds(line: &str) -> Vec<String> {
-    if !line.contains("\"tool.execution_start\"") {
-        return Vec::new();
-    }
-    if !(line.contains("\"toolName\":\"bash\"")
-        || line.contains("\"toolName\":\"shell\"")
-        || line.contains("\"toolName\":\"powershell\""))
-    {
-        return Vec::new();
-    }
-    extract_all_command_fields(line)
+fn extract_copilot_cmds(row: &JsonValue) -> Vec<Found> {
+    let tools: &[&str] = &["bash", "shell", "powershell"];
+    matching(row, &[("toolName", tools)])
+        .into_iter()
+        .filter_map(|call| {
+            let cmd = call.get("arguments")?.get("command")?.as_str()?;
+            Some((copied_id(row, call.get("toolCallId"), cmd), cmd.to_string()))
+        })
+        .collect()
 }
 
-fn extract_pi_cmds(line: &str) -> Vec<String> {
-    if !line.contains("\"toolCall\"") || !line.contains("\"bash\"") {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while let Some(idx) = line[pos..].find("\"type\":\"toolCall\"") {
-        let start = pos + idx;
-        // Find next `"name"` and verify it's `"bash"` before extracting `"command"`
-        let window_end = (start + 4096).min(line.len());
-        let mut slice_end = window_end;
-        while slice_end > start && !line.is_char_boundary(slice_end) {
-            slice_end -= 1;
-        }
-        let slice = &line[start..slice_end];
-        if slice.contains("\"name\":\"bash\"")
-            && let Some(cmd_idx) = slice.find("\"command\"")
-            && let Some((val, _)) =
-                parse_json_value_after_colon(slice, cmd_idx + "\"command\"".len())
-        {
-            out.push(val);
-        }
-        pos = start + "\"type\":\"toolCall\"".len();
-    }
-    out
+fn extract_pi_cmds(row: &JsonValue) -> Vec<Found> {
+    matching(row, &[("type", &["toolCall"]), ("name", &["bash"])])
+        .into_iter()
+        .filter_map(|call| {
+            let cmd = call.get("arguments")?.get("command")?.as_str()?;
+            Some((copied_id(row, call.get("id"), cmd), cmd.to_string()))
+        })
+        .collect()
 }
 
-fn extract_all_command_fields(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while let Some(idx) = line[pos..].find("\"command\"") {
-        let abs = pos + idx + "\"command\"".len();
-        if let Some((val, next_pos)) = parse_json_value_after_colon(line, abs) {
-            out.push(val);
-            pos = next_pos;
-        } else {
-            break;
-        }
-    }
-    out
+/// An id for a call that a branched session copies. Some models number the calls of each
+/// session from zero, so only the same command at the same time is the same call.
+fn copied_id(row: &JsonValue, id: Option<&JsonValue>, cmd: &str) -> Option<String> {
+    let time = row.get("timestamp")?.as_str()?;
+    Some(format!("{} {time} {cmd}", id?.as_str()?))
 }
 
 pub(super) fn extract_json_string_field(line: &str, key_quoted: &str) -> Option<String> {

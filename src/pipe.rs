@@ -26,10 +26,13 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     stdin.read_to_end(&mut raw_bytes_vec).map_err(read_failed)?;
     let raw_bytes = raw_bytes_vec.len();
 
-    let raw_str = String::from_utf8_lossy(&raw_bytes_vec).into_owned();
+    // Read as text, lines that differ only in such bytes would look the same
+    let Ok(raw_str) = std::str::from_utf8(&raw_bytes_vec) else {
+        return pass_through(opts, &raw_bytes_vec, io::empty(), false);
+    };
     let total_lines = raw_str.lines().count().max(1);
 
-    let (rendered, kind, eff_mode) = trim_piped(&raw_str, opts);
+    let (rendered, kind, eff_mode) = trim_piped(raw_str, opts);
     let (out_bytes, final_mode) = if rendered.len() >= raw_bytes {
         crate::output::write(&raw_bytes_vec)?;
         (raw_bytes, "raw")

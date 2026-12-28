@@ -7,9 +7,7 @@ use crate::repo_preferences::git_dir;
 use crate::telemetry;
 
 use super::imports::{imported_files, is_blank, read_lossy};
-use super::{
-    MIN_SHARED_BLOCK_BYTES, McpServerConfig, McpTransport, RuleItem, RuleOverlap, SkillItem,
-};
+use super::{Homes, MIN_SHARED_BLOCK_BYTES, RuleItem, RuleOverlap, SkillItem};
 
 pub(super) fn repo_ancestors(cwd: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -30,11 +28,11 @@ pub(super) fn repo_ancestors(cwd: &Path) -> Vec<PathBuf> {
 const AGENTS_SKILLS_READERS: &[&str] = &["agy", "codex", "cursor", "copilot", "pi"];
 
 /// Whether a file with this label and these readers belongs in the requested view.
-fn in_view<F: Fn(&str) -> bool>(want_agent: &F, label: &str, readers: &[&str]) -> bool {
+pub(super) fn in_view<F: Fn(&str) -> bool>(want_agent: &F, label: &str, readers: &[&str]) -> bool {
     want_agent(label) || readers.iter().any(|agent| want_agent(agent))
 }
 
-fn add_readers(readers: &mut Vec<&'static str>, more: &[&'static str]) {
+pub(super) fn add_readers(readers: &mut Vec<&'static str>, more: &[&'static str]) {
     for agent in more {
         if !readers.contains(agent) {
             readers.push(agent);
@@ -45,7 +43,7 @@ fn add_readers(readers: &mut Vec<&'static str>, more: &[&'static str]) {
 /// The project instructions Claude Code loads, which it reads in place of `AGENTS.md`. They
 /// can be in any folder from the working directory up; a blank file is not one of them.
 fn claude_instructions(
-    home: &Path,
+    homes: &Homes,
     ancestors: &[PathBuf],
     nested: Option<&NestedWorktree>,
 ) -> Vec<PathBuf> {
@@ -56,7 +54,7 @@ fn claude_instructions(
             let path = dir.join(file);
             if path.is_file()
                 && (!around || file == "CLAUDE.local.md")
-                && !is_own_file(home, &path)
+                && !is_own_file(homes, &path)
                 && !is_blank_file(&path)
             {
                 files.push(path);
@@ -110,11 +108,10 @@ fn pi_file(dir: &Path) -> Option<&'static str> {
         .find(|file| dir.join(file).is_file())
 }
 
-/// Whether this is your own `~/.claude/CLAUDE.md`, which is not a project file.
-fn is_own_file(home: &Path, path: &Path) -> bool {
+/// Whether this is your own `CLAUDE.md`, in Claude Code's folder, which is not a project file.
+fn is_own_file(homes: &Homes, path: &Path) -> bool {
     // Compare real folders: either path can go through a link
-    path.ends_with("CLAUDE.md")
-        && path.parent().map(real_path) == Some(real_path(&home.join(".claude")))
+    path.ends_with("CLAUDE.md") && path.parent().map(real_path) == Some(real_path(&homes.claude))
 }
 
 fn real_path(path: &Path) -> PathBuf {
@@ -167,7 +164,7 @@ struct RuleCandidate {
 }
 
 pub(super) fn scan_rules<F>(
-    home: &Path,
+    homes: &Homes,
     ancestors: &[PathBuf],
     want_agent: &F,
     include_blocks: bool,
@@ -175,19 +172,18 @@ pub(super) fn scan_rules<F>(
 where
     F: Fn(&str) -> bool,
 {
+    let home = &homes.user;
     // Codex and Pi read one file in their home folder too. Codex passes over an empty override
     let has_text = |path: &Path| read_lossy(path).is_some_and(|text| !text.trim().is_empty());
-    let codex_file = if has_text(&home.join(".codex/AGENTS.override.md")) {
-        ".codex/AGENTS.override.md"
-    } else {
-        ".codex/AGENTS.md"
-    };
+    let codex_file = Some(homes.codex.join("AGENTS.override.md"))
+        .filter(|path| has_text(path))
+        .unwrap_or_else(|| homes.codex.join("AGENTS.md"));
     let pi_folder = home.join(".pi/agent");
     let pi_path = pi_folder.join(pi_file(&pi_folder).unwrap_or("AGENTS.md"));
     let mut candidates: Vec<RuleCandidate> = [
-        ("codex", home.join(codex_file)),
+        ("codex", codex_file),
         ("agy", home.join(".gemini/config/GEMINI.md")),
-        ("claude", home.join(".claude/CLAUDE.md")),
+        ("claude", homes.claude.join("CLAUDE.md")),
         ("copilot", home.join(".copilot/copilot-instructions.md")),
         ("pi", pi_path),
     ]
@@ -205,7 +201,7 @@ where
         &mut candidates,
     );
     let nested = NestedWorktree::find(ancestors);
-    let claude_instructions = !claude_instructions(home, ancestors, nested.as_ref()).is_empty();
+    let claude_instructions = !claude_instructions(homes, ancestors, nested.as_ref()).is_empty();
     for dir in folders_up(ancestors) {
         let in_project = ancestors.iter().any(|a| a == dir);
         for file in [
@@ -218,7 +214,7 @@ where
         ] {
             let path = dir.join(file);
             // Your own one is already listed
-            if file == ".claude/CLAUDE.md" && is_own_file(home, &path) {
+            if file == ".claude/CLAUDE.md" && is_own_file(homes, &path) {
                 continue;
             }
             let mut readers = instruction_readers(dir, file, claude_instructions);
@@ -353,16 +349,10 @@ pub(super) fn rule_overlaps(rules: &[RuleItem]) -> Vec<RuleOverlap<'_>> {
 /// Whether a file in a rules folder is loaded when a session starts. Antigravity discards one
 /// without a valid `trigger`, and loads all but `always_on` later or on request.
 fn is_startup_rule(content: &str, reader: &str) -> bool {
-    let value = |key: &str| {
-        let mut lines = extract_frontmatter(content)?.lines();
-        let value = lines.find_map(|line| line.trim().strip_prefix(key))?;
-        let value = value.split(" #").next().unwrap_or(value).trim();
-        Some(value.trim_matches(['"', '\'']))
-    };
     if reader == "agy" {
-        return value("trigger:") == Some("always_on");
+        return frontmatter_value(content, "trigger").as_deref() == Some("always_on");
     }
-    !value("alwaysApply:").is_some_and(|v| v.eq_ignore_ascii_case("false"))
+    !frontmatter_value(content, "alwaysApply").is_some_and(|v| v.eq_ignore_ascii_case("false"))
 }
 
 fn collect_dir_files(
@@ -517,10 +507,15 @@ struct FoundSkill<'a> {
     excluded: bool,
 }
 
-pub(super) fn scan_skills<F>(home: &Path, ancestors: &[PathBuf], want_agent: &F) -> SkillScanResult
+pub(super) fn scan_skills<F>(
+    homes: &Homes,
+    ancestors: &[PathBuf],
+    want_agent: &F,
+) -> SkillScanResult
 where
     F: Fn(&str) -> bool,
 {
+    let home = &homes.user;
     // Cursor also loads the Claude and Codex skill folders
     let mut dirs: Vec<(&str, &'static [&'static str], String, PathBuf)> = [
         ("agents", AGENTS_SKILLS_READERS, "~/.agents"),
@@ -542,6 +537,23 @@ where
         (agent, readers, source.to_string(), root)
     })
     .into();
+    // Codex and Claude Code can be told to use another folder. Cursor still reads the usual one
+    for (agent, folder) in [("codex", &homes.codex), ("claude", &homes.claude)] {
+        let usual = home.join(format!(".{agent}"));
+        if *folder == usual {
+            continue;
+        }
+        if let Some(dir) = dirs.iter_mut().find(|(known, ..)| *known == agent) {
+            (dir.0, dir.1) = ("cursor", &["cursor"]);
+        }
+        let readers: &[_] = if agent == "codex" {
+            &["codex"]
+        } else {
+            &["claude"]
+        };
+        let source = folder.to_string_lossy().into_owned();
+        dirs.push((agent, readers, source, folder.join("skills")));
+    }
     let mut disabled_plugins = Vec::new();
     if want_agent("agy") {
         let overrides = load_agy_plugin_overrides(home);
@@ -584,7 +596,7 @@ where
             if !path.is_file() {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&path) else {
+            let Some(content) = read_lossy(&path) else {
                 continue;
             };
             let folder = entry.file_name().to_string_lossy().into_owned();
@@ -686,6 +698,7 @@ where
 }
 
 pub(super) fn skill_parts(content: &str) -> Option<(&str, &str)> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let rest = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))?;
@@ -699,314 +712,91 @@ pub(super) fn skill_parts(content: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn extract_frontmatter(content: &str) -> Option<&str> {
-    skill_parts(content).map(|(frontmatter, _)| frontmatter)
+/// The value of a top-level key as YAML reads it, in the forms that skills and rules use.
+fn frontmatter_value(content: &str, key: &str) -> Option<String> {
+    let (frontmatter, _) = skill_parts(content)?;
+    let mut lines = frontmatter.lines();
+    // An indented key belongs to the one above it
+    let first = lines.find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?;
+    let first = first.trim();
+    // Indented lines go on with the value
+    let more: Vec<&str> = lines
+        .take_while(|line| line.starts_with([' ', '\t']) || line.trim().is_empty())
+        .collect();
+    let header = without_comment(first);
+    if let Some(options) = header.strip_prefix(['>', '|'])
+        && options.chars().all(|c| matches!(c, '+' | '-' | '0'..='9'))
+    {
+        return Some(if header.starts_with('>') {
+            folded(more.into_iter())
+        } else {
+            let lines: Vec<&str> = more.iter().map(|line| line.trim()).collect();
+            lines.join("\n").trim().to_string()
+        });
+    }
+    let text = folded(std::iter::once(first).chain(more.iter().copied()));
+    if text.starts_with('"')
+        && let Some((value, _)) = JsonParser::parse_string_at(&text, 0)
+    {
+        return Some(value);
+    }
+    if let Some(quoted) = text.strip_prefix('\'') {
+        // A quote inside is written twice
+        let parts = quoted.replace("''", "\0");
+        let value = parts.split('\'').next().unwrap_or(&parts);
+        return Some(value.replace('\0', "'"));
+    }
+    let plain = folded(std::iter::once(first).chain(more).map(without_comment));
+    // Quotes are left only around text with an escape that is not read here
+    Some(plain.trim_matches('"').to_string())
 }
 
+/// A plain value up to a comment, which has a blank before it.
+fn without_comment(line: &str) -> &str {
+    let mut before = ' ';
+    let comment = line.char_indices().find(|&(_, c)| {
+        let opens = c == '#' && before.is_whitespace();
+        before = c;
+        opens
+    });
+    comment.map_or(line, |(at, _)| &line[..at]).trim()
+}
+
+/// Lines as one: a line end is a blank, and an empty line is a line end.
+fn folded<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    let mut text = String::new();
+    let mut empty = 0;
+    for line in lines.map(str::trim) {
+        if line.is_empty() {
+            empty += 1;
+            continue;
+        }
+        if !text.is_empty() {
+            match empty {
+                0 => text.push(' '),
+                _ => text.extend(std::iter::repeat_n('\n', empty)),
+            }
+        }
+        text.push_str(line);
+        empty = 0;
+    }
+    text
+}
+
+/// A skill's name and description, and whether the agent can load it unasked.
 pub(super) fn parse_skill_frontmatter(
     content: &str,
     fallback_name: &str,
 ) -> (String, String, bool) {
-    let Some(fm) = extract_frontmatter(content) else {
-        return (fallback_name.to_string(), String::new(), true);
-    };
-    let mut name = fallback_name.to_string();
-    let mut desc = String::new();
-    let mut model_invocable = true;
-    let lines: Vec<&str> = fm.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("name:") {
-            let v = val.trim().trim_matches('"').trim_matches('\'');
-            if !v.is_empty() {
-                name = v.to_string();
-            }
-        } else if let Some(val) = trimmed
-            .strip_prefix("disable-model-invocation:")
-            .or_else(|| trimmed.strip_prefix("disable_model_invocation:"))
-        {
-            if val.trim().eq_ignore_ascii_case("true") {
-                model_invocable = false;
-            }
-        } else if let Some(val) = trimmed.strip_prefix("model_invocation:") {
-            if val.trim().eq_ignore_ascii_case("false") {
-                model_invocable = false;
-            }
-        } else if let Some(val) = trimmed.strip_prefix("description:") {
-            let first = val.trim();
-            if matches!(first, ">" | ">-" | "|" | "|-") {
-                let mut parts = Vec::new();
-                while i + 1 < lines.len() {
-                    let next = lines[i + 1];
-                    if next.starts_with(' ') || next.starts_with('\t') || next.trim().is_empty() {
-                        if !next.trim().is_empty() {
-                            parts.push(next.trim());
-                        }
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                desc = parts.join(" ");
-            } else {
-                desc = first.trim_matches('"').trim_matches('\'').to_string();
-            }
-        }
-        i += 1;
-    }
-    (name, desc, model_invocable)
-}
-
-pub(super) fn scan_mcp_configs<F>(
-    home: &Path,
-    ancestors: &[PathBuf],
-    want_agent: &F,
-) -> Vec<McpServerConfig>
-where
-    F: Fn(&str) -> bool,
-{
-    let mut json_files: Vec<(&'static str, Vec<&'static str>, PathBuf)> = [
-        ("agy", ".gemini/config/mcp_config.json"),
-        ("agy", ".gemini/antigravity/mcp_config.json"),
-        ("claude", ".claude.json"),
-        ("claude", ".claude/settings.json"),
-        ("cursor", ".cursor/mcp.json"),
-        ("copilot", ".copilot/mcp-config.json"),
-        ("pi", ".pi/agent/mcp.json"),
-    ]
-    .map(|(agent, file)| (agent, vec![agent], home.join(file)))
-    .into();
-    for dir in ancestors {
-        json_files.push(("repo", vec!["claude", "copilot"], dir.join(".mcp.json")));
-        json_files.push(("repo", vec!["cursor"], dir.join(".cursor/mcp.json")));
-    }
-    json_files.sort_by_key(|(agent, readers, _)| !in_view(want_agent, agent, readers));
-
-    let mut out: Vec<McpServerConfig> = Vec::new();
-    // The servers in `out` that each file defines
-    let mut seen_files: BTreeMap<PathBuf, std::ops::Range<usize>> = BTreeMap::new();
-
-    for (agent, readers, path) in json_files {
-        if !path.is_file() {
-            continue;
-        }
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        // One file, one owner: run from home, `~/.cursor/mcp.json` is also a project path
-        if let Some(servers) = seen_files.get(&canon) {
-            for server in &mut out[servers.clone()] {
-                add_readers(&mut server.readers, &readers);
-            }
-            continue;
-        }
-        if !in_view(want_agent, agent, &readers) {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let first = out.len();
-        parse_mcp_json(agent, &path.to_string_lossy(), &raw, &mut out);
-        for server in &mut out[first..] {
-            server.readers = readers.clone();
-        }
-        seen_files.insert(canon, first..out.len());
-    }
-
-    if want_agent("codex") {
-        let codex_toml = home.join(".codex/config.toml");
-        if codex_toml.is_file()
-            && let Ok(raw) = fs::read_to_string(&codex_toml)
-        {
-            parse_codex_mcp_toml(&codex_toml.to_string_lossy(), &raw, &mut out);
-        }
-    }
-
-    out
-}
-
-pub(super) fn parse_mcp_json(agent: &str, source: &str, raw: &str, out: &mut Vec<McpServerConfig>) {
-    let Ok(root) = JsonParser::parse(raw) else {
-        return;
-    };
-    let Some(servers) = root.get("mcpServers").and_then(|v| v.as_object()) else {
-        return;
-    };
-    for (name, cfg) in servers {
-        if cfg.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
-            continue;
-        }
-        if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
-            let args: Vec<String> = cfg
-                .get("args")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let env: Vec<(String, String)> = cfg
-                .get("env")
-                .and_then(|v| v.as_object())
-                .map(|pairs| {
-                    pairs
-                        .iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            out.push(McpServerConfig {
-                agent: agent.to_string(),
-                readers: Vec::new(),
-                name: name.clone(),
-                source: source.to_string(),
-                transport: McpTransport::Stdio {
-                    command: cmd.to_string(),
-                    args,
-                    env,
-                },
-            });
-        } else if let Some(url) = cfg
-            .get("url")
-            .or_else(|| cfg.get("serverUrl"))
-            .and_then(|v| v.as_str())
-        {
-            out.push(McpServerConfig {
-                agent: agent.to_string(),
-                readers: Vec::new(),
-                name: name.clone(),
-                source: source.to_string(),
-                transport: McpTransport::Remote {
-                    url: url.to_string(),
-                },
-            });
-        }
-    }
-}
-
-pub(super) fn parse_codex_mcp_toml(source: &str, raw: &str, out: &mut Vec<McpServerConfig>) {
-    let mut current_name: Option<String> = None;
-    let mut command: Option<String> = None;
-    let mut args: Vec<String> = Vec::new();
-    let mut url: Option<String> = None;
-    let mut disabled = false;
-
-    let mut flush = |name: &mut Option<String>,
-                     cmd: &mut Option<String>,
-                     args: &mut Vec<String>,
-                     url: &mut Option<String>,
-                     disabled: &mut bool| {
-        if let Some(srv_name) = name.take()
-            && !*disabled
-        {
-            if let Some(c) = cmd.take() {
-                out.push(McpServerConfig {
-                    agent: "codex".to_string(),
-                    readers: vec!["codex"],
-                    name: srv_name,
-                    source: source.to_string(),
-                    transport: McpTransport::Stdio {
-                        command: c,
-                        args: std::mem::take(args),
-                        env: Vec::new(),
-                    },
-                });
-            } else if let Some(u) = url.take() {
-                out.push(McpServerConfig {
-                    agent: "codex".to_string(),
-                    readers: vec!["codex"],
-                    name: srv_name,
-                    source: source.to_string(),
-                    transport: McpTransport::Remote { url: u },
-                });
-            }
-        }
-        *cmd = None;
-        args.clear();
-        *url = None;
-        *disabled = false;
-    };
-
-    for raw_line in raw.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let hdr = line[1..line.len() - 1].trim();
-            if let Some(rest) = hdr.strip_prefix("mcp_servers.") {
-                if !rest.contains('.') {
-                    flush(
-                        &mut current_name,
-                        &mut command,
-                        &mut args,
-                        &mut url,
-                        &mut disabled,
-                    );
-                    current_name = Some(rest.trim_matches('"').trim_matches('\'').to_string());
-                }
-            } else {
-                flush(
-                    &mut current_name,
-                    &mut command,
-                    &mut args,
-                    &mut url,
-                    &mut disabled,
-                );
-            }
-            continue;
-        }
-        if current_name.is_none() {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        match key {
-            "command" => command = Some(val.trim_matches('"').trim_matches('\'').to_string()),
-            "url" => url = Some(val.trim_matches('"').trim_matches('\'').to_string()),
-            "enabled" if val == "false" => disabled = true,
-            "args" => args = parse_toml_string_array(val),
-            _ => {}
-        }
-    }
-    flush(
-        &mut current_name,
-        &mut command,
-        &mut args,
-        &mut url,
-        &mut disabled,
-    );
-}
-
-fn parse_toml_string_array(val: &str) -> Vec<String> {
-    let inner = val.trim().trim_start_matches('[').trim_end_matches(']');
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut esc = false;
-    for ch in inner.chars() {
-        if esc {
-            cur.push(ch);
-            esc = false;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == '\\' && q == '"' {
-                esc = true;
-            } else if ch == q {
-                quote = None;
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        }
-    }
-    out
+    let value = |key: &str| frontmatter_value(content, key);
+    let is = |key: &str, flag: &str| value(key).is_some_and(|v| v.eq_ignore_ascii_case(flag));
+    let name = value("name").filter(|name| !name.is_empty());
+    let user_only = is("disable-model-invocation", "true")
+        || is("disable_model_invocation", "true")
+        || is("model_invocation", "false");
+    (
+        name.unwrap_or_else(|| fallback_name.to_string()),
+        value("description").unwrap_or_default(),
+        !user_only,
+    )
 }

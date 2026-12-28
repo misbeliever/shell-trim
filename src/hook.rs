@@ -455,13 +455,9 @@ fn should_wrap(seg: &str, surely: bool) -> bool {
     if !seg.starts_with(program.as_str()) || crate::cli::has_trm_flag(args) {
         return false;
     }
-    let first = args.first().map(String::as_str);
     match program.as_str() {
         "git" => crate::git_cmd::shortens(args),
-        "cargo" => {
-            matches!(first, Some("build" | "test" | "check" | "clippy"))
-                && crate::cargo_cmd::filters(args)
-        }
+        "cargo" => crate::cargo_cmd::streams(args) && crate::cargo_cmd::filters(args),
         "swift" => crate::swift::filters(program, args),
         "rg" => crate::search::shortens_rg(args),
         // A native `--max` is grep's own `--max-count`, which is not on this list either

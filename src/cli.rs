@@ -9,7 +9,7 @@ use file_args::{
     expand_home_path, native_cat, parse_cat_alias, parse_head_tail_alias, parse_read,
     parse_sed_alias,
 };
-use search::parse_search;
+use search::{is_trm_limit, parse_search};
 
 pub use reports::{
     AuditOptions, ExportOptions, InspectOptions, ReportSince, StatsOptions, UiOptions,
@@ -314,7 +314,8 @@ STATS OPTIONS:
 
 AUDIT OPTIONS:
   -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: 7d)
-      --agent <name>     filter to one agent (codex, agy, claude, copilot, pi, cursor)
+      --agent <name>     filter to one agent (codex, claude, agy, copilot, pi;
+                         with --context also cursor, agents, repo)
   -m, --by-model         show adoption breakdown by agent/model
   -b, --bypasses         list recent bypassed rg/ls/find/git/build commands
   -j, --json             output audit as JSON

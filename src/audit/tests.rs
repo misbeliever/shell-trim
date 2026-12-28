@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 
-use super::matching::{HookEvents, assign, hooked_segments};
-use super::shell::{Goes, classify_shell_command, explicit_trm_telemetry_cmd, output_goes};
-use super::{Call, Calls, End, ReadCmdKind, mark_counted};
+use super::matching::{HookEvents, assign, count_calls, hooked_segments};
+use super::shell::{Goes, classify_shell_command, explicit_trm_telemetry_cmd, read_command};
+use super::{AuditBucket, Call, Calls, End, ReadCmdKind, mark_counted};
 
 #[test]
 fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
@@ -45,14 +45,11 @@ fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
     }
 
     // Executable-token classification: `trm cargo test swift_fixture` is cargo, not swift
-    assert_eq!(
-        explicit_trm_telemetry_cmd(ReadCmdKind::TrmBuild, "trm cargo test swift_fixture"),
-        Some("cargo")
-    );
-    assert_eq!(
-        explicit_trm_telemetry_cmd(ReadCmdKind::TrmBuild, "trm swift test"),
-        Some("swift")
-    );
+    let tool =
+        |cmd: &str| explicit_trm_telemetry_cmd(ReadCmdKind::TrmBuild, &read_command(cmd).words);
+    assert_eq!(tool("trm cargo test swift_fixture"), Some("cargo"));
+    assert_eq!(tool("trm swift test"), Some("swift"));
+    assert_eq!(tool("A=\"b c\" trm swift test"), Some("swift"));
 }
 
 #[test]
@@ -344,6 +341,12 @@ tail() { note tail "$1"; return "$RC"; }
     );
 }
 
+/// Where a command's stdout and stderr go.
+fn output_goes(cmd: &str) -> (Goes, Goes) {
+    let read = read_command(cmd);
+    (read.stdout, read.stderr)
+}
+
 /// Bash itself says where each redirect sends output: a function prints one word to stdout
 /// and one to stderr, and the files are read afterwards.
 #[test]
@@ -568,7 +571,6 @@ fn a_case_inside_a_substitution_is_left_unclassified() {
     for cmd in [
         "trm cargo test -- $(case x in x) printf smoke | head -n 1;; esac)",
         "trm cargo test -- $(echo a; case x in x) echo b;; esac)",
-        "trm cargo test -- `case x in x) echo b;; esac`",
         "trm cargo test -- $(a | case x in x) echo b;; esac)",
         // An unquoted `case` anywhere in a substitution: left out rather than guessed
         "trm cargo test -- $(rg case src | head -n 1)",
@@ -577,8 +579,9 @@ fn a_case_inside_a_substitution_is_left_unclassified() {
     ] {
         assert_eq!(found(cmd), 0, "{cmd}");
     }
-    // Quoted, or outside a substitution, the word is ordinary
+    // Quoted, or outside a substitution, the word is ordinary. A backtick ends at the next one
     for cmd in [
+        "trm cargo test -- `case x in x) echo b;; esac`",
         "trm cargo test -- $(echo 'case x in x) y;; esac')",
         "trm cargo test -- $(echo \"case\")",
         "trm cargo test case",
@@ -1247,4 +1250,225 @@ fn heredoc_bodies_are_not_counted_as_commands() {
             .collect();
         assert_eq!(found, counted, "{command:?}");
     }
+}
+
+/// What the audit counts for one command that no hook changed.
+fn counted(cmd: &str) -> AuditBucket {
+    let call = Call {
+        agent: "codex".into(),
+        ts: None,
+        timed: false,
+        end: None,
+        recent: true,
+        counted: true,
+        model: String::new(),
+        cmd: cmd.into(),
+        cwd: None,
+        sessions: Vec::new(),
+    };
+    let mut agents = BTreeMap::new();
+    count_calls(
+        &[call],
+        &HookEvents::new(),
+        &mut agents,
+        &mut BTreeMap::new(),
+        &mut Vec::new(),
+        &mut BTreeMap::new(),
+    );
+    agents.remove("codex").unwrap_or_default()
+}
+
+/// A command the hook puts through `trm` saves with it or misses a saving without it, and
+/// both or neither: the audit and the hook ask the same questions.
+#[test]
+fn the_audit_agrees_with_the_hook_on_what_trm_shortens() {
+    let tools: &[(&str, &[&str])] = &[
+        (
+            "git",
+            &[
+                "status",
+                "status -s",
+                "status -v",
+                "status --porcelain",
+                "diff",
+                "diff --stat",
+                "diff -p HEAD",
+                "diff --cached",
+                "diff --name-only",
+                "diff HEAD -- src",
+                "diff --word-diff",
+                "diff --color=always",
+                "show",
+                "show HEAD",
+                "show --stat",
+                "show HEAD:src/a.rs",
+                "log",
+                "log -5",
+                "log -p",
+                "log --oneline",
+                "log --format=%H",
+                "log --graph",
+                "-C sub diff",
+                "-C sub status",
+                "-C sub show HEAD",
+                "--no-pager diff",
+                "-c a=b diff",
+                "commit -m x",
+                "add .",
+                "push",
+                "branch",
+                "stash list",
+                "blame a",
+                "--version",
+                "diff --raw",
+                "diff -U0",
+            ],
+        ),
+        (
+            "cargo",
+            &[
+                "test",
+                "test --quiet",
+                "test -- --nocapture",
+                "test a -- --list",
+                "test --no-run",
+                "build",
+                "build --release",
+                "check",
+                "clippy -- -D warnings",
+                "+nightly test",
+                "run",
+                "fmt",
+                "tree",
+                "doc",
+                "test --message-format json",
+                "build -v",
+                "test --help",
+                "bench",
+                "nextest run",
+                "fmt --check",
+                "b",
+                "c",
+            ],
+        ),
+        (
+            "swift",
+            &[
+                "build",
+                "build -c release",
+                "test",
+                "test --list-tests",
+                "test --filter A",
+                "build --show-bin-path",
+                "run",
+                "package describe",
+                "test --help",
+            ],
+        ),
+        ("swiftc", &["a.swift", "-parse a.swift"]),
+        (
+            "rg",
+            &[
+                "foo",
+                "foo src",
+                "-n foo",
+                "-i foo src",
+                "--files",
+                "--files src",
+                "-l foo",
+                "-c foo",
+                "--json foo",
+                "--version",
+                "-0 foo",
+                "-A3 foo",
+                "-tjs foo",
+                "--raw foo",
+                "-e a -e b src",
+                "--count-matches foo",
+                "-o foo",
+                "--heading foo",
+                "-q foo",
+                "-r x foo",
+                "--stats foo",
+                "'a b' src",
+                "--files-with-matches foo",
+                "-U foo",
+            ],
+        ),
+        (
+            "find",
+            &[
+                ".",
+                "src -name '*.rs'",
+                "src -print0",
+                "src -ls",
+                "src -name a -print",
+                "src -type f",
+                ". -delete",
+                ". -exec rm {} ;",
+                "src -maxdepth 1",
+                "src -printf %p",
+                "a b",
+                "src -newer a",
+                "-L src",
+                "src -quit",
+                "src -empty",
+            ],
+        ),
+        (
+            "ls",
+            &[
+                "",
+                "-l",
+                "-la",
+                "-la src",
+                "-la a b",
+                "-1",
+                "-R",
+                "-lR",
+                "-lh src",
+                "-lt",
+                "-la src/*.rs",
+                "-ld src",
+                "--color=always -l",
+                "-li",
+                "-l --all",
+            ],
+        ),
+        ("cat", &["a", "-n a", "a b"]),
+        ("head", &["a", "-n 5 a", "-5 a"]),
+        ("tail", &["a", "-n 5 a", "-f a"]),
+        ("sed", &["-n 1,5p a"]),
+    ];
+    // The hook starts with none of these, but `trm` shortens them when asked
+    let known = ["cargo fmt --check", "cargo b", "cargo c"];
+    let mut agreed = 0;
+    for (tool, forms) in tools {
+        for form in *forms {
+            for (before, after) in [
+                ("", ""),
+                ("A=1 ", ""),
+                ("", " 2>/dev/null"),
+                ("cd x && ", ""),
+            ] {
+                let cmd = format!("{before}{tool} {form}{after}");
+                let cmd = cmd.trim();
+                let plain = counted(cmd);
+                assert!(plain.adopted() == 0 && plain.trm_exact == 0, "{cmd}");
+                let Some(hooked) = crate::hook::rewrite_shell_command(cmd) else {
+                    // It passes over more words and redirects than an agent has to
+                    if before.is_empty() && after.is_empty() && !known.contains(&cmd) {
+                        assert_eq!(plain.bypasses(), 0, "{cmd}: the hook leaves it alone");
+                    }
+                    continue;
+                };
+                let wrapped = counted(&hooked);
+                assert_eq!(wrapped.bypasses(), 0, "{hooked}");
+                assert_eq!(wrapped.adopted(), plain.bypasses(), "{cmd} as {hooked}");
+                assert_eq!(wrapped.adopted() + wrapped.trm_exact, 1, "{hooked}");
+                agreed += plain.bypasses();
+            }
+        }
+    }
+    assert!(agreed > 50, "{agreed}");
 }

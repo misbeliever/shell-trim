@@ -68,7 +68,7 @@ pub(crate) fn may_shorten_ls(args: &[String]) -> bool {
     ls_form(args).is_some()
 }
 
-/// Whether `trm find` groups what this search prints.
+/// Whether `trm find` shortens the output of this search, as far as its arguments tell.
 pub(crate) fn shortens_find(args: &[String]) -> bool {
     print0_args(args).is_some()
 }

@@ -318,3 +318,20 @@ fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
         assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
     }
 }
+
+#[test]
+fn logs_that_are_not_utf8_keep_lines_that_differ_apart() {
+    let mut input = b"start\n".to_vec();
+    for _ in 0..20 {
+        input.extend(b"open caf\xe9.txt\nopen caf\xe8.txt\nopen caf\xea.txt\n");
+    }
+    input.extend(b"end\n");
+    let mut child = trm_command()
+        .args(["pipe", "--logs"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), &input).unwrap();
+    assert_eq!(child.wait_with_output().unwrap().stdout, input);
+}

@@ -39,9 +39,7 @@ pub fn claude_home() -> PathBuf {
 }
 
 fn agent_home(variable: &str, default: &str) -> PathBuf {
-    env::var_os(variable)
-        .filter(|dir| !dir.is_empty())
-        .map_or_else(|| Config::home_dir().join(default), PathBuf::from)
+    env_path(variable).unwrap_or_else(|| Config::home_dir().join(default))
 }
 
 impl ConfigSnapshot {

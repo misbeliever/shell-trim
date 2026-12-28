@@ -1,49 +1,19 @@
-use std::path::Path;
-
 use super::ReadCmdKind;
-
-pub(super) fn shell_words(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = cmd.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            if ch == '\\' && q == '"' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
-                }
-            } else if ch == q {
-                quote = None;
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-        } else {
-            cur.push(ch);
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
 
 /// One command of a line, as the audit reads it.
 pub(super) struct Classified {
     pub(super) kind: ReadCmdKind,
     pub(super) cmd: String,
+    /// The words the command is given, without its redirects
+    pub(super) words: Vec<String>,
     /// The form of the pipeline it starts, if it is piped into anything
     pub(super) piped: Option<&'static str>,
     /// Its output goes into a file, so `trm` would run the real tool and log nothing
     pub(super) saved: bool,
     /// The agent reads none of the output that `trm` could shorten
     pub(super) unread: bool,
+    /// `trm` prints for it what the tool prints on its own
+    pub(super) same: bool,
 }
 
 /// Where a command's output goes.
@@ -63,42 +33,42 @@ pub(super) enum Goes {
 pub(super) fn classify_shell_command(cmd: &str) -> Vec<Classified> {
     // A heredoc's lines are a command's input, not commands
     let cmd = &without_heredoc_bodies(cmd);
-    if has_case_in_substitution(cmd) {
-        return Vec::new();
-    }
     let mut results = Vec::new();
-    // Split on top-level `&&`, `||`, `;`, `\n` (keeping pipelines intact so we know what's piped!)
-    for stmt in split_shell_statements(cmd) {
-        let stages = pipe_stages(&stmt);
-        let trimmed = stages[0].trim();
-        if trimmed.is_empty() {
+    for stages in split_statements(cmd).unwrap_or_default() {
+        let text = stages[0].trim();
+        let Simple {
+            words,
+            stdout,
+            stderr,
+            reads_file,
+        } = read_command(text);
+        let Some((kind, same)) = classify_words(&words, stdout, reads_file) else {
             continue;
-        }
-        if let Some(kind) = classify_single_command(trimmed) {
-            let piped = (stages.len() > 1).then(|| {
-                if is_trm_kind(kind) {
-                    "trm_first"
-                } else if stages[1..].iter().any(|stage| starts_with_trm(stage)) {
-                    "into_trm"
-                } else {
-                    "native"
-                }
-            });
-            let (stdout, stderr) = output_goes(trimmed);
-            // `trm` shortens a build's messages even if its stdout is thrown away
-            let build = matches!(
-                kind,
-                ReadCmdKind::Cargo | ReadCmdKind::Swift | ReadCmdKind::TrmBuild
-            );
-            results.push(Classified {
-                kind,
-                cmd: trimmed.to_string(),
-                piped,
-                saved: stdout == Goes::File,
-                unread: stdout == Goes::File
-                    || stdout == Goes::Nowhere && !(build && stderr == Goes::Out),
-            });
-        }
+        };
+        let piped = (stages.len() > 1).then(|| {
+            if is_trm_kind(kind) {
+                "trm_first"
+            } else if stages[1..].iter().any(|stage| starts_with_trm(stage)) {
+                "into_trm"
+            } else {
+                "native"
+            }
+        });
+        // `trm` shortens a build's messages even if its stdout is thrown away
+        let build = matches!(
+            kind,
+            ReadCmdKind::Cargo | ReadCmdKind::Swift | ReadCmdKind::TrmBuild
+        );
+        results.push(Classified {
+            kind,
+            cmd: text.to_string(),
+            words,
+            piped,
+            saved: stdout == Goes::File,
+            unread: stdout == Goes::File
+                || stdout == Goes::Nowhere && !(build && stderr == Goes::Out),
+            same,
+        });
     }
     results
 }
@@ -114,17 +84,42 @@ fn is_trm_kind(kind: ReadCmdKind) -> bool {
     )
 }
 
-/// Whether a pipeline stage runs `trm`, after any `NAME=value` words.
+/// The words from the program on, after any `NAME=value`, `env`, `command` and `time`.
+pub(super) fn from_program(words: &[String]) -> &[String] {
+    let before = words
+        .iter()
+        .take_while(|w| is_assignment(w) || matches!(w.as_str(), "env" | "command" | "time"))
+        .count();
+    &words[before..]
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        let name = name.strip_suffix('+').unwrap_or(name);
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// A program's name, whatever folder it is called from.
+pub(super) fn program_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+pub(super) fn is_trm(word: &str) -> bool {
+    matches!(program_name(word), "trm" | "strm")
+}
+
 fn starts_with_trm(stage: &str) -> bool {
-    stage
-        .split_whitespace()
-        .find(|word| !word.contains('='))
-        .and_then(|word| Path::new(word).file_name())
-        .is_some_and(|name| name == "trm" || name == "strm")
+    let words = read_command(stage).words;
+    from_program(&words)
+        .first()
+        .is_some_and(|word| is_trm(word))
 }
 
 /// What to call a piped command in the report.
-pub(super) fn piped_kind(kind: ReadCmdKind, cmd: &str) -> Option<&'static str> {
+pub(super) fn piped_kind(kind: ReadCmdKind, words: &[String]) -> Option<&'static str> {
     Some(match kind {
         ReadCmdKind::Cat => "cat",
         ReadCmdKind::Head => "head",
@@ -138,256 +133,165 @@ pub(super) fn piped_kind(kind: ReadCmdKind, cmd: &str) -> Option<&'static str> {
         ReadCmdKind::Ls => "ls",
         ReadCmdKind::Find => "find",
         ReadCmdKind::Runner(_) => return None,
-        trm => explicit_trm_telemetry_cmd(trm, cmd)?,
+        trm => explicit_trm_telemetry_cmd(trm, words)?,
     })
 }
 
-/// Whether this `trm` call prints what the tool it names would print on its own.
-pub(super) fn runs_exact(cmd: &str) -> bool {
-    let words = shell_words(cmd);
-    let Some(at) = words.iter().position(|word| {
-        Path::new(word)
-            .file_name()
-            .is_some_and(|name| name == "trm" || name == "strm")
-    }) else {
-        return false;
-    };
-    let args = &words[at + 1..];
-    match args.first().map(String::as_str) {
-        Some("cat" | "head" | "tail" | "sed") => true,
-        Some("grep") => matches!(
-            crate::cli::parse(args),
-            Ok(crate::cli::Command::Search(search))
-                if search.max_total.is_none() && search.max_chars.is_none()
-        ),
+/// Whether `trm` shortens what this tool prints when given these arguments. Each wrapper
+/// answers for its own tool, as it does when it runs.
+fn shortens(tool: &str, args: &[String]) -> bool {
+    match tool {
+        "git" => crate::git_cmd::shortens(args),
+        "cargo" => crate::cargo_cmd::filters(args),
+        "swift" | "swiftc" => crate::swift::filters(tool, args),
+        "rg" => crate::search::shortens_rg(args),
+        "find" => crate::fs_cmd::shortens_find(args),
+        // A pattern can stand for several paths, and only one folder is shortened
+        "ls" => {
+            !args.iter().any(|arg| arg.contains(['*', '?', '[', '{']))
+                && crate::fs_cmd::shortens_ls(args)
+        }
         _ => false,
     }
 }
 
+/// Whether `trm` with these arguments prints what the tool they name prints on its own.
+fn trm_prints_the_same(args: &[String]) -> bool {
+    use crate::cli::{Command, ReadMode};
+    // These print a part of a file as the real tool does
+    if matches!(args[0].as_str(), "cat" | "head" | "tail" | "sed") {
+        return true;
+    }
+    let (tool, run) = match crate::cli::parse(args) {
+        Ok(Command::Read(read)) => {
+            return matches!(read.mode, ReadMode::Raw)
+                && read.range.is_none()
+                && read.symbol.is_none()
+                && read.head.is_none()
+                && read.tail.is_none()
+                && read.max_lines.is_none()
+                && read.max_chars.is_none();
+        }
+        Ok(Command::Search(search)) if search.grep => {
+            return !crate::search::limits_grep(&search);
+        }
+        Ok(Command::Search(search)) => return search.raw || !shortens("rg", &search.rg_args),
+        // This asks for the whole history
+        Ok(Command::Git(run)) if run.all && subcommand_is(&run.args, "log") => return true,
+        Ok(Command::Git(run)) => ("git", run),
+        Ok(Command::Cargo(run)) => ("cargo", run),
+        Ok(Command::Swift(tool, run)) => (tool, run),
+        Ok(Command::Ls(run)) => ("ls", run),
+        Ok(Command::Find(run)) => ("find", run),
+        // The help, or the real tool
+        Ok(_) => return true,
+        // A shell variable can stand for what `trm` cannot read here
+        Err(_) => return false,
+    };
+    run.raw || !shortens(tool, &run.args)
+}
+
+fn subcommand_is(git_args: &[String], name: &str) -> bool {
+    let args = crate::cli::git_subcommand_args(git_args);
+    args.first().is_some_and(|first| first == name)
+}
+
 /// Whether the shell looks one of these names up here, so a function of that name runs.
-pub(super) fn runs_by_name(cmd: &str, names: &[&str]) -> bool {
-    shell_words(cmd)
+pub(super) fn runs_by_name(words: &[String], names: &[&str]) -> bool {
+    words
         .iter()
-        .find(|word| !word.contains('=') && *word != "time")
+        .find(|word| !is_assignment(word) && *word != "time")
         .is_some_and(|word| names.contains(&word.as_str()))
 }
 
-/// Whether this `ls` or `trm ls` prints what plain `ls` would: `trm` shortens long listings
-/// of one folder, and nothing that goes into a file.
-pub(super) fn ls_prints_the_same(cmd: &str) -> bool {
-    let words = shell_words(cmd);
-    let Some(at) = words.iter().position(|word| {
-        Path::new(word)
-            .file_name()
-            .is_some_and(|name| name == "ls" || name == "find")
-    }) else {
-        return false;
+/// What a command is, and whether `trm` prints for it what the tool prints on its own.
+/// `None` for one that `trm` has nothing to do with.
+fn classify_words(words: &[String], stdout: Goes, reads_file: bool) -> Option<(ReadCmdKind, bool)> {
+    let [program, args @ ..] = from_program(words) else {
+        return None;
     };
-    if words[at].ends_with("find") {
-        return false;
+    let first = args.first().map(String::as_str);
+    let program = program_name(program);
+    let is_check = |args: &[String]| {
+        matches!(crate::cli::git_subcommand_args(args), [verb, options @ ..]
+            if verb == "diff" && crate::git_cmd::is_diff_check(options))
+    };
+    if is_trm(program) {
+        let kind = match first? {
+            "read" | "cat" | "head" | "tail" | "sed" => ReadCmdKind::TrmRead,
+            "rg" | "grep" => ReadCmdKind::TrmRg,
+            "ls" | "find" => ReadCmdKind::TrmFs,
+            "swift" | "swiftc" | "cargo" => ReadCmdKind::TrmBuild,
+            "git" if is_check(&args[1..]) => ReadCmdKind::GitCheck,
+            "git" => ReadCmdKind::TrmGit,
+            _ => return None,
+        };
+        return Some((kind, trm_prints_the_same(args)));
     }
-    let mut args = Vec::new();
-    let mut rest = words[at + 1..].iter();
-    while let Some(word) = rest.next() {
-        if word.starts_with("2>") {
-            // Where errors go changes nothing; the file may be the next word
-            if word.ends_with('>') {
-                rest.next();
-            }
-        } else if word.contains(['>', '*', '?', '[', '{']) {
-            // Into a file, or a pattern that stands for several paths
+    // `trm` would take its own flags (`--raw`) and not pass them to the tool
+    let same = crate::cli::has_trm_flag(args) || !shortens(program, args);
+    let starts_with =
+        |words: &[&str]| args.len() >= words.len() && args.iter().zip(words).all(|(a, b)| a == b);
+    let kind = match program {
+        "git" if is_check(args) => ReadCmdKind::GitCheck,
+        "git" if !same => ReadCmdKind::Git,
+        "cargo" if !same || crate::cargo_cmd::streams(args) => ReadCmdKind::Cargo,
+        "swift" if matches!(first, Some("build" | "test")) => ReadCmdKind::Swift,
+        "swiftc" => ReadCmdKind::Swift,
+        "pytest" => ReadCmdKind::Runner("pytest"),
+        "python" | "python3" if starts_with(&["-m", "pytest"]) => ReadCmdKind::Runner("pytest"),
+        "go" if first == Some("test") => ReadCmdKind::Runner("go test"),
+        "jest" => ReadCmdKind::Runner("jest"),
+        "vitest" => ReadCmdKind::Runner("vitest"),
+        "npx" if first == Some("jest") => ReadCmdKind::Runner("jest"),
+        "npx" if first == Some("vitest") => ReadCmdKind::Runner("vitest"),
+        "npm" if first == Some("test") || starts_with(&["run", "test"]) => {
+            ReadCmdKind::Runner("npm test")
+        }
+        "phpunit" => ReadCmdKind::Runner("phpunit"),
+        "pest" => ReadCmdKind::Runner("pest"),
+        "ls" => ReadCmdKind::Ls,
+        // Not one that changes files
+        "find"
+            if !args
+                .iter()
+                .any(|a| a == "-delete" || a.starts_with("-exec") || a.starts_with("-ok")) =>
+        {
+            ReadCmdKind::Find
+        }
+        "rg" => ReadCmdKind::Rg,
+        "grep" | "egrep" | "fgrep" if !args.is_empty() => ReadCmdKind::Grep,
+        // With a file to read, and not a copy such as `cat a > b`
+        "cat"
+            if stdout != Goes::File && (reads_file || args.iter().any(|a| !a.starts_with('-'))) =>
+        {
+            ReadCmdKind::Cat
+        }
+        "head" if reads_file || has_file_arg_for_head_tail(args) => ReadCmdKind::Head,
+        "tail" if reads_file || has_file_arg_for_head_tail(args) => ReadCmdKind::Tail,
+        // Only `sed -n ...` file reading (not `sed -i` edits)
+        "sed"
+            if args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-n" | "--quiet" | "--silent"))
+                && !args.iter().any(|a| a.starts_with("-i"))
+                && args.len() >= 3 =>
+        {
+            ReadCmdKind::SedRead
+        }
+        _ => return None,
+    };
+    Some((kind, same))
+}
+
+fn has_file_arg_for_head_tail(rest: &[String]) -> bool {
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-n" || arg == "-c" {
+            args.next();
+        } else if !arg.starts_with('-') {
             return true;
-        } else if !crate::cli::has_trm_flag(std::slice::from_ref(word)) {
-            args.push(word.clone());
         }
-    }
-    !crate::fs_cmd::shortens_ls(&args)
-}
-
-/// The words the command is given: `2>&1`, `> out` and `2>/dev/null` are the shell's.
-fn without_redirects(words: &[String]) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut words = words.iter();
-    while let Some(word) = words.next() {
-        let sign = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
-        if !sign.starts_with(['>', '<']) {
-            kept.push(word.clone());
-        } else if sign.trim_start_matches(['>', '<', '|', '&']).is_empty() {
-            words.next(); // the file is a word of its own
-        }
-    }
-    kept
-}
-
-fn classify_git(words: &[String], wrapped: bool) -> Option<ReadCmdKind> {
-    let args = crate::cli::git_subcommand_args(words);
-    if let [verb, options @ ..] = args
-        && verb == "diff"
-        && crate::git_cmd::is_diff_check(options)
-    {
-        return Some(ReadCmdKind::GitCheck);
-    }
-    if wrapped {
-        return Some(ReadCmdKind::TrmGit);
-    }
-
-    // Keep global Git options out of native adoption tracking. They are only
-    // skipped above to recognize checks. What `trm` prints as Git does misses nothing: the
-    // wrapper says which, as it does for the hook.
-    let args = without_redirects(words);
-    let shortened = matches!(
-        args.first().map(String::as_str),
-        Some("status" | "log" | "diff")
-    ) && !crate::cli::has_trm_flag(&args)
-        && crate::git_cmd::shortens(&args);
-    shortened.then_some(ReadCmdKind::Git)
-}
-
-fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {
-    let tokens: Vec<&str> = cmd.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-
-    // Skip leading env assignments (`FOO=bar`), `env`, `command`, `time`
-    let mut idx = 0;
-    while idx < tokens.len() {
-        let t = tokens[idx];
-        if (t.contains('=') && !t.starts_with('-')) || t == "env" || t == "command" || t == "time" {
-            idx += 1;
-            continue;
-        }
-        break;
-    }
-    if idx >= tokens.len() {
-        return None;
-    }
-
-    let bin = Path::new(tokens[idx])
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(tokens[idx]);
-    let rest = &tokens[idx + 1..];
-
-    if bin == "git" {
-        return classify_git(shell_words(cmd).get(idx + 1..)?, false);
-    }
-    if matches!(bin, "trm" | "strm") && rest.first() == Some(&"git") {
-        return classify_git(shell_words(cmd).get(idx + 2..)?, true);
-    }
-
-    match bin {
-        "trm" | "strm" => match rest.first().copied() {
-            Some("read") | Some("cat") | Some("head") | Some("tail") | Some("sed") => {
-                Some(ReadCmdKind::TrmRead)
-            }
-            Some("rg") | Some("grep") => Some(ReadCmdKind::TrmRg),
-            Some("ls") | Some("find") => Some(ReadCmdKind::TrmFs),
-            Some("swift") | Some("swiftc") | Some("cargo") => Some(ReadCmdKind::TrmBuild),
-            _ => None,
-        },
-        "pytest" => Some(ReadCmdKind::Runner("pytest")),
-        "python" | "python3" if rest.starts_with(&["-m", "pytest"]) => {
-            Some(ReadCmdKind::Runner("pytest"))
-        }
-        "go" if rest.starts_with(&["test"]) => Some(ReadCmdKind::Runner("go test")),
-        "jest" => Some(ReadCmdKind::Runner("jest")),
-        "vitest" => Some(ReadCmdKind::Runner("vitest")),
-        "npx" if rest.starts_with(&["jest"]) => Some(ReadCmdKind::Runner("jest")),
-        "npx" if rest.starts_with(&["vitest"]) => Some(ReadCmdKind::Runner("vitest")),
-        "npm" if rest.starts_with(&["test"]) || rest.starts_with(&["run", "test"]) => {
-            Some(ReadCmdKind::Runner("npm test"))
-        }
-        "phpunit" => Some(ReadCmdKind::Runner("phpunit")),
-        "pest" => Some(ReadCmdKind::Runner("pest")),
-        "ls" => Some(ReadCmdKind::Ls),
-        "find" => {
-            // Ignore mutating find invocations (`-delete`, `-exec`, `-execdir`)
-            let mutating = rest
-                .iter()
-                .any(|t| matches!(*t, "-delete" | "-exec" | "-execdir" | "-ok"));
-            if mutating {
-                None
-            } else {
-                Some(ReadCmdKind::Find)
-            }
-        }
-        "swift" => match rest.first().copied() {
-            Some("build") | Some("test") => Some(ReadCmdKind::Swift),
-            _ => None,
-        },
-        "swiftc" => Some(ReadCmdKind::Swift),
-        "cargo" => match rest.first().copied() {
-            Some("build") | Some("test") | Some("check") | Some("clippy") | Some("b")
-            | Some("c") => Some(ReadCmdKind::Cargo),
-            _ => None,
-        },
-        "rg" => Some(ReadCmdKind::Rg),
-        "grep" | "egrep" | "fgrep" => {
-            if !rest.is_empty() {
-                Some(ReadCmdKind::Grep)
-            } else {
-                None
-            }
-        }
-        "cat" => {
-            // Ignore heredoc / redirection writes like `cat <<EOF > file`
-            if rest
-                .iter()
-                .any(|t| t.starts_with("<<") || matches!(*t, ">" | ">>" | ">|"))
-            {
-                return None;
-            }
-            // Must have at least one non-flag file argument
-            if rest.iter().any(|t| !t.starts_with('-')) {
-                Some(ReadCmdKind::Cat)
-            } else {
-                None
-            }
-        }
-        "head" => {
-            if has_file_arg_for_head_tail(rest) {
-                Some(ReadCmdKind::Head)
-            } else {
-                None
-            }
-        }
-        "tail" => {
-            if has_file_arg_for_head_tail(rest) {
-                Some(ReadCmdKind::Tail)
-            } else {
-                None
-            }
-        }
-        "sed" => {
-            // Only count `sed -n ...` file reading (not `sed -i` edits)
-            let has_n = rest
-                .iter()
-                .any(|t| *t == "-n" || *t == "--quiet" || *t == "--silent");
-            let has_i = rest.iter().any(|t| t.starts_with("-i"));
-            if has_n && !has_i && rest.len() >= 3 {
-                Some(ReadCmdKind::SedRead)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn has_file_arg_for_head_tail(rest: &[&str]) -> bool {
-    let mut i = 0;
-    while i < rest.len() {
-        let t = rest[i];
-        if t == "-n" || t == "-c" {
-            i += 2;
-            continue;
-        }
-        if t.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return true;
     }
     false
 }
@@ -540,8 +444,24 @@ fn heredoc_start(bytes: &[u8], mut at: usize) -> Option<(Heredoc, usize)> {
     if bytes.get(at).is_none_or(|b| b" \t\n;&|<>()".contains(b)) {
         return None;
     }
+    let (word, at, quoted) = read_word(bytes, at);
+    Some((Heredoc { word, quoted, tabs }, at))
+}
+
+/// The word at `at` as bash reads it, where it ends, and whether a part of it was quoted.
+/// What bash would expand stays as written, so a blank in `$(…)` does not end the word.
+fn read_word(bytes: &[u8], mut at: usize) -> (Vec<u8>, usize, bool) {
     let (mut word, mut quoted, mut quote) = (Vec::new(), false, None);
     while let Some(&b) = bytes.get(at) {
+        let in_double = quote == Some(b'"');
+        if matches!(b, b'$' | b'`')
+            && (in_double || quote.is_none())
+            && let Some((end, _)) = nested(bytes, at, in_double)
+        {
+            word.extend_from_slice(&bytes[at..end]);
+            at = end;
+            continue;
+        }
         match quote {
             // `$'…'`, with its escapes decoded
             Some(b'$') if b == b'\'' => quote = None,
@@ -557,7 +477,7 @@ fn heredoc_start(bytes: &[u8], mut at: usize) -> Option<(Heredoc, usize)> {
             }
             Some(_) => word.push(b),
             None if b == b'\'' || b == b'"' => (quote, quoted) = (Some(b), true),
-            None if b == b'$' && bytes.get(at + 1) == Some(&b'\'') => {
+            None if b == b'$' && opens_ansi_quote(bytes, at + 1) => {
                 (quote, quoted) = (Some(b'$'), true);
                 at += 1;
             }
@@ -573,7 +493,7 @@ fn heredoc_start(bytes: &[u8], mut at: usize) -> Option<(Heredoc, usize)> {
         }
         at += 1;
     }
-    Some((Heredoc { word, quoted, tabs }, at))
+    (word, at.min(bytes.len()), quoted)
 }
 
 /// Adds to `word` what the `$'…'` escape whose letter is at `at` stands for, as bash
@@ -626,7 +546,7 @@ fn ansi_escape(bytes: &[u8], at: usize, word: &mut Vec<u8>) -> usize {
 
 /// Whether the quote at `at` opens `$'…'`, where a backslash escapes the next character.
 fn opens_ansi_quote(bytes: &[u8], at: usize) -> bool {
-    if at == 0 || bytes[at - 1] != b'$' {
+    if at == 0 || bytes.get(at) != Some(&b'\'') || bytes[at - 1] != b'$' {
         return false;
     }
     // `\$'…'` is a plain `$`, and `$$'…'` the shell's own number
@@ -635,391 +555,230 @@ fn opens_ansi_quote(bytes: &[u8], at: usize) -> bool {
     backslashes % 2 == 0 && before.last() != Some(&b'$')
 }
 
-fn split_shell_statements(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
+/// The commands of a line, each as the stages of its pipeline. Splits at `&&`, `||`, `;`, `&`
+/// and line ends, and at `|` and `|&`, but not where they are quoted, escaped or inside a
+/// substitution. `None` if a `case` leaves unclear where a substitution ends: leaving such a
+/// call out beats counting it in the wrong place.
+fn split_statements(cmd: &str) -> Option<Vec<Vec<String>>> {
     let bytes = cmd.as_bytes();
+    let mut statements = Vec::new();
+    // The stages before the current one, then that one. Neither starts with blanks
+    let (mut stages, mut stage) = (Vec::new(), Vec::new());
+    let text = |stage: &mut Vec<u8>| String::from_utf8_lossy(&std::mem::take(stage)).into_owned();
+    // Where a `>` or `<` ended: a `|` or `&` right after it belongs to that redirect
+    let mut redirect = None;
+    // Whether a word would start here: only there does a `#` open a comment
+    let mut word_start = true;
     let mut i = 0;
-    let mut in_single = false;
-    let mut ansi = false;
-    let mut in_double = false;
-    let mut nest = Nesting::default();
-
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if ansi && b == b'\\' && i + 1 < bytes.len() {
-                let ch = cmd[i + 1..].chars().next().unwrap();
-                cur.push('\\');
-                cur.push(ch);
-                i += 1 + ch.len_utf8();
-                continue;
+        if let Some((end, clear)) = nested(bytes, i, false) {
+            if !clear {
+                return None;
             }
-            if b == b'\'' {
-                in_single = false;
-            }
-            let ch = cmd[i..].chars().next().unwrap();
-            cur.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                let ch = cmd[i + 1..].chars().next().unwrap();
-                cur.push('\\');
-                cur.push(ch);
-                i += 1 + ch.len_utf8();
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-            let ch = cmd[i..].chars().next().unwrap();
-            cur.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'\'' {
-            in_single = true;
-            ansi = opens_ansi_quote(bytes, i);
-            cur.push('\'');
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_double = true;
-            cur.push('"');
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() {
-            // An escaped separator is an argument's; a backslash at a line end joins lines
-            let next = cmd[i + 1..].chars().next().unwrap();
-            if next == '\n' {
-                cur.push(' ');
-            } else {
-                cur.push('\\');
-                cur.push(next);
-            }
-            i += 1 + next.len_utf8();
-            continue;
-        }
-        // A line that ends in a pipe goes on with the next one: the same scanner decides
-        if b == b'\n' && ends_in_open_pipe(&cur) {
-            cur.push(' ');
-            i += 1;
-            continue;
-        }
-        // Inside a substitution nothing separates commands
-        if matches!(b, b'(' | b')' | b'`') || !nest.top() {
-            nest.feed(b);
-            let ch = cmd[i..].chars().next().unwrap();
-            cur.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        // A comment runs to the end of the line
-        if b == b'#' && (cur.is_empty() || cur.ends_with(char::is_whitespace)) {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // A lone `&` runs the command in the background and starts the next one. Not
-        // `&&`, `|&`, `>&`, `<&` or `&>`, which are parts of other operators
-        if b == b'&' && bytes.get(i + 1) != Some(&b'&') && !part_of_operator(&cur, bytes.get(i + 1))
-        {
-            if !cur.trim().is_empty() {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
-            i += 1;
-            continue;
-        }
-        if b == b';' || b == b'\n' {
-            if !cur.trim().is_empty() {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len()
-            && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
-        {
-            if !cur.trim().is_empty() {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
-            i += 2;
-            continue;
-        }
-        let ch = cmd[i..].chars().next().unwrap();
-        cur.push(ch);
-        i += ch.len_utf8();
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-/// Where a scanner is inside `$(…)`, `(…)`, `<(…)`, `>(…)` or backticks. What stands there
-/// belongs to the substitution, not to the command line around it.
-#[derive(Default)]
-struct Nesting {
-    depth: usize,
-    backtick: bool,
-}
-
-impl Nesting {
-    fn top(&self) -> bool {
-        self.depth == 0 && !self.backtick
-    }
-
-    /// Take in an unquoted, unescaped byte.
-    fn feed(&mut self, b: u8) {
-        match b {
-            b'(' => self.depth += 1,
-            b')' => self.depth = self.depth.saturating_sub(1),
-            b'`' => self.backtick = !self.backtick,
-            _ => {}
-        }
-    }
-}
-
-/// Whether a substitution holds an unquoted `case` or `esac`, or a `;;`. The `)` after a
-/// case pattern closes the pattern, which the scanners do not tell from the
-/// substitution's own, so such a command is left unclassified. That also skips a harmless
-/// `$(rg case src)`: leaving an unclear call out beats counting it in the wrong place.
-fn has_case_in_substitution(cmd: &str) -> bool {
-    let bytes = cmd.as_bytes();
-    let (mut in_single, mut in_double) = (false, false);
-    let mut nest = Nesting::default();
-    let mut word = String::new();
-    let mut i = 0;
-    let mut ansi = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single || in_double {
-            // Quoted text is never a keyword
-            match (in_single, b) {
-                (true, b'\\') if ansi => i += 1,
-                (true, b'\'') => in_single = false,
-                (false, b'\\') => i += 1,
-                (false, b'"') => in_double = false,
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-        let keyword = !nest.top() && matches!(word.as_str(), "case" | "esac");
-        match b {
-            b'\'' | b'"' | b'\\' => {
-                word.push('x');
-                match b {
-                    b'\'' => {
-                        in_single = true;
-                        ansi = opens_ansi_quote(bytes, i);
-                    }
-                    b'"' => in_double = true,
-                    _ => i += 1,
-                }
-            }
-            b'(' | b')' | b'`' | b';' | b'|' | b'&' | b'\n' | b' ' | b'\t' => {
-                if keyword {
-                    return true;
-                }
-                word.clear();
-                // `;;` ends a case branch
-                if b == b';' && bytes.get(i + 1) == Some(&b';') && !nest.top() {
-                    return true;
-                }
-                nest.feed(b);
-            }
-            _ => word.push(b as char),
-        }
-        i += 1;
-    }
-    !nest.top() && matches!(word.as_str(), "case" | "esac")
-}
-
-/// Whether the text so far ends right after a `|` or `|&` that pipes. Looked into only
-/// when it could be, so a long command is not scanned over and over.
-fn ends_in_open_pipe(text: &str) -> bool {
-    if !matches!(text.trim_end().as_bytes().last(), Some(b'|' | b'&')) {
-        return false;
-    }
-    let stages = pipe_stages(text);
-    stages.len() > 1 && stages[stages.len() - 1].trim().is_empty()
-}
-
-/// Whether a `&` after `before` and ahead of `next` belongs to `|&`, `>&`, `<&` or `&>`.
-fn part_of_operator(before: &str, next: Option<&u8>) -> bool {
-    next == Some(&b'>') || before.ends_with(['>', '<']) || ends_in_open_pipe(before)
-}
-
-/// The stages of a pipeline, split at each `|` or `|&` that is not quoted, escaped or part
-/// of `>|`.
-fn pipe_stages(stmt: &str) -> Vec<&str> {
-    let bytes = stmt.as_bytes();
-    let (mut in_single, mut in_double) = (false, false);
-    let (mut stages, mut start, mut i) = (Vec::new(), 0, 0);
-    // Where the last `>` that redirects stood: an escaped or quoted one is text
-    let mut redirect_at = usize::MAX;
-    let mut nest = Nesting::default();
-    let mut ansi = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if ansi && b == b'\\' {
-                i += 1;
-            }
-            in_single = b != b'\'';
-        } else if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 1;
-            } else if b == b'"' {
-                in_double = false;
-            }
-        } else if b == b'\'' {
-            in_single = true;
-            ansi = opens_ansi_quote(bytes, i);
-        } else if b == b'"' {
-            in_double = true;
-        } else if b == b'\\' {
-            // The next character is an argument's, whatever it is
-            i += 1;
-        } else if matches!(b, b'(' | b')' | b'`') {
-            nest.feed(b);
-        } else if b == b'>' {
-            redirect_at = i;
-        } else if b == b'|' && nest.top() && redirect_at.wrapping_add(1) != i {
-            // `>|` and `2>|` redirect output, they do not pipe it. `|&` is one operator
-            stages.push(&stmt[start..i]);
-            let end = i + 1 + usize::from(bytes.get(i + 1) == Some(&b'&'));
-            start = end;
+            stage.extend_from_slice(&bytes[i..end]);
+            word_start = false;
             i = end;
             continue;
         }
-        i += 1;
+        let (b, next) = (bytes[i], bytes.get(i + 1).copied());
+        let mut end = i + 1;
+        let mut ends_command = false;
+        match b {
+            // A backslash joins the next line to this one, or takes a character as it is
+            b'\\' => {
+                end = (i + 2).min(bytes.len());
+                if next != Some(b'\n') {
+                    stage.extend_from_slice(&bytes[i..end]);
+                    word_start = false;
+                }
+            }
+            b'#' if word_start => {
+                let line = bytes[i..].iter().position(|&b| b == b'\n');
+                end = line.map_or(bytes.len(), |len| i + len);
+            }
+            // A line that ends in a pipe goes on with the next one
+            b'\n' if stage.is_empty() && !stages.is_empty() => {}
+            b';' | b'\n' => ends_command = true,
+            b'&' | b'|' if next == Some(b) => {
+                ends_command = true;
+                end += 1;
+            }
+            // `>|` and `2>|` redirect output, they do not pipe it. `|&` is one operator
+            b'|' if redirect != Some(i) => {
+                stages.push(text(&mut stage));
+                end += usize::from(next == Some(b'&'));
+                word_start = true;
+            }
+            // A lone `&` runs the command in the background and starts the next one. Not
+            // `>&`, `<&` or `&>`, which redirect
+            b'&' if redirect != Some(i) && next != Some(b'>') => ends_command = true,
+            _ => {
+                let blank = b.is_ascii_whitespace();
+                if !(blank && stage.is_empty()) {
+                    stage.push(b);
+                }
+                word_start = blank || matches!(b, b'<' | b'>');
+                if matches!(b, b'<' | b'>') {
+                    redirect = Some(end);
+                }
+            }
+        }
+        if ends_command {
+            if !(stages.is_empty() && stage.is_empty()) {
+                stages.push(text(&mut stage));
+                statements.push(std::mem::take(&mut stages));
+            }
+            word_start = true;
+        }
+        i = end;
     }
-    stages.push(&stmt[start..]);
-    stages
+    if !(stages.is_empty() && stage.is_empty()) {
+        stages.push(text(&mut stage));
+        statements.push(stages);
+    }
+    Some(statements)
 }
 
-/// Where the redirects of one command send its stdout and stderr, taken in order as the
-/// shell does: `2>&1 >f` still shows errors, `>f 2>&1` does not.
-pub(super) fn output_goes(cmd: &str) -> (Goes, Goes) {
+/// A command without its redirects, and where those send its output.
+pub(super) struct Simple {
+    /// As the shell passes them, but with everything it would expand left as written
+    pub(super) words: Vec<String>,
+    pub(super) stdout: Goes,
+    pub(super) stderr: Goes,
+    /// `< file`
+    reads_file: bool,
+}
+
+/// Reads the words of one command and its redirects, these in order as the shell does:
+/// `2>&1 >f` still shows errors, `>f 2>&1` does not.
+pub(super) fn read_command(cmd: &str) -> Simple {
     let bytes = cmd.as_bytes();
     // By descriptor; what stdin and those above stderr are is not known
     let mut fds = [Goes::Out; 10];
-    // Where the word before a `>` starts, which may be a descriptor, and the last `&` or `<`
-    let (mut word_at, mut operator_at) = (0, usize::MAX);
+    let mut words = Vec::new();
+    let mut reads_file = false;
     let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(end) = past_nested(bytes, i) {
-            i = end;
-            continue;
+    loop {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
         }
-        if b == b'\\' {
-            i += 1;
-        } else if b == b'>' && bytes.get(i + 1) != Some(&b'(') {
-            let before = (operator_at.wrapping_add(1) == i).then(|| bytes[operator_at]);
-            let fd = match &bytes[word_at..i] {
-                [] => Some(1),
-                [n] if n.is_ascii_digit() => Some(usize::from(n - b'0')),
-                n if n.iter().all(u8::is_ascii_digit) => None,
-                // The end of a word, which `>` cuts off
-                _ => Some(1),
-            };
-            i += 1;
-            while matches!(bytes.get(i), Some(b'>' | b'|')) {
-                i += 1;
-            }
-            let copies = bytes.get(i) == Some(&b'&');
-            i += usize::from(copies);
-            let (target, end) = redirect_target(bytes, i);
+        let start = i;
+        let mut word = Vec::new();
+        // Up to a blank or a redirect. Parentheses, as in `<(a)`, are part of the word
+        let operator = loop {
+            let (part, end, _) = read_word(bytes, i);
+            word.extend(part);
             i = end;
-            word_at = i;
-            let descriptor = |name: &[u8]| match name {
-                [n] if n.is_ascii_digit() => Some(fds[usize::from(n - b'0')]),
+            let rest = &bytes[i..];
+            let Some(b) = rest.first().filter(|b| !b.is_ascii_whitespace()) else {
+                break None;
+            };
+            let parenthesis = usize::from(matches!(b, b'<' | b'>'));
+            if rest.get(parenthesis) == Some(&b'(')
+                && let Some((end, _)) = nested(bytes, i + parenthesis, false)
+            {
+                word.extend_from_slice(&bytes[i..end]);
+                i = end;
+                continue;
+            }
+            // The longest first. A heredoc's end word follows as a file does
+            let operator = [
+                "&>>", "&>", "<<<", "<<-", "<<", "<>", "<&", "<", ">>", ">|", ">&", ">",
+            ]
+            .into_iter()
+            .find(|operator| rest.starts_with(operator.as_bytes()));
+            if operator.is_some() {
+                break operator;
+            }
+            word.push(*b);
+            i += 1;
+        };
+        let written = &bytes[start..i];
+        let Some(operator) = operator else {
+            if written.is_empty() {
+                break;
+            }
+            words.push(String::from_utf8_lossy(&word).into_owned());
+            continue;
+        };
+        // Digits right before an operator name its descriptor. Before `&>` they are a word
+        let mut fd = Some(usize::from(!operator.starts_with('<')));
+        if !operator.starts_with('&')
+            && !written.is_empty()
+            && written.iter().all(u8::is_ascii_digit)
+        {
+            fd = match written {
+                [n] => Some(usize::from(n - b'0')),
                 _ => None,
             };
-            let mut both = before == Some(b'&');
-            let goes = if copies && target == b"-" {
-                Goes::Nowhere
-            } else if copies
-                && let Some(goes) = descriptor(target.strip_suffix(b"-").unwrap_or(&target))
-            {
-                goes
-            } else {
-                both |= copies;
-                match target.as_slice() {
-                    b"" => Goes::Out,
-                    b"/dev/null" => Goes::Nowhere,
-                    b"/dev/stdout" => fds[1],
-                    b"/dev/stderr" => fds[2],
-                    path => match path.strip_prefix(b"/dev/fd/") {
-                        Some(name) => descriptor(name).unwrap_or(Goes::Out),
-                        None if path.starts_with(b"/dev/") || path.starts_with(b"/proc/") => {
-                            Goes::Out
-                        }
-                        None => Goes::File,
-                    },
-                }
-            };
-            if both {
-                (fds[1], fds[2]) = (goes, goes);
-            } else if let Some(fd) = fd
-                // `<>` opens stdin
-                && before != Some(b'<')
-            {
-                fds[fd] = goes;
-            }
-            continue;
-        } else if b.is_ascii_whitespace() || matches!(b, b'&' | b'<') {
-            word_at = i + 1;
-            if matches!(b, b'&' | b'<') {
-                operator_at = i;
-            }
+        } else if !written.is_empty() {
+            words.push(String::from_utf8_lossy(&word).into_owned());
         }
-        i += 1;
+        i += operator.len();
+        while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        let (target, end, _) = read_word(bytes, i);
+        i = end;
+        // An empty target: what reads `>(…)` is not known
+        if target.is_empty()
+            && matches!(bytes.get(i), Some(b'<' | b'>'))
+            && bytes.get(i + 1) == Some(&b'(')
+            && let Some((end, _)) = nested(bytes, i + 1, false)
+        {
+            i = end;
+        }
+        let descriptor = |name: &[u8]| match name {
+            [n] if n.is_ascii_digit() => Some(fds[usize::from(n - b'0')]),
+            _ => None,
+        };
+        let copies = operator.ends_with('&');
+        let mut both = operator.starts_with('&');
+        let goes = if copies && target == b"-" {
+            Goes::Nowhere
+        } else if copies
+            && let Some(goes) = descriptor(target.strip_suffix(b"-").unwrap_or(&target))
+        {
+            goes
+        } else if operator.starts_with('<') && operator != "<>" {
+            reads_file |= operator == "<" && !target.is_empty();
+            continue;
+        } else {
+            both |= copies;
+            match target.as_slice() {
+                b"" => Goes::Out,
+                b"/dev/null" => Goes::Nowhere,
+                b"/dev/stdout" => fds[1],
+                b"/dev/stderr" => fds[2],
+                path => match path.strip_prefix(b"/dev/fd/") {
+                    Some(name) => descriptor(name).unwrap_or(Goes::Out),
+                    None if path.starts_with(b"/dev/") || path.starts_with(b"/proc/") => Goes::Out,
+                    None => Goes::File,
+                },
+            }
+        };
+        if both {
+            (fds[1], fds[2]) = (goes, goes);
+        } else if let Some(fd) = fd.filter(|&fd| fd > 0) {
+            fds[fd] = goes;
+        }
     }
-    (fds[1], fds[2])
+    Simple {
+        words,
+        stdout: fds[1],
+        stderr: fds[2],
+        reads_file,
+    }
 }
 
-/// The word a redirect names, without its outer quotes, and where it ends. Empty before
-/// anything but a word, such as `>(…)`.
-fn redirect_target(bytes: &[u8], mut at: usize) -> (Vec<u8>, usize) {
-    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
-        at += 1;
-    }
-    let mut word = Vec::new();
-    while let Some(&b) = bytes.get(at) {
-        if b" \t\n;&|<>()`".contains(&b) {
-            break;
-        }
-        if let Some(end) = past_nested(bytes, at) {
-            word.extend_from_slice(&bytes[at + 1..end.max(at + 2) - 1]);
-            at = end;
-            continue;
-        }
-        at += usize::from(b == b'\\');
-        word.extend(bytes.get(at));
-        at += 1;
-    }
-    (word, at.min(bytes.len()))
-}
-
-/// Where the quotes, `${…}`, brackets or backticks that open at `start` end, with all that
-/// is nested in them: a `$(…)` inside double quotes has quotes of its own. The end of the
-/// command if nothing closes them, or if a `case` in them makes that unclear.
-fn past_nested(bytes: &[u8], start: usize) -> Option<usize> {
+/// Where the quotes, `${…}`, parentheses or backticks that open at `start` end, with all that
+/// is nested in them: a `$(…)` inside double quotes has quotes of its own. `in_double` tells
+/// that `start` is inside double quotes. The end of the command if nothing closes them, or if
+/// a `case` in them makes that unclear, which the second value says. `None` where nothing opens.
+///
+/// The `)` after a pattern of a `case` closes the pattern, not the substitution. The word alone
+/// makes it unclear, also in a harmless `$(rg case src)`.
+fn nested(bytes: &[u8], start: usize, in_double: bool) -> Option<(usize, bool)> {
     // What closes each open part. `{` stands for the `}` of a `${…}` inside double quotes,
     // where a `'` is an ordinary character
     let mut open: Vec<u8> = Vec::new();
@@ -1027,7 +786,8 @@ fn past_nested(bytes: &[u8], start: usize) -> Option<usize> {
     while i < bytes.len() {
         let b = bytes[i];
         let top = open.last().copied();
-        let quoted = matches!(top, Some(b'"' | b'{'));
+        let quoted = matches!(top, Some(b'"' | b'{')) || top.is_none() && in_double;
+        let separates = |at: Option<&u8>| at.is_none_or(|b| b" \t\n;&|()`".contains(b));
         match b {
             b'\\' if top.is_some() => i += 1,
             b'`' => {
@@ -1061,46 +821,45 @@ fn past_nested(bytes: &[u8], start: usize) -> Option<usize> {
                     i += 1;
                 }
             }
-            b'c' if top == Some(b')')
-                && b" \t\n;&|(".contains(&bytes[i - 1])
-                && bytes[i..].starts_with(b"case")
-                && bytes.get(i + 4).is_none_or(u8::is_ascii_whitespace) =>
+            b'c' | b'e'
+                if top == Some(b')')
+                    && separates(Some(&bytes[i - 1]))
+                    && [b"case", b"esac"]
+                        .iter()
+                        .any(|word| bytes[i..].starts_with(word.as_slice()))
+                    && separates(bytes.get(i + 4)) =>
             {
-                return Some(bytes.len());
+                return Some((bytes.len(), false));
+            }
+            // `;;` ends a branch
+            b';' if top == Some(b')') && bytes.get(i + 1) == Some(&b';') => {
+                return Some((bytes.len(), false));
             }
             _ => {}
         }
         i += 1;
         if open.is_empty() {
             // One byte is an ordinary character, which opens nothing
-            return (i > start + 1).then_some(i.min(bytes.len()));
+            return (i > start + 1).then_some((i.min(bytes.len()), true));
         }
     }
-    Some(bytes.len())
+    Some((bytes.len(), true))
 }
 
-pub(super) fn explicit_trm_telemetry_cmd(kind: ReadCmdKind, sub_cmd: &str) -> Option<&'static str> {
+/// The telemetry a run of `trm` with these words would leave.
+pub(super) fn explicit_trm_telemetry_cmd(
+    kind: ReadCmdKind,
+    words: &[String],
+) -> Option<&'static str> {
     match kind {
         ReadCmdKind::TrmRead => Some("read"),
         ReadCmdKind::TrmRg => Some("rg"),
         ReadCmdKind::TrmFs => Some("fs"),
         ReadCmdKind::TrmGit => Some("git"),
-        ReadCmdKind::TrmBuild => {
-            fn base(t: &str) -> &str {
-                t.rsplit('/').next().unwrap_or(t)
-            }
-            let mut toks = sub_cmd.split_whitespace();
-            let first = toks.next().map(base);
-            let exec = if first == Some("trm") {
-                toks.next().map(base)
-            } else {
-                first
-            };
-            match exec {
-                Some("swift" | "swiftc") => Some("swift"),
-                _ => Some("cargo"),
-            }
-        }
+        ReadCmdKind::TrmBuild => match from_program(words).get(1).map(String::as_str) {
+            Some("swift" | "swiftc") => Some("swift"),
+            _ => Some("cargo"),
+        },
         _ => None,
     }
 }

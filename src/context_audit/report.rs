@@ -6,11 +6,12 @@ use crate::cli::AuditOptions;
 use crate::json::json_string;
 use crate::style::{Theme, escape_controls, fmt_compact};
 
-use super::discovery::{repo_ancestors, rule_overlaps, scan_mcp_configs, scan_rules, scan_skills};
+use super::discovery::{repo_ancestors, rule_overlaps, scan_rules, scan_skills};
+use super::mcp_config::scan_mcp_configs;
 use super::mcp_probe::{McpProbeResult, probe_mcp_server};
 use super::{
-    AgentTax, LARGE_RULE_TOKENS, LARGE_SKILL_BODY_TOKENS, McpServerConfig, McpTransport, RuleItem,
-    RuleOverlap, SkillItem, compute_agent_taxes,
+    AgentTax, Homes, LARGE_RULE_TOKENS, LARGE_SKILL_BODY_TOKENS, McpServerConfig, McpTransport,
+    RuleItem, RuleOverlap, SkillItem, compute_agent_taxes,
 };
 
 /// Why servers have no token figure.
@@ -79,13 +80,22 @@ fn check_approvals(approved: &[String], project_names: &[String]) -> Result<(), 
 /// What the user needs to judge a skipped server. Text is quoted so that it cannot
 /// control the terminal; environment values stay hidden.
 fn describe_skipped(server: &McpServerConfig, defined: usize) -> String {
-    let McpTransport::Stdio { command, args, env } = &server.transport else {
+    let McpTransport::Stdio {
+        command,
+        args,
+        env,
+        cwd,
+    } = &server.transport
+    else {
         return String::new();
     };
     let mut entry = format!(
         "  {:?} from {:?}\n    command: {command:?} {args:?}",
         server.name, server.source
     );
+    if let Some(cwd) = cwd {
+        entry.push_str(&format!("\n    folder: {cwd:?}"));
+    }
     if !env.is_empty() {
         let names: Vec<&String> = env.iter().map(|(name, _)| name).collect();
         entry.push_str(&format!("\n    environment: {names:?}"));
@@ -99,19 +109,20 @@ fn describe_skipped(server: &McpServerConfig, defined: usize) -> String {
 }
 
 pub fn run(opts: &AuditOptions) -> Result<(), String> {
-    let home = crate::config::Config::home_dir();
+    let homes = Homes::find();
+    let home = &homes.user;
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ancestors = repo_ancestors(&cwd);
 
     let want_agent = |a: &str| opts.agent_filter.as_ref().is_none_or(|f| f == a);
 
-    let rules = scan_rules(&home, &ancestors, &want_agent, true);
+    let rules = scan_rules(&homes, &ancestors, &want_agent, true);
     let overlaps = rule_overlaps(&rules);
     let large_rules: Vec<_> = rules
         .iter()
         .filter(|r| r.tokens >= LARGE_RULE_TOKENS)
         .collect();
-    let skill_scan = scan_skills(&home, &ancestors, &want_agent);
+    let skill_scan = scan_skills(&homes, &ancestors, &want_agent);
     let skills = skill_scan.skills;
     let mut heavy_skills: Vec<_> = skills
         .iter()
@@ -119,7 +130,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         .collect();
     heavy_skills.sort_by_key(|s| std::cmp::Reverse(s.body_tokens));
     let disabled_plugins = skill_scan.disabled_plugins;
-    let servers = scan_mcp_configs(&home, &ancestors, &want_agent);
+    let servers = scan_mcp_configs(&homes, &ancestors, &want_agent);
 
     let mut probed: Vec<(McpServerConfig, Option<McpProbeResult>)> =
         Vec::with_capacity(servers.len());
@@ -140,25 +151,18 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
     for srv in servers {
         let approved = srv.is_project_command() && opts.approve_mcp.contains(&srv.name);
         let wanted = approved || (opts.probe_mcp && !srv.is_project_command());
-        let probe = if wanted || (probing && srv.is_project_command()) {
+        let probe = if let McpTransport::Unread(why) = &srv.transport {
+            Some(McpProbeResult::unmeasured(format!("skipped: {why}")))
+        } else if wanted || (probing && srv.is_project_command()) {
             let defined = project_names.iter().filter(|n| **n == srv.name).count();
             let res = if !wanted {
                 not_started.push(describe_skipped(&srv, defined));
-                McpProbeResult {
-                    status: "skipped: project server, not approved".into(),
-                    tools_count: None,
-                    schema_tokens: None,
-                    tools: Vec::new(),
-                }
+                McpProbeResult::unmeasured("skipped: project server, not approved".into())
             } else {
                 // Your own servers start with your home folder as the working
                 // directory. They still inherit this environment, `PATH` included
-                let folder = if srv.is_project_command() {
-                    &cwd
-                } else {
-                    &home
-                };
-                probe_mcp_server(&srv.transport, folder)
+                let folder = if srv.is_project_command() { &cwd } else { home };
+                probe_mcp_server(&srv, folder)
             };
             for (tname, tok) in &res.tools {
                 top_tools.push((format!("{}/{tname}", srv.name), *tok));
@@ -181,7 +185,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
     let total_tokens = rules_tokens + skills_tokens + mcp_tokens;
     let unmeasured = Unmeasured::count(&probed);
     let agent_taxes = compute_agent_taxes(
-        &home,
+        &homes,
         &rules,
         &skills,
         &probed,
@@ -277,7 +281,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                 "  {:<12} {:>6} tok   {}{readers}{tag}",
                 r.agent,
                 fmt_compact(r.tokens),
-                display_path(&r.path, &home)
+                display_path(&r.path, home)
             );
         }
         if !opts.all && rules.len() > 12 {
@@ -296,7 +300,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             outln!(
                 "  {:>6} tok   {}",
                 fmt_compact(rule.tokens),
-                display_path(&rule.path, &home)
+                display_path(&rule.path, home)
             );
         }
     }
@@ -306,9 +310,9 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             outln!(
                 "  {:>6} tok   {}:{} and {}:{}",
                 fmt_compact(overlap.tokens),
-                display_path(&overlap.global.path, &home),
+                display_path(&overlap.global.path, home),
                 overlap.global_line,
-                display_path(&overlap.repo.path, &home),
+                display_path(&overlap.repo.path, home),
                 overlap.repo_line,
             );
         }
@@ -320,7 +324,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
             outln!(
                 "  {:>6} tok   {}",
                 fmt_compact(skill.body_tokens),
-                display_path(&skill.path, &home)
+                display_path(&skill.path, home)
             );
         }
     }
@@ -413,7 +417,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
         outln!("  (none detected)");
     } else {
         for (srv, probe) in &probed {
-            let src = display_path(&srv.source, &home);
+            let src = display_path(&srv.source, home);
             let name = escape_controls(&srv.name);
             match probe {
                 Some(p) => {
@@ -433,11 +437,7 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
                     );
                 }
                 None => {
-                    let kind = match &srv.transport {
-                        McpTransport::Stdio { command, .. } => format!("stdio: {command}"),
-                        McpTransport::Remote { .. } => "remote".to_string(),
-                    };
-                    let kind = escape_controls(&kind);
+                    let kind = escape_controls(&srv.kind());
                     outln!("  {:<12} {name:<20} {kind:<22} ({src})", srv.agent);
                 }
             }
@@ -473,11 +473,9 @@ pub fn run(opts: &AuditOptions) -> Result<(), String> {
 
 /// A path as the text report shows it.
 fn display_path(path: &str, home: &Path) -> String {
-    let h = home.to_string_lossy();
-    if !h.is_empty() && path.starts_with(h.as_ref()) {
-        escape_controls(&format!("~{}", &path[h.len()..]))
-    } else {
-        escape_controls(path)
+    match Path::new(path).strip_prefix(home) {
+        Ok(rest) => escape_controls(&format!("~/{}", rest.display())),
+        Err(_) => escape_controls(path),
     }
 }
 

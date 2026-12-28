@@ -3,8 +3,8 @@ use std::hash::Hash;
 use std::path::Path;
 
 use super::shell::{
-    classify_shell_command, explicit_trm_telemetry_cmd, ls_prints_the_same, piped_kind,
-    runs_by_name, runs_exact, shell_words,
+    Classified, classify_shell_command, explicit_trm_telemetry_cmd, from_program, is_trm,
+    piped_kind, program_name, read_command, runs_by_name,
 };
 use super::{AuditBucket, BypassSample, Call, ReadCmdKind};
 
@@ -14,47 +14,42 @@ use super::{AuditBucket, BypassSample, Call, ReadCmdKind};
 fn search_identity(sub_cmd: &str, cwd: &str) -> Option<String> {
     let command =
         crate::hook::rewrite_shell_command(sub_cmd).unwrap_or_else(|| sub_cmd.to_string());
-    let words = shell_words(&command);
-    let trm = words
-        .iter()
-        .position(|w| w.rsplit('/').next() == Some("trm"))?;
-    let Ok(crate::cli::Command::Search(search)) = crate::cli::parse(&words[trm + 1..]) else {
+    let words = read_command(&command).words;
+    let [trm, args @ ..] = from_program(&words) else {
+        return None;
+    };
+    if !is_trm(trm) {
+        return None;
+    }
+    let Ok(crate::cli::Command::Search(search)) = crate::cli::parse(args) else {
         return None;
     };
     let engine = if search.grep { "grep" } else { "rg" };
     crate::telemetry::logged_search_fingerprint(Path::new(cwd), engine, &search.rg_args)
 }
 
-fn event_matches_sub_cmd(
+fn event_matches(
     expected_cmd: &str,
     identity: &str,
-    sub_cmd: &str,
+    segment: &Classified,
     cwd: Option<&str>,
 ) -> bool {
-    let words = shell_words(sub_cmd);
-    let mut idx = 0;
-    while idx < words.len() {
-        let w = words[idx].as_str();
-        if (w.contains('=') && !w.starts_with('-')) || matches!(w, "env" | "command" | "time") {
-            idx += 1;
-        } else {
-            break;
-        }
+    let mut words = from_program(&segment.words);
+    if words.first().is_some_and(|word| is_trm(word)) {
+        words = &words[1..];
     }
-    let program = |at: usize| words.get(at).and_then(|word| word.rsplit('/').next());
-    if matches!(program(idx), Some("trm" | "strm")) {
-        idx += 1;
-    }
-    let args = words.get(idx + 1..).unwrap_or(&[]);
+    let [program, args @ ..] = words else {
+        return false;
+    };
     match expected_cmd {
         "rg" => cwd
-            .and_then(|cwd| search_identity(sub_cmd, cwd))
+            .and_then(|cwd| search_identity(&segment.cmd, cwd))
             .is_some_and(|expected| expected == identity),
         "git" | "cargo" | "swift" => identity
             .split_once(':')
             .is_none_or(|(_, sub)| sub.is_empty() || args.iter().any(|a| a == sub)),
         // `ls` or `find`, then its arguments
-        "fs" => identity.split(':').next() == program(idx),
+        "fs" => identity.split(':').next() == Some(program_name(program)),
         _ => true,
     }
 }
@@ -72,7 +67,7 @@ fn matching_events<'a>(
     events: &'a HookEvents,
     sessions: &[String],
     expected_cmd: &str,
-    sub_cmd: &str,
+    segment: &Classified,
     cwd: Option<&str>,
     call_ts: u64,
     latest: u64,
@@ -88,7 +83,7 @@ fn matching_events<'a>(
             if *t > latest {
                 break;
             }
-            if event_matches_sub_cmd(expected_cmd, identity, sub_cmd, cwd) {
+            if event_matches(expected_cmd, identity, segment, cwd) {
                 found.push((*t, key, at));
             }
         }
@@ -167,20 +162,25 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
             .end
             .filter(|&end| end >= call_ts)
             .unwrap_or_else(|| call_ts.saturating_add(EVENT_WINDOW_SECS));
+        // Looked at once for all segments: a long command has as many as it has words
+        let mut rewritten = None;
+        let mut hook_rewrites_line = || {
+            *rewritten
+                .get_or_insert_with(|| crate::hook::rewrite_shell_command(&call.cmd).is_some())
+        };
         for (part, segment) in classify_shell_command(&call.cmd).iter().enumerate() {
-            let (kind, sub_cmd) = (&segment.kind, &segment.cmd);
             // The hook leaves a pipeline alone, and a saved run logs nothing
             if segment.piped.is_some() || segment.saved {
                 continue;
             }
             // Explicit `trm` calls claim first, so one can never mask a nearby bypass
             let (needs_hook, expected_cmd) =
-                if let Some(cmd) = explicit_trm_telemetry_cmd(*kind, sub_cmd) {
+                if let Some(cmd) = explicit_trm_telemetry_cmd(segment.kind, &segment.words) {
                     (false, cmd)
-                } else if let Some((cmd, _)) = hooked_form(*kind)
+                } else if let Some((cmd, _)) = hooked_form(segment.kind)
                     // Both the full command and this segment must be rewritable
-                    && crate::hook::rewrite_shell_command(&call.cmd).is_some()
-                    && crate::hook::rewrite_shell_command(sub_cmd).is_some()
+                    && hook_rewrites_line()
+                    && crate::hook::rewrite_shell_command(&segment.cmd).is_some()
                 {
                     (true, cmd)
                 } else {
@@ -190,7 +190,7 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
                 events,
                 &call.sessions,
                 expected_cmd,
-                sub_cmd,
+                segment,
                 call.cwd.as_deref(),
                 call_ts,
                 latest,
@@ -198,8 +198,9 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
             if !found.is_empty() {
                 // The hook leaves Claude's own `find` alone, so it claims last: the event may
                 // be that of `/usr/bin/find` after it
-                let older_hook =
-                    needs_hook && call.agent == "claude" && runs_by_name(sub_cmd, claude_functions);
+                let older_hook = needs_hook
+                    && call.agent == "claude"
+                    && runs_by_name(&segment.words, claude_functions);
                 // A quick call inside a slow one is served first: it has fewer to take
                 wanting.push((
                     (needs_hook, older_hook, latest, call_ts, index, part),
@@ -235,7 +236,7 @@ pub(super) fn count_calls(
         let (agent, current_ts) = (call.agent.as_str(), call.ts);
         let current_model = call.model.as_str();
         for (part, segment) in classify_shell_command(&call.cmd).into_iter().enumerate() {
-            let (raw_kind, sub_cmd) = (segment.kind, segment.cmd);
+            let (raw_kind, sub_cmd, words) = (segment.kind, segment.cmd, &segment.words);
             let kind = match hooked_form(raw_kind) {
                 Some((_, promoted)) if hooked.contains(&(index, part)) => promoted,
                 _ => raw_kind,
@@ -255,33 +256,27 @@ pub(super) fn count_calls(
             }
             // A pipeline is reported on its own, not as adoption or a bypass
             if let Some(form) = segment.piped {
-                if let Some(kind) = piped_kind(kind, &sub_cmd) {
+                if let Some(kind) = piped_kind(kind, words) {
                     ab.piped.add(form, kind);
                     mb.piped.add(form, kind);
                 }
                 continue;
             }
+            // The hook leaves this alone too; an older one that did not is credited
+            let own = agent == "claude"
+                && matches!(raw_kind, ReadCmdKind::Find | ReadCmdKind::Rg)
+                && kind == raw_kind
+                && runs_by_name(words, claude_functions);
             // The hook may have limited a plain grep, which then did save
             let exact = segment.unread
+                || own
                 || match raw_kind {
-                    ReadCmdKind::Cat
-                    | ReadCmdKind::Head
-                    | ReadCmdKind::Tail
-                    | ReadCmdKind::SedRead => true,
                     ReadCmdKind::Grep => {
                         !(kind == ReadCmdKind::TrmRg
                             && crate::hook::rewrite_shell_command(&sub_cmd)
                                 .is_some_and(|cmd| cmd.starts_with("trm grep --max")))
                     }
-                    ReadCmdKind::TrmRead | ReadCmdKind::TrmRg => runs_exact(&sub_cmd),
-                    ReadCmdKind::Ls | ReadCmdKind::TrmFs => ls_prints_the_same(&sub_cmd),
-                    // The hook leaves it alone too; an older one that did not is credited
-                    ReadCmdKind::Find | ReadCmdKind::Rg => {
-                        agent == "claude"
-                            && kind == raw_kind
-                            && runs_by_name(&sub_cmd, claude_functions)
-                    }
-                    _ => false,
+                    _ => segment.same,
                 };
             if exact {
                 for bucket in [ab, mb] {
@@ -301,8 +296,14 @@ pub(super) fn count_calls(
                         {
                             bucket.saved += 1
                         }
-                        ReadCmdKind::Find => bucket.find_own += 1,
-                        ReadCmdKind::Rg => bucket.rg_own += 1,
+                        ReadCmdKind::Find if own => bucket.find_own += 1,
+                        ReadCmdKind::Rg if own => bucket.rg_own += 1,
+                        // `trm` has nothing to shorten here
+                        ReadCmdKind::Rg
+                        | ReadCmdKind::Git
+                        | ReadCmdKind::Swift
+                        | ReadCmdKind::Cargo
+                        | ReadCmdKind::Find => {}
                         _ => bucket.trm_exact += 1,
                     }
                 }

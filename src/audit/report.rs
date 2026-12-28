@@ -155,15 +155,7 @@ fn format_usage_tokens(tokens: u128) -> String {
 fn run_cost_audit(opts: &AuditOptions, cutoff: Option<u64>) -> Result<(), String> {
     let dir = match env::var("TRM_AUDIT_DIR") {
         Ok(custom) => custom.strip_prefix("codex:").map(PathBuf::from),
-        Err(_) => Some(
-            env::var_os("CODEX_HOME")
-                .filter(|home| !home.is_empty())
-                .map_or_else(
-                    || crate::config::Config::home_dir().join(".codex"),
-                    PathBuf::from,
-                )
-                .join("sessions"),
-        ),
+        Err(_) => Some(crate::config::codex_home().join("sessions")),
     };
     let mut files = Vec::new();
     if let Some(dir) = dir {
@@ -180,12 +172,20 @@ fn run_cost_audit(opts: &AuditOptions, cutoff: Option<u64>) -> Result<(), String
         };
         let mut previous = [0; 3];
         let mut in_window = false;
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else {
-                files_unreadable += 1;
-                break;
-            };
-            let Some((timestamp, counters)) = codex_usage(&line) else {
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    files_unreadable += 1;
+                    break;
+                }
+            }
+            // A row can hold output that is not UTF-8
+            let Some((timestamp, counters)) = codex_usage(&String::from_utf8_lossy(&line)) else {
                 continue;
             };
             // A repeated snapshot adds zero. Keep the previous baseline if counters regress.
@@ -373,7 +373,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         theme.dim("Bypassed (git/build):"),
         total.git + total.build_bypasses(),
         theme.dim(&format!(
-            "(git: {}, swift/swiftc: {}, cargo: {})",
+            "(git: {}, swift: {}, cargo: {})",
             total.git, total.swift, total.cargo
         ))
     );

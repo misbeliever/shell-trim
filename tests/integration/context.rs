@@ -1208,3 +1208,403 @@ fn claude_is_charged_for_an_imported_rule_other_agents_do_not_load() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A server that logs its arguments and `TOKEN`, a line each, and answers with one tool.
+#[cfg(unix)]
+fn mock_server(path: std::path::PathBuf) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    put(
+        path.clone(),
+        r#"#!/bin/sh
+{ printf '%s\n' "$@"; echo "TOKEN=$TOKEN"; pwd -P; } > "$0.log"
+read a; read b; read c
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t1"}]}}'
+"#,
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// What a mock server logged, if it was started, and forgets it.
+#[cfg(unix)]
+fn mock_log(server: &str) -> Option<Vec<String>> {
+    let log = format!("{server}.log");
+    let text = fs::read_to_string(&log).ok()?;
+    fs::remove_file(log).unwrap();
+    Some(text.lines().map(str::to_string).collect())
+}
+
+/// The row of a server in the `--json` report.
+fn server_row(json: &str, name: &str) -> String {
+    let field = format!("\"name\": \"{name}\"");
+    let servers = &json[json.find("\"mcp_servers\": [").unwrap()..];
+    let row = servers.lines().find(|line| line.contains(&field));
+    row.unwrap_or_else(|| panic!("no {name}: {json}"))
+        .to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_probe_starts_codex_servers_as_codex_does() {
+    let dir = temp_dir("mcp_codex");
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| mock_server(dir.join(name)));
+    let home = fs::canonicalize(&dir).unwrap();
+    let home = home.to_string_lossy();
+    put(
+        dir.join(".codex/config.toml"),
+        &format!(
+            r##"model = "x" # a "comment"
+[ mcp_servers . a ]
+command = "{a}"
+args = [
+  "-y", # one [a]
+  'C:\x',
+  "http://x/#frag", "tab\t\u0041",
+]
+[mcp_servers.a.env]
+TOKEN = "it's # secret"
+command = "{b}"
+[mcp_servers.a.tools.x]
+enabled = false
+[mcp_servers."b.c"]
+command = "{b}"
+args = ["DANGER"]
+startup_timeout_sec = 20
+[mcp_servers.off]
+command = "{b}"
+enabled = false
+[mcp_servers]
+c = {{ command = "{c}", args = ["${{HOME}}"], cwd = "{home}/.codex" }}
+unknown = {{ command = "{d}", experimental_environment = "remote" }}
+number = {{ command = "{d}", args = ["-p", 80] }}
+"##
+        ),
+    );
+    let json = context_json(&dir, &dir, &["--probe-mcp"]);
+    let words = |words: &[&str]| Some(words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        mock_log(&a),
+        words(&[
+            "-y",
+            "C:\\x",
+            "http://x/#frag",
+            "tab\tA",
+            "TOKEN=it's # secret",
+            &home
+        ]),
+        "{json}"
+    );
+    assert_eq!(mock_log(&b), words(&["DANGER", "TOKEN=", &home]), "{json}");
+    // Codex does not fill in variables
+    let codex = format!("{home}/.codex");
+    assert_eq!(
+        mock_log(&c),
+        words(&["${HOME}", "TOKEN=", &codex]),
+        "{json}"
+    );
+    for name in ["a", "b.c", "c"] {
+        let row = server_row(&json, name);
+        assert!(
+            row.contains("\"tools\": 1") && row.contains("\"ok "),
+            "{row}"
+        );
+    }
+    // One that is not understood is never started with the part that is
+    assert_eq!(mock_log(&d), None, "{json}");
+    for (name, why) in [
+        ("unknown", "skipped: trm does not know its setting"),
+        ("number", "skipped: its \\\"args\\\" is not text"),
+    ] {
+        let row = server_row(&json, name);
+        assert!(
+            row.contains(why) && row.contains("\"tools\": null"),
+            "{row}"
+        );
+    }
+    assert!(!json.contains("\"name\": \"off\""), "{json}");
+
+    // Nor is any server of a file that cannot be read
+    put(
+        dir.join(".codex/config.toml"),
+        &format!("[mcp_servers.a]\ncommand = \"{a}\"\nargs = [\"x\"\n"),
+    );
+    let json = context_json(&dir, &dir, &["--probe-mcp"]);
+    assert_eq!(mock_log(&a), None, "{json}");
+    let row = server_row(&json, "mcp_servers");
+    assert!(
+        row.contains("skipped: cannot read this file, line "),
+        "{row}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_probe_starts_only_json_entries_it_understands() {
+    let dir = temp_dir("mcp_json_entries");
+    let server = mock_server(dir.join("s"));
+    for (entry, why) in [
+        (r#""args":["a",1]"#, "\\\"args\\\" is not text"),
+        (r#""args":"a b""#, "\\\"args\\\" are not a list"),
+        (r#""env":{"TOKEN":1}"#, "\\\"env\\\" is not text"),
+        (r#""envFile":".env""#, "\\\"envFile\\\""),
+        (r#""type":"http""#, "\\\"type\\\""),
+        (r#""cwd":"x""#, "folder is a relative path"),
+        (r#""env":{"TOKEN":"${T}"}"#, "uses variables"),
+    ] {
+        let config = format!(r#"{{"mcpServers":{{"s":{{"command":"{server}",{entry}}}}}}}"#);
+        put(dir.join(".cursor/mcp.json"), &config);
+        let row = server_row(&context_json(&dir, &dir, &["--probe-mcp"]), "s");
+        assert!(row.contains("\"skipped: ") && row.contains(why), "{row}");
+        assert_eq!(mock_log(&server), None, "{entry}");
+    }
+    let config = format!(
+        r#"{{"mcpServers":{{"s":{{"type":"stdio","command":"{server}","args":["a b"],"env":{{"TOKEN":"t"}},"timeout":5}}}}}}"#
+    );
+    put(dir.join(".cursor/mcp.json"), &config);
+    let json = context_json(&dir, &dir, &["--probe-mcp"]);
+    let log = mock_log(&server).expect(&json);
+    assert_eq!(log[..2], ["a b", "TOKEN=t"], "{json}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_probe_fills_in_variables_as_claude_does() {
+    let dir = temp_dir("mcp_variables");
+    let (home, repo) = (dir.join("home"), dir.join("repo"));
+    let server = mock_server(dir.join("tools/s"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    put(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{
+"v":{"command":"${TRM_T_TOOLS}/s","args":["${TRM_T_NONE:-a:-b}","$TRM_T_TOOLS","x${TRM_T_EMPTY}y"],"env":{"TOKEN":"${TRM_T_KEY}"}},
+"unset":{"command":"${TRM_T_TOOLS}/s","args":["${TRM_T_NONE}"]}}}"#,
+    );
+    let run = |extra: &[&str]| {
+        let out = trm_command()
+            .args(["audit", "--context"])
+            .args(extra)
+            .env("TRM_HOME", &home)
+            .env("TRM_T_TOOLS", dir.join("tools"))
+            .env("TRM_T_KEY", "k3y")
+            .env("TRM_T_EMPTY", "")
+            .env_remove("TRM_T_NONE")
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = run(&["--approve-mcp", "v", "--json"]);
+    let log = mock_log(&server).expect(&json);
+    assert_eq!(log[..4], ["a:-b", "$TRM_T_TOOLS", "xy", "TOKEN=k3y"]);
+    let row = server_row(&json, "v");
+    assert!(row.contains("\"tools\": 1"), "{row}");
+    let row = server_row(&run(&["--approve-mcp", "unset", "--json"]), "unset");
+    assert!(
+        row.contains("skipped: ${TRM_T_NONE} is not set here"),
+        "{row}"
+    );
+    assert_eq!(mock_log(&server), None);
+    // The list shows what the file says, not what the variables hold
+    let report = run(&["--probe-mcp"]);
+    assert!(report.contains("${TRM_T_TOOLS}/s"), "{report}");
+    assert!(!report.contains("k3y"), "{report}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_probe_reads_every_page_of_tools() {
+    let dir = temp_dir("mcp_pages");
+    let config = |script: &str| {
+        let script = script.replace('\\', "\\\\").replace('"', "\\\"");
+        put(
+            dir.join(".claude.json"),
+            &format!(
+                r#"{{"mcpServers":{{"s":{{"command":"/bin/sh","args":["-c","{script}"]}}}}}}"#
+            ),
+        );
+    };
+    let first = r#"read a; read b; read c; echo '{"id":2,"result":{"tools":[{"name":"t1"}],"nextCursor":"p \"2"}}'; read -r d; "#;
+    let last = r#"case "$d" in *'"id":3'*'"cursor":"p \"2"'*) echo '{"id":3,"result":{"tools":[{"name":"t2"}]}}';; esac"#;
+    config(&format!("{first}{last}"));
+    let row = server_row(&context_json(&dir, &dir, &["--probe-mcp"]), "s");
+    assert!(
+        row.contains("\"tools\": 2") && row.contains("\"ok "),
+        "{row}"
+    );
+    // A part of the tools is no figure
+    config(first);
+    let json = context_json(&dir, &dir, &["--probe-mcp"]);
+    let row = server_row(&json, "s");
+    assert!(
+        row.contains("\"tools\": null") && row.contains("after 1 tools"),
+        "{row}"
+    );
+    assert!(json.contains("\"mcp_failed_servers\": 1"), "{json}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_audit_finds_the_servers_claude_saved_for_one_folder() {
+    let dir = temp_dir("mcp_local_scope");
+    let (repo, inside) = (dir.join("p"), dir.join("p/src"));
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&inside).unwrap();
+    let folder = fs::canonicalize(&repo).unwrap();
+    put(
+        dir.join(".claude.json"),
+        &format!(
+            r#"{{"mcpServers":{{"loc":{{"command":"/usual"}},"all":{{"command":"b-mcp"}}}},"projects":{{"{}":{{"mcpServers":{{"loc":{{"type":"stdio","command":"./here","args":[]}}}}}},"/other":{{"mcpServers":{{"not":{{"command":"x"}}}}}}}}}}"#,
+            folder.display()
+        ),
+    );
+    for cwd in [&repo, &inside] {
+        let json = context_json(&dir, cwd, &["--probe-mcp"]);
+        let row = server_row(&json, "loc");
+        assert!(row.contains("\"read_by\": [\"claude\"]"), "{row}");
+        // The one for this folder, whose program would be another file in the home folder
+        assert!(
+            row.contains("skipped: its command is a relative path"),
+            "{row}"
+        );
+        server_row(&json, "all");
+        assert_eq!(json.matches("\"name\": \"loc\"").count(), 1, "{json}");
+        assert!(!json.contains("\"name\": \"not\""), "{json}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_audit_reads_skill_frontmatter_as_yaml() {
+    let dir = temp_dir("skill_yaml");
+    let skill = dir.join(".claude/skills/dir/SKILL.md");
+    // The name, a blank and the text, plus two for the marks around them
+    for (frontmatter, found) in [
+        (
+            "name: real\ndescription: abc\nmetadata:\n  name: other\n  description: zzzzzzzzzzzz\n",
+            Some(("real", 3)),
+        ),
+        (
+            "description: first line\n  second line that goes on and on\n  third line\n",
+            Some(("dir", 53)),
+        ),
+        ("description: >+\n  some text\n  more\n", Some(("dir", 14))),
+        ("description: |2-\n    a\n    b\n", Some(("dir", 3))),
+        (
+            "description: \"say \\\"hi\\\" # not\" # a note\n",
+            Some(("dir", 14)),
+        ),
+        ("description: 'it''s: fine'\n", Some(("dir", 10))),
+        (
+            "name: C# help # note\ndescription: a\n",
+            Some(("C# help", 1)),
+        ),
+        (
+            "description: a\ndisable-model-invocation: true # manual\n",
+            None,
+        ),
+        ("description: a\ndisable-model-invocation: \"true\"\n", None),
+    ] {
+        for start in ["", "\u{feff}"] {
+            put(
+                skill.clone(),
+                &format!("{start}---\n{frontmatter}---\nBody\n"),
+            );
+            let json = context_json(&dir, &dir, &["--agent", "claude"]);
+            match found {
+                Some((name, bytes)) => {
+                    let bytes = name.len() + bytes + 3;
+                    let row = format!("\"name\": \"{name}\", \"bytes\": {bytes},");
+                    assert!(json.contains(&row), "{row} {frontmatter}\n{json}");
+                }
+                None => assert!(json.contains("\"skills_count\": 0"), "{json}"),
+            }
+        }
+    }
+    fs::write(&skill, b"---\ndescription: caf\xe9\n---\n").unwrap();
+    let json = context_json(&dir, &dir, &[]);
+    assert!(json.contains("\"skills_count\": 1"), "{json}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_audit_follows_the_folders_codex_and_claude_are_told_to_use() {
+    let dir = temp_dir("context_moved_homes");
+    let (home, cwd) = (dir.join("home"), dir.join("work"));
+    for folder in [&home, &cwd] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let skill = |name: &str| format!("---\nname: {name}\ndescription: d\n---\n");
+    for (agent, moved) in [("codex", "cx"), ("claude", "cc")] {
+        for (folder, name) in [
+            (home.join(format!(".{agent}")), "usual"),
+            (dir.join(moved), "moved"),
+        ] {
+            let path = folder.join(format!("skills/{agent}-{name}/SKILL.md"));
+            put(path, &skill(&format!("{agent}-{name}")));
+        }
+    }
+    put(dir.join("cx/AGENTS.md"), "Codex rules");
+    put(
+        dir.join("cx/config.toml"),
+        "mcp_servers.x.command = \"x\"\n",
+    );
+    put(dir.join("cc/CLAUDE.md"), "Claude rules");
+    put(
+        dir.join("cc/.claude.json"),
+        r#"{"mcpServers":{"y":{"command":"y"}}}"#,
+    );
+    let json = |agent: &str| {
+        let out = trm_command()
+            .args(["audit", "--context", "--json", "--agent", agent])
+            .env("TRM_HOME", &home)
+            .env("CODEX_HOME", dir.join("cx"))
+            .env("CLAUDE_CONFIG_DIR", dir.join("cc"))
+            .current_dir(&cwd)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (agent, rules, server) in [
+        ("codex", "cx/AGENTS.md", "x"),
+        ("claude", "cc/CLAUDE.md", "y"),
+    ] {
+        let json = json(agent);
+        assert!(json.contains(rules), "{json}");
+        assert!(json.contains(&format!("{agent}-moved")), "{json}");
+        assert!(!json.contains("-usual"), "{json}");
+        server_row(&json, server);
+    }
+    // Cursor reads the usual folders
+    let json = json("cursor");
+    assert!(
+        json.contains("codex-usual") && json.contains("claude-usual"),
+        "{json}"
+    );
+    assert!(!json.contains("-moved"), "{json}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_path_beside_the_home_folder_is_not_shortened() {
+    // The working folder is a real path, so the home folder must be one to be its prefix
+    let dir = fs::canonicalize(temp_dir("context_home_prefix")).unwrap();
+    let (home, extra) = (dir.join("h"), dir.join("hextra"));
+    put(home.join(".codex/AGENTS.md"), "mine");
+    put(extra.join("AGENTS.md"), "theirs");
+    let out = trm_command()
+        .args(["audit", "--context", "--agent", "codex"])
+        .env("TRM_HOME", &home)
+        .current_dir(&extra)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("hextra/AGENTS.md"), "{text}");
+    assert!(!text.contains("~extra"), "{text}");
+    assert!(text.contains(" ~/.codex/AGENTS.md"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}

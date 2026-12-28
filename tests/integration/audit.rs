@@ -582,12 +582,13 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         "git -C 'another checkout' diff --check -p",
         // Global Git options do not make a native call an adoption opportunity.
         "git -C repo status",
-        "git -C repo diff",
         "git --no-pager log",
         // These still request a patch or treat the option as a path.
         "git diff --exit-code",
         "git diff --exit-code --no-patch -p",
         "git diff -- --quiet",
+        // `trm` shortens a diff of another folder too
+        "git -C repo diff",
         // `trm` prints these as Git does, so they miss nothing
         "git status -v",
         "git status --show-stash",
@@ -618,9 +619,9 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         String::from_utf8(out.stdout).unwrap()
     };
     let json = audit(&["--json"]);
-    // Adoption includes 2 wrapped calls and 6 bypasses. Pipelines and checks stand apart.
+    // Adoption includes 2 wrapped calls and 7 bypasses. Pipelines and checks stand apart.
     for expected in [
-        "\"adopted\":2,\"bypasses\":6,\"total\":8,\"adoption_pct\":25.0",
+        "\"adopted\":2,\"bypasses\":7,\"total\":9,\"adoption_pct\":22.2",
         "\"piped\":{\"total\":10,\"native\":{\"cargo\":3,\"grep\":1,\"ls\":1},\"trm_first\":{\"cargo\":2},\"into_trm\":{\"cargo\":3}",
         "\"rg\":1,\"grep\":0",
         "\"swift\":0,\"cargo\":1",
@@ -630,7 +631,7 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
     }
     let text = audit(&[]);
     assert!(
-        text.contains("8 tracked non-piped shell commands"),
+        text.contains("9 tracked non-piped shell commands"),
         "{text}"
     );
     assert!(text.contains("Git checks (outside adoption): 5"), "{text}");
@@ -1393,7 +1394,7 @@ fn audit_does_not_count_claudes_own_rg_as_a_bypass_where_none_is_installed() {
     fs::write(tools.join("rg"), "#!/bin/sh\n").unwrap();
     fs::set_permissions(tools.join("rg"), fs::Permissions::from_mode(0o755)).unwrap();
     // The last one asks for a program, which no function stands for
-    let commands = ["rg foo src", "cd src && rg --files", "command rg foo"];
+    let commands = ["rg foo src", "cd src && rg bar", "command rg foo"];
     let rows: String = commands
         .iter()
         .map(|command| {
@@ -1541,4 +1542,378 @@ fn audit_gives_claudes_own_find_no_event_another_command_made() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The audit of a home folder that holds these files.
+fn home_audit(name: &str, files: &[(&str, String)], extra: &[&str]) -> String {
+    let home = temp_dir(name);
+    for (path, text) in files {
+        put_bytes(&home.join(path), text.as_bytes());
+    }
+    let json = audit_of(trm_command().env("TRM_HOME", &home), extra);
+    let _ = fs::remove_dir_all(&home);
+    json
+}
+
+fn put_bytes(path: &std::path::Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn audit_of(command: &mut std::process::Command, extra: &[&str]) -> String {
+    let out = command
+        .args(["audit", "--since", "all", "--json"])
+        .args(extra)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The audit of these commands, run one after another by Claude Code.
+fn commands_audit(name: &str, commands: &[&str]) -> String {
+    let rows: String = commands
+        .iter()
+        .enumerate()
+        .map(|(at, command)| claude_call(&format!("c{at}"), 0, command, ""))
+        .collect();
+    home_audit(name, &[(".claude/projects/p/s.jsonl", rows)], &[])
+}
+
+fn has(json: &str, counts: &[&str]) {
+    for count in counts {
+        assert!(json.contains(count), "{count}: {json}");
+    }
+}
+
+#[test]
+fn audit_reads_a_command_that_starts_with_a_redirect() {
+    let json = commands_audit("audit_redirect_first", &[">a=b rg foo", ">= git diff"]);
+    has(&json, &["\"saved\":2", "\"total\":0"]);
+}
+
+#[test]
+fn audit_reads_commands_with_quoted_values_and_tight_redirects() {
+    let json = commands_audit(
+        "audit_quoted_value",
+        &[
+            "RUSTFLAGS=\"-D warnings\" cargo test",
+            "RUSTFLAGS=-Dwarnings cargo test",
+            "git diff > p.patch",
+            "git diff>p.patch",
+        ],
+    );
+    has(&json, &["\"cargo\":2", "\"saved\":2", "\"total\":2"]);
+}
+
+#[test]
+fn audit_asks_the_wrappers_what_they_shorten() {
+    let json = commands_audit(
+        "audit_same_question",
+        &[
+            "git show HEAD",
+            "trm git show HEAD",
+            // The rest print the same with and without `trm`
+            "trm git status -s",
+            "git status -s",
+            "trm git commit -m x",
+            "trm git --raw diff",
+            "trm cargo run",
+            "cargo run",
+            "trm cargo fmt",
+            "swiftc a.swift",
+            "swift test --list-tests",
+            "cargo test -- --nocapture",
+            "rg --version",
+            "trm rg --raw x",
+            "/usr/bin/find src -print0",
+            "/usr/bin/find src -ls",
+            "trm find . -delete",
+        ],
+    );
+    has(
+        &json,
+        &[
+            "\"adopted\":1,\"bypasses\":1,\"total\":2",
+            "\"trm_git\":1,\"git\":1",
+            // Seven through `trm`; a plain command that `trm` would not change is in no count
+            "\"exact\":7",
+        ],
+    );
+}
+
+#[test]
+fn audit_counts_a_pi_command_once_whatever_its_length_and_neighbors() {
+    let row = |calls: &str| {
+        format!(
+            "{{\"type\":\"message\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"message\":{{\"content\":[{calls}]}}}}\n"
+        )
+    };
+    let read = r#"{"type":"toolCall","name":"read","arguments":{"path":"a"}}"#;
+    let bash = |command: &str| {
+        format!(
+            r#"{{"type":"toolCall","id":"b","name":"bash","arguments":{{"command":"{command}"}}}}"#
+        )
+    };
+    let session = ".pi/agent/sessions/s.jsonl";
+    let long = format!("rg {}", "x".repeat(5000));
+    for (name, calls) in [
+        ("audit_pi_one", bash("rg foo")),
+        ("audit_pi_three", [read, read, &bash("rg foo")].join(",")),
+        ("audit_pi_long", bash(&long)),
+    ] {
+        let json = home_audit(name, &[(session, row(&calls))], &[]);
+        has(&json, &["\"rg\":1", "\"bypasses\":1"]);
+    }
+    // A copy of a session holds the same calls; another call has another time
+    let rows = row(&bash("rg foo"));
+    let copies = [
+        (session, rows.clone()),
+        (".pi/agent/sessions/copy.jsonl", rows.clone()),
+        (
+            ".pi/agent/sessions/other.jsonl",
+            rows.replace("10:00", "11:00"),
+        ),
+    ];
+    has(&home_audit("audit_pi_copy", &copies, &[]), &["\"rg\":2"]);
+}
+
+/// A row of a Codex session with this item.
+fn codex_row(item: &str) -> String {
+    format!(
+        "{{\"timestamp\":\"2026-12-20T10:00:00Z\",\"type\":\"response_item\",\"payload\":{item}}}\n"
+    )
+}
+
+#[test]
+fn audit_reads_every_form_of_a_codex_shell_call() {
+    let call = |name: &str, args: &str| {
+        let args = json_quote(args);
+        codex_row(&format!(
+            r#"{{"type":"function_call","name":"{name}","arguments":{args},"call_id":"c"}}"#
+        ))
+    };
+    let old = call(
+        "shell",
+        r#"{"command":["bash","-lc","git diff"],"workdir":"/x"}"#,
+    );
+    for (name, row) in [
+        ("audit_codex_shell", old.clone()),
+        // Before sessions wrapped each item
+        (
+            "audit_codex_bare",
+            r#"{"type":"function_call","name":"shell","arguments":"{\"command\":[\"git\",\"diff\"]}","call_id":"c"}"#.to_string(),
+        ),
+        ("audit_codex_text", call("shell_command", r#"{"command":"git diff"}"#)),
+        ("audit_codex_exec", call("exec_command", r#"{"cmd":"git diff"}"#)),
+        (
+            "audit_codex_local",
+            codex_row(r#"{"type":"local_shell_call","call_id":"c","action":{"type":"exec","command":["zsh","-lc","git diff"]}}"#),
+        ),
+        // A word with a blank in it stays one word
+        ("audit_codex_words", call("shell", r#"{"command":["git","diff","a b; rg x"]}"#)),
+    ] {
+        let json = home_audit(name, &[(".codex/sessions/s.jsonl", row)], &[]);
+        has(&json, &["\"git\":1", "\"total\":1"]);
+    }
+}
+
+#[test]
+fn audit_counts_the_calls_of_a_forked_codex_session_once() {
+    let rows = codex_row(
+        r#"{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git diff\"}","call_id":"c1"}"#,
+    ) + &codex_row(r#"{"type":"function_call_output","call_id":"c1","output":"x"}"#);
+    let later = rows.replace("10:00", "11:00").replace("c1", "c2");
+    let files = [
+        (".codex/sessions/a.jsonl", rows.clone()),
+        (".codex/sessions/b.jsonl", rows + &later),
+    ];
+    let json = home_audit("audit_codex_fork", &files, &[]);
+    has(&json, &["\"git\":2", "\"codex_output\":{\"calls\":2"]);
+}
+
+#[test]
+fn audit_reads_the_command_key_of_a_script_as_javascript_does() {
+    for (at, (script, counts)) in [
+        (r#"tools.exec_command({"cmd":"git diff"})"#, ["\"git\":1", "\"total\":1"]),
+        (r#"tools.exec_command({cmd : "git diff"})"#, ["\"git\":1", "\"total\":1"]),
+        (
+            "// cmd:\"git diff\"\ntools.exec_command({cmd:\"rg x\"})",
+            ["\"rg\":1", "\"total\":1"],
+        ),
+        (
+            "/* {cmd:\"git diff\"} */ text('{cmd:\"git diff\"}', `{cmd:'git diff'}`)",
+            ["\"git\":0", "\"total\":0"],
+        ),
+        // Code inside a template, a quote in a pattern, and an address with `//`
+        (
+            r#"text(`${(await tools.exec_command({cmd:"rg x"})).output}`); s.split(/["'`]/); f({url:"http://a", 'cmd':'git diff'})"#,
+            ["\"git\":1", "\"rg\":1"],
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let input = json_quote(script);
+        let row = codex_row(&format!(
+            r#"{{"type":"custom_tool_call","name":"exec","call_id":"c","input":{input}}}"#
+        ));
+        let name = format!("audit_js_{at}");
+        let json = home_audit(&name, &[(".codex/sessions/s.jsonl", row)], &[]);
+        has(&json, counts);
+    }
+}
+
+#[test]
+fn audit_counts_a_subagents_command_once_with_its_progress_row() {
+    let row = claude_call("toolu_1", 0, "git diff", "");
+    let progress = format!(
+        "{{\"type\":\"progress\",\"sessionId\":\"sess\",\"timestamp\":\"2026-12-20T10:00:00.000Z\",\"data\":{{\"type\":\"agent_progress\",\"message\":{}}}}}\n",
+        row.trim_end()
+    );
+    let files = [
+        (".claude/projects/p/sess/subagents/agent-1.jsonl", row),
+        (".claude/projects/p/sess.jsonl", progress),
+    ];
+    let json = home_audit("audit_progress", &files, &[]);
+    has(&json, &["\"git\":1", "\"bypasses\":1"]);
+}
+
+#[test]
+fn audit_reads_a_command_antigravity_encoded_twice() {
+    let transcript = ".gemini/antigravity-cli/brain/b/.system_generated/logs/transcript.jsonl";
+    let once = json_quote("cd /x\ngit diff -- \"a b\"");
+    for (name, line) in [
+        ("audit_agy_once", once.clone()),
+        ("audit_agy_twice", json_quote(&once)),
+        ("audit_agy_quoted", json_quote("\"git diff\"")),
+        // These quotes are the command's own
+        ("audit_agy_own", json_quote("\"git\" diff -- \"a b\"")),
+    ] {
+        let row = format!(
+            "{{\"created_at\":\"2026-12-20T10:00:00Z\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":{line}}}}}]}}\n"
+        );
+        let json = home_audit(name, &[(transcript, row)], &[]);
+        has(&json, &["\"git\":1", "\"bypasses\":1"]);
+    }
+}
+
+#[test]
+fn audit_keeps_quotes_inside_a_quoted_substitution_apart() {
+    for (name, command, counts) in [
+        (
+            "audit_nested_a",
+            r#"echo "$(echo "x; rg decoy")""#,
+            ["\"rg\":0", "\"total\":0"],
+        ),
+        (
+            "audit_nested_b",
+            r#"rg foo "$(echo "a|b")""#,
+            ["\"rg\":1", "\"piped\":{\"total\":0"],
+        ),
+        (
+            "audit_nested_c",
+            r#"echo "$(date "+(%H")" ; cargo test"#,
+            ["\"cargo\":1", "\"total\":1"],
+        ),
+    ] {
+        has(&commands_audit(name, &[command]), &counts);
+    }
+}
+
+#[test]
+fn audit_reads_the_folders_that_codex_and_claude_are_told_to_use() {
+    let dir = temp_dir("audit_moved_homes");
+    let codex = codex_row(
+        r#"{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git diff\"}","call_id":"c"}"#,
+    );
+    put_bytes(&dir.join("cx/sessions/s.jsonl"), codex.as_bytes());
+    let claude = claude_call("a", 0, "rg foo", "");
+    put_bytes(&dir.join("cc/projects/p/s.jsonl"), claude.as_bytes());
+    let audit = |codex: &str, claude: &str| {
+        audit_of(
+            trm_command()
+                .env("TRM_HOME", &dir)
+                .env("CODEX_HOME", codex)
+                .env("CLAUDE_CONFIG_DIR", claude),
+            &[],
+        )
+    };
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    has(&audit(&at("cx"), &at("cc")), &["\"git\":1", "\"rg\":1"]);
+    // Empty is not set
+    has(&audit("", ""), &["\"files_scanned\":0"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audits_read_past_bytes_that_are_not_utf8() {
+    let home = temp_dir("audit_not_utf8");
+    let usage = |input: u32, cached: u32, output: u32| {
+        format!(
+            "{{\"timestamp\":\"2026-12-20T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":{input},\"cached_input_tokens\":{cached},\"output_tokens\":{output}}}}}}}}}\n"
+        )
+    };
+    let call = codex_row(
+        r#"{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git diff caf~\"}","call_id":"c"}"#,
+    );
+    let rows: Vec<u8> = (usage(100, 50, 10) + "{\"a\":\"~\"}\n" + &call + &usage(1000, 500, 100))
+        .bytes()
+        .map(|b| if b == b'~' { 0xff } else { b })
+        .collect();
+    put_bytes(&home.join(".codex/sessions/a.jsonl"), &rows);
+    let audit = |extra: &[&str]| audit_of(trm_command().env("TRM_HOME", &home), extra);
+    has(
+        &audit(&["--cost"]),
+        &[
+            "\"files_unreadable\":0",
+            "\"input_tokens\":1000",
+            "\"output_tokens\":100",
+        ],
+    );
+    has(&audit(&[]), &["\"git\":1"]);
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn audit_refuses_an_agent_it_does_not_know() {
+    let run = |args: &[&str]| {
+        let out = trm_command().arg("audit").args(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    for agent in ["cluade", "opencode", "cursor", "repo", ""] {
+        let (ok, error) = run(&["--agent", agent]);
+        assert!(!ok, "{agent}");
+        assert!(error.contains("codex, claude, agy, copilot, pi"), "{error}");
+    }
+    for args in [
+        &["--agent=Antigravity"][..],
+        &["--agent", "pi"],
+        &["--agent", "cursor", "--context"],
+        &["--context", "--agent", "repo"],
+    ] {
+        assert_eq!(run(args), (true, String::new()), "{args:?}");
+    }
+}
+
+#[test]
+fn audit_reads_a_long_command_in_linear_time() {
+    for (name, command, count) in [
+        ("audit_long_a", "git diff;".repeat(20_000), "\"git\":20000"),
+        (
+            "audit_long_b",
+            "rg x |\n".repeat(20_000),
+            "\"piped\":{\"total\":1",
+        ),
+        (
+            "audit_long_c",
+            "RUSTFLAGS=\"a b\" cargo test && ".repeat(8_000),
+            "\"cargo\":8000",
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        has(&commands_audit(name, &[&command]), &[count]);
+        assert!(start.elapsed().as_secs() < 10, "{name}");
+    }
 }

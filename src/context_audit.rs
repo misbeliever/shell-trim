@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 mod discovery;
 mod imports;
+mod mcp_config;
 mod mcp_probe;
 mod report;
+mod toml;
 
-use discovery::{repo_ancestors, scan_mcp_configs, scan_rules, scan_skills};
+use discovery::{repo_ancestors, scan_rules, scan_skills};
+use mcp_config::scan_mcp_configs;
 pub use report::run;
 
 use mcp_probe::McpProbeResult;
@@ -15,6 +18,42 @@ use mcp_probe::McpProbeResult;
 const LARGE_RULE_TOKENS: usize = 1_000;
 const LARGE_SKILL_BODY_TOKENS: usize = 2_000;
 const MIN_SHARED_BLOCK_BYTES: usize = 160;
+
+/// Your home folder, and the ones of the agents that a variable can move.
+struct Homes {
+    user: PathBuf,
+    codex: PathBuf,
+    claude: PathBuf,
+    /// Claude Code's `.claude.json`, which is next to its usual folder, but inside another one
+    claude_json: PathBuf,
+}
+
+impl Homes {
+    fn find() -> Homes {
+        let usual = Homes::usual(crate::config::Config::home_dir());
+        let claude = crate::config::claude_home();
+        let moved = env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|dir| !dir.is_empty());
+        Homes {
+            codex: crate::config::codex_home(),
+            claude_json: if moved {
+                claude.join(".claude.json")
+            } else {
+                usual.claude_json
+            },
+            claude,
+            user: usual.user,
+        }
+    }
+
+    fn usual(user: PathBuf) -> Homes {
+        Homes {
+            codex: user.join(".codex"),
+            claude: user.join(".claude"),
+            claude_json: user.join(".claude.json"),
+            user,
+        }
+    }
+}
 
 struct RuleItem {
     /// Whose folder the file is in, or `repo`
@@ -53,10 +92,13 @@ enum McpTransport {
         command: String,
         args: Vec<String>,
         env: Vec<(String, String)>,
+        cwd: Option<String>,
     },
     Remote {
         url: String,
     },
+    /// Not understood, and why. Never started
+    Unread(String),
 }
 
 #[derive(Clone)]
@@ -71,7 +113,16 @@ struct McpServerConfig {
 impl McpServerConfig {
     /// A command taken from a file inside the project being audited.
     fn is_project_command(&self) -> bool {
-        self.agent == "repo" && matches!(self.transport, McpTransport::Stdio { .. })
+        self.agent == "repo" && !matches!(self.transport, McpTransport::Remote { .. })
+    }
+
+    /// How the agent reaches it, for the lists.
+    fn kind(&self) -> String {
+        match &self.transport {
+            McpTransport::Stdio { command, .. } => format!("stdio: {command}"),
+            McpTransport::Remote { .. } => "remote".to_string(),
+            McpTransport::Unread(why) => format!("not read: {why}"),
+        }
     }
 }
 
@@ -99,18 +150,18 @@ pub struct ContextSnapshot {
 }
 
 pub fn load_snapshot() -> ContextSnapshot {
-    let home = crate::config::Config::home_dir();
+    let homes = Homes::find();
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ancestors = repo_ancestors(&cwd);
     let want_all = |_: &str| true;
 
-    let rules = scan_rules(&home, &ancestors, &want_all, false);
-    let skill_scan = scan_skills(&home, &ancestors, &want_all);
-    let servers = scan_mcp_configs(&home, &ancestors, &want_all);
+    let rules = scan_rules(&homes, &ancestors, &want_all, false);
+    let skill_scan = scan_skills(&homes, &ancestors, &want_all);
+    let servers = scan_mcp_configs(&homes, &ancestors, &want_all);
     let probed: Vec<(McpServerConfig, Option<McpProbeResult>)> =
         servers.into_iter().map(|s| (s, None)).collect();
 
-    let taxes = compute_agent_taxes(&home, &rules, &skill_scan.skills, &probed, None);
+    let taxes = compute_agent_taxes(&homes, &rules, &skill_scan.skills, &probed, None);
     let by_agent = taxes
         .into_iter()
         .map(|a| (a.agent.to_string(), a.rules_tok, a.skills_tok, a.total()))
@@ -131,10 +182,7 @@ pub fn load_snapshot() -> ContextSnapshot {
     let mcp_servers = probed
         .into_iter()
         .map(|(srv, _)| {
-            let kind = match srv.transport {
-                McpTransport::Stdio { command, .. } => format!("stdio: {command}"),
-                McpTransport::Remote { .. } => "remote".to_string(),
-            };
+            let kind = srv.kind();
             (srv.agent, srv.name, kind)
         })
         .collect();
@@ -149,20 +197,18 @@ pub fn load_snapshot() -> ContextSnapshot {
     }
 }
 
-fn agent_dir_exists(home: &Path, agent: &str) -> bool {
+fn agent_dir_exists(homes: &Homes, agent: &str) -> bool {
     match agent {
-        "agy" => home.join(".gemini").is_dir(),
-        "codex" => home.join(".codex").is_dir(),
-        "claude" => home.join(".claude").is_dir(),
-        "cursor" => home.join(".cursor").is_dir(),
-        "copilot" => home.join(".copilot").is_dir(),
-        "pi" => home.join(".pi").is_dir(),
+        "agy" => homes.user.join(".gemini").is_dir(),
+        "codex" => homes.codex.is_dir(),
+        "claude" => homes.claude.is_dir(),
+        "cursor" | "copilot" | "pi" => homes.user.join(format!(".{agent}")).is_dir(),
         _ => false,
     }
 }
 
 fn compute_agent_taxes(
-    home: &Path,
+    homes: &Homes,
     rules: &[RuleItem],
     skills: &[SkillItem],
     probed: &[(McpServerConfig, Option<McpProbeResult>)],
@@ -180,7 +226,7 @@ fn compute_agent_taxes(
         let has_own = rules.iter().any(|r| r.agent == agent)
             || skills.iter().any(|s| s.agent == agent)
             || probed.iter().any(|(srv, _)| srv.agent == agent)
-            || agent_dir_exists(home, agent);
+            || agent_dir_exists(homes, agent);
         if !has_own && filter != Some(agent) {
             continue;
         }
@@ -240,7 +286,8 @@ fn compute_agent_taxes(
 
 #[cfg(test)]
 mod tests {
-    use super::discovery::{parse_codex_mcp_toml, parse_mcp_json, parse_skill_frontmatter};
+    use super::discovery::parse_skill_frontmatter;
+    use super::mcp_config::read_servers;
     use super::mcp_probe::probe_mcp_server;
     use super::*;
     use std::fs;
@@ -257,21 +304,19 @@ mod tests {
             "---\nname: slash-only\ndisable-model-invocation: true\ndescription: hidden\n---\n";
         assert!(!parse_skill_frontmatter(manual, "x").2);
 
-        let mut servers = Vec::new();
-        parse_mcp_json(
+        let mut servers = read_servers(
             "claude",
-            "~/.claude.json",
-            r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","server"]},"off":{"command":"x","disabled":true}}}"#,
-            &mut servers,
+            br#"{"mcpServers":{"fs":{"command":"npx","args":["-y","server"]},"off":{"command":"x","disabled":true}}}"#,
+            &[],
         );
-        parse_codex_mcp_toml(
-            "~/.codex/config.toml",
-            "[mcp_servers.gh]\ncommand = \"gh-mcp\"\nargs = [\"stdio\"]\n",
-            &mut servers,
-        );
+        servers.extend(read_servers(
+            "codex",
+            b"[mcp_servers.gh]\ncommand = \"gh-mcp\"\nargs = [\"stdio\"]\n",
+            &[],
+        ));
         assert_eq!(servers.len(), 2);
-        assert_eq!(servers[0].name, "fs");
-        assert_eq!(servers[1].name, "gh");
+        assert_eq!(servers[0].0, "fs");
+        assert_eq!(servers[1].0, "gh");
     }
 
     #[test]
@@ -287,8 +332,16 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
             command: "sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![("TRM_TEST_VERSION".into(), env!("CARGO_PKG_VERSION").into())],
+            cwd: None,
         };
-        let res = probe_mcp_server(&transport, &std::env::temp_dir());
+        let server = McpServerConfig {
+            agent: "codex".into(),
+            readers: vec!["codex"],
+            name: "mock".into(),
+            source: String::new(),
+            transport,
+        };
+        let res = probe_mcp_server(&server, &std::env::temp_dir());
         assert!(res.status.starts_with("ok "), "status={}", res.status);
         assert_eq!(res.tools_count, Some(1));
         assert!(res.schema_tokens.unwrap_or(0) > 0);
@@ -331,7 +384,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
         fs::write(plugins.join("on_override/skills/shown/SKILL.md"), skill_md).unwrap();
         fs::write(plugins.join("off_override/skills/muted/SKILL.md"), skill_md).unwrap();
 
-        let scan = scan_skills(&dir, &[], &|a| a == "agy");
+        let scan = scan_skills(&Homes::usual(dir.clone()), &[], &|a| a == "agy");
         assert_eq!(scan.skills.len(), 1);
         assert_eq!(scan.skills[0].source, "plugin:on_override");
         assert_eq!(
@@ -376,7 +429,7 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
         )
         .unwrap();
 
-        let scan = scan_skills(&dir, &[], &|a| a == "agy");
+        let scan = scan_skills(&Homes::usual(dir.clone()), &[], &|a| a == "agy");
         assert_eq!(
             scan.skills.len(),
             1,
@@ -452,7 +505,13 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"alpha","description":"
                 body_tokens: 0,
             },
         ];
-        let taxes = compute_agent_taxes(Path::new("/nonexistent"), &rules, &skills, &[], None);
+        let taxes = compute_agent_taxes(
+            &Homes::usual("/nonexistent".into()),
+            &rules,
+            &skills,
+            &[],
+            None,
+        );
         assert_eq!(taxes.len(), 3);
         assert_eq!(taxes[0].agent, "agy");
         assert_eq!(taxes[0].skills_tok, 700);

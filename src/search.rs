@@ -571,6 +571,14 @@ fn requested_search_mode(opts: &SearchOptions) -> &'static str {
     }
 }
 
+/// Whether `trm grep` cuts the output of this search.
+pub(crate) fn limits_grep(opts: &SearchOptions) -> bool {
+    (opts.max_total.is_some() || opts.max_chars.is_some())
+        && !opts.raw
+        && !opts.all
+        && is_shortenable_grep(opts.rg_args.iter().map(String::as_str))
+}
+
 /// grep's flags, pattern syntax and file selection differ from ripgrep's, so run the
 /// real tool. Its output may feed a script, so it is intercepted and cut only when a limit
 /// is asked for and every flag is known to be safe to shorten.
@@ -593,11 +601,7 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
             .log();
         }
     };
-    let limited = (opts.max_total.is_some() || opts.max_chars.is_some())
-        && !opts.raw
-        && !opts.all
-        && is_shortenable_grep(opts.rg_args.iter().map(String::as_str));
-    if !limited {
+    if !limits_grep(opts) {
         // Sizes are unknown: grep writes straight to our stdout
         log("raw", 0, 0, 0);
         let mut cmd = Command::new("grep");

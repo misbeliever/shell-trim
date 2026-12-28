@@ -4,36 +4,79 @@
 
 use std::collections::HashMap;
 
-use super::scan::{extract_json_string_field, parse_quoted_str};
+use crate::json::{JsonParser, JsonValue};
+
+use super::scan::{Found, extract_json_string_field, parse_quoted_str};
 
 /// The strings a session saved with `store("name", "…")`, by name.
 pub(super) type Saved = HashMap<String, String>;
 
-pub(super) fn extract_codex_cmds(line: &str, saved: &mut Saved) -> Vec<String> {
-    let mut out = Vec::new();
-    // 1. custom_tool_call with a JS program
-    if line.contains("\"custom_tool_call\"")
-        && ["exec_command", "store(", "load("]
-            .iter()
-            .any(|word| line.contains(word))
-    {
-        if let Some(input) = extract_json_string_field(line, "\"input\"") {
-            extract_js_cmds(&input, saved, &mut out);
+/// Whether a row can hold a command: only then is it worth parsing.
+pub(super) fn may_run_commands(line: &str) -> bool {
+    let has = |word: &str| line.contains(word);
+    has("\"local_shell_call\"")
+        || has("\"function_call\"") && (has("exec_command") || has("shell"))
+        || has("\"custom_tool_call\"") && (has("exec_command") || has("store(") || has("load("))
+}
+
+/// The commands of one row, each with an id that a forked session's copy of it has too.
+pub(super) fn extract_codex_cmds(row: &JsonValue, saved: &mut Saved) -> Vec<Found> {
+    // Old versions wrote the item without a wrapper
+    let item = row.get("payload").unwrap_or(row);
+    let text = |key: &str| item.get(key).and_then(JsonValue::as_str);
+    let mut cmds = Vec::new();
+    match text("type") {
+        // A patch can hold a script, which does not run
+        Some("custom_tool_call") if text("name") != Some("apply_patch") => {
+            extract_js_cmds(text("input").unwrap_or_default(), saved, &mut cmds);
         }
-        return out;
+        Some("function_call")
+            if matches!(
+                text("name"),
+                Some("exec_command" | "shell_command" | "shell")
+            ) =>
+        {
+            let args = JsonParser::parse(text("arguments").unwrap_or_default()).ok();
+            let cmd = args
+                .as_ref()
+                .and_then(|args| args.get("cmd").or_else(|| args.get("command")));
+            cmds.extend(cmd.and_then(command_text));
+        }
+        Some("local_shell_call") => {
+            let cmd = item.get("action").and_then(|action| action.get("command"));
+            cmds.extend(cmd.and_then(command_text));
+        }
+        _ => {}
     }
-    // 2. function_call with exec_command / shell_command / shell
-    if line.contains("\"function_call\"")
-        && (line.contains("\"exec_command\"")
-            || line.contains("\"shell_command\"")
-            || line.contains("\"shell\""))
-        && let Some(args_str) = extract_json_string_field(line, "\"arguments\"")
-        && let Some(cmd) = extract_json_string_field(&args_str, "\"cmd\"")
-            .or_else(|| extract_json_string_field(&args_str, "\"command\""))
-    {
-        out.push(cmd);
+    let call = text("call_id").or_else(|| text("id"));
+    let found = cmds.into_iter().enumerate().map(|(at, cmd)| {
+        // With the command: were an id used twice, two different ones stay two
+        (call.map(|call| format!("codex {call} {at} {cmd}")), cmd)
+    });
+    found.collect()
+}
+
+/// A command as a shell line: it is a text, or a list of words such as `["bash","-lc","…"]`.
+fn command_text(cmd: &JsonValue) -> Option<String> {
+    if let Some(text) = cmd.as_str() {
+        return Some(text.to_string());
     }
-    out
+    let words: Option<Vec<&str>> = cmd.as_array()?.iter().map(JsonValue::as_str).collect();
+    match words?.as_slice() {
+        [] => None,
+        [shell, "-c" | "-lc", script, ..]
+            if matches!(shell.rsplit('/').next(), Some("bash" | "zsh" | "sh")) =>
+        {
+            Some(script.to_string())
+        }
+        words => {
+            let words: Vec<String> = words
+                .iter()
+                .map(|word| crate::git_cmd::quote_argument(word))
+                .collect();
+            Some(words.join(" "))
+        }
+    }
 }
 
 /// What one tool call printed, as the agent got it.
@@ -117,20 +160,65 @@ fn json_string_len(line: &str, at: usize) -> Option<(usize, usize)> {
 }
 
 /// The commands written out in a program: `cmd:"…"`, and what it gives a saved helper.
-/// Reads only these forms, not JavaScript, so anything else is left out.
+/// Reads only these forms, not all of JavaScript, so anything else is left out.
 fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
     let bytes = js.as_bytes();
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii();
+    // The last byte that was code and not blank. A key follows `{` or `,`
+    let mut before = b';';
+    // For each `${` of a template that is open, how many braces are open in it
+    let mut templates: Vec<usize> = Vec::new();
     let mut pos = 0;
     while pos < bytes.len() {
+        let b = bytes[pos];
         let rest = &bytes[pos..];
-        if rest.starts_with(b"cmd:") {
-            pos += 4;
+        let starts_name = pos == 0 || !is_name(bytes[pos - 1]);
+        if b.is_ascii_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if rest.starts_with(b"//") {
+            pos = line_end(bytes, pos);
+            continue;
+        }
+        if rest.starts_with(b"/*") {
+            let end = js[pos + 2..].find("*/");
+            pos = end.map_or(bytes.len(), |len| pos + len + 4);
+            continue;
+        }
+        // `/` after a value divides; anywhere else it opens a pattern
+        if b == b'/' && !(is_name(before) || matches!(before, b')' | b']' | b'}' | b'"')) {
+            pos = pattern_end(bytes, pos);
+            before = b'"';
+            continue;
+        }
+        if matches!(before, b'{' | b',')
+            && let Some(value) = after_cmd_key(js, pos)
+        {
+            pos = value;
+            before = b':';
             if let Some((cmd, end)) = js_string(js, pos) {
                 out.push(cmd);
                 pos = end;
+                before = b'"';
             }
-        } else if rest.starts_with(b"store(") {
+        } else if matches!(b, b'"' | b'\'') {
+            pos = string_end(bytes, pos);
+            before = b'"';
+        } else if b == b'`' || b == b'}' && templates.last() == Some(&0) {
+            // The text of a template, up to its end or to the next code in it
+            if b == b'}' {
+                templates.pop();
+            }
+            pos = template_text_end(bytes, pos + 1);
+            before = b'"';
+            if bytes[..pos].ends_with(b"${") {
+                templates.push(0);
+                before = b'(';
+            }
+        } else if starts_name && rest.starts_with(b"store(") {
             pos += 6;
+            before = b'(';
             let Some((name, end)) = js_string(js, pos) else {
                 continue;
             };
@@ -138,6 +226,7 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
                 continue;
             };
             pos = value;
+            before = b'(';
             match js_string(js, value) {
                 // Part of a longer expression, the string is not what gets saved
                 Some((text, end)) if after(js, end, ")").is_some() => {
@@ -146,8 +235,9 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
                 }
                 _ => _ = saved.remove(&name),
             }
-        } else if rest.starts_with(b"eval(") {
+        } else if starts_name && rest.starts_with(b"eval(") {
             pos += 5;
+            before = b'(';
             let Some((name, end)) = loaded_name(js, pos) else {
                 continue;
             };
@@ -166,9 +256,75 @@ fn extract_js_cmds(js: &str, saved: &mut Saved, out: &mut Vec<String>) {
                 pos = end;
             }
         } else {
+            if let Some(open) = templates.last_mut() {
+                match b {
+                    b'{' => *open += 1,
+                    b'}' => *open -= 1,
+                    _ => {}
+                }
+            }
+            before = b;
             pos += 1;
         }
     }
+}
+
+/// Where the value starts of a key `cmd`, `"cmd"` or `'cmd'` at `at`.
+fn after_cmd_key(js: &str, at: usize) -> Option<usize> {
+    ["cmd", "\"cmd\"", "'cmd'"]
+        .iter()
+        .find_map(|key| after(js, after(js, at, key)?, ":"))
+}
+
+fn line_end(bytes: &[u8], at: usize) -> usize {
+    let line = bytes[at..].iter().position(|&b| b == b'\n');
+    line.map_or(bytes.len(), |len| at + len)
+}
+
+/// Where the text after the string at `at` starts. One that its line does not close is no
+/// string this scan understands, so the rest of that line is left out.
+fn string_end(bytes: &[u8], at: usize) -> usize {
+    let mut end = at + 1;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        if bytes[end] == bytes[at] {
+            return end + 1;
+        }
+        end += 1 + usize::from(bytes[end] == b'\\');
+    }
+    end.min(bytes.len())
+}
+
+/// Where the text after the pattern `/…/` at `at` starts, or the rest of its line.
+fn pattern_end(bytes: &[u8], at: usize) -> usize {
+    let mut in_class = false;
+    let mut end = at + 1;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        match bytes[end] {
+            b'\\' => end += 1,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'/' if !in_class => return end + 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    end.min(bytes.len())
+}
+
+/// Where the text of a template ends that starts at `at`: after its last `` ` ``, or after
+/// the `${` of the next code in it.
+fn template_text_end(bytes: &[u8], at: usize) -> usize {
+    let mut end = at;
+    while end < bytes.len() {
+        match bytes[end] {
+            b'\\' => end += 1,
+            b'`' => return end + 1,
+            b'$' if bytes.get(end + 1) == Some(&b'{') => return end + 2,
+            _ => {}
+        }
+        end += 1;
+    }
+    bytes.len()
 }
 
 /// Where the text after `token` starts, if that is what comes next.
@@ -295,7 +451,7 @@ mod tests {
 
     #[test]
     fn unfinished_and_unusual_programs_do_not_panic() {
-        assert_eq!(cmds("cmd:é cmd:'ls'"), ["ls"]);
+        assert_eq!(cmds("{cmd:é, cmd:'ls'}"), ["ls"]);
         let program = r#"store("r",`async(cmd)=>tools.exec_command({cmd})`);eval(load("r"))(String.raw`é \` b`); eval(load('r'))('ls é')"#;
         assert_eq!(cmds(program), [r"é \` b", "ls é"]);
         for (at, _) in program.char_indices() {
@@ -303,7 +459,19 @@ mod tests {
             cmds(&program[at..]);
         }
         // A long program is read once, not again from every word
-        for word in ["store(", "eval(", "cmd:", "eval(load(", "store('a',", "`"] {
+        for word in [
+            "store(",
+            "eval(",
+            "cmd:",
+            "{cmd:'",
+            "eval(load(",
+            "store('a',",
+            "`",
+            "`${",
+            "/*",
+            "/[",
+            "\\",
+        ] {
             let start = std::time::Instant::now();
             cmds(&word.repeat(50_000));
             assert!(start.elapsed().as_secs() < 5, "{word}");
