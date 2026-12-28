@@ -492,9 +492,13 @@ fn another_command_reads_exact_output() {
                 let exact = run(shell, &form.replace('@', &format!("command {native}")));
                 assert!(
                     got == exact,
-                    "{shell}: {ours}: {form}: {:.200} instead of {:.200}",
-                    format!("{got:?}"),
-                    format!("{exact:?}")
+                    "{shell}: {ours}: {form}: {:?} {:?} instead of {:?} {:?}: {:.200?} instead of {:.200?}",
+                    got.0,
+                    got.2,
+                    exact.0,
+                    exact.2,
+                    got.1,
+                    exact.1
                 );
             }
         }

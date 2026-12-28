@@ -897,12 +897,25 @@ fn rg_cut_rows_show_the_match() {
         }
     }
 
+    // Indentation longer than the limit
+    let line = format!("{}{}", " ".repeat(300), long(100, 900));
+    fs::write(dir.join("f"), format!("{line}\n")).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "NEEDLE", "f"]);
+    assert!(out.starts_with("1:é") && out.contains("NEEDLE"), "{out}");
+    assert!(out.ends_with("… [+826 chars]\n"), "{out}");
+
     // A cut that would take more room than the text it hides is made only when asked for
     let line = format!("{}NEEDLE", "x".repeat(176));
     fs::write(dir.join("f"), format!("{line}\n").repeat(3)).unwrap();
     fs::write(dir.join("g"), format!("{line}\n").repeat(3)).unwrap();
     let (out, _) = rg_pair(&dir, &[], &["-n", "NEEDLE", "./f", "./g"]);
     assert_eq!(out.matches(&line).count(), 6, "{out}");
+    // Also where other savings make the whole shorter than rg's
+    let indented = format!("{}{line}\n", " ".repeat(20));
+    fs::write(dir.join("h"), indented.repeat(3)).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "-H", "NEEDLE", "./h"]);
+    assert!(out.starts_with("./h (3)\n"), "{out}");
+    assert_eq!(out.matches(&format!(":{line}\n")).count(), 3, "{out}");
     let (out, _) = rg_pair(&dir, &["--max-chars=180"], &["-n", "NEEDLE", "./f", "./g"]);
     assert_eq!(out.matches("[+2 chars] …xxx").count(), 6, "{out}");
 
@@ -978,8 +991,12 @@ fn rg_savings_are_measured_against_ripgreps_own_output() {
     fs::create_dir(dir.join("src")).unwrap();
     fs::write(dir.join("src/a.txt"), &body).unwrap();
     fs::write(dir.join("src/b.txt"), &body).unwrap();
+    // rg's message about it starts like a numbered row
+    fs::create_dir(dir.join("1-2")).unwrap();
+    fs::write(dir.join("1-2/b.bin"), b"\0needle\n").unwrap();
     for (i, args) in [
-        &["needle", "src/a.txt"][..],
+        &["-uuu", "needle", "1-2"][..],
+        &["needle", "src/a.txt"],
         &["-n", "needle", "src/a.txt"],
         &["-H", "needle", "src/a.txt"],
         &["needle", "src"],
@@ -1010,6 +1027,17 @@ fn rg_savings_are_measured_against_ripgreps_own_output() {
             assert!(event.contains(&size), "{args:?}: no {size} in {event}");
         }
     }
+    // A block shows more than was asked for, to save a read: that is no loss
+    let log = dir.join("block.jsonl");
+    let block = telemetry_command(&log)
+        .current_dir(&dir)
+        .args(["rg", "--block", "number 7$", "src/a.txt"])
+        .output()
+        .unwrap();
+    let event = fs::read_to_string(&log).unwrap();
+    let size = block.stdout.len();
+    let same = format!("\"raw_bytes\":{size},\"out_bytes\":{size},");
+    assert!(event.contains(&same), "no {same} in {event}");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1017,6 +1045,10 @@ fn rg_savings_are_measured_against_ripgreps_own_output() {
 /// match in a line, which takes `x.*y|z` many seconds in a long one.
 #[test]
 fn rg_finds_the_match_in_a_very_long_line_at_once() {
+    // What this prevents takes most of a minute or more; a busy machine is slow too
+    let in_time = |start: std::time::Instant| {
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    };
     let dir = temp_dir("rg_long_line");
     let part = "var foo=1;e.exports=require(3);";
     let line = format!("{}TARGET{}\n", "é".repeat(300), part.repeat(20_000));
@@ -1044,8 +1076,8 @@ fn rg_finds_the_match_in_a_very_long_line_at_once() {
     // Where it cannot be found in time, the line keeps its start and its count
     let (out, _) = rg_pair(&dir, &[], &["-n", "-w", "export.*from|require", "m.js"]);
     assert_eq!(out.matches(":ééé").count(), 3, "{out}");
-    // It took minutes with columns; the limits leave room for a busy machine
-    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    // It took minutes with columns
+    in_time(start);
 
     // Many lines cost as much as one long line, so the time is limited for all of them
     let start = std::time::Instant::now();
@@ -1056,11 +1088,19 @@ fn rg_finds_the_match_in_a_very_long_line_at_once() {
     .unwrap();
     let (out, _) = rg_pair(&dir, &["--all"], &["-n", "-w", "z.*y|z", "z"]);
     assert_eq!(out.lines().count(), 200, "{}", out.len());
-    // rg takes a pattern that closes the group rg itself puts around it
-    fs::write(dir.join("u"), "z ".repeat(100_000)).unwrap();
-    let (out, _) = rg_pair(&dir, &[], &["-n", "z.*y)|(?:z)|(?:w", "u"]);
+    in_time(start);
+    let start = std::time::Instant::now();
+    fs::write(dir.join("u"), "z ".repeat(150_000)).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "z.*y|z|q", "u"]);
     assert!(out.starts_with("1:z z z"), "{}", out.len());
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    // rg takes a pattern that closes the group rg itself puts around it, except version 13
+    let (out, native) = rg_pair(&dir, &[], &["-n", "z.*y)|(?:z)|(?:w", "u"]);
+    assert!(
+        native.is_empty() && out.is_empty() || out.starts_with("1:z z z"),
+        "{}",
+        out.len()
+    );
+    in_time(start);
     // Short enough lines still show the match
     let line = format!(
         "{}export a;require(b){}",
@@ -1070,6 +1110,50 @@ fn rg_finds_the_match_in_a_very_long_line_at_once() {
     fs::write(dir.join("w"), format!("{line}\n").repeat(20)).unwrap();
     let (out, _) = rg_pair(&dir, &[], &["-n", "-w", "export.*from|require", "w"]);
     assert_eq!(out.matches("require").count(), 20, "{out}");
+
+    // The time is limited for every form of repetition, and for all lines together: here
+    // two of them take all of it
+    let line = format!("{}TARGET b\n", "a ".repeat(4_000));
+    fs::write(dir.join("v"), line.repeat(5)).unwrap();
+    for repeat in ["*", "+", "{1,}"] {
+        let pattern = format!("TARGET|b.{repeat}c");
+        let (out, _) = rg_pair(&dir, &[], &["-n", "-w", &pattern, "v"]);
+        let shown: Vec<bool> = out.lines().map(|row| row.contains("TARGET")).collect();
+        assert_eq!(shown, [true, true, false, false, false], "{pattern}: {out}");
+    }
+    // Text that only looks like one takes none
+    fs::write(dir.join("v"), line.repeat(5).replace("TARGET", "x*{1+}")).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "-F", "x*{1+}", "v"]);
+    assert_eq!(out.matches("x*{1+}").count(), 5, "{out}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A log can hold what rg printed about a binary file, and code often ends in a bracket.
+#[test]
+fn rg_shortens_a_file_that_holds_rgs_own_message() {
+    let dir = temp_dir("rg_notice_text");
+    let notice = "z.bin: binary file matches (found \"\\0\" byte around offset 7)";
+    let call: String = (0..200)
+        .map(|i| format!("            call(needle, {i})\n"))
+        .collect();
+    for (name, last) in [
+        ("code", String::new()),
+        ("log", format!("needle {notice}\n")),
+        ("source", format!("needle(\"{notice}\");\n")),
+    ] {
+        fs::write(dir.join(name), format!("{call}{last}")).unwrap();
+        let (out, native) = rg_pair(&dir, &[], &["-n", "needle", name]);
+        assert!(out.len() * 2 < native.len(), "{name}: {}", out.len());
+        let (out, _) = rg_pair(&dir, &["--max", "3"], &["-n", "needle", name]);
+        assert!(
+            out.contains("(+") && out.lines().count() == 4,
+            "{name}: {out}"
+        );
+        // With every row, the last one is there
+        let (out, _) = rg_pair(&dir, &["--all"], &["-n", "needle", name]);
+        assert_eq!(out.lines().count(), 200 + last.lines().count(), "{name}");
+        assert!(out.ends_with(&last), "{name}: {out}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1116,13 +1200,24 @@ fn rg_names_that_look_like_rows_stay_apart() {
     // rg's message about a binary file is not row 1 of a file
     fs::create_dir(dir.join("1-2")).unwrap();
     fs::write(dir.join("1-2/b.bin"), b"\0needle\n").unwrap();
-    for args in [
-        &["-uuu", "needle", "1-2/b.bin", "1-2/b.bin"][..],
-        &["-uuu", "needle"],
+    // Nor are the two halves of a name rows 1 and 2
+    let halves = "1-a\n2-b";
+    fs::write(dir.join(halves), b"\0needle\n").unwrap();
+    fs::create_dir(dir.join("3-4")).unwrap();
+    fs::write(dir.join("3-4").join(halves), b"\0needle\n").unwrap();
+    for (name, args) in [
+        ("3-4/1-a\n2-b", &["-uuu", "needle", "3-4"][..]),
+        (
+            "1-2/b.bin",
+            &["-uuu", "needle", "1-2/b.bin", "1-2/b.bin"][..],
+        ),
+        ("1-2/b.bin", &["-uuu", "needle", "1-2"]),
+        (halves, &["-uuu", "-H", "needle", halves]),
+        (halves, &["-uuu", "needle", halves, halves]),
     ] {
-        for flags in [&[][..], &["--max-chars=30"]] {
+        for flags in [&[][..], &["--max-chars=30"], &["--max=1"]] {
             let (ours, native) = rg_pair(&dir, flags, args);
-            assert!(native.starts_with("1-2/b.bin: binary file"), "{native}");
+            assert!(native.starts_with(&format!("{name}: binary")), "{native}");
             assert_eq!(ours, native, "{flags:?} {args:?}");
         }
     }
@@ -1147,8 +1242,12 @@ fn rg_block_does_not_wait_for_a_pipe_that_was_read() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    fs::write(&fifo, "needle one\nother\n").unwrap();
+    // Opening a pipe waits for its reader, which is not there if trm has failed
     let start = std::time::Instant::now();
+    let writer = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || fs::write(fifo, "needle one\nother\n"))
+    };
     while child.try_wait().unwrap().is_none() {
         if start.elapsed().as_secs() > 20 {
             child.kill().unwrap();
@@ -1157,6 +1256,12 @@ fn rg_block_does_not_wait_for_a_pipe_that_was_read() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let out = child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "1:needle one\n");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "1:needle one\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    writer.join().unwrap().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

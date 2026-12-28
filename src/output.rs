@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static PIPE_CLOSED: AtomicBool = AtomicBool::new(false);
 static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+static MID_LINE: AtomicBool = AtomicBool::new(false);
 
 /// True once a write or flush observed a closed pipe.
 pub fn pipe_closed() -> bool {
@@ -36,13 +37,26 @@ fn failed(err: &io::Error) -> String {
     format!("write failed: {err}")
 }
 
+/// Whether what [`write`] and [`write_flush`] printed last did not end its line.
+pub fn mid_line() -> bool {
+    MID_LINE.load(Ordering::Relaxed)
+}
+
+fn note_line_end(bytes: &[u8]) {
+    if let Some(last) = bytes.last() {
+        MID_LINE.store(*last != b'\n', Ordering::Relaxed);
+    }
+}
+
 /// Write bytes to stdout, stopping immediately if the reader has gone away.
 pub fn write(bytes: &[u8]) -> Result<(), String> {
+    note_line_end(bytes);
     io::stdout().lock().write_all(bytes).map_err(|e| failed(&e))
 }
 
 /// Write bytes and flush, treating a closed pipe as a clean stop.
 pub fn write_flush(bytes: &[u8]) -> Result<(), String> {
+    note_line_end(bytes);
     let stdout = io::stdout();
     let mut out = stdout.lock();
     out.write_all(bytes)

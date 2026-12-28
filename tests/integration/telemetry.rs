@@ -376,6 +376,42 @@ fn telemetry_scopes_misses_per_agent_and_model() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Such a read stops at the end of its range, so only the next one tells the file's length.
+#[cfg(unix)]
+#[test]
+fn a_file_read_again_after_a_filtered_range_is_a_miss() {
+    for (again, misses) in [
+        (&["--raw"][..], 1),
+        (&["-r", "1-190"], 1),
+        (&["-r", "1-20"], 0),
+    ] {
+        let store = Store::new("filtered_range_retry");
+        let code: String = (0..100)
+            .map(|i| format!("// note {i}\nfn f{i}() {{}}\n"))
+            .collect();
+        fs::write(store.home.join("a.rs"), code).unwrap();
+        // An agent's session, as only its ranges are compared with earlier ones
+        let read = |args: &[&str]| {
+            let out = trm_command()
+                .env("TRM_HOME", &store.home)
+                .env("TRM_TELEMETRY_DIR", store.home.join("telemetry"))
+                .env("TRM_SESSION", "one")
+                .env_remove("TRM_NO_TELEMETRY")
+                .current_dir(&store.home)
+                .args([&["read", "a.rs"], args].concat())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        read(&["--minimal", "-r", "1-150"]);
+        read(again);
+        let json = store.run(&["stats", "--json"]);
+        let expected = format!("\"trim_misses\":{misses},");
+        assert!(json.contains(&expected), "{again:?}: {json}");
+        fs::remove_dir_all(&store.home).unwrap();
+    }
+}
+
 #[test]
 fn piped_search_retries_require_matching_results() {
     use std::process::Stdio;
@@ -2561,6 +2597,45 @@ fn misses_known_only_from_totals_are_not_reported_as_none() {
     for store in [store, recent] {
         fs::remove_dir_all(&store.home).unwrap();
     }
+}
+
+/// Days whose records are gone still have their totals, which the dashboard's bars show.
+#[cfg(unix)]
+#[test]
+fn the_weekly_bars_show_days_known_only_from_totals() {
+    let store = Store::new("telemetry_bars");
+    let records: String = (1..=6)
+        .map(|days| {
+            let out = 9000 - days * 1000;
+            format!(
+                "{{\"ts\":{},\"cmd\":\"read\",\"path\":\"/a.rs\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"outline\",\"total_lines\":300,\"raw_bytes\":4000,\"out_bytes\":0,\"raw_tokens\":9000,\"out_tokens\":{out}}}\n",
+                days_ago(days) + 43_200
+            )
+        })
+        .collect();
+    fs::write(store.logs.join("events.jsonl"), records).unwrap();
+    let bars = || {
+        let screen = store.run(&["ui", "--once", "-s", "7d"]);
+        // The only seven of these signs in a row
+        let signs = |c: char| ('\u{2581}'..='\u{2588}').contains(&c);
+        let mut runs = screen.split(|c| !signs(c));
+        let shown = runs.find(|run| run.chars().count() == 7);
+        shown.unwrap_or_else(|| panic!("{screen}")).to_string()
+    };
+    let full = bars();
+    // Every day saved a different amount
+    let heights: std::collections::BTreeSet<char> = full.chars().collect();
+    assert!(heights.len() >= 6, "{full}");
+    store.config("[stats]\nhistory_days = 2\n");
+    store.run(&["stats"]);
+    let totals = store
+        .days()
+        .iter()
+        .filter(|d| d.ends_with(".totals"))
+        .count();
+    assert!(totals >= 3, "{:?}", store.days());
+    assert_eq!(bars(), full);
+    fs::remove_dir_all(&store.home).unwrap();
 }
 
 #[cfg(unix)]

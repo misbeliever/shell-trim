@@ -204,6 +204,21 @@ pub(super) fn ls_prints_the_same(cmd: &str) -> bool {
     !crate::fs_cmd::shortens_ls(&args)
 }
 
+/// The words the command is given: `2>&1`, `> out` and `2>/dev/null` are the shell's.
+fn without_redirects(words: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let sign = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if !sign.starts_with(['>', '<']) {
+            kept.push(word.clone());
+        } else if sign.trim_start_matches(['>', '<', '|', '&']).is_empty() {
+            words.next(); // the file is a word of its own
+        }
+    }
+    kept
+}
+
 fn classify_git(words: &[String], wrapped: bool) -> Option<ReadCmdKind> {
     let args = crate::cli::git_subcommand_args(words);
     if let [verb, options @ ..] = args
@@ -217,28 +232,15 @@ fn classify_git(words: &[String], wrapped: bool) -> Option<ReadCmdKind> {
     }
 
     // Keep global Git options out of native adoption tracking. They are only
-    // skipped above to recognize checks.
-    let (verb, options) = words.split_first()?;
-    let mut options = options
-        .iter()
-        .map(String::as_str)
-        .take_while(|arg| *arg != "--");
-    let compact = match verb.as_str() {
-        "status" => {
-            options.any(|arg| matches!(arg, "-s" | "--short") || arg.starts_with("--porcelain"))
-        }
-        "log" => options.any(|arg| {
-            arg == "--oneline" || arg.starts_with("--format") || arg.starts_with("--pretty")
-        }),
-        "diff" => options.any(|arg| {
-            matches!(
-                arg,
-                "--stat" | "--shortstat" | "--numstat" | "--name-only" | "--name-status"
-            )
-        }),
-        _ => return None,
-    };
-    (!compact).then_some(ReadCmdKind::Git)
+    // skipped above to recognize checks. What `trm` prints as Git does misses nothing: the
+    // wrapper says which, as it does for the hook.
+    let args = without_redirects(words);
+    let shortened = matches!(
+        args.first().map(String::as_str),
+        Some("status" | "log" | "diff")
+    ) && !crate::cli::has_trm_flag(&args)
+        && crate::git_cmd::shortens(&args);
+    shortened.then_some(ReadCmdKind::Git)
 }
 
 fn classify_single_command(cmd: &str) -> Option<ReadCmdKind> {

@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -73,13 +75,12 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     }
 
     // What rg printed, without the NULs trm asked for
-    let (native, number_bytes) = if files {
+    let (mut native, number_bytes) = if files {
         let newline = |&b: &u8| if b == 0 { b'\n' } else { b };
         (output.stdout.iter().map(newline).collect(), 0)
     } else {
         restore_separators(&output.stdout)
     };
-    let raw_bytes = native.len();
     // Decoding would change a name or a line that is not UTF-8
     let text = std::str::from_utf8(&output.stdout).ok();
 
@@ -87,7 +88,33 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     let only = form.only_path();
     let rows = text
         .filter(|_| !files)
-        .and_then(|text| parse_rows(text, only));
+        .and_then(|text| parse_rows(text, only))
+        // Rows without a name can be a name with a newline and rg's message about that file:
+        // rg names every file of a folder
+        .filter(|rows| {
+            let message = |path: &&str| {
+                Path::new(path).is_dir()
+                    || path.contains('\n')
+                        && text.is_some_and(|text| text.starts_with(&format!("{path}: ")))
+            };
+            rows.iter().all(|row| row.named) || !form.paths.iter().any(message)
+        });
+    let terminal = io::stdout().is_terminal();
+    if terminal
+        && form.heading
+        && !files
+        && let Some(headed) = terminal_layout(&output.stdout)
+    {
+        native = headed;
+    }
+    let raw_bytes = native.len();
+    // On a terminal rg numbers lines on its own, but not for standard input alone
+    let numbered = form.numbered
+        || terminal
+            && !(matches!(form.paths[..], [] | ["-"])
+                && rows
+                    .as_ref()
+                    .is_some_and(|rows| rows.iter().all(|row| row.path == "<stdin>")));
     let has_stdin_rows = rows
         .as_ref()
         .is_some_and(|rows| rows.iter().any(|row| row.path == "<stdin>"));
@@ -202,7 +229,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         // log neutral baseline (`out_bytes`) like `read:slice` so it neither inflates nor penalizes net%.
         let logged_raw = if eff_mode == "block" {
             out_bytes
-        } else if form.numbered || io::stdout().is_terminal() {
+        } else if numbered {
             raw_bytes
         } else {
             // Line numbers that were not asked for are trm's own cost
@@ -236,6 +263,8 @@ struct RgForm<'a> {
     expand: bool,
     /// Line numbers were asked for
     numbered: bool,
+    /// On a terminal rg prints a file's name above its rows
+    heading: bool,
     paths: Vec<&'a str>,
     patterns: Vec<&'a str>,
     /// How the patterns are read: `-i`, `-S`, `-s`, `-w` and `-F`, as short options in order
@@ -360,7 +389,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
     const GROUP_LONG: &[&str] = &["invert-match"];
     const GROUP_LONG_VALUE: &[&str] = &["max-count", "after-context", "before-context", "context"];
 
-    let (mut files, mut expand, mut numbered) = (false, true, false);
+    let (mut files, mut expand, mut numbered, mut heading) = (false, true, false, true);
     // The first word is the pattern, unless an option gives one
     let (mut words, mut patterns, mut reading) = (Vec::new(), Vec::new(), Vec::new());
     let mut args = args.iter();
@@ -397,6 +426,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
                 return None;
             }
             numbered |= name == "line-number";
+            heading &= name != "no-heading";
             reading.extend(match name {
                 "ignore-case" => Some('i'),
                 "smart-case" => Some('S'),
@@ -443,6 +473,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
         files,
         expand,
         numbered,
+        heading,
         paths: words,
         patterns,
         reading,
@@ -866,10 +897,64 @@ struct Row<'a> {
 }
 
 /// `1-2/b.bin: binary file matches (found "\0" byte around offset 7)`: about a file, not a
-/// row of one, though its name can start like a row.
+/// row of one, though its name can start like a row. A row can hold the same text, as in a
+/// log of an earlier search, but what comes before it then names no file.
 fn is_binary_notice(line: &[u8]) -> bool {
-    const FOUND: &[u8] = b"(found \"\\0\" byte around offset ";
-    line.trim_ascii_end().ends_with(b")") && line.windows(FOUND.len()).any(|at| at == FOUND)
+    const FOUND: &[u8] = b" (found \"\\0\" byte around offset ";
+    let names_a_file = |before: &[u8]| {
+        [
+            &b": binary file matches"[..],
+            b": WARNING: stopped searching binary file after match",
+        ]
+        .iter()
+        .find_map(|says| before.strip_suffix(*says))
+        .is_some_and(|name| Path::new(OsStr::from_bytes(name)).exists())
+    };
+    line.trim_ascii_end().ends_with(b")")
+        && line
+            .windows(FOUND.len())
+            .rposition(|at| at == FOUND)
+            .is_some_and(|end| names_a_file(&line[..end]))
+}
+
+/// The same rows as rg prints them on a terminal: the name once above a file's rows, and an
+/// empty line between files. `None` where rg names no file.
+fn terminal_layout(output: &[u8]) -> Option<Vec<u8>> {
+    let mut headed = Vec::with_capacity(output.len());
+    let mut last: Option<(&[u8], usize)> = None;
+    let mut gap = false;
+    for line in output.split_inclusive(|&b| b == b'\n') {
+        if line == b"\0\n" {
+            gap = true;
+            continue;
+        }
+        let Some(nul) = line.iter().position(|&b| b == 0) else {
+            // What rg says about a binary file, right below its rows if it has any
+            if !is_binary_notice(line) {
+                return None;
+            }
+            headed.extend_from_slice(if gap { b"--\n" } else { b"" });
+            headed.extend_from_slice(line);
+            last = last.map(|(file, _)| (file, usize::MAX));
+            gap = false;
+            continue;
+        };
+        let (path, row) = (&line[..nul], &line[nul + 1..]);
+        let digits = row.iter().take_while(|b| b.is_ascii_digit()).count();
+        let number = std::str::from_utf8(&row[..digits]).ok()?.parse().ok()?;
+        // A file given twice is printed twice
+        if last.is_some_and(|(file, line)| file == path && line < number) {
+            headed.extend_from_slice(if gap { b"--\n" } else { b"" });
+        } else {
+            headed.extend_from_slice(if headed.is_empty() { b"" } else { b"\n" });
+            headed.extend_from_slice(path);
+            headed.push(b'\n');
+        }
+        headed.extend_from_slice(row);
+        last = Some((path, number));
+        gap = false;
+    }
+    last.map(|_| headed)
 }
 
 /// Turn `path NUL 12:text` back into `path:12:text`, context rows into `path-12-text`,
@@ -1277,10 +1362,69 @@ mod tests {
             (b"1:x\n2-5-y\nend\n:3:z\n".to_vec(), 6)
         );
         // Nothing to read the separator from: the NUL stays rather than guessing
-        let notice = b"1-2/b: binary file matches (found \"\\0\" byte around offset 7)\n";
-        for row in [&b"a\0\x1b[32m1-x\n"[..], b"a\0text\n", b"a\x0012\n", notice] {
+        for row in [&b"a\0\x1b[32m1-x\n"[..], b"a\0text\n", b"a\x0012\n"] {
             assert_eq!(restore_separators(row), (row.to_vec(), 0));
         }
+    }
+
+    #[test]
+    fn a_line_is_rgs_binary_notice_only_if_it_names_a_file() {
+        let notice = |path: &str, end: &str| {
+            let text =
+                format!("{path}: binary file matches (found \"\\0\" byte around offset 7{end}");
+            is_binary_notice(text.as_bytes())
+        };
+        // The tests run in the folder of the package
+        assert!(notice("src/main.rs", ")") && notice("src/main.rs", ")\n"));
+        // A row of a log that holds the notice, and a row that goes on after it
+        assert!(!notice("400:src/main.rs", ")") && !notice("src/main.rs", ") seen"));
+        assert!(!is_binary_notice(b"12:call(needle, 7)"));
+        let stopped = "src/main.rs: WARNING: stopped searching binary file after match";
+        let stopped = format!("{stopped} (found \"\\0\" byte around offset 7)");
+        assert!(is_binary_notice(stopped.as_bytes()));
+        // The last one counts: a file can be named like the message
+        assert!(!notice(&stopped, ")"));
+    }
+
+    #[test]
+    fn a_terminal_gets_each_name_once_above_its_rows() {
+        let rows = "a\x001-x\na\x002:y\n\0\na\x009:y\n\0\nb\x003:y\n\0\nb\x003:y\n";
+        assert_eq!(
+            terminal_layout(rows.as_bytes()).unwrap(),
+            b"a\n1-x\n2:y\n--\n9:y\n\nb\n3:y\n\nb\n3:y\n"
+        );
+        assert_eq!(terminal_layout(b"3:y\n"), None);
+    }
+
+    #[test]
+    fn a_long_file_list_counts_every_file_it_leaves_out() {
+        let list = |per_dir: &[usize]| -> String {
+            let names = |(dir, count): (usize, &usize)| -> String {
+                (0..*count).map(|i| format!("d{dir}/f{i:02}\n")).collect()
+            };
+            per_dir.iter().enumerate().map(names).collect()
+        };
+        let short = list(&[20]);
+        assert_eq!(format_files_list(&short, false), short);
+        let cut = format_files_list(&list(&[50, 40, 30, 5]), false);
+        assert!(cut.contains("d1/ f00, "), "{cut}");
+        assert!(cut.contains("f29 (+10 more)\n"), "{cut}");
+        assert!(
+            cut.ends_with("[trm: +45 more files across 2 dirs — pass --all or narrow path]\n"),
+            "{cut}"
+        );
+        // Cut within the last folder
+        let last = format_files_list(&list(&[90]), false);
+        assert!(
+            last.contains("[trm: +10 more files across 0 dirs"),
+            "{last}"
+        );
+        let all = format_files_list(&(list(&[50, 40]) + "top\n"), true);
+        assert_eq!(all.matches(", f").count(), 88, "{all}");
+        assert!(
+            all.starts_with("./ top\n") && !all.contains("more"),
+            "{all}"
+        );
     }
 
     #[test]

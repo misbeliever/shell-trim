@@ -127,10 +127,8 @@ fn shortens_a_lot(command: &str) -> bool {
     if trm != "trm" {
         return false;
     }
-    // The wrapper decides, as it would in Claude Code's capture, where both streams reach
-    // one reader
     match tool.as_str() {
-        "cargo" => crate::cargo_cmd::filters(args, true),
+        "cargo" => crate::cargo_cmd::filters(args),
         "swift" | "swiftc" => crate::swift::filters(tool, args),
         "git" => matches!(
             args.first().map(String::as_str),

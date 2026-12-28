@@ -588,6 +588,14 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         "git diff --exit-code",
         "git diff --exit-code --no-patch -p",
         "git diff -- --quiet",
+        // `trm` prints these as Git does, so they miss nothing
+        "git status -v",
+        "git status --show-stash",
+        "git log -p",
+        "git log --stat -5",
+        "git diff --raw",
+        // The file is the shell's, not an argument
+        "git log -5 </dev/null",
     ];
     let rows: String = commands
         .iter()
@@ -610,9 +618,9 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
         String::from_utf8(out.stdout).unwrap()
     };
     let json = audit(&["--json"]);
-    // Adoption includes 2 wrapped calls and 5 bypasses. Pipelines and checks stand apart.
+    // Adoption includes 2 wrapped calls and 6 bypasses. Pipelines and checks stand apart.
     for expected in [
-        "\"adopted\":2,\"bypasses\":5,\"total\":7,\"adoption_pct\":28.6",
+        "\"adopted\":2,\"bypasses\":6,\"total\":8,\"adoption_pct\":25.0",
         "\"piped\":{\"total\":10,\"native\":{\"cargo\":3,\"grep\":1,\"ls\":1},\"trm_first\":{\"cargo\":2},\"into_trm\":{\"cargo\":3}",
         "\"rg\":1,\"grep\":0",
         "\"swift\":0,\"cargo\":1",
@@ -622,7 +630,7 @@ fn audit_keeps_piped_commands_out_of_adoption_and_counts_them_by_form() {
     }
     let text = audit(&[]);
     assert!(
-        text.contains("7 tracked non-piped shell commands"),
+        text.contains("8 tracked non-piped shell commands"),
         "{text}"
     );
     assert!(text.contains("Git checks (outside adoption): 5"), "{text}");
@@ -1293,6 +1301,9 @@ fn audit_counts_output_no_one_reads_apart_from_adoption() {
     for command in [
         "rg x 2>/dev/null",
         "git diff 2> err",
+        "git log 2>/dev/null",
+        "git log -5 2> err",
+        "git status 2>&1",
         "cargo test 2>&1",
         "cargo test >&2",
         "rg '>' src",

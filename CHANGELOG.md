@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Shorten a search of a file that quotes ripgrep.** `trm rg` in one file or standard input printed every row, and did not apply `--max` or `--block`, when a match held the text of ripgrep's own message about a binary file, as a log of an earlier search does. A line is now taken for that message only if the file it names exists. New in 0.3.41.
+- **Print and measure `trm rg` on a terminal as `rg` does there.** `rg` names a file once above its rows on a terminal, but `trm` printed small results with the name in every row and measured its savings against that form, so `trm stats` counted some longer results as savings. Piped searches, as agents run them, were right.
+- **Show every day in the dashboard's 7-day bars.** With `history_days` below 7, days whose single records were already deleted looked empty, although the sums counted them.
+- **Stop reading at the end of a filtered range.** `trm read --minimal -r 1-3`, or `--aggressive`, read the whole input since 0.3.41, so it never returned on a stream without an end and took 1.5 GB for a 420 MB file. It now reads on only while a comment or docstring that began in the range is open, up to about twice the lines needed.
+- **Name a file in the command for a diff cut in several files.** It held the placeholder `FILE` and printed nothing when run as it stood. It now shows one of the cut files, and a lockfile only if there is nothing else.
+- **Count only what `trm` would shorten as a bypass.** `trm audit` counted Git commands that `trm` prints as Git does, such as `git status -v`, `git log -p` and `git diff --raw`. For `status`, `log` and `diff` it now asks the same question as the hook.
+- **Keep the output that `cargo test -- --nocapture` asks for.** With stdout and stderr captured apart, a line a test printed could be taken for one of Cargo's: a printed `test result: ok. 9 passed; 0 failed` disappeared and was added to the total. Such runs, and those with `--show-output` or `RUST_TEST_NOCAPTURE`, are now always Cargo's own output, as they already were with both streams in one pipe.
+- **Keep an empty line between several ranges.** `trm read F -r 9-9 -r 1-1` left it out after a last line without a newline.
+
 ## v0.3.41 — Matches in View and Safer Reads
 
 ### Changes

@@ -52,25 +52,7 @@ pub fn filter_lines(
 ) -> Vec<FilteredItem> {
     // Line numbers holding string, heredoc or block scalar content: shown untouched
     let mut verbatim = HashSet::new();
-    let mut stripped: Vec<(usize, Option<String>)> = match lang.comment_style() {
-        CommentStyle::Slash => {
-            strip_slash_comments(lines, start_line_num, lang, strength, &mut verbatim)
-        }
-        CommentStyle::Hash { python_docstrings } => strip_hash_comments(
-            lines,
-            start_line_num,
-            lang,
-            python_docstrings,
-            strength,
-            &mut verbatim,
-        ),
-        CommentStyle::Sql => strip_sql_comments(lines, start_line_num, strength, &mut verbatim),
-        CommentStyle::None => lines
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (start_line_num + i, Some(l.trim_end().to_string())))
-            .collect(),
-    };
+    let (mut stripped, _) = strip_comments(lines, start_line_num, lang, strength, &mut verbatim);
 
     stripped.retain(|(num, _)| shown.contains(num));
 
@@ -99,9 +81,59 @@ enum Holds {
     Other,
 }
 
+/// Whether lines after these, which begin a file, can change what is left out of the first
+/// `end`: the end of a comment or docstring tells that it is one, and in JSX so does a
+/// closing tag. A comment that began after `end` does not matter.
+pub fn comment_goes_on(
+    lines: &[&str],
+    end: usize,
+    lang: Language,
+    strength: FilterStrength,
+) -> bool {
+    let (_, open) = strip_comments(lines, 1, lang, strength, &mut HashSet::new());
+    open.is_some_and(|start| start < end)
+}
+
+/// Numbered lines, each `None` if it holds nothing but a comment.
+type Stripped = Vec<(usize, Option<String>)>;
+
+/// The lines without comments, and the index of the first that lines after these can change.
+fn strip_comments(
+    lines: &[&str],
+    start_line_num: usize,
+    lang: Language,
+    strength: FilterStrength,
+    verbatim: &mut HashSet<usize>,
+) -> (Stripped, Option<usize>) {
+    match lang.comment_style() {
+        CommentStyle::Slash => {
+            strip_slash_comments(lines, start_line_num, lang, strength, verbatim)
+        }
+        CommentStyle::Hash { python_docstrings } => strip_hash_comments(
+            lines,
+            start_line_num,
+            lang,
+            python_docstrings,
+            strength,
+            verbatim,
+        ),
+        CommentStyle::Sql => strip_sql_comments(lines, start_line_num, strength, verbatim),
+        CommentStyle::None => {
+            let numbered = (start_line_num..).zip(lines);
+            let kept = numbered.map(|(num, line)| (num, Some(line.trim_end().to_string())));
+            (kept.collect(), None)
+        }
+    }
+}
+
 /// In JSX, `//` between two tags is text on the page and not a comment: shows the lines after
-/// one tag, or before the next, that were taken for comments.
-fn keep_jsx_text(rows: &mut [(usize, Option<String>)], lines: &[&str], holds: &[Holds]) {
+/// one tag, or before the next, that were taken for comments. Returns the first that the next
+/// line of code can still show.
+fn keep_jsx_text(
+    rows: &mut [(usize, Option<String>)],
+    lines: &[&str],
+    holds: &[Holds],
+) -> Option<usize> {
     // Whether what comes next is between tags, as far as the lines before it tell
     let mut inside = false;
     // The first of the comment lines right before this one
@@ -134,6 +166,7 @@ fn keep_jsx_text(rows: &mut [(usize, Option<String>)], lines: &[&str], holds: &[
             _ => {}
         }
     }
+    dropped
 }
 
 /// Whether a line ends with a tag such as `<p>`, `</b>`, `<br />` or the last line of a long
@@ -290,7 +323,7 @@ fn strip_slash_comments(
     lang: Language,
     strength: FilterStrength,
     verbatim: &mut HashSet<usize>,
-) -> Vec<(usize, Option<String>)> {
+) -> (Stripped, Option<usize>) {
     let mut scanner = Scanner::new(lang);
     let mut results = Vec::with_capacity(lines.len());
     // The line on which the open block comment began
@@ -334,10 +367,10 @@ fn strip_slash_comments(
     if let Some(start) = comment_start {
         restore(&mut results[start..], &lines[start..]);
     }
-    if matches!(lang, Language::TypeScript | Language::JavaScript) {
-        keep_jsx_text(&mut results, lines, &holds);
-    }
-    results
+    let jsx = matches!(lang, Language::TypeScript | Language::JavaScript)
+        .then(|| keep_jsx_text(&mut results, lines, &holds))
+        .flatten();
+    (results, comment_start.into_iter().chain(jsx).min())
 }
 
 /// A block comment that shares its first or last line with code is shown to its other end:
@@ -384,7 +417,7 @@ fn strip_hash_comments(
     python_docstrings: bool,
     strength: FilterStrength,
     verbatim: &mut HashSet<usize>,
-) -> Vec<(usize, Option<String>)> {
+) -> (Stripped, Option<usize>) {
     let shell = lang == Language::Shell;
     let yaml = lang == Language::Yaml;
     let toml = lang == Language::Toml;
@@ -399,6 +432,7 @@ fn strip_hash_comments(
     let mut glued = false; // … directly after a word, which this line then extends
     let mut results = Vec::with_capacity(lines.len());
     let mut triple_quote: Option<&[u8; 3]> = None;
+    let mut triple_start = 0; // the index of the line on which it began
     let mut docstring_end = 0; // the index of the line after it
     let mut brackets = 0usize; // open in Python code: what is in them is no docstring
 
@@ -550,12 +584,14 @@ fn strip_hash_comments(
 
             if (python_docstrings || toml) && i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
                 triple_quote = Some(b"\"\"\"");
+                triple_start = idx;
                 out.push_str("\"\"\"");
                 i += 3;
                 continue;
             }
             if (python_docstrings || toml) && i + 2 < len && &bytes[i..i + 3] == b"'''" {
                 triple_quote = Some(b"'''");
+                triple_start = idx;
                 out.push_str("'''");
                 i += 3;
                 continue;
@@ -697,7 +733,10 @@ fn strip_hash_comments(
         results.push((line_num, shown(raw_line, out, strength)));
     }
 
-    results
+    // It is a docstring only if it ends
+    let open =
+        python_docstrings && strength == FilterStrength::Aggressive && triple_quote.is_some();
+    (results, open.then_some(triple_start))
 }
 
 /// How many of the lines the docstring takes that begins the first of them, or `None` if the
@@ -1175,7 +1214,7 @@ fn strip_sql_comments(
     start_line_num: usize,
     strength: FilterStrength,
     verbatim: &mut HashSet<usize>,
-) -> Vec<(usize, Option<String>)> {
+) -> (Stripped, Option<usize>) {
     let mut results: Vec<(usize, Option<String>)> = Vec::with_capacity(lines.len());
     let mut scans = [SqlScan::new(STANDARD_SQL), SqlScan::new(MYSQL_TSQL)];
     let mut agree = true;
@@ -1238,7 +1277,8 @@ fn strip_sql_comments(
         restore(&mut results[start..], &lines[start..]);
     }
 
-    results
+    // After a disagreement every line is kept as it is
+    (results, comment_start.filter(|_| agree))
 }
 
 #[cfg(test)]

@@ -150,7 +150,12 @@ fn run_ranges(opts: &ReadOptions, config: &OnceCell<ConfigSnapshot>) -> Result<E
     }
     let mut code = ExitCode::SUCCESS;
     for (idx, range) in opts.range.iter().chain(&opts.more_ranges).enumerate() {
-        let gap = if idx == 0 { "" } else { "\n" };
+        // The last line of a file may not end in a newline
+        let gap = match idx {
+            0 => "",
+            _ if crate::output::mid_line() => "\n\n",
+            _ => "\n",
+        };
         let end = range.end.map(|end| format!("L{end}")).unwrap_or_default();
         crate::output::write(format!("{gap}[L{}-{end}]\n", range.start).as_bytes())?;
         let one = ReadOptions {
@@ -220,8 +225,8 @@ fn run_single(
                 } else {
                     RangeScan::Count
                 }
-            } else if filters_whole_file(path, opts) {
-                RangeScan::Whole
+            } else if let Some((lang, strength)) = comment_filter(path, opts) {
+                RangeScan::Comments(lang, strength)
             } else {
                 RangeScan::Selected
             };
@@ -372,7 +377,8 @@ fn run_single(
     // the range can look like; every other range read holds only its own lines
     let whole_file_range = range
         .filter(|_| {
-            mode == ReadMode::Outline && lang.supports_outline() || filters_whole_file(path, opts)
+            mode == ReadMode::Outline && lang.supports_outline()
+                || comment_filter(path, opts).is_some()
         })
         .map(|r| {
             (
@@ -710,6 +716,9 @@ enum RangeScan {
     Selected,
     /// Keep every line: an outline needs the symbols around the range
     Whole,
+    /// Keep every line to the end of the range, or as far as a comment there goes on: its
+    /// end tells whether it is one
+    Comments(Language, FilterStrength),
     /// Keep the range's lines, and count the file's
     Count,
     /// Keep the range's lines, and fingerprint the whole file
@@ -729,7 +738,9 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
     let mut bytes = Vec::new();
     let (mut file_bytes, mut newlines) = (0usize, 0usize);
     let (mut binary, mut mid_line) = (false, false);
-    let total_lines = loop {
+    // How many lines to keep before asking whether a comment goes on
+    let mut enough = end;
+    let total_lines = 'read: loop {
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -746,13 +757,24 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
         if binary {
             break None;
         }
-        let whole = matches!(scan, RangeScan::Whole);
+        let whole = matches!(scan, RangeScan::Whole | RangeScan::Comments(..));
         for piece in chunk.split_inclusive(|&b| b == b'\n') {
             if whole || (range.start..=end).contains(&(newlines + 1)) {
                 bytes.extend_from_slice(piece);
             }
             mid_line = !piece.ends_with(b"\n");
             newlines += usize::from(!mid_line);
+            if newlines >= enough
+                && let RangeScan::Comments(lang, strength) = scan
+            {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines = split_lines_preserving_cr(&text);
+                if !filter::comment_goes_on(&strip_cr_lines(&lines), end, lang, strength) {
+                    break 'read None;
+                }
+                // Twice as many each time, so all of them are read about twice at most
+                enough = enough.saturating_mul(2);
+            }
         }
         let used = chunk.len();
         file_bytes += used;
@@ -1433,11 +1455,15 @@ fn run_symbol_read(
     )
 }
 
-/// Whether the comments of a range are told apart by reading the file from its start.
-fn filters_whole_file(path: &str, opts: &ReadOptions) -> bool {
-    matches!(opts.mode, ReadMode::Minimal | ReadMode::Aggressive)
-        && Language::detect(path, opts.lang_override.as_deref()).comment_style()
-            != CommentStyle::None
+/// What tells the comments of a range apart, which takes the file from its start.
+fn comment_filter(path: &str, opts: &ReadOptions) -> Option<(Language, FilterStrength)> {
+    let strength = match opts.mode {
+        ReadMode::Minimal => FilterStrength::Minimal,
+        ReadMode::Aggressive => FilterStrength::Aggressive,
+        _ => return None,
+    };
+    let lang = Language::detect(path, opts.lang_override.as_deref());
+    (lang.comment_style() != CommentStyle::None).then_some((lang, strength))
 }
 
 /// A line of output before the limits asked for.
@@ -1880,6 +1906,93 @@ mod tests {
         let input = scan_range(Cursor::new(data), range, RangeScan::Whole).unwrap();
         assert_eq!(input.total_lines, Some(3));
         assert_eq!(input.bytes, data);
+    }
+
+    /// A range is filtered as in the whole file, though reading stops as soon as it can.
+    #[test]
+    fn a_filtered_range_reads_on_only_while_a_comment_does() {
+        use FilterStrength::{Aggressive, Minimal};
+
+        struct Unread;
+        impl Read for Unread {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("read on"))
+            }
+        }
+        let scan = |reader: &mut dyn BufRead, end, lang, strength| {
+            let range = LineRange {
+                start: 1,
+                end: Some(end),
+            };
+            scan_range(reader, range, RangeScan::Comments(lang, strength))
+        };
+        // Nothing after the range is asked for
+        for (lang, strength, text) in [
+            (Language::Rust, Minimal, "a(); // x\n/* y */\n// z\n"),
+            (Language::Python, Minimal, "x = \"\"\"\n# text\n# text\n"),
+            (Language::Shell, Aggressive, "cat <<E\n# text\n# text\n"),
+            (Language::JavaScript, Minimal, "a();\n// z\nb();\n"),
+            // Read as a comment by one kind of SQL only: nothing is left out from there on
+            (Language::Sql, Minimal, "/* a\n/* b */\nselect 1;\n"),
+        ] {
+            let mut reader = BufReader::new(Cursor::new(text).chain(Unread));
+            let input = scan(&mut reader, 3, lang, strength).expect(text);
+            assert_eq!(input.bytes, text.as_bytes());
+            assert_eq!(input.total_lines, None);
+        }
+        // Read on to line 6 for the first comment, and no further for the one there
+        for (lang, strength, text) in [
+            (
+                Language::Rust,
+                Minimal,
+                "a();\nb();\n/* c\n*/\nd();\n/* e\n",
+            ),
+            (
+                Language::JavaScript,
+                Minimal,
+                "a();\nb();\n// c\nd();\ne();\n// f\n",
+            ),
+            (
+                Language::Python,
+                Aggressive,
+                "a()\nb()\n\"\"\"c\n\"\"\"\nd()\n'''e\n",
+            ),
+        ] {
+            let mut reader = BufReader::new(Cursor::new(text).chain(Unread));
+            let input = scan(&mut reader, 3, lang, strength).expect(text);
+            assert_eq!(input.bytes, text.as_bytes());
+        }
+        for (lang, text) in [
+            (
+                Language::Rust,
+                "/* a\n b\n*/ x();\ny(); /* c\n\n d */\n/*\n e\n*/\n// f\nz();\n/* g\n h\n i",
+            ),
+            (
+                Language::TypeScript,
+                "<p>\n// a\n</p>\n  x();\n// b\n\n// c\n</p>\n// d\ny();\n/* e\n// f\n*/\n</b>\n// g",
+            ),
+            (
+                Language::Python,
+                "def f():\n    \"\"\"a\n    # b\n\n    c\"\"\"\n    x = 1 # d\n    '''e\n    f''' + g\n# h\n'''i\nj",
+            ),
+            (
+                Language::Sql,
+                "-- a\nselect 1; /* b\n c\n*/\n/* d\n*/ select '\n-- e\n';\n/* f\n g",
+            ),
+        ] {
+            let all: Vec<&str> = text.lines().collect();
+            for strength in [Minimal, Aggressive] {
+                for end in 1..=all.len() {
+                    let mut reader = BufReader::with_capacity(5, Cursor::new(text));
+                    let input = scan(&mut reader, end, lang, strength).unwrap();
+                    let read = String::from_utf8(input.bytes).unwrap();
+                    let some: Vec<&str> = read.lines().collect();
+                    let shown =
+                        |lines: &[&str]| filter::filter_lines(lines, 1, 1..end + 1, lang, strength);
+                    assert_eq!(shown(&some), shown(&all), "{lang:?} {strength:?} 1-{end}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -516,7 +516,10 @@ fn tally(
             // Symbol events record the full-file baseline and bytes actually returned.
             Some(next.out_bytes as f64 / next.raw_bytes.max(1) as f64)
         } else {
-            range_coverage(next.range.as_deref(), e.total_lines)
+            // A filtered range that did not read to the end leaves the number to the next read
+            let unknown = is_read && e.total_lines == 0;
+            let lines = if unknown { next } else { e }.total_lines;
+            range_coverage(next.range.as_deref(), lines)
         };
         let Some(coverage) = coverage else {
             continue;
@@ -598,15 +601,20 @@ fn tally(
 
 /// The tokens saved on each of the last 7 days, oldest first. A call can cost more than it
 /// saves, which counts against its day.
-fn daily_saved(events: &[Event], now: u64) -> Vec<usize> {
-    let mut daily = [0isize; 7];
-    for e in events {
-        let days_ago = (now.saturating_sub(e.ts) / 86_400) as usize;
+#[derive(Default)]
+struct DailySaved([isize; 7]);
+
+impl DailySaved {
+    fn add(&mut self, now: u64, ts: u64, raw_tokens: usize, out_tokens: usize) {
+        let days_ago = (now.saturating_sub(ts) / DAY_SECS) as usize;
         if days_ago < 7 {
-            daily[6 - days_ago] += e.raw_tokens as isize - e.out_tokens as isize;
+            self.0[6 - days_ago] += raw_tokens as isize - out_tokens as isize;
         }
     }
-    daily.map(|saved| saved.max(0) as usize).to_vec()
+
+    fn bars(self) -> Vec<usize> {
+        self.0.map(|saved| saved.max(0) as usize).to_vec()
+    }
 }
 
 /// Every figure of a report that is a sum. Returns the raw and printed bytes.
@@ -748,9 +756,18 @@ fn compute_stats_with_cache(
         ..StatsSnapshot::default()
     };
     let mut rows = tally(&events, events.len(), now, reread_window_secs, &mut snap);
-    for (group, counts) in history.totals.into_iter().flatten() {
-        if wanted(&group.agent, &group.model_key) {
-            rows.entry(group).or_default().add(&counts);
+    let mut daily = DailySaved::default();
+    for event in &events {
+        daily.add(now, event.ts, event.raw_tokens, event.out_tokens);
+    }
+    for (day, totals) in history.totals {
+        // Of a day known only as a whole: it goes where most of it lies
+        let noon = day * DAY_SECS + DAY_SECS / 2;
+        for (group, counts) in totals {
+            if wanted(&group.agent, &group.model_key) {
+                daily.add(now, noon, counts.raw_tokens, counts.out_tokens);
+                rows.entry(group).or_default().add(&counts);
+            }
         }
     }
     if rows.is_empty() {
@@ -758,7 +775,7 @@ fn compute_stats_with_cache(
     }
     let (total_raw_bytes, total_out_bytes) = add_up(&rows, &mut snap);
 
-    snap.daily_saved = daily_saved(&events, now);
+    snap.daily_saved = daily.bars();
 
     snap.recent_misses.reverse();
     snap.recent_events = events
@@ -1560,20 +1577,18 @@ mod daily_tests {
     #[test]
     fn a_day_that_cost_more_than_it_saved_shows_nothing_saved() {
         let now = 1_797_552_100;
-        let event = |days: u64, raw: usize, out: usize| {
-            let ts = now - days * 86_400;
-            parse_event(&format!(
-                r#"{{"ts":{ts},"cmd":"rg","path":"rg","lang":"search","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":{raw},"out_tokens":{out}}}"#
-            ))
-            .unwrap()
-        };
-        let events = [
-            event(8, 900, 0),
-            event(1, 500, 100),
-            event(1, 100, 1000),
-            event(0, 500, 100),
-            event(0, 10, 30),
-        ];
-        assert_eq!(daily_saved(&events, now), [0, 0, 0, 0, 0, 0, 380]);
+        let mut daily = DailySaved::default();
+        for (days, raw, out) in [
+            (8, 900, 0),
+            (7, 900, 0),
+            (6, 70, 0),
+            (1, 500, 100),
+            (1, 100, 1000),
+            (0, 500, 100),
+            (0, 10, 30),
+        ] {
+            daily.add(now, now - days * DAY_SECS, raw, out);
+        }
+        assert_eq!(daily.bars(), [70, 0, 0, 0, 0, 0, 380]);
     }
 }

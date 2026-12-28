@@ -1878,6 +1878,11 @@ fn build_diagnostics_keep_files_lines_and_status() {
 /// The bytes a command prints when its output is a terminal, which `script` provides.
 #[cfg(unix)]
 fn on_a_terminal(dir: &Path, command: &[&str]) -> String {
+    text(&bytes_on_a_terminal(dir, command))
+}
+
+#[cfg(unix)]
+fn bytes_on_a_terminal(dir: &Path, command: &[&str]) -> Vec<u8> {
     let mut script = test_command("script");
     if cfg!(target_os = "macos") {
         script.args(["-q", "/dev/null"]).args(command);
@@ -1897,7 +1902,84 @@ fn on_a_terminal(dir: &Path, command: &[&str]) -> String {
         .unwrap();
     assert!(out.status.success(), "{command:?}: {}", text(&out.stderr));
     // macOS `script` echoes the end of its own input
-    text(&out.stdout).replace("^D\u{8}\u{8}", "")
+    let echo = b"^D\x08\x08";
+    out.stdout
+        .strip_prefix(echo)
+        .unwrap_or(&out.stdout)
+        .to_vec()
+}
+
+/// On a terminal rg names a file once and numbers lines on its own. The size `trm stats`
+/// measures against is that, and a result too small to shorten looks the same.
+#[cfg(unix)]
+#[test]
+fn rg_on_a_terminal_is_measured_against_what_rg_prints_there() {
+    let dir = workspace("rg_terminal");
+    write(&dir, "b/x", "aa\nneedle here\nbb\ncc\ndd\nneedle\n");
+    write(&dir, "b/y", "needle\n");
+    let long: String = (0..60)
+        .map(|i| format!("            needle {i}\nother\n"))
+        .collect();
+    write(&dir, "c/long", &long);
+    // A binary file has no rows, and not every line is UTF-8
+    fs::create_dir(dir.join("d")).unwrap();
+    for (name, bytes) in [
+        ("1", &b"needle\nx\nx\nneedle\n"[..]),
+        ("2", b"needle\0\n"),
+        ("3", b"needle \xff\n"),
+        ("4", b"needle\n"),
+    ] {
+        fs::write(dir.join("d").join(name), bytes).unwrap();
+    }
+    let rg = ["rg", "--color=never", "--sort", "path"];
+    let log = dir.join("events.jsonl");
+    let log_path = format!("TRM_LOG_PATH={}", log.display());
+    for (args, same) in [
+        (&["needle", "b"][..], true),
+        (&["-n", "needle", "b"], true),
+        (&["-C1", "needle", "b"], true),
+        (&["needle", "b/x"], true),
+        (&["-H", "needle", "b/x"], true),
+        (&["--no-heading", "needle", "b"], true),
+        (&["needle", "b/y", "b/y"], true),
+        (&["needle", "d/1", "d/2", "d/4"], true),
+        (&["-A1", "needle", "d/2", "d/1", "d/3"], true),
+        (&["-uuu", "needle", "d"], true),
+        (&["needle", "c"], false),
+    ] {
+        let shown = |command: &[&str]| {
+            let mut bytes = bytes_on_a_terminal(&dir, command);
+            bytes.retain(|&b| b != b'\r');
+            bytes
+        };
+        let native = shown(&[&rg[..], args].concat());
+        let trm = env!("CARGO_BIN_EXE_trm");
+        let env = ["env", "-u", "TRM_NO_TELEMETRY", &log_path, trm];
+        let ours = shown(&[&env[..], &rg[..1], &rg[2..], args].concat());
+        if same {
+            let read = String::from_utf8_lossy;
+            assert_eq!(read(&ours), read(&native), "{args:?}");
+            assert_eq!(ours, native, "{args:?}");
+        } else {
+            assert!(ours.len() < native.len(), "{args:?}: {}", text(&ours));
+        }
+        let event = fs::read_to_string(&log).unwrap();
+        let sizes = format!(
+            "\"raw_bytes\":{},\"out_bytes\":{},",
+            native.len(),
+            ours.len()
+        );
+        assert!(event.contains(&sizes), "{args:?}: no {sizes} in {event}");
+        fs::remove_file(&log).unwrap();
+    }
+    // Of standard input alone rg numbers no line
+    let trm = env!("CARGO_BIN_EXE_trm");
+    let script = format!("env -u TRM_NO_TELEMETRY '{log_path}' '{trm}' rg needle <b/x");
+    on_a_terminal(&dir, &["sh", "-c", &script]);
+    let event = fs::read_to_string(&log).unwrap();
+    let size = "needle here\nneedle\n".len();
+    assert!(event.contains(&format!("\"raw_bytes\":{size},")), "{event}");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -2822,6 +2904,9 @@ thread 'tests::breaks' panicked at src/lib.rs:4:9:";
 
     // Asked to show the tests' output, a run is passed through as it is
     for (line, nocapture) in [
+        ("cargo test -- --nocapture", false),
+        ("cargo test -- --show-output", false),
+        ("cargo test", true),
         ("cargo test -- --nocapture 2>&1", false),
         // Newer libtest's spelling of the same flag
         ("cargo test -- --no-capture 2>&1", false),
@@ -2831,8 +2916,11 @@ thread 'tests::breaks' panicked at src/lib.rs:4:9:";
         let native = shell(line, nocapture);
         let ours = shell(&format!("trm {line}"), nocapture);
         assert_eq!(text(&ours.stdout), text(&native.stdout), "{line}");
+        assert_eq!(text(&ours.stderr), text(&native.stderr), "{line}");
         assert_eq!(ours.status.code(), native.status.code(), "{line}");
     }
+    let off = shell("RUST_TEST_NOCAPTURE=0 trm cargo test 2>&1", false);
+    assert_eq!(text(&off.stdout), ours);
     let _ = fs::remove_dir_all(&dir);
 }
 

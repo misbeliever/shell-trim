@@ -121,7 +121,8 @@ pub(in crate::telemetry) struct Query {
 pub(in crate::telemetry) struct History {
     pub recorded: bool,
     pub events: Vec<Arc<Vec<Event>>>,
-    pub totals: Vec<Rows>,
+    /// Of whole days, by their number
+    pub totals: Vec<(u64, Rows)>,
 }
 
 /// `None` when `TRM_LOG_PATH` names one log: it stays the single file it was named as.
@@ -625,7 +626,7 @@ fn read_layout(history: Option<&Path>, layout: &Layout, query: Query) -> History
                 && day.summarized
                 && (day.records.is_none() || day.number < query.detail_from);
             if use_totals && let Some(totals) = day_totals(history, day.number) {
-                out.totals.push(totals.rows.clone());
+                out.totals.push((day.number, totals.rows.clone()));
             } else {
                 out.events.extend(day_events(history, day));
             }

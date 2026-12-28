@@ -9,12 +9,11 @@ use crate::wrap::{Mode, Tool, combine_streams};
 /// with `2>&1` the lines keep the order cargo printed them in.
 pub(crate) const STREAMED: &[&str] = &["test", "build", "check", "clippy", "b", "c"];
 
-/// Whether `trm cargo` with these arguments filters the output. `merged`: both streams
-/// reach one reader, as in an agent's capture or after `2>&1`.
-pub(crate) fn filters(args: &[String], merged: bool) -> bool {
+/// Whether `trm cargo` with these arguments filters the output.
+pub(crate) fn filters(args: &[String]) -> bool {
     match args.first().map(String::as_str).unwrap_or("") {
-        // From one pipe a test's own line cannot be told from Cargo's
-        "test" => !(merged && shows_test_output(args)),
+        // A line a test prints cannot be told from one about the tests
+        "test" => !shows_test_output(args),
         s if STREAMED.contains(&s) => true,
         "fmt" => args.iter().any(|arg| arg == "--check"),
         _ => false,
@@ -34,13 +33,12 @@ pub fn run(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         opts,
         event: Some(("cargo", format!("cargo:{subcmd}"), "rust")),
     };
-    if opts.raw || !filters(&opts.args, merged) {
+    if opts.raw || !filters(&opts.args) {
         return tool.passthrough();
     }
     if subcmd != "fmt" {
         let mut filter = CargoFilter::new(subcmd == "test");
         filter.merged = merged;
-        filter.shows_output = shows_test_output(&opts.args);
         return tool.stream(&mut filter);
     }
     // Shortening whole diffs needs the complete output
@@ -186,8 +184,6 @@ struct CargoFilter {
     test: bool,
     /// Both streams come through one pipe
     merged: bool,
-    /// The tests' own output is printed as they run
-    shows_output: bool,
     failures: Option<Failures>,
     /// In a failing build script's output, which Cargo prints indented under
     /// `--- stdout` and `--- stderr`
@@ -317,9 +313,7 @@ impl Filter for CargoFilter {
             failures.result = result.or(failures.result);
             return Keep::Show;
         }
-        if !self.shows_output
-            && let Some(reason) = ignore_reason(line)
-        {
+        if let Some(reason) = ignore_reason(line) {
             *self.reasons.entry(reason.to_string()).or_default() += 1;
             return Keep::Hide;
         }
@@ -774,6 +768,14 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
                 &["0 passed; 0 failed; 0 ignored; 2 measured; 9 filtered out"],
                 "0 passed; 0 failed",
             ),
+            // Benchmarks ran in the first binary
+            (
+                &[
+                    "0 passed; 0 failed; 0 ignored; 2 measured; 9 filtered out",
+                    none,
+                ],
+                "0 passed; 0 failed",
+            ),
             (
                 &["0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"],
                 "0 passed; 0 failed",
@@ -912,21 +914,6 @@ test result: FAILED. 1 passed; 2 failed; 1 ignored
         assert_eq!(
             filtered(&mut CargoFilter::new(true), &[(false, raw)], true),
             "failures:\nnone\ntest result: ok. 1 passed; 0 failed\n"
-        );
-    }
-
-    #[test]
-    fn output_a_run_asks_for_is_not_taken_for_an_ignored_test() {
-        let raw = "\
-test a ... checking db ... ignored, 3 rows were corrupt
-ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
-";
-        let mut filter = CargoFilter::new(true);
-        filter.shows_output = true;
-        assert_eq!(
-            filtered(&mut filter, &[(false, raw)], true),
-            "test a ... checking db ... ignored, 3 rows were corrupt\nok\ntest result: ok. 1 passed; 0 failed\n"
         );
     }
 

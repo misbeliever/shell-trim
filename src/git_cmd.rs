@@ -673,10 +673,11 @@ fn hunk_size(line: &str) -> Option<(usize, usize)> {
     Some((old, new))
 }
 
-/// How to print a cut diff in full. The command typed may have been plain `git`, which the
-/// hook changed, so options of trm alone would mean nothing to its reader. `cut`: the files
-/// that miss lines, and whether git knows each by that name from its root.
-fn full_diff_command(args: &[String], cut: &[(String, bool)]) -> String {
+/// The notice that says how to print a cut diff in full. The command typed may have been
+/// plain `git`, which the hook changed, so options of trm alone would mean nothing to its
+/// reader. `cut`: the files that miss lines, and whether git knows each by that name from
+/// its root.
+fn cut_notice(args: &[String], cut: &[(String, bool)]) -> String {
     let skip = chdir_prefix_len(args);
     // What was read from there is gone
     let read_once = |a: &String| {
@@ -686,7 +687,10 @@ fn full_diff_command(args: &[String], cut: &[(String, bool)]) -> String {
                 .any(|p| a.strip_prefix("-O").unwrap_or(a).starts_with(p))
     };
     if args.iter().any(read_once) {
-        return format!("run it again as `trm git --all {} …`", args[skip]);
+        return format!(
+            "[trm: diff cut — run it again as `trm git --all {} …`]",
+            args[skip]
+        );
     }
     let quoted = |args: &[String]| -> String {
         args.iter()
@@ -696,19 +700,30 @@ fn full_diff_command(args: &[String], cut: &[(String, bool)]) -> String {
     // Git on macOS may spell an accented letter otherwise than the repository does
     let known = cut.iter().all(|(file, known)| *known && file.is_ascii());
     if !known || !can_name_a_file(args) {
-        return format!("full: `trm git --all{}`", quoted(args));
+        return format!("[trm: diff cut — full: `trm git --all{}`]", quoted(args));
     }
     // From the root of the repository, whatever folder this runs in. The short form `:/`
     // reads more signs after it, such as the `_` of `__init__.py`
-    let file = match cut {
-        [(file, _)] => file,
-        _ => "FILE",
+    let command = |file: &str| {
+        let file = quote_argument(&format!(":(top,literal){file}"));
+        let args = quoted(&args[..skip + options(&args[skip..]).count()]);
+        format!("`trm git --all{args} -- {file}`")
     };
-    let file = quote_argument(&format!(":(top,literal){file}"));
-    format!(
-        "full: `trm git --all{} -- {file}`",
-        quoted(&args[..skip + options(&args[skip..]).count()])
-    )
+    match cut {
+        [(file, _)] => format!("[trm: diff cut — full: {}]", command(file)),
+        // Rarely is every file needed, and least of all a lockfile
+        _ => {
+            let (file, _) = cut
+                .iter()
+                .find(|(file, _)| !is_skipped_file(file))
+                .unwrap_or(&cut[0]);
+            format!(
+                "[trm: diff cut in {} files — one in full, others by their name: {}]",
+                cut.len(),
+                command(file)
+            )
+        }
+    }
 }
 
 /// Whether the same command limited to one file prints the same diff of that file. Git
@@ -960,10 +975,7 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
     if let Some(args) = args.filter(|_| !cut.is_empty()) {
         cut.sort_unstable();
         cut.dedup();
-        out.push(format!(
-            "[trm: diff cut — {}]",
-            full_diff_command(args, &cut)
-        ));
+        out.push(cut_notice(args, &cut));
     }
     let mut s = out.join("\n");
     s.push('\n');

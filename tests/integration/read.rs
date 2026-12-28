@@ -2932,6 +2932,12 @@ fn every_range_and_symbol_asked_for_is_printed() {
     }
     // One range is still the file's own bytes
     assert_eq!(run(&["a.rs", "-r", "10"]).1, "fn f10() {}\n");
+    // The last line of a file may end without a newline
+    fs::write(dir.join("open"), "a\nb").unwrap();
+    assert_eq!(
+        run(&["open", "-r", "2", "-r", "1"]).1,
+        "[L2-L2]\nb\n\n[L1-L1]\na\n"
+    );
 
     // A range that is not there does not hide the others
     let (code, out, err) = run(&["a.rs", "-r", "900-901", "-r", "5"]);

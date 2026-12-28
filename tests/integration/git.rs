@@ -667,9 +667,7 @@ fn a_cut_diff_names_the_command_that_shows_it_whole() {
         String::from_utf8(out.stdout).unwrap()
     };
     let named = |out: &str| {
-        let (_, rest) = out
-            .rsplit_once("full: `")
-            .unwrap_or_else(|| panic!("{out}"));
+        let (_, rest) = out.rsplit_once(": `").unwrap_or_else(|| panic!("{out}"));
         rest.split_once("`]\n")
             .unwrap_or_else(|| panic!("{out}"))
             .0
@@ -711,10 +709,32 @@ fn a_cut_diff_names_the_command_that_shows_it_whole() {
     // Only the file that was cut
     let one = named(&shell("", "trm git show HEAD~1 -- top.txt small"));
     assert_eq!(one, "trm git --all show HEAD~1 -- ':(top,literal)top.txt'");
-    // Several: the agent puts in the one it needs
-    let several = named(&shell("web", "trm git show HEAD~1"));
-    assert_eq!(several, "trm git --all show HEAD~1 -- ':(top,literal)FILE'");
-    assert!(shell("web", &several.replace("FILE", "web/x.ts")).contains("+one 199"));
+    // Several: one that is worth reading, which works as it stands
+    let cut = shell("web", "trm git show HEAD~1");
+    assert!(cut.contains("[trm: diff cut in 4 files — "), "{cut}");
+    let several = named(&cut);
+    assert_eq!(
+        several,
+        "trm git --all show HEAD~1 -- ':(top,literal)top.txt'"
+    );
+    assert!(shell("web", &several).contains("+one 199"));
+    let other = several.replace("top.txt", "web/x.ts");
+    assert!(shell("web", &other).contains("+one 199"));
+    // The same file in two commits is one file
+    let twice = shell("", "trm git show HEAD HEAD~1 -- top.txt");
+    assert!(twice.contains("[trm: diff cut — full: "), "{twice}");
+    // Nothing but lockfiles
+    fs::create_dir(dir.join("locks")).unwrap();
+    for name in ["Cargo.lock", "yarn.lock"] {
+        fs::write(dir.join("locks").join(name), long("a")).unwrap();
+    }
+    git(&["add", "-N", "locks"]);
+    let locks = named(&shell("", "trm git diff -- locks"));
+    assert_eq!(
+        locks,
+        "trm git --all diff -- ':(top,literal)locks/Cargo.lock'"
+    );
+    git(&["rm", "-rfq", "locks"]);
 
     // `diff.relative` names files from the folder, where `:/` would find nothing
     git(&["config", "diff.relative", "true"]);
@@ -736,6 +756,11 @@ fn a_cut_diff_names_the_command_that_shows_it_whole() {
         whole.contains("rename from top.txt") && whole.contains("+two 79!"),
         "{command}: {whole}"
     );
+    // Nor beside another cut file
+    fs::write(dir.join("web/x.ts"), long("four")).unwrap();
+    git(&["add", "."]);
+    let command = named(&shell("", "trm git diff --cached"));
+    assert_eq!(command, "trm git --all diff --cached");
     git(&["reset", "-q", "--hard"]);
 
     // Names git's short `:/` would misread, some of them common at the root
