@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -307,8 +307,7 @@ impl<'a> RgForm<'a> {
                 format!("--regexp={pattern}")
             });
         }
-        command.arg("-").stdin(Stdio::piped());
-        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        command.arg("-");
         // An empty first line: rg would take a byte-order mark at the very start as its own
         let mut input = String::from("\n");
         for line in lines {
@@ -323,15 +322,7 @@ impl<'a> RgForm<'a> {
             }
             input.push('\n');
         }
-        let Ok(mut child) = command.spawn() else {
-            return found;
-        };
-        let stdin = child.stdin.take();
-        let output = std::thread::scope(|scope| {
-            scope.spawn(|| stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
-            child.wait_with_output()
-        });
-        let stdout = output.map(|output| output.stdout).unwrap_or_default();
+        let stdout = output_for(&mut command, &input).unwrap_or_default();
         for row in String::from_utf8_lossy(&stdout).lines() {
             let mut numbers = row.split(':').map(|n| n.parse::<usize>().ok());
             if let (Some(Some(line)), Some(Some(column))) = (numbers.next(), numbers.next())
@@ -342,6 +333,19 @@ impl<'a> RgForm<'a> {
         }
         found
     }
+}
+
+/// What a command prints that gets `input` on standard input, or `None` if it does not start.
+fn output_for(command: &mut Command, input: &str) -> Option<Vec<u8>> {
+    command.stdin(Stdio::piped());
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let stdin = child.stdin.take();
+    let output = std::thread::scope(|scope| {
+        scope.spawn(|| stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
+        child.wait_with_output()
+    });
+    output.ok().map(|output| output.stdout)
 }
 
 /// Whether a pattern can stand inside `(?:…)`. rg puts it in a group too, so it also takes
@@ -358,6 +362,37 @@ fn closes_only_own(pattern: &str) -> bool {
         }
     }
     true
+}
+
+/// The same for `grep -E`, where a backslash means nothing inside `[…]`.
+fn closes_only_own_in_grep(pattern: &str) -> bool {
+    let (mut kept, mut rest) = (String::new(), pattern);
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c == '\\' {
+            rest = rest.chars().next().map_or("", |c| &rest[c.len_utf8()..]);
+        } else if c == '[' {
+            rest = rest.strip_prefix('^').unwrap_or(rest);
+            // A `]` that comes first is one of the characters
+            rest = rest.strip_prefix(']').unwrap_or(rest);
+            while let Some(at) = rest.find([']', '[']) {
+                let (found, after) = rest[at..].split_at(1);
+                // `[:alpha:]`, `[.x.]` or `[=x=]`
+                let mark = after.chars().next().filter(|c| ":.=".contains(*c));
+                let class = mark.filter(|_| found == "[").and_then(|mark| {
+                    let inner = &after[1..];
+                    inner.find(&format!("{mark}]")).map(|end| &inner[end + 2..])
+                });
+                rest = class.unwrap_or(after);
+                if found == "]" {
+                    break;
+                }
+            }
+        } else {
+            kept.push(c);
+        }
+    }
+    closes_only_own(&kept)
 }
 
 /// Whether `trm rg` shortens this search for an agent, which reads a list of files as `rg`
@@ -618,7 +653,8 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
     let mut child = crate::child::Running::start(&mut cmd, false)
         .map_err(|e| crate::wrap::run_error("grep", e))?;
     let sizes = stream_capped(
-        BufReader::new(&mut child),
+        // As much as a pipe holds
+        BufReader::with_capacity(64 * 1024, &mut child),
         &GrepRows::read(opts.rg_args.iter().map(String::as_str)),
         opts.max_total.unwrap_or(usize::MAX),
         opts.max_chars.unwrap_or(usize::MAX),
@@ -644,41 +680,53 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
     Ok(ExitCode::from(crate::output::exit_status(status)))
 }
 
-/// Print each line as it arrives, so a search that times out still shows its matches.
+/// Print lines as they arrive, so a search that times out still shows its matches.
 /// Returns (input lines, input bytes, output bytes).
 fn stream_capped(
-    mut input: impl BufRead,
+    mut input: BufReader<impl Read>,
     rows: &GrepRows<'_>,
     max_total: usize,
     max_chars: usize,
 ) -> Result<(usize, usize, usize), String> {
     let (mut lines, mut raw_bytes, mut out_bytes) = (0usize, 0usize, 0usize);
-    let mut line = Vec::new();
     loop {
-        line.clear();
-        let read = input
-            .read_until(b'\n', &mut line)
-            .map_err(|e| format!("failed to read grep output: {e}"))?;
-        if read == 0 {
+        // All that is there, so that grep is asked for the matches in many lines at once
+        let (mut batch, before) = (Vec::new(), lines);
+        while lines == before || input.buffer().contains(&b'\n') {
+            let mut line = Vec::new();
+            let read = input
+                .read_until(b'\n', &mut line)
+                .map_err(|e| format!("failed to read grep output: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            lines += 1;
+            raw_bytes += read;
+            if lines <= max_total {
+                batch.push(line);
+            }
+        }
+        if lines == before {
             break;
         }
-        lines += 1;
-        raw_bytes += read;
-        if lines > max_total {
-            continue;
-        }
-        let text = line.strip_suffix(b"\n").unwrap_or(&line);
         // Short, binary and non-UTF-8 lines keep their original bytes: a cut would show
         // U+FFFD where the file has other bytes, and an edit copied from it would not match
-        let cut = (text.len() > max_chars && !text.contains(&0))
-            .then(|| std::str::from_utf8(text).ok())
-            .flatten()
-            .and_then(|text| rows.cut(text, max_chars))
-            .map(|cut| cut + "\n")
-            .filter(|cut| cut.len() < line.len());
-        let shown = cut.as_ref().map_or(&line[..], |cut| cut.as_bytes());
-        crate::output::write_flush(shown)?;
-        out_bytes += shown.len();
+        let texts: Vec<_> = batch
+            .iter()
+            .map(|line| {
+                let text = line.strip_suffix(b"\n").unwrap_or(line);
+                let long = text.len() > max_chars && !text.contains(&0);
+                long.then(|| std::str::from_utf8(text).ok()).flatten()
+            })
+            .collect();
+        for (line, cut) in batch.iter().zip(rows.cut(&texts, max_chars)) {
+            let cut = cut
+                .map(|cut| cut + "\n")
+                .filter(|cut| cut.len() < line.len());
+            let shown = cut.as_ref().map_or(&line[..], |cut| cut.as_bytes());
+            crate::output::write_flush(shown)?;
+            out_bytes += shown.len();
+        }
     }
     let omitted = lines.saturating_sub(max_total);
     if omitted > 0 {
@@ -689,13 +737,22 @@ fn stream_capped(
     Ok((lines, raw_bytes, out_bytes))
 }
 
-/// What rows of a grep that trm may shorten begin with, and the plain text to find in them.
+/// What rows of a grep that trm may shorten begin with, and what to find in them.
 #[derive(Default)]
 struct GrepRows<'a> {
     named: bool,
+    /// The one file of `grep -r`: BSD grep names it in each row, GNU grep does not
+    only_file: Option<&'a str>,
     numbered: bool,
     any_case: bool,
     whole_words: bool,
+    extended: bool,
+    fixed: bool,
+    /// The rows are those without a match
+    inverted: bool,
+    /// Rows without a match can stand among the others
+    context: bool,
+    pattern: &'a str,
     /// Empty where the pattern is not plain text
     texts: Vec<&'a str>,
     /// The file of the row before
@@ -737,9 +794,18 @@ impl<'a> GrepRows<'a> {
         Self {
             // grep also names files when it gets several
             named: has('r') || has('R') || has('H') || words.len() > 2,
+            only_file: match words[..] {
+                [_, file] if !has('H') && file != "-" && !Path::new(file).is_dir() => Some(file),
+                _ => None,
+            },
             numbered: has('n'),
             any_case: has('i'),
             whole_words: has('w'),
+            extended: has('E') && !has('F'),
+            fixed: has('F'),
+            inverted: has('v'),
+            context: ['A', 'B', 'C'].into_iter().any(has),
+            pattern,
             texts,
             ..Self::default()
         }
@@ -751,7 +817,11 @@ impl<'a> GrepRows<'a> {
         const PATH_MAX: usize = 1024;
         // A tenth of a second or so
         const LOOK_UPS: usize = 10_000;
-        if !self.named {
+        let nameless = self.only_file.is_some_and(|file| {
+            let after = row.strip_prefix(file);
+            !after.is_some_and(|after| after.starts_with([':', '-']))
+        });
+        if !self.named || nameless {
             return self.text_at(row, 0);
         }
         // Mostly the same file as in the row before
@@ -820,19 +890,154 @@ impl<'a> GrepRows<'a> {
             .min()
     }
 
-    /// The row cut to `limit` characters, or `None` if it fits. Its file and line number
-    /// stay, and so does the match if it is known where that is.
-    fn cut(&self, row: &str, limit: usize) -> Option<String> {
-        let window = self.prefix(row).and_then(|end| {
+    /// Where grep finds the first match in each text.
+    fn ask_grep(&self, texts: &[&str]) -> Vec<Option<usize>> {
+        // For one read of 64 KB: a line of 11 KB, or 40 of 1.6 KB
+        let mut budget: usize = 128 * 1024 * 1024;
+        let mut found = vec![None; texts.len()];
+        let mut patterns = self.pattern.split('\n');
+        let refers = |p: &str| {
+            let mut pairs = p.as_bytes().windows(2);
+            pairs.any(|pair| pair[0] == b'\\' && pair[1].is_ascii_digit())
+        };
+        // grep looks for every match, and may read the rest of the line for each. Where
+        // the pattern can be put in a group, let the first one go on to the end
+        let whole = !self.fixed
+            && patterns.all(|p| !refers(p) && (!self.extended || closes_only_own_in_grep(p)));
+        let group = |pattern: &str| {
+            // With the character before a whole word
+            let (before, after) = match (self.whole_words, self.extended) {
+                (false, _) => ("", ""),
+                (true, true) => ("(^|[^[:alnum:]_])", "([^[:alnum:]_]|$)"),
+                (true, false) => ("\\(^\\|[^[:alnum:]_]\\)", "\\([^[:alnum:]_]\\|$\\)"),
+            };
+            let pattern = if self.whole_words {
+                pattern
+            } else {
+                without_any_start(pattern)
+            };
+            if self.extended {
+                format!("{before}({pattern}){after}.*")
+            } else {
+                format!("{before}\\({pattern}\\){after}.*")
+            }
+        };
+        let pattern = if whole {
+            let patterns: Vec<_> = self.pattern.split('\n').map(group).collect();
+            patterns.join("\n")
+        } else {
+            self.pattern.to_string()
+        };
+
+        let (mut input, mut starts) = (String::new(), Vec::new());
+        for text in texts {
+            starts.push(input.len());
+            let cost = if whole || self.fixed {
+                0
+            } else {
+                text.len().saturating_mul(text.len())
+            };
+            if let Some(left) = budget.checked_sub(cost) {
+                budget = left;
+                input.push_str(text);
+            }
+            input.push('\n');
+        }
+        let mut command = Command::new("grep");
+        command.args(["-a", "-o", "-b", "--color=never"]);
+        for (flag, on) in [
+            ("-E", self.extended),
+            ("-F", self.fixed),
+            ("-i", self.any_case),
+            ("-w", self.whole_words && !whole),
+        ] {
+            command.args(on.then_some(flag));
+        }
+        command.args(["-e", &pattern, "-"]);
+        let output = output_for(&mut command, &input).unwrap_or_default();
+        for row in output.split(|b| *b == b'\n') {
+            let mut parts = row.splitn(2, |b| *b == b':');
+            let at = parts.next().and_then(|at| std::str::from_utf8(at).ok());
+            let (Some(at), Some(text)) = (at.and_then(|at| at.parse().ok()), parts.next()) else {
+                continue;
+            };
+            let known = input.as_bytes().get(at..);
+            let line = starts.partition_point(|start| *start <= at).checked_sub(1);
+            if known.is_some_and(|known| known.starts_with(text))
+                && let Some(line) = line
+            {
+                found[line].get_or_insert(at - starts[line]);
+            }
+        }
+        found
+    }
+
+    /// The rows cut to `limit` characters, or `None` for one that is left out, fits, or
+    /// has its match where it cannot be told. File, line number and match stay.
+    fn cut(&self, rows: &[Option<&str>], limit: usize) -> Vec<Option<String>> {
+        let mut texts: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let row = row.filter(|row| row.chars().count() > limit)?;
+                let end = self.prefix(row);
+                let at = self.first_match(&row[end.unwrap_or(0)..]);
+                Some((row, end, at))
+            })
+            .collect();
+        // What stands before a line without a match ends in `-`, if there is anything
+        let may_match = |row: &str, end| !self.inverted && !row[..end].ends_with('-');
+        let asked: Vec<_> = texts
+            .iter_mut()
+            .flatten()
+            .filter_map(|(row, end, at)| {
+                let end = end.unwrap_or(0);
+                (at.is_none() && may_match(row, end)).then_some((&row[end..], at))
+            })
+            .collect();
+        if !asked.is_empty() {
+            let (asked, places): (Vec<&str>, Vec<_>) = asked.into_iter().unzip();
+            for (place, at) in places.into_iter().zip(self.ask_grep(&asked)) {
+                *place = at;
+            }
+        }
+        let cut = |(row, end, at): (&str, Option<usize>, Option<usize>)| {
+            let known = end.is_some();
+            let end = end.unwrap_or(0);
             let (prefix, text) = row.split_at(end);
-            // The smallest limit that can be asked for
-            let room = limit.checked_sub(prefix.chars().count());
-            let room = room.filter(|&room| room >= 20)?;
+            let without_match = !may_match(row, end) || end == 0 && self.context;
+            if !known {
+                // The name is to stay, and nobody knows where it ends
+                let cut = at.is_none() && without_match;
+                return cut
+                    .then(|| crate::style::truncate_chars(row, limit))
+                    .flatten();
+            }
             let indent = text.len() - text.trim_start().len();
-            let at = self.first_match(text).unwrap_or(indent);
+            let at = at.or(without_match.then_some(indent))?;
+            // The smallest limit that can be asked for
+            let room = limit.saturating_sub(prefix.chars().count()).max(20);
             crate::style::truncate_around(text, room, at).map(|text| format!("{prefix}{text}"))
-        });
-        window.or_else(|| crate::style::truncate_chars(row, limit))
+        };
+        texts.into_iter().map(|row| row.and_then(cut)).collect()
+    }
+}
+
+/// The pattern without a `.*` at its start, which would make every match begin with the line.
+fn without_any_start(pattern: &str) -> &str {
+    let rest = pattern.strip_prefix('^').unwrap_or(pattern);
+    let Some(rest) = rest.strip_prefix(".*") else {
+        return pattern;
+    };
+    let mut next = rest.chars();
+    let stands_alone = match next.next() {
+        None | Some('*' | '+' | '?' | '{' | '|' | ')' | '$') => false,
+        Some('\\') => !matches!(next.next(), None | Some('+' | '?' | '{' | '|' | ')')),
+        Some(_) => true,
+    };
+    if stands_alone {
+        without_any_start(rest)
+    } else {
+        pattern
     }
 }
 
@@ -1718,7 +1923,10 @@ mod tests {
     fn grep_rows_keep_their_file_and_line_when_cut_around_a_match() {
         let rows = |args: &str| {
             let args: Vec<String> = args.split(' ').map(String::from).collect();
-            move |row: &str, limit| GrepRows::read(args.iter().map(String::as_str)).cut(row, limit)
+            move |row: &str, limit| {
+                let rows = GrepRows::read(args.iter().map(String::as_str));
+                rows.cut(&[Some(row)], limit).remove(0)
+            }
         };
         let (x, y) = ("x".repeat(100), "y".repeat(100));
         // The tests run in the folder of the package
@@ -1764,14 +1972,14 @@ mod tests {
                 format!("{x}needle("),
                 "[+67 chars] …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedle(",
             ),
-            // Not known where: the start, or what follows the indentation
             (
                 "n.*le f",
                 format!("{x}needle"),
-                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+66 chars]",
+                "[+66 chars] …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedle",
             ),
+            // No match: the start, or what follows the indentation
             (
-                "n.*le f",
+                "-C1 n.*le f",
                 format!("{}{x}", " ".repeat(50)),
                 "[+37 chars] …             xxxxxxxxxxxxxxxxxxxxxxxxxxx… [+73 chars]",
             ),
@@ -1780,11 +1988,22 @@ mod tests {
                 format!("{x}needle"),
                 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+66 chars]",
             ),
-            // The name of the file cannot be told from the text, or leaves no room
+            // The name of the file cannot be told from the text
             (
-                "-rn needle .",
-                format!("no/such:7:{x}needle"),
-                "no/such:7:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+76 chars]",
+                "-rnC1 needle .",
+                format!("no/such-7-{x}"),
+                "no/such-7-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+70 chars]",
+            ),
+            // One file: BSD grep names it all the same
+            (
+                "-rn needle src/search.rs",
+                format!("7:{x}needle"),
+                "7:[+68 chars] …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedle",
+            ),
+            (
+                "-rn needle src/search.rs",
+                format!("src/search.rs:7:{x}needle"),
+                "src/search.rs:7:[+82 chars] …xxxxxxxxxxxxxxxxxxneedle",
             ),
             (
                 "needle src/search.rs f",
@@ -1794,12 +2013,16 @@ mod tests {
             (
                 "needle tests/integration/search.rs f",
                 format!("tests/integration/search.rs:{x}needle"),
-                "tests/integration/search.rs:xxxxxxxxxxxx… [+94 chars]",
+                "tests/integration/search.rs:[+86 chars] …xxxxxxxxxxxxxxneedle",
             ),
         ] {
             assert_eq!(rows(args)(&row, 40).as_deref(), Some(want), "{args}");
         }
         assert_eq!(rows("-rn needle .")("Cargo.toml:7:needle", 40), None);
+        // Neither the name nor the match may be lost
+        let unknown = format!("no/such:7:{x}needle");
+        assert_eq!(rows("-rn needle .")(&unknown, 40), None);
+        assert_eq!(rows("-rn n.*le .")(&unknown, 40), None);
         let stdin = format!("(standard input):7:{x}needle");
         let want = "(standard input):7:[+85 chars] …xxxxxxxxxxxxxxxneedle";
         assert_eq!(rows("-Hn needle")(&stdin, 40).as_deref(), Some(want));
@@ -1814,7 +2037,7 @@ mod tests {
             let rows = GrepRows::read(args);
             for i in 1..5000 {
                 let row = format!("Cargo.toml{mark}{i}{mark}{text}needle");
-                let cut = rows.cut(&row, 60).unwrap();
+                let cut = rows.cut(&[Some(&row)], 60).remove(0).unwrap();
                 assert!(
                     cut.starts_with(&format!("Cargo.toml{mark}{i}{mark}")),
                     "{cut}"
@@ -1832,10 +2055,12 @@ mod tests {
         // Without a number, `-` may belong to the name, and nothing is looked up for ever
         let rows = GrepRows::read(["-r", "needle", "."]);
         for _ in 0..200 {
-            rows.cut(&format!("Cargo.toml-{text}"), 60).unwrap();
+            let row = format!("Cargo.toml-{text}");
+            assert!(rows.cut(&[Some(&row)], 60)[0].is_some());
         }
         let row = format!("src/search.rs:{text}");
-        assert!(!rows.cut(&row, 60).unwrap().starts_with("src/search.rs:["));
+        let cut = rows.cut(&[Some(&row)], 60).remove(0);
+        assert!(!cut.unwrap_or_default().starts_with("src/search.rs:["));
     }
 
     #[test]
@@ -1860,6 +2085,17 @@ mod tests {
         }
         for pattern in ["a)|(b", "(a))", r"\\)|(b"] {
             assert!(!closes_only_own(pattern), "{pattern}");
+        }
+        for pattern in [
+            r"a\([^)]*\)",
+            "[]()]|[^])]",
+            "[[:alpha:])]|[[.).])][[=)=])]",
+            "[",
+        ] {
+            assert!(closes_only_own_in_grep(pattern), "{pattern}");
+        }
+        for pattern in [r"[\])", "[]])", "[[:alpha:]])", "[a[b])", r"\[)]"] {
+            assert!(!closes_only_own_in_grep(pattern), "{pattern}");
         }
     }
 

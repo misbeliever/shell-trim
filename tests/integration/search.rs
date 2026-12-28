@@ -1426,6 +1426,114 @@ fn rg_blocks_read_a_file_as_rg_does_or_say_why_not() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Only grep knows where a pattern matches: every cut row must show that place.
+#[test]
+fn grep_cut_rows_show_the_match_of_a_pattern() {
+    let dir = temp_dir("grep_cut_pattern");
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .current_dir(&dir)
+            .args(["grep", "--no-stats", "--max-chars", "60"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        assert!(out.stderr.is_empty(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // `é` is two bytes, and the text holds near misses of the matches
+    let z = "é xneedle_1 needle ".repeat(20);
+    let text = format!("{z}needle_42(a) b\\c {z}");
+    fs::write(dir.join("f"), format!("before {z}\n{text}\n\n{text}\n")).unwrap();
+    for args in [
+        &["-n", "needle_[0-9][0-9]", "f"][..],
+        &["-n", "needle_4*2", "f"],
+        &["-n", "\\(needle_4\\)2(a)", "f"],
+        &["-n", ".*needle_42", "f"],
+        &["-n", ".*2(a)", "f"],
+        &["-n", "\\(needle_\\)42.*\\1", "f"],
+        &["-n", "needle_4\nneedle_[5-9]", "f"],
+        &["-nE", "needle_(42|7)", "f"],
+        &["-nE", "nothing|needle_[0-9]{2}", "f"],
+        &["-nE", "^.*needle_4+", "f"],
+        &["-nE", "[(]a[)] b", "f"],
+        &["-ni", "NEEDLE_[2-9]", "f"],
+        &["-nw", "needle_[0-9]*", "f"],
+        &["-nwE", "needle_1|needle_42", "f"],
+        &["-rn", "needle_[2-9]", "."],
+        &["-rn", "needle_[2-9]", "f"],
+        &["-r", "needle_42", "f"],
+    ] {
+        let out = run(args);
+        let rows: Vec<_> = out.lines().collect();
+        assert_eq!(rows.len(), 2, "{args:?}: {out}");
+        for row in rows {
+            assert!(row.contains("needle_42(a) b\\c"), "{args:?}: {row}");
+            assert!(row.chars().count() < 100, "{args:?}: {row}");
+        }
+    }
+    // Rows without a match are cut from the start
+    let start = "é xneedle_1 needle é xneedle_1";
+    let out = run(&["-n", "-B1", "needle_4[0-9]", "f"]);
+    let rows: Vec<_> = out.lines().collect();
+    assert_eq!(rows.len(), 4, "{out}");
+    assert!(rows[0].starts_with(&format!("1-before {start}")), "{out}");
+    assert!(rows[1].contains("needle_42(a)"), "{out}");
+    let out = run(&["-nv", "needle_4[0-9]", "f"]);
+    assert!(out.starts_with(&format!("1:before {start}")), "{out}");
+    // A name that takes up the limit hides neither itself nor the match
+    let name = "n".repeat(70);
+    fs::write(dir.join(&name), format!("{text}\n")).unwrap();
+    for pattern in ["needle_42", "needle_4[0-9]"] {
+        let out = run(&["-Hn", pattern, &name]);
+        assert!(out.starts_with(&format!("{name}:1:[+")), "{out}");
+        assert!(out.contains("needle_42"), "{out}");
+    }
+    // Longer than one read, and in one line
+    fs::write(dir.join("big"), format!("{}\n", text.repeat(300)).repeat(3)).unwrap();
+    for args in [
+        &["-n", "needle_4[0-9]", "big"][..],
+        &["-nE", r"needle_4[0-9]\([^)]*\)", "big"],
+        &["-nw", "needle_4[0-9]", "big"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.matches("needle_42(a)").count(), 3, "{args:?}: {out}");
+        assert!(out.len() < 400, "{args:?}: {out}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A row that hides the match is worse than a long one.
+#[test]
+fn grep_rows_stay_whole_where_the_match_cannot_be_found() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("grep_no_place");
+    let text = format!("{} needle_42", "z".repeat(300));
+    fs::write(dir.join("f"), format!("{text}\n")).unwrap();
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    // A grep that does not know `-b`
+    let fake = "#!/bin/sh\ncase \" $* \" in *' -b '*) exit 2;; esac\nPATH=/usr/bin:/bin exec grep \"$@\"\n";
+    fs::write(bin.join("grep"), fake).unwrap();
+    fs::set_permissions(bin.join("grep"), fs::Permissions::from_mode(0o755)).unwrap();
+    let out = trm_command()
+        .current_dir(&dir)
+        .env("PATH", &bin)
+        .args([
+            "grep",
+            "--no-stats",
+            "--max-chars",
+            "60",
+            "needle_4[0-9]",
+            "f",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("{text}\n"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn grep_cut_rows_show_plain_text_that_was_searched_for() {
     let dir = temp_dir("grep_cut_rows");
