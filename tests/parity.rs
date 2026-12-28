@@ -1846,6 +1846,9 @@ fn build_diagnostics_keep_files_lines_and_status() {
         let to_stderr = (tool, subcommand) == ("cargo", "build");
         let redirect = if to_stderr { " >&2" } else { "" };
         let mut script = format!("#!/bin/sh\ncat <<'EOF'{redirect}\n");
+        if (tool, subcommand) == ("cargo", "test") {
+            script.push_str("running 2 tests\n");
+        }
         for line in std::iter::once(&noise).chain(facts) {
             script.push_str(line);
             script.push('\n');
@@ -2705,6 +2708,7 @@ while [ $i -lt 30 ]; do
   i=$((i+1))
 done
 echo '   Compiling demo v0.1.0' >&2
+echo 'running 2 tests'
 echo 'test tests::passes ... ok'
 echo 'test tests::breaks ... FAILED'
 echo 'failures:'
@@ -2736,10 +2740,14 @@ exit 101
         assert_eq!(ours.status.code(), native.status.code());
         assert!(ours.stderr.is_empty(), "{}", text(&ours.stderr));
         let (native, ours) = (text(&native.stdout), text(&ours.stdout));
-        // All but cargo's progress and the passing test, in the order cargo wrote them
+        // All but cargo's progress and the passing test, in the order cargo wrote them. This
+        // run has no result line
         let kept: Vec<&str> = native
             .lines()
-            .filter(|l| !l.ends_with("... ok") && !l.contains("Compiling"))
+            .filter(|l| {
+                !l.ends_with("... ok") && !l.contains("Compiling") && !l.starts_with("running")
+            })
+            .chain(["  without a \"test result\" line: 1 passed"])
             .collect();
         assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
     }
@@ -2769,6 +2777,7 @@ while [ $i -lt 30 ]; do
   i=$((i+1))
 done
 echo '   Compiling demo v0.1.0 (/w)' >&2
+echo 'running 2 tests'
 echo 'test tests::passes ... ok'
 echo 'test tests::breaks ... FAILED'
 echo 'error: test failed, to rerun pass `--lib`' >&2
@@ -2807,7 +2816,10 @@ exit 101
         // Cargo's progress and the passing test go; the rest keeps cargo's order
         let kept: Vec<&str> = native
             .lines()
-            .filter(|l| !l.contains("Compiling") && !l.ends_with("... ok"))
+            .filter(|l| {
+                !l.contains("Compiling") && !l.ends_with("... ok") && !l.starts_with("running")
+            })
+            .chain(["  without a \"test result\" line: 1 passed"])
             .collect();
         assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
     }
@@ -2823,6 +2835,7 @@ fn cargo_on_a_terminal_still_reads_each_stream_on_its_own() {
         &dir,
         "echo '   Compiling demo v0.1.0 (/w)'
 echo '   Compiling other v0.2.0 (/o)' >&2
+echo 'running 1 test'
 echo 'test tests::passes ... ok'
 ",
     );

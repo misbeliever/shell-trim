@@ -332,7 +332,7 @@ fn a_stalled_build_has_already_shown_its_diagnostics() {
         "build_stall",
         "echo '   Compiling dep v1.0.0' >&2\necho '[1/2] Compiling Dep' >&2\n\
          echo 'error: broken here' >&2\necho '  --> src/lib.rs:1:1' >&2\n\
-         echo 'test a ... ok'\necho 'test b ... FAILED'\n\
+         echo 'running 2 tests'\necho 'test a ... ok'\necho 'test b ... FAILED'\n\
          while [ ! -e go ]; do sleep 0.05; done\nexit 7\n",
     );
     for args in [

@@ -22,11 +22,14 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
         }
     };
 
-    let scan = scan_python(lines);
-    let in_text: Vec<bool> = scan.iter().map(|(text, _)| *text).collect();
-    let parens: Vec<i32> = scan.iter().map(|(_, parens)| *parens).collect();
+    let continued = continued_lines(lines);
+    // The last line of the statement that begins on a line
+    let statement_end = |start: usize| {
+        let more = continued[start + 1..].iter().take_while(|&&more| more);
+        start + more.count()
+    };
     while i < lines.len() {
-        if in_text[i] {
+        if continued[i] {
             i += 1;
             continue;
         }
@@ -38,7 +41,7 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
             if import_start.is_none() {
                 import_start = Some(i);
             }
-            import_end = i;
+            import_end = statement_end(i);
             import_count += 1;
             i += 1;
             continue;
@@ -50,24 +53,13 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
             || trimmed.starts_with("def ")
             || trimmed.starts_with("async def ")
         {
-            let start = find_python_decorator_start(lines, &parens, i, indent);
-            // A signature split over lines ends where its brackets close
-            let mut end = i;
-            let mut open = -parens[i];
-            while open > 0 && end + 1 < lines.len() {
-                end += 1;
-                open -= parens[end];
-            }
+            let start = find_python_decorator_start(lines, &continued, i, indent);
+            let mut end = statement_end(i);
             // Find end of indented block
             let mut j = end + 1;
             while j < lines.len() {
-                if in_text[j] {
-                    end = j;
-                    j += 1;
-                    continue;
-                }
                 let lt = lines[j].trim();
-                if lt.is_empty() || lt.starts_with('#') {
+                if lt.is_empty() || lt.starts_with('#') || is_conflict_marker(lines[j]) {
                     j += 1;
                     continue;
                 }
@@ -75,8 +67,8 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
                 if j_indent <= indent {
                     break;
                 }
-                end = j;
-                j += 1;
+                end = statement_end(j);
+                j = end + 1;
             }
             let range = if end > start {
                 format!("L{}-{}", start + 1, end + 1)
@@ -94,104 +86,240 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
     out
 }
 
-/// For each line: whether it starts inside a triple-quoted string, where indentation and
-/// keywords are text, and its closing minus opening brackets outside strings and comments.
-fn scan_python(lines: &[&str]) -> Vec<(bool, i32)> {
-    let mut open: Option<&[u8]> = None;
-    let mut out = Vec::with_capacity(lines.len());
-    for line in lines {
-        let starts_in_text = open.is_some();
-        let mut parens = 0;
-        let b = line.as_bytes();
-        let mut quote = None;
+/// A line that Git puts at the margin around the two sides of a conflict.
+fn is_conflict_marker(line: &str) -> bool {
+    line == "======="
+        || ["<<<<<<< ", "||||||| ", ">>>>>>> "]
+            .iter()
+            .any(|marker| line.starts_with(marker))
+}
+
+/// What is open where a string or bracket goes on.
+enum Open {
+    /// A string, up to one such quote or, if `long`, three. `fields`: an f-string or t-string
+    Text { quote: u8, long: bool, fields: bool },
+    /// `{…}` in such a string, which holds code, and how many brackets are open in it
+    Field(usize),
+    /// The format after the `:` of a field, up to its `}`
+    Format,
+}
+
+/// Reads Python line by line, only to tell where a statement goes on.
+#[derive(Default)]
+struct Statement {
+    open: Vec<Open>,
+    brackets: usize,
+    /// The line before ended in `\`
+    escaped: bool,
+}
+
+impl Statement {
+    fn goes_on(&self) -> bool {
+        self.escaped || self.brackets > 0 || !self.open.is_empty()
+    }
+
+    /// Whether the next line is text, where any word can stand.
+    fn in_text(&self) -> bool {
+        let long = |open: &Open| matches!(open, Open::Text { long: true, .. });
+        matches!(self.open.last(), Some(Open::Text { .. })) || self.open.iter().rev().any(long)
+    }
+
+    fn line(&mut self, line: &str) {
+        self.escaped = false;
+        let b = line.trim_end_matches('\r').as_bytes();
         let mut i = 0;
         while i < b.len() {
-            if b[i] == b'\\' {
-                i += 2;
-            } else if let Some(mark) = open {
-                if b[i..].starts_with(mark) {
-                    open = None;
-                    i += 3;
-                } else {
-                    i += 1;
+            let rest = &b[i..];
+            if rest == b"\\" {
+                self.escaped = true;
+                return;
+            }
+            i += 1;
+            match self.open.last_mut() {
+                Some(&mut Open::Text {
+                    quote,
+                    long,
+                    fields,
+                }) => {
+                    if rest[0] == quote && (!long || rest.starts_with(&[quote; 3])) {
+                        i += if long { 2 } else { 0 };
+                        self.open.pop();
+                    } else if fields && (rest.starts_with(b"{{") || rest.starts_with(b"}}")) {
+                        i += 1;
+                    } else if fields && rest[0] == b'{' {
+                        self.open.push(Open::Field(0));
+                    } else if rest.starts_with(b"\\N{") && rest.get(3) != Some(&b'{') {
+                        i += 2;
+                    } else if rest[0] == b'\\' && !(fields && rest[1] == b'{') {
+                        i += 1;
+                    }
                 }
-            } else {
-                if quote.is_some() {
-                    quote = quote.filter(|&q| q != b[i]);
-                } else if b[i] == b'#' {
-                    break;
-                } else if matches!(b[i], b'"' | b'\'') {
-                    let mark: &[u8] = if b[i] == b'"' { b"\"\"\"" } else { b"'''" };
-                    if b[i..].starts_with(mark) {
-                        open = Some(mark);
-                        i += 3;
+                Some(Open::Format) if rest[0] == b'{' => self.open.push(Open::Field(0)),
+                // The field it belongs to ends with it
+                Some(Open::Format) if rest[0] == b'}' => self.open.truncate(self.open.len() - 2),
+                Some(Open::Field(0)) if rest[0] == b':' => self.open.push(Open::Format),
+                Some(Open::Field(0)) if rest[0] == b'}' => {
+                    self.open.pop();
+                }
+                _ if matches!(rest[0], b'"' | b'\'') => {
+                    let quote = rest[0];
+                    let long = rest.starts_with(&[quote; 3]);
+                    i += if long { 2 } else { 0 };
+                    if long && self.end_long(quote) {
                         continue;
                     }
-                    quote = Some(b[i]);
-                } else {
-                    match b[i] {
-                        b')' | b']' | b'}' => parens += 1,
-                        b'(' | b'[' | b'{' => parens -= 1,
+                    if !matches!(self.open.last(), Some(Open::Format)) {
+                        let fields = has_fields(&b[..b.len() - rest.len()]);
+                        self.open.push(Open::Text {
+                            quote,
+                            long,
+                            fields,
+                        });
+                    }
+                }
+                Some(Open::Format) => {}
+                code => {
+                    let depth = match code {
+                        Some(Open::Field(depth)) => depth,
+                        _ => &mut self.brackets,
+                    };
+                    match rest[0] {
+                        b'#' => break,
+                        b'(' | b'[' | b'{' => *depth += 1,
+                        b')' | b']' | b'}' => *depth = depth.saturating_sub(1),
                         _ => {}
                     }
                 }
-                i += 1;
             }
         }
-        out.push((starts_in_text, parens));
+        // Only a `\` takes a string in single quotes to the next line. Without one it has no
+        // end, nor has the string whose field it is in: `f"{name"`
+        let short = |open: &Open| matches!(open, Open::Text { long: false, .. });
+        if self.open.last().is_some_and(short) {
+            let long = |open: &Open| matches!(open, Open::Text { long: true, .. });
+            let kept = self.open.iter().rposition(long).map_or(0, |at| at + 1);
+            // The field of a long string that it stood in is still open
+            let field = usize::from(kept > 0 && kept < self.open.len() - 1);
+            self.open.truncate(kept + field);
+        }
     }
-    out
+
+    /// Three quotes in a field end the string the field is in, if it began with the same: a
+    /// `}` is missing, as while a file is edited. Python 3.12 allows them to begin another
+    /// string there, but then they come in pairs and the end is the same.
+    fn end_long(&mut self, quote: u8) -> bool {
+        let same =
+            |open: &Open| matches!(open, Open::Text { quote: q, long: true, .. } if *q == quote);
+        let at = self.open.iter().rposition(same);
+        self.open.truncate(at.unwrap_or(self.open.len()));
+        at.is_some()
+    }
+}
+
+/// For each line: whether it goes on with the statement of the line before it, inside a
+/// string or brackets or after a `\`. Its indentation then means nothing, and its first
+/// word is no keyword.
+fn continued_lines(lines: &[&str]) -> Vec<bool> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let defines = |line: &str| {
+        let line = line.trim_start();
+        ["def ", "class ", "async def "]
+            .iter()
+            .any(|word| line.starts_with(word))
+    };
+    // `@name`: a decorator, as far as the statement before it is known to be broken
+    let decorates = |line: &str| {
+        let name = line.trim_start().strip_prefix('@');
+        name.is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+    };
+    let mut out = vec![false; lines.len()];
+    // The lines that begin inside a string: none of them is code to go back to
+    let mut text = vec![false; lines.len()];
+    let blank = |line: &str| line.trim().is_empty();
+    // A statement left open ends before the empty lines above line `i`
+    let end = |out: &mut [bool], i: usize| {
+        for at in (0..i).rev().take_while(|&at| blank(lines[at])) {
+            out[at] = false;
+        }
+    };
+    let mut scan = Statement::default();
+    // The line where the statement began
+    let mut start = 0;
+    // Up to this line, one indented no further than its statement begins another
+    let mut broken = 0;
+    let mut i = 0;
+    loop {
+        // No definition stands in brackets, and no file ends in them: one was left open, as
+        // while a file is edited. Its statement then goes on only over the lines indented
+        // further, and those after them are read again
+        let ends = lines.get(i).is_none_or(|line| defines(line));
+        if ends && scan.goes_on() && !scan.in_text() {
+            scan = Statement::default();
+            end(&mut out, i);
+            if i > broken {
+                broken = i;
+                let margin = indent(lines[start]);
+                let next = |&at: &usize| {
+                    !text[at]
+                        && !blank(lines[at])
+                        && (indent(lines[at]) <= margin || decorates(lines[at]))
+                };
+                i = (start + 1..i).find(next).unwrap_or(i);
+            }
+        }
+        let Some(line) = lines.get(i) else {
+            return out;
+        };
+        // The bracket that ends a statement can stand at its margin
+        let closes = line.trim_start().starts_with([')', ']', '}']);
+        let begins = indent(line) <= indent(lines[start]) && !closes;
+        if i < broken && begins && !blank(line) && !scan.in_text() {
+            scan = Statement::default();
+            end(&mut out, i);
+        }
+        out[i] = scan.goes_on();
+        text[i] = scan.in_text();
+        if !out[i] {
+            start = i;
+        }
+        scan.line(line);
+        i += 1;
+    }
+}
+
+/// Whether the string that begins after `before` is an f-string or t-string: `f"…"`, `Rf"…"`.
+fn has_fields(before: &[u8]) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80;
+    let start = before.iter().rposition(|b| !word(b)).map_or(0, |at| at + 1);
+    let prefix = before[start..].to_ascii_lowercase();
+    matches!(&prefix[..], b"f" | b"t" | b"rf" | b"fr" | b"rt" | b"tr")
 }
 
 /// Walk backward from a Python `class`/`def`/`async def` line to include any
 /// immediately preceding `@decorator` lines (including stacked and multi-line decorators).
 fn find_python_decorator_start(
     lines: &[&str],
-    parens: &[i32],
+    continued: &[bool],
     decl_idx: usize,
     decl_indent: usize,
 ) -> usize {
     let mut start = decl_idx;
     let mut k = decl_idx;
-    let mut paren_depth: i32 = 0;
-
     while k > 0 {
         k -= 1;
+        while k > 0 && continued[k] {
+            k -= 1;
+        }
         let line = lines[k];
         let trimmed = line.trim();
-        let line_indent = line.len() - line.trim_start().len();
-
-        if paren_depth > 0 {
-            // Read with the whole file, so brackets in a triple-quoted string are not
-            paren_depth += parens[k];
-            if paren_depth <= 0 {
-                paren_depth = 0;
-                if trimmed.starts_with('@') && line_indent == decl_indent {
-                    start = k;
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-
-        if trimmed.starts_with('@') && line_indent == decl_indent {
-            start = k;
-            continue;
+        let indent = line.len() - line.trim_start().len();
+        if !trimmed.starts_with('@') || indent != decl_indent {
+            break;
         }
-
-        let delta = parens[k];
-        if delta > 0 && line_indent >= decl_indent {
-            paren_depth = delta;
-            continue;
-        }
-
-        break;
+        start = k;
     }
-
     start
 }

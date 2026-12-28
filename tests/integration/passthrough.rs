@@ -423,7 +423,7 @@ fn another_command_reads_exact_output() {
     ] {
         let path = bin.join(tool);
         let body = format!(
-            "for i in 1 2 3 4 5; do echo \"{passed}\"; done\necho 'Building' >&2\n\
+            "echo 'running 5 tests'\nfor i in 1 2 3 4 5; do echo \"{passed}\"; done\necho 'Building' >&2\n\
              echo '{total}'\nexit 3\n"
         );
         fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();

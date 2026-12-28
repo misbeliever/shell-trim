@@ -7,6 +7,12 @@ use crate::scanner::{Kind, Scanner};
 
 /// Produces a compact structural outline of a file with exact 1-based line ranges.
 pub fn extract_outline(lines: &[&str], lang: Language) -> Vec<String> {
+    // A byte-order mark is not part of the first word
+    if let Some(first) = lines.first().and_then(|line| line.strip_prefix('\u{feff}')) {
+        let mut lines = lines.to_vec();
+        lines[0] = first;
+        return extract_outline(&lines, lang);
+    }
     match lang {
         Language::Python => python::outline_python(lines),
         Language::Markdown => data::outline_markdown(lines),
@@ -2872,6 +2878,153 @@ export class DataService {
             &[("query", (1, 9)), ("other", (11, 12))],
         );
         assert_eq!(extract_outline(&py, Language::Python).len(), 2);
+    }
+
+    /// Whatever a statement holds, the functions around it keep their lines.
+    #[test]
+    fn python_statements_over_several_lines_do_not_end_a_block() {
+        let statements = [
+            "check(x,\n\"\"\"\\\ntext (\n        end\"\"\")",
+            "check(x,\ny,\n    # ) no bracket\n)",
+            "x = [\n\"(\", ')',\n]",
+            "x = 'it\\\ndef fake(): (\\\n'",
+            "x = r'\\' + \"(\\\"\"",
+            "x = 1 + \\\n2",
+            "x = f\"{'('}{y:>{w}}{{\" # (",
+            "x = f\"{\", \".join(y)}{d[\"(\"]}\"",
+            "x = f\"{y:%H:(}{y!r:'>3}\"",
+            "x = Rf'''{\ny[\"\"\"\nclass Fake:\n\"\"\"]\n}(\n'''",
+            "x = f'{\ny}'",
+            "x = '{' + rb\"{\" + \"\\N{DASH}\" + f\"\\N{LEFT PARENTHESIS}\"",
+            "x = f\"\\{y}(\"",
+            "x = '''a'b\"\"\"\n'''\"(\"",
+            // Left open, as while a file is edited: the next function still begins there
+            "x = (1,",
+            "x = f'{y(",
+            "x = 'no end (",
+        ];
+        let lines_of = |text: &str| text.lines().count();
+        for first in statements {
+            for second in statements {
+                let py = format!(
+                    "import a\n\
+                     @wrap(\n    1)\ndef one():\n    {first}\n\
+                     async def two():\n    {second}\n\
+                     class C:\n    def three(self):\n        {second}\n    def four(self):\n        {first}\n"
+                );
+                let one = 4 + lines_of(first);
+                let two = one + 1 + lines_of(second);
+                let three = two + 2 + lines_of(second);
+                let four = three + 1 + lines_of(first);
+                let lines: Vec<&str> = py.lines().collect();
+                for (name, range) in [
+                    ("one", (2, one)),
+                    ("two", (one + 1, two)),
+                    ("C", (two + 1, four)),
+                    ("three", (two + 2, three)),
+                    ("four", (three + 1, four)),
+                ] {
+                    let found = find_symbol_ranges(&lines, Language::Python, name);
+                    assert_eq!(found, [range], "{name} in\n{py}");
+                }
+                // The import and these five
+                let outline = extract_outline(&lines, Language::Python);
+                assert_eq!(outline.len(), 6, "{outline:#?}\n{py}");
+            }
+        }
+    }
+
+    /// A file that is being edited: a mistake in one function leaves the others as they are.
+    #[test]
+    fn a_python_statement_left_open_costs_only_itself() {
+        for broken in [
+            "x = foo(1,",
+            "x = {\"a\": [1",
+            "x = f\"hi {name\"",
+            "x = f'hi {name:>3'",
+            "x = f\"\"\"\n<p>{name</p>\n\"\"\"",
+            "x = f\"\"\"\n.a { color: red;\n{x!r\n{y:>3\n\"\"\"",
+            "x = 1 + \\",
+            // The text of a string is not code to go on with
+            "x = foo(1, \"\"\"\ndef f():\n    pass\n\"\"\"",
+        ] {
+            let own = broken.lines().count();
+            let py = format!(
+                "def one():\n    {broken}\n    return x\n\n\
+                 @app.route(\"/two\")\ndef two():\n    '''T.'''\n    return 2\n\n\
+                 import os\nimport sys\n\ndef three():\n    {broken}\n    return x\n\n\
+                 for a in b:\n    print(a)\n"
+            );
+            let lines: Vec<&str> = py.lines().collect();
+            let two = own + 4;
+            let find = |name| find_symbol_ranges(&lines, Language::Python, name);
+            assert_eq!(find("one"), [(1, two - 2)], "{py}");
+            assert_eq!(find("two"), [(two, two + 3)], "{py}");
+            assert_eq!(find("three"), [(two + 8, two + 9 + own)], "{py}");
+            let outline = extract_outline(&lines, Language::Python).join("\n");
+            let imports = format!("L{}-{}| # 2 imports", two + 5, two + 6);
+            assert!(outline.contains(&imports), "{outline}\n{py}");
+        }
+        // The statement is the last of its function
+        let py = [
+            "def a():",
+            "    x = foo(1",
+            "",
+            "@b",
+            "def b():",
+            "    y = [1",
+            "",
+            "",
+        ];
+        assert_symbols(&py, Language::Python, &[("a", (1, 2)), ("b", (4, 6))]);
+        // The decorators of the next one
+        let py = [
+            "def a():",
+            "    x = foo(1, 2 == 3",
+            "",
+            "@mark(",
+            "    'a, b',",
+            "    [(1, 2)],",
+            ")",
+            "def b():",
+            "    return 1",
+            "class C(D:",
+            "    @property",
+            "    def c(self):",
+            "        return 1",
+        ];
+        let want = [
+            ("a", (1, 2)),
+            ("b", (4, 9)),
+            ("C", (10, 13)),
+            ("c", (11, 13)),
+        ];
+        assert_symbols(&py, Language::Python, &want);
+        // A conflict to resolve
+        let py = [
+            "def a():",
+            "    x = 1",
+            "<<<<<<< HEAD",
+            "    y = 1",
+            "=======",
+            "    y = 2",
+            ">>>>>>> feature",
+            "    return x",
+            "def b():",
+            "    pass",
+        ];
+        assert_symbols(&py, Language::Python, &[("a", (1, 8)), ("b", (9, 10))]);
+        // The next line is a definition, whatever came before it
+        let py = ["def a():", "    x = 1 + \\", "def b():", "    return 2"];
+        assert_symbols(&py, Language::Python, &[("a", (1, 2)), ("b", (3, 4))]);
+        // No name of a character, and a byte-order mark
+        let py = [
+            "\u{feff}def a():",
+            "    x = rf\"\"\"\\N{{ it's\"\"\"",
+            "def b():",
+            "    '''D.'''",
+        ];
+        assert_symbols(&py, Language::Python, &[("a", (1, 2)), ("b", (3, 4))]);
     }
 
     #[test]
