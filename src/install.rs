@@ -465,14 +465,20 @@ fn uninstall_claude_hook(
     dry_run: bool,
     progress: &mut Progress,
 ) -> Result<(), String> {
-    let paths = || {
-        places
-            .iter()
-            .map(|agent| claude_hook_paths_in(&agent.folder))
-    };
+    let paths = places
+        .iter()
+        .map(|agent| claude_hook_paths_in(&agent.folder));
+    let (settings, scripts): (Vec<PathBuf>, Vec<PathBuf>) = paths.unzip();
     let mut problems = Vec::new();
-    for (settings, script) in paths() {
-        let removed = prepare_claude_hook_removal(&settings, &script).and_then(|update| {
+    let mut seen = Vec::new();
+    for settings in settings {
+        // Two folders can share one file by a link
+        let file = fs::canonicalize(&settings).unwrap_or_else(|_| settings.clone());
+        if seen.contains(&file) {
+            continue;
+        }
+        seen.push(file);
+        let removed = prepare_claude_hook_removal(&settings, &scripts).and_then(|update| {
             remove_hook(&update, "claude-settings", &settings, dry_run, progress)?;
             if update.still_names_claude_hook() {
                 return Err(format!(
@@ -488,7 +494,7 @@ fn uninstall_claude_hook(
     if !problems.is_empty() {
         return all_done(problems);
     }
-    for (_, script) in paths().filter(|(_, script)| script.exists()) {
+    for script in scripts.into_iter().filter(|script| script.exists()) {
         check_folder_writable(&script)
             .and_then(|()| {
                 if dry_run {

@@ -2209,6 +2209,30 @@ fn uninstall_also_cleans_the_usual_folders_when_others_are_in_use() {
     assert!(run_at_home(&home, &vars, &["uninstall"]).0);
     assert!(!holds_trm(&files[6]) && !files[3].exists());
 
+    // So do copies in the usual folder that of the other one, and a link shares one file
+    for link in [false, true] {
+        assert!(run_at_home(&home, &vars, &["install", "--hook"]).0);
+        if link {
+            fs::rename(&files[6], &files[2]).unwrap();
+            std::os::unix::fs::symlink(&files[2], &files[6]).unwrap();
+        } else {
+            fs::copy(&files[6], &files[2]).unwrap();
+        }
+        let shown = run_at_home(&home, &vars, &["uninstall", "--dry-run"]);
+        assert!(
+            shown.0 && shown.1.contains("cc/hooks/trm-rewrite.sh"),
+            "{shown:?}"
+        );
+        let settings = shown.1.matches("claude-settings").count();
+        assert_eq!(settings, if link { 1 } else { 2 }, "{}", shown.1);
+        assert!(holds_trm(&files[2]) && files[7].exists());
+        let done = run_at_home(&home, &vars, &["uninstall"]);
+        assert!(done.0, "{done:?}");
+        assert!(!holds_trm(&files[2]) && !holds_trm(&files[6]) && !files[7].exists());
+        let _ = fs::remove_file(&files[6]);
+        let _ = fs::remove_file(&files[2]);
+    }
+
     // While one of the settings may still name a script, both stay
     install(true);
     fs::write(&files[6], "{ // trm-rewrite.sh\n}").unwrap();

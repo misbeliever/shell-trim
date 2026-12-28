@@ -489,9 +489,10 @@ pub(super) fn prepare_claude_hook_install(
     settings.change(&root, path, false)
 }
 
+/// Takes out every entry that runs `trm` or one of these scripts.
 pub(super) fn prepare_claude_hook_removal(
     path: &Path,
-    script_path: &Path,
+    scripts: &[PathBuf],
 ) -> Result<SettingsUpdate, String> {
     let settings = Settings::read(path)?;
     let mut root = match settings.parse(path) {
@@ -501,7 +502,10 @@ pub(super) fn prepare_claude_hook_removal(
         }
         Err(_) => return Ok(settings.unchanged()),
     };
-    let (_, changed) = prune_trm_handlers(&mut root, &absolute(script_path)?, false);
+    let mut changed = false;
+    for script in scripts {
+        changed |= prune_trm_handlers(&mut root, &absolute(script)?, false).1;
+    }
     if !changed {
         return Ok(settings.unchanged());
     }

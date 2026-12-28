@@ -747,50 +747,56 @@ impl<'a> GrepRows<'a> {
 
     /// The bytes of `src/a.rs:12:`, or `None` if they cannot be told from the text.
     fn prefix(&self, row: &str) -> Option<usize> {
-        if !self.named {
-            return self.after_number(row, 0);
-        }
-        // Mostly the same file as in the row before. After a `-` that is less sure without a
-        // number: `a-b` can be another file
-        let last = self.last.borrow().len();
-        if last > 0 && row.starts_with(self.last.borrow().as_str()) {
-            let sure = row[last..].starts_with(':');
-            if (sure || self.numbered && row[last..].starts_with('-'))
-                && let Some(end) = self.after_number(row, last + 1)
-            {
-                return Some(end);
-            }
-        }
-        let name = self.name(row)?;
-        self.last.replace(row[..name].to_string());
-        self.after_number(row, name + 1)
-    }
-
-    /// The bytes of the file a row begins with. Only the disk tells where that ends.
-    fn name(&self, row: &str) -> Option<usize> {
         // A path is hardly ever longer
         const PATH_MAX: usize = 1024;
-        // A tenth of a second or so. Rows after that are cut from their start
+        // A tenth of a second or so
         const LOOK_UPS: usize = 10_000;
+        if !self.named {
+            return self.text_at(row, 0);
+        }
+        // Mostly the same file as in the row before
+        let last = self.last.borrow().len();
+        let same = (last > 0 && row.starts_with(self.last.borrow().as_str()))
+            .then(|| self.text_at(row, last + 1))
+            .flatten();
+        if same.is_some() && row[last..].starts_with(':') {
+            return same;
+        }
+        // Only the disk tells where a name ends that can hold these characters itself
+        let mut ends = row
+            .match_indices([':', '-'])
+            .take_while(|(at, _)| *at <= PATH_MAX)
+            .filter_map(|(at, mark)| Some((at, mark, self.text_at(row, at + 1)?)));
+        if self.looked_up.get() >= LOOK_UPS {
+            let first = || ends.find(|(_, mark, _)| *mark == ":").map(|(.., end)| end);
+            return same.or_else(first);
+        }
         let is_name = |name: &str| {
             self.looked_up.set(self.looked_up.get() + 1);
-            name == "(standard input)"
-                || self.looked_up.get() <= LOOK_UPS && Path::new(name).exists()
+            name == "(standard input)" || Path::new(name).exists()
         };
-        row.match_indices([':', '-'])
-            .map(|(at, _)| at)
-            .take_while(|&at| at <= PATH_MAX)
-            .filter(|&at| is_name(&row[..at]))
-            .last()
+        let (at, _, end) = ends.filter(|(at, ..)| is_name(&row[..*at])).last()?;
+        self.last.replace(row[..at].to_string());
+        Some(end)
     }
 
-    /// Where the text begins: at `end`, or after the line number that stands there.
-    fn after_number(&self, row: &str, end: usize) -> Option<usize> {
+    /// Where the text begins if the file name and the mark after it end at `end`: there, or
+    /// after the line number, which has the same mark on both sides.
+    fn text_at(&self, row: &str, end: usize) -> Option<usize> {
         if !self.numbered {
-            return Some(end);
+            return row.is_char_boundary(end).then_some(end);
         }
-        let digits = row[end..].bytes().take_while(u8::is_ascii_digit).count();
-        (digits > 0 && row[end + digits..].starts_with([':', '-'])).then_some(end + digits + 1)
+        let digits = row
+            .get(end..)?
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        let after = *row.as_bytes().get(end + digits)?;
+        let mark = match end {
+            0 => matches!(after, b':' | b'-'),
+            _ => after == row.as_bytes()[end - 1] && matches!(after, b':' | b'-'),
+        };
+        (digits > 0 && mark).then_some(end + digits + 1)
     }
 
     /// Where the plain text that was searched for first stands.
@@ -1801,7 +1807,7 @@ mod tests {
 
     /// Each `:` and `-` of a row could end the name of its file, and only the disk tells.
     #[test]
-    fn long_rows_of_one_file_are_looked_up_once() {
+    fn long_rows_need_few_look_ups() {
         let text = "10:00:00.123-05:00 a-b-c: d-e:f ".repeat(20);
         for (args, mark) in [("-rn needle .", ":"), ("-rn -C 3 needle .", "-")] {
             let args: Vec<&str> = args.split(' ').collect();
@@ -1815,8 +1821,14 @@ mod tests {
                 );
                 assert!(cut.ends_with("needle"), "{cut}");
             }
-            assert!(rows.looked_up.get() < 1000, "{}", rows.looked_up.get());
+            assert!(rows.looked_up.get() < 11_000, "{}", rows.looked_up.get());
         }
+        // A line number has the same mark on both sides, also where nothing is looked up
+        let rows = GrepRows::read(["-rn", "needle", "."]);
+        assert_eq!(rows.prefix("Cargo.toml:1:x"), Some(13));
+        rows.looked_up.set(usize::MAX);
+        assert_eq!(rows.prefix("Cargo.toml-2024:3:x"), Some(18));
+        assert_eq!(rows.prefix("Cargo.toml-3-x"), Some(13));
         // Without a number, `-` may belong to the name, and nothing is looked up for ever
         let rows = GrepRows::read(["-r", "needle", "."]);
         for _ in 0..200 {

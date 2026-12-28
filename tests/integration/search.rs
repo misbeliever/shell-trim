@@ -1464,6 +1464,51 @@ fn grep_cut_rows_show_plain_text_that_was_searched_for() {
             assert_eq!(rest, window, "{out}");
         }
     }
+    // A name can begin like the one before it and go on with a number
+    let names = ["app.log", "app.log-20240501", "app.log-3-x:4"];
+    for name in names {
+        fs::write(dir.join(name), format!("a\n{z} needle\nb\n")).unwrap();
+    }
+    let out = run(&[
+        "60",
+        "-nC1",
+        "needle",
+        "app.log",
+        "app.log-20240501",
+        "app.log-3-x:4",
+    ]);
+    for name in names {
+        let start = format!("{name}:2:[+");
+        let row = out.lines().find(|row| row.starts_with(&start));
+        assert!(
+            row.is_some_and(|row| row.ends_with(" needle")),
+            "{name}: {out}"
+        );
+    }
+    // Many files, each with many places where a name could end
+    fs::create_dir(dir.join("many")).unwrap();
+    let pairs = "\"k-1\":\"2024-05-01T10:00:00\",".repeat(60);
+    for i in 0..500 {
+        fs::write(
+            dir.join(format!("many/f-{i:03}.json")),
+            format!("{pairs}needle\n"),
+        )
+        .unwrap();
+    }
+    for args in [
+        &["90", "--max", "500", "-rn"][..],
+        &["90", "--max", "500", "-r"],
+    ] {
+        let out = run(&[args, &["needle", "many"]].concat());
+        assert_eq!(out.lines().count(), 500, "{out}");
+        for row in out.lines() {
+            assert!(
+                row.starts_with("many/f-") && row.contains(".json:"),
+                "{row}"
+            );
+            assert!(row.ends_with("needle"), "{row}");
+        }
+    }
     // Indentation counts too, and does not take the room of the text
     fs::write(
         dir.join("ind.txt"),
