@@ -642,8 +642,7 @@ fn a_tool_killed_by_a_signal_gives_the_exit_status_a_shell_would() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A signal sent to trm alone means the tool: it ends, or does what it does then, and trm
-/// ends the same way.
+/// A signal sent to trm alone means the tool too.
 #[cfg(unix)]
 #[test]
 fn a_stop_signal_reaches_the_tool() {
@@ -698,11 +697,6 @@ fn a_stop_signal_reaches_the_tool() {
         let out = stopped(args, "echo $$ > pid; exec sleep 30", "-TERM");
         assert_eq!(out.status.signal(), Some(15), "{args:?}");
     }
-    // It can clean up, and what it prints then is shown
-    let cleans = "trap 'echo cleaned; exit 7' TERM; echo $$ > pid; while :; do sleep 0.05; done";
-    let out = stopped(&["cargo", "build"], cleans, "-TERM");
-    assert_eq!(out.status.code(), Some(7));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "cleaned\n");
     // A signal that trm was started to ignore stays ignored
     let out = stopped(
         &["cargo", "build"],
@@ -711,6 +705,86 @@ fn a_stop_signal_reaches_the_tool() {
     );
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// trm can be writing to a reader that has stopped reading.
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_ends_trm_while_nobody_reads() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = temp_dir("stop_unread");
+    fs::write(dir.join("big"), "a line\n".repeat(200_000)).unwrap();
+    for args in [
+        &["cat", "big"][..],
+        &["grep", "--max", "150000", "a", "big"],
+    ] {
+        let mut child = trm_command()
+            .args(args)
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        thread::sleep(std::time::Duration::from_millis(500));
+        let kill = Command::new("kill").arg(child.id().to_string()).status();
+        assert!(kill.unwrap().success());
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed().as_secs() < 10, "{args:?}");
+            thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.signal(), Some(15), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The terminal sends Ctrl-C to the tool too, and a second one would cut its clean-up short.
+#[cfg(unix)]
+#[test]
+fn the_tool_gets_one_ctrl_c() {
+    let (dir, path) = builds::fake_build_tools(
+        "one_ctrl_c",
+        "exec python3 -c \"\n\
+         import time\n\
+         log = open('log', 'w', buffering=1)\n\
+         open('up', 'w')\n\
+         try: time.sleep(20)\n\
+         except KeyboardInterrupt:\n \
+          for i in range(50): time.sleep(0.01)\n \
+          print('cleaned', file=log)\"\n",
+    );
+    // A shell owns the terminal, as it does for a person, and outlives trm
+    let shell = "trap : INT; \"$0\" cargo build; echo $? > code; \
+                 while [ ! -e end ]; do sleep 0.05; done";
+    let script = "import os, pty, signal, sys, threading, time\n\
+        signal.signal(signal.SIGINT, signal.SIG_DFL)\n\
+        signal.alarm(20)\n\
+        pid, tty = pty.fork()\n\
+        if pid == 0: os.execvp('sh', ['sh', '-c', sys.argv[2], sys.argv[1]])\n\
+        def drain():\n \
+         while os.read(tty, 1000): pass\n\
+        threading.Thread(target=drain, daemon=True).start()\n\
+        while not os.path.exists('up'): time.sleep(0.02)\n\
+        time.sleep(0.2)\n\
+        os.write(tty, b'\\x03')\n\
+        time.sleep(1)\n\
+        print(open('code').read() + open('log').read(), end='')\n\
+        open('end', 'w')\n";
+    let out = common::test_command("python3")
+        .args(["-c", script, trm_bin(), shell])
+        .current_dir(&dir)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    // Ended by SIGINT, and the tool saw one
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "130\ncleaned\n",
+        "{out:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

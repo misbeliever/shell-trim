@@ -37,9 +37,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let code = run(&std::env::args_os().skip(1).collect::<Vec<_>>());
-    sys::end_like_child();
-    code
+    run(&std::env::args_os().skip(1).collect::<Vec<_>>())
 }
 
 fn run(args: &[OsString]) -> ExitCode {

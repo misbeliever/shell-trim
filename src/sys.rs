@@ -38,7 +38,7 @@ use std::{
     fs::File,
     os::fd::AsRawFd,
     path::PathBuf,
-    sync::atomic::{AtomicI32, AtomicU32, Ordering},
+    sync::atomic::{AtomicI32, Ordering},
 };
 
 #[cfg(unix)]
@@ -59,27 +59,39 @@ const SIG_DFL: usize = 0;
 /// The process that stop signals are passed on to, or 0.
 #[cfg(unix)]
 static CHILD: AtomicI32 = AtomicI32::new(0);
-/// The stop signals that came while a child ran, one bit for each.
+/// A stop signal that came while the child was being started, or 0.
 #[cfg(unix)]
-static CAUGHT: AtomicU32 = AtomicU32::new(0);
-/// The one of them that ended the child, or 0.
-#[cfg(unix)]
-static ENDED_BY: AtomicI32 = AtomicI32::new(0);
+static EARLY: AtomicI32 = AtomicI32::new(0);
 
-/// Passes a signal on. The child decides what it means, as if it had been started without
-/// trm: many end, some clean up first. Only calls that a signal handler may make.
+/// Passes a signal on and ends trm by it. Waiting for the child instead could last: trm can
+/// be writing to a reader that has stopped reading.
 #[cfg(unix)]
 extern "C" fn pass_on(sig: i32) {
-    CAUGHT.fetch_or(1 << sig, Ordering::SeqCst);
     let child = CHILD.load(Ordering::SeqCst);
-    // SAFETY: these take plain integers.
-    if child > 0 && unsafe { kill(child, sig) } != 0 {
-        // Nobody to pass it on to, so it is for trm itself
-        unsafe {
-            signal(sig, SIG_DFL);
-            raise(sig);
-        }
+    if child == 0 {
+        return EARLY.store(sig, Ordering::SeqCst);
     }
+    if !sent_by_terminal(sig) {
+        // SAFETY: kill takes plain integers, and the child is not waited for yet.
+        unsafe { kill(child, sig) };
+    }
+    end_by_signal(sig);
+}
+
+/// Whether a signal went to the child as well: a terminal sends Ctrl-C and the hangup to
+/// every process in the foreground. A second one makes many tools leave their clean-up.
+/// Only calls that a signal handler may make.
+#[cfg(unix)]
+fn sent_by_terminal(sig: i32) -> bool {
+    const SIGTERM: i32 = 15;
+    unsafe extern "C" {
+        fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn tcgetpgrp(fd: i32) -> i32;
+        fn getpgrp() -> i32;
+    }
+    // SAFETY: the path ends with a zero byte, and the rest takes plain integers. The file is
+    // closed when the process ends, which is next.
+    sig != SIGTERM && unsafe { tcgetpgrp(open(c"/dev/tty".as_ptr(), 0)) == getpgrp() }
 }
 
 #[cfg(unix)]
@@ -105,39 +117,20 @@ pub(crate) fn catch_signals() {
 #[cfg(unix)]
 pub(crate) fn pass_signals_to(child: u32) {
     CHILD.store(child as i32, Ordering::SeqCst);
-    for sig in STOP_SIGNALS {
-        if CAUGHT.load(Ordering::SeqCst) & 1 << sig != 0 {
-            // SAFETY: kill takes plain integers, and the child is not waited for yet.
-            unsafe { kill(child as i32, sig) };
-        }
+    let early = EARLY.swap(0, Ordering::SeqCst);
+    if early != 0 {
+        pass_on(early);
     }
 }
 
-/// Without a child, a stop signal ends trm again.
+/// Without a child, a stop signal ends trm alone.
 #[cfg(unix)]
 pub(crate) fn release_signals() {
     on_stop_signals(SIG_DFL);
     CHILD.store(0, Ordering::SeqCst);
-}
-
-/// Remembers the signal that ended the child, if trm got it too.
-#[cfg(unix)]
-pub(crate) fn note_end(status: std::process::ExitStatus) {
-    use std::os::unix::process::ExitStatusExt;
-    if let Some(sig) = status.signal()
-        && CAUGHT.load(Ordering::SeqCst) & 1u32.checked_shl(sig as u32).unwrap_or(0) != 0
-    {
-        ENDED_BY.store(sig, Ordering::SeqCst);
-    }
-}
-
-/// If the tool ended by a signal sent to trm, ends trm the same way, as its caller expects.
-#[cfg(unix)]
-pub(crate) fn end_like_child() {
-    let sig = ENDED_BY.load(Ordering::SeqCst);
-    if sig != 0 {
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        end_by_signal(sig);
+    let early = EARLY.swap(0, Ordering::SeqCst);
+    if early != 0 {
+        end_by_signal(early);
     }
 }
 
@@ -202,7 +195,7 @@ pub(crate) fn ending_signal() -> Option<i32> {
     (sig != 0).then_some(sig)
 }
 
-/// End by a signal that was only noted, so that whoever sent or waits for it sees that.
+/// End by a signal that was caught, so that whoever sent or waits for it sees that.
 #[cfg(unix)]
 pub(crate) fn end_by_signal(sig: i32) {
     // SAFETY: both calls take plain integers.

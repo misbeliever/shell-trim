@@ -137,7 +137,6 @@ impl Running {
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait()?;
         crate::sys::release_signals();
-        crate::sys::note_end(status);
         Ok(status)
     }
 }

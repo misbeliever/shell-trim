@@ -279,7 +279,7 @@ fn a_failing_build_script_shows_all_its_output_live() {
 
 /// A stand-in `cargo` and `swift`, run by `sh`, and the `PATH` that finds them.
 #[cfg(unix)]
-fn fake_build_tools(label: &str, script: &str) -> (PathBuf, String) {
+pub(super) fn fake_build_tools(label: &str, script: &str) -> (PathBuf, String) {
     use std::os::unix::fs::PermissionsExt;
     let dir = temp_dir(label);
     for tool in ["cargo", "swift"] {
