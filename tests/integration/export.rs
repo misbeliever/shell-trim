@@ -166,7 +166,11 @@ fn export_shares_no_command_text_or_paths_unless_asked() {
         let (report, err) = export(&[flag]);
         assert!(report.contains("\"anonymized\": false"), "{report}");
         assert!(report.contains("acme-client-roadmap.md"), "{report}");
-        assert!(report.contains("dbpass99"), "{report}");
+        assert_eq!(
+            report.contains("dbpass99"),
+            flag == "--no-redact",
+            "{report}"
+        );
         assert!(err.contains("review it before sharing"), "{flag}: {err}");
     }
     let _ = fs::remove_dir_all(&dir);
