@@ -299,6 +299,7 @@ mod tests {
             ("a;# b", Some("a;# b")),
             ("((#b)(a) ##(c)) d", Some("((#b)(a) ##(c)) d")),
             ("(( #a == 1 ))", Some("(( #a == 1 ))")),
+            ("(( a )) # b", Some("(( a )) ")),
         ] {
             assert_eq!(code(&[line, "f # g"]), [expected, Some("f ")], "{line}");
         }
@@ -313,9 +314,25 @@ mod tests {
             "`a # b`",
             "`a '`' b`",
             "\"$(case a in b) c;; esac)\"",
+            "\"$(case\ta in b) c;; esac)\"",
+            "\"$(a (b # c))\"",
+            "\"${a:-'$b'}\"",
+            "\"${a:-'\\'}\"",
+            "a;# b \\",
+            "a;# <<b",
             "\"$(cat <<E\"",
         ] {
             assert_eq!(code(&["a # b", line, "c # d"]), [Some("a "), None, None]);
+        }
+        // Deeper than any script nests
+        let deep = "\"$(".repeat(MAX_DEPTH);
+        assert_eq!(code(&[&deep, &")\"".repeat(MAX_DEPTH), "c # d"]), [None; 3]);
+        // A line holding only `\` goes on with the word before it
+        for (first, last) in [("a\\", None), ("a \\", None)] {
+            assert_eq!(
+                code(&[first, "\\", "# b", "c # d"]),
+                [None, None, last, Some("c ")]
+            );
         }
         // Strings over several lines end where they end
         for lines in [

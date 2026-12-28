@@ -78,8 +78,8 @@ struct SlashLine {
     holds: Holds,
     /// It goes on with a block comment that began above
     in_comment: bool,
-    /// Where the first comment begins that is not shown, if the line begins and ends outside
-    /// of a block comment
+    /// Where the first comment begins that is not shown, after the end of one that began
+    /// above. `None` if it is the one that goes on below
     cut: Option<usize>,
 }
 
@@ -147,6 +147,16 @@ fn keep_jsx_text(
     lines: &[&str],
     known: &[SlashLine],
 ) -> Option<usize> {
+    // With the comments that end and begin on the line, whose marks would stand alone
+    let restore_whole = |rows: &mut [(usize, Option<String>)], at: usize| {
+        let mut from = at;
+        while known[from].in_comment {
+            from -= 1;
+        }
+        let below = known[at + 1..].iter().take_while(|line| line.in_comment);
+        let to = at + 1 + below.count();
+        restore(&mut rows[from..to], &lines[from..to]);
+    };
     // Whether what comes next is between tags, as far as the lines before it tell
     let mut inside = false;
     // The same where each open `{` was: its `}` leads back to there
@@ -158,7 +168,7 @@ fn keep_jsx_text(
             && let Some((code, rest)) = known[at].cut.map(|cut| lines[at].split_at(cut))
             && (inside || after_jsx_tag(code).is_some() || rest.contains("</"))
         {
-            rows[at].1 = Some(lines[at].to_string());
+            restore_whole(rows, at);
         }
         match (known[at].holds, rows[at].1.as_deref().map(str::trim)) {
             // `// text</p>`
@@ -179,20 +189,24 @@ fn keep_jsx_text(
                 let mut back = false;
                 for (at, c) in line.bytes().enumerate() {
                     match c {
-                        b'{' => outer.push(inside || text.is_some_and(|text| text <= at)),
+                        b'{' => outer.push(inside || back || text.is_some_and(|text| text <= at)),
                         b'}' => back = outer.pop().unwrap_or(false),
                         _ => {}
                     }
                 }
                 if ends_with_jsx_tag(line)
                     || text.is_some() && goes_on(line)
-                    || back && line.ends_with('}')
+                    || back && (line.ends_with('}') || goes_on(line))
                 {
                     inside = true;
                 } else if !(line.ends_with('}') && braces('{') == braces('}')) {
                     inside &= goes_on(line);
                 }
                 let closes = line.starts_with("</");
+                // `} // text`
+                if back && line.ends_with('}') && known[at].cut.is_some() {
+                    restore_whole(rows, at);
+                }
                 if let Some(first) = dropped.take().filter(|_| closes) {
                     for row in first..at {
                         if known[row].holds == Holds::Comment {
@@ -415,6 +429,8 @@ fn strip_slash_comments(
         let mut out = String::with_capacity(line.len());
         let mut holds = Holds::Other;
         let mut cut = None;
+        // How many comments that is, and where the last one ends: each comes in parts
+        let (mut cuts, mut cut_end) = (0, None);
         // Whether a comment was left out right before this part
         let mut gap = false;
         scanner.line(line, |kind, range| {
@@ -432,7 +448,10 @@ fn strip_slash_comments(
                 Kind::BlockComment { doc } => minimal && doc,
             };
             if !kept {
-                cut.get_or_insert(range.start);
+                if !in_comment || range.start > 0 {
+                    cut.get_or_insert(range.start);
+                    cuts += usize::from(cut_end.replace(range.end) != Some(range.start));
+                }
                 gap = true;
                 return;
             }
@@ -458,7 +477,7 @@ fn strip_slash_comments(
         known.push(SlashLine {
             holds,
             in_comment,
-            cut: cut.filter(|_| one_line),
+            cut: cut.filter(|_| cuts > usize::from(scanner.in_comment())),
         });
         if scanner.in_comment() {
             comment_start.get_or_insert(idx);
@@ -676,6 +695,9 @@ fn strip_hash_comments(
                 } else if long && bytes[i..].starts_with(&[q; 3]) {
                     long_quote = None;
                     i += 3;
+                    // One or two more are the end of its text
+                    let more = bytes[i..].iter().take(2).take_while(|b| **b == q);
+                    i += more.count();
                 } else {
                     if !long && byte == q {
                         quote = None;
@@ -1766,6 +1788,40 @@ mod tests {
             let shown = text(&mut shown.iter().map(String::as_str));
             assert_eq!(shown, text(&mut lines.iter().copied()), "{strength:?}");
         }
+    }
+
+    /// Read as the TypeScript parser reads them.
+    #[test]
+    fn jsx_text_can_follow_what_ends_in_braces() {
+        for lines in [
+            &["<p>{/* note", "   more */}// text</p>;"][..],
+            &["<p>", "  {/* note", "   more */} // text", "</p>;"],
+            &["<p>{a(", "  b", ")} // text", "  // t", "</p>;"],
+            &["<p>text /* t */ {/* a", "  b */}</p>;"],
+            &[
+                "<p>{a(", "  b", ")}{c(", "  d", ")}", "  // t", "  e", "</p>;",
+            ],
+            &["const a = <p>{", "  b", "}or", "  // t", "  c", "</p>"],
+            &["const a = <p>{b(", "  c", ")}/", "  // t", "</p>"],
+        ] {
+            for strength in [FilterStrength::Minimal, FilterStrength::Aggressive] {
+                let shown = 1..lines.len() + 1;
+                let items = filter_lines(lines, 1, shown, Language::TypeScript, strength);
+                assert_eq!(kept_lines(&items), lines, "{strength:?}");
+            }
+        }
+        // No tag is near
+        let lines = [
+            "f(a, /* b",
+            "  c */ d); // DROP",
+            "g({",
+            "})",
+            "// DROP",
+            "h();",
+        ];
+        let strength = FilterStrength::Aggressive;
+        let items = filter_lines(&lines, 1, 1..7, Language::TypeScript, strength);
+        assert!(!kept_lines(&items).concat().contains("DROP"));
     }
 
     #[test]

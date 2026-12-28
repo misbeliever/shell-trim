@@ -3247,7 +3247,7 @@ fn comments_that_a_compiler_acts_on_are_shown() {
     for (name, source, dropped) in [
         (
             "a.go",
-            "//go:build linux\n// +build linux\n// note\npackage a\n// #include <a.h>\n\n/*\n#include <b.h>\n\n\nint add();\n*/\nimport \"C\"\nimport (\n// #include <c.h>\n\"C\"\n)\n//go:embed a.txt\n// note: go\nvar f string\n// note\nvar g = []string{\n// note\n\"C\",\n}\n//export G\n// note",
+            "//go:build linux\n// +build linux\n// note\npackage a\n// #include <a.h>\n\n/*\n#include <b.h>\n\n\nint add();\n*/\nimport \"C\"\nimport (\n// #include <c.h>\n\"C\"\n)\n//go:embed a.txt\n// note: go\nvar f string\n// note\nvar g = []string{\n// note\n\"C\",\n}\n//export G\n// note\n//line a.y:1\n//extern h",
             &[3, 5, 6, 19, 21, 23, 27][..],
         ),
         (

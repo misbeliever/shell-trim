@@ -596,6 +596,13 @@ fn in_url_scheme(b: &[u8], at: usize) -> bool {
 /// Whether the `/` at `at` can start a Swift regex: by Swift's own rule it stands before its
 /// operand and not after one, so it does not divide.
 fn starts_swift_regex(b: &[u8], at: usize) -> bool {
+    // `a /= b`, but not `a = /=b/`
+    if b[at..].starts_with(b"/=")
+        && let Some(c) = b[..at].trim_ascii_end().last()
+        && (c.is_ascii_alphanumeric() || *c >= 0x80 || b"_)]}?!\"`".contains(c))
+    {
+        return false;
+    }
     let prefix = |at: usize| {
         let before = b[..at].last();
         before.is_none_or(|c| c.is_ascii_whitespace() || b"([{,;:".contains(c))
@@ -853,6 +860,9 @@ mod tests {
                 "‹/#›; !‹/\"/›; f(‹/[)]\"/›, ‹/(/›) «// yes»",
                 // Swift ends one at any `/`, and has none with a space at an end
                 "g = ‹/[/›; h / i / j; k/l/m; f(/A.b, /C.d); f(/A.b) + g(/C.d) «// yes»",
+                "a /= b { c/d } «// yes»",
+                "a! /= b/c; é /= b/c; e = ‹/=\"/› «// yes»",
+                "f = a «/* b */»‹/\"/› «// yes»",
                 "n = ‹#/open›",
                 "o «// yes»",
             ],

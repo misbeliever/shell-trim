@@ -114,6 +114,8 @@ enum Open {
 #[derive(Default)]
 struct Statement {
     open: Vec<Open>,
+    /// How many of these are strings in three `"`, and in three `'`
+    long: [usize; 2],
     brackets: usize,
     /// The line before ended in `\`
     escaped: bool,
@@ -131,8 +133,24 @@ impl Statement {
 
     /// Whether the next line is text, where any word can stand.
     fn in_text(&self) -> bool {
-        let long = |open: &Open| matches!(open, Open::Text { long: true, .. });
-        matches!(self.open.last(), Some(Open::Text { .. })) || self.open.iter().rev().any(long)
+        matches!(self.open.last(), Some(Open::Text { .. })) || self.long != [0; 2]
+    }
+
+    /// The count of open strings in three of such quotes.
+    fn long(&mut self, quote: u8) -> &mut usize {
+        &mut self.long[usize::from(quote == b'\'')]
+    }
+
+    /// Ends what is open but for the first `kept`.
+    fn close(&mut self, kept: usize) {
+        while self.open.len() > kept {
+            if let Some(Open::Text {
+                quote, long: true, ..
+            }) = self.open.pop()
+            {
+                *self.long(quote) -= 1;
+            }
+        }
     }
 
     /// Whether this line and the next are only right as they are written: in a string, or
@@ -162,7 +180,7 @@ impl Statement {
                 }) => {
                     if rest[0] == quote && (!long || rest.starts_with(&[quote; 3])) {
                         i += if long { 2 } else { 0 };
-                        self.open.pop();
+                        self.close(self.open.len() - 1);
                     } else if fields && (rest.starts_with(b"{{") || rest.starts_with(b"}}")) {
                         i += 1;
                     } else if fields && rest[0] == b'{' {
@@ -175,7 +193,7 @@ impl Statement {
                 }
                 Some(Open::Format) if rest[0] == b'{' => self.open.push(Open::Field(0)),
                 // The field it belongs to ends with it
-                Some(Open::Format) if rest[0] == b'}' => self.open.truncate(self.open.len() - 2),
+                Some(Open::Format) if rest[0] == b'}' => self.close(self.open.len() - 2),
                 Some(Open::Field(0)) if rest[0] == b':' => self.open.push(Open::Format),
                 Some(Open::Field(0)) if rest[0] == b'}' => {
                     self.open.pop();
@@ -189,6 +207,7 @@ impl Statement {
                     }
                     if !matches!(self.open.last(), Some(Open::Format)) {
                         let fields = has_fields(&b[..b.len() - rest.len()]);
+                        *self.long(quote) += usize::from(long);
                         self.open.push(Open::Text {
                             quote,
                             long,
@@ -222,7 +241,7 @@ impl Statement {
             let kept = self.open.iter().rposition(long).map_or(0, |at| at + 1);
             // The field of a long string that it stood in is still open
             let field = usize::from(kept > 0 && kept < self.open.len() - 1);
-            self.open.truncate(kept + field);
+            self.close(kept + field);
         }
         comment
     }
@@ -230,15 +249,16 @@ impl Statement {
     /// Three quotes in a field end the string the field is in, if it began with the same and
     /// this statement does not nest them: a `}` is missing, as while a file is edited.
     fn end_long(&mut self, quote: u8) -> bool {
+        let found = *self.long(quote) > 0;
+        self.unsure |= found;
+        if self.nests || !found {
+            return false;
+        }
         let same =
             |open: &Open| matches!(open, Open::Text { quote: q, long: true, .. } if *q == quote);
         let at = self.open.iter().rposition(same);
-        self.unsure |= at.is_some();
-        if self.nests {
-            return false;
-        }
-        self.open.truncate(at.unwrap_or(self.open.len()));
-        at.is_some()
+        self.close(at.unwrap_or(self.open.len()));
+        true
     }
 }
 
