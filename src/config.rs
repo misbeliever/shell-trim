@@ -27,6 +27,22 @@ pub(crate) struct ConfigSnapshot {
     source: Option<PathBuf>,
 }
 
+/// The folder Codex reads its rules and keeps its sessions in.
+pub fn codex_home() -> PathBuf {
+    agent_home("CODEX_HOME", ".codex")
+}
+
+/// The folder Claude Code reads its rules and settings from.
+pub fn claude_home() -> PathBuf {
+    agent_home("CLAUDE_CONFIG_DIR", ".claude")
+}
+
+fn agent_home(variable: &str, default: &str) -> PathBuf {
+    env::var_os(variable)
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| Config::home_dir().join(default), PathBuf::from)
+}
+
 impl ConfigSnapshot {
     pub(crate) fn load(record: bool) -> Self {
         Self::read(record && env::var("TRM_NO_TELEMETRY").as_deref() != Ok("1")).0

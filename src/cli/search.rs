@@ -60,7 +60,6 @@ pub(super) fn parse_search(args: &[String], grep: bool) -> Result<Command, Strin
                 passthrough_rest = true;
                 rg_args.push(args[i].clone());
             }
-            "-h" | "--help" if !grep && rg_args.is_empty() => return Ok(Command::Help),
             "--all" => all = true,
             "--raw" => raw = true,
             "--block" => block = Some(true),

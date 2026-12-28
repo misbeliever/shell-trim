@@ -3033,18 +3033,14 @@ fn a_rewritten_chain_prints_and_exits_like_the_command_as_written() {
     let bin = Path::new(env!("CARGO_BIN_EXE_trm")).parent().unwrap();
     let system = "/usr/bin:/bin";
     let path = format!("{}:{system}", bin.display());
-    let cat = if Path::new("/bin/cat").exists() {
-        "/bin/cat"
-    } else {
-        "/usr/bin/cat"
-    };
+    // Forms the hook rewrites and `trm` prints as they are when the output is this short
     for command in [
-        "cd sub; /usr/bin/sed -n 1,2p f".to_string(),
-        format!("cd sub; {cat} f 'a;b';"),
-        "cd sub && sed -n 2p f; echo ====== ;cat missing".to_string(),
-        "cd sub; head -n 1 f; tail -n 1 f; false".to_string(),
+        "cd sub; /bin/ls -1",
+        "cd sub; /bin/ls 'a;b';",
+        "cd sub && ls f; echo ====== ;ls missing",
+        "cd sub; ls -a; cat f; false",
     ] {
-        let rewritten = hooked(&dir, &command, system).expect(&command);
+        let rewritten = hooked(&dir, command, system).expect(command);
         assert!(rewritten.contains("trm "), "{rewritten}");
         assert!(!rewritten.contains("bin/"), "{rewritten}");
         let shell = |program: &str, line: &str| {
@@ -3060,7 +3056,7 @@ fn a_rewritten_chain_prints_and_exits_like_the_command_as_written() {
         // Not every Linux image has zsh
         let zsh = Path::new("/bin/zsh").exists().then_some("/bin/zsh");
         for program in ["bash"].into_iter().chain(zsh) {
-            let (native, ours) = (shell(program, &command), shell(program, &rewritten));
+            let (native, ours) = (shell(program, command), shell(program, &rewritten));
             assert_eq!(ours.stdout, native.stdout, "{program}: {rewritten}");
             assert_eq!(ours.stderr, native.stderr, "{program}: {rewritten}");
             assert_eq!(
@@ -3071,22 +3067,23 @@ fn a_rewritten_chain_prints_and_exits_like_the_command_as_written() {
         }
     }
     // Another tool of the same name comes first, or the command picks its own PATH
-    write(&dir, "other/cat", "#!/bin/sh\n");
-    let other = dir.join("other/cat");
+    write(&dir, "other/ls", "#!/bin/sh\n");
+    let other = dir.join("other/ls");
     std::process::Command::new("chmod")
         .arg("+x")
         .arg(&other)
         .status()
         .unwrap();
     let shadowed = format!("{}:{system}", dir.join("other").display());
-    let full = format!("{cat} sub/f");
-    assert_eq!(hooked(&dir, &full, &shadowed), None);
-    assert_eq!(hooked(&dir, &full, &format!(".:{system}")), None);
+    let full = "/bin/ls sub/f";
+    assert_eq!(hooked(&dir, full, system).as_deref(), Some("trm ls sub/f"));
+    assert_eq!(hooked(&dir, full, &shadowed), None);
+    assert_eq!(hooked(&dir, full, &format!(".:{system}")), None);
     assert_eq!(
         hooked(&dir, &format!("export PATH=/x; {full}"), system),
         None
     );
-    assert_eq!(hooked(&dir, "/opt/bin/cat sub/f", system), None);
+    assert_eq!(hooked(&dir, "/opt/bin/ls sub/f", system), None);
 }
 
 /// Claude Code's shell defines `grep` and `find` as functions running its own tools, which
@@ -3116,8 +3113,8 @@ rg() { grep -rn \"$@\"; }
         ("trm grep -rn TODO .", None),
         ("cd build && trm grep -rn TODO .; pwd", None),
         (
-            "cd src; grep -rn TODO . && find . -name '*.rs'; cat a.rs",
-            Some("cd src; grep -rn TODO . && find . -name '*.rs'; trm cat a.rs"),
+            "cd src; grep -rn TODO . && find . -name '*.rs'; ls",
+            Some("cd src; grep -rn TODO . && find . -name '*.rs'; trm ls"),
         ),
     ] {
         let ours = hooked(&dir, command, &empty);

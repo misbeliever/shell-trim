@@ -199,23 +199,42 @@ fn head_tail_and_sed_match_the_real_tools_byte_for_byte() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The shell did not expand a quoted `~`, so the real tools open a folder of that name
 #[test]
-fn head_tail_and_sed_expand_quoted_home_paths() {
-    let dir = temp_dir("slice_home");
-    fs::write(dir.join("input"), "first\n").unwrap();
+fn cat_head_tail_and_sed_open_a_quoted_home_path_as_the_real_tools_do() {
+    let dir = temp_dir("quoted_tilde");
+    let home = dir.join("home");
+    fs::create_dir_all(dir.join("~")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(dir.join("~/input"), "local\nx\n").unwrap();
+    fs::write(home.join("input"), "home\ny\n").unwrap();
+    fs::write(home.join("other"), "home only\n").unwrap();
+    let log = dir.join("events.jsonl");
     for args in [
-        &["head", "-n", "1", "~/input"][..],
+        &["cat", "~/input"][..],
+        &["cat", "-n", "~/input", "~/input"],
+        &["cat", "~/other"],
+        &["head", "-n", "1", "~/input"],
         &["head", "~/input", "~/input"],
+        &["head", "~/other"],
         &["tail", "-n", "1", "--", "~/input"],
+        &["tail", "-c", "3", "~/input"],
         &["sed", "-n", "1p", "~/input"],
+        &["sed", "-n", "1p", "~/other"],
     ] {
-        let out = trm_command().args(args).env("HOME", &dir).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(String::from_utf8_lossy(&out.stdout).contains("first"));
+        let run = |mut command: Command, args: &[&str]| {
+            let out = command
+                .args(args)
+                .env("HOME", &home)
+                .env("TRM_HOME", &home)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            (out.stdout, out.stderr, out.status.code())
+        };
+        let real = run(Command::new(args[0]), &args[1..]);
+        assert_eq!(run(trm_command(), args), real, "{args:?}");
+        assert_eq!(run(telemetry_command(&log), args), real, "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -299,47 +318,6 @@ fn plain_cat_is_the_real_cat_for_every_file_and_flag() {
         .output()
         .unwrap();
     assert!(read.stdout.len() < code.len());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[cfg(unix)]
-#[test]
-fn hooked_cat_preserves_large_files() {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    let dir = temp_dir("hooked_cat");
-    let source = "// Keep the comment and code exactly as written.\nfn f() {}\n".repeat(200);
-    fs::write(dir.join("large.rs"), &source).unwrap();
-    let hook = |command: &str| {
-        let mut child = trm_command()
-            .args(["hook", "claude"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(
-            child.stdin.take().unwrap(),
-            r#"{{"tool_input":{{"command":"{command}"}}}}"#
-        )
-        .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let rewritten = hook("cat large.rs");
-    assert!(
-        rewritten.contains(r#""command":"trm cat large.rs""#),
-        "{rewritten}"
-    );
-    assert!(hook("trm cat large.rs").trim().is_empty());
-    let out = trm_command()
-        .args(["cat", "large.rs"])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert_eq!(out.stdout, source.as_bytes());
     let _ = fs::remove_dir_all(&dir);
 }
 

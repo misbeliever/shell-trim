@@ -658,7 +658,8 @@ fn fixture_segments(cmd: &str) -> Vec<(usize, bool, &'static str, &'static str)>
         ("cargo test", &[(true, "cargo", "test")]),
         ("cargo build", &[(true, "cargo", "build")]),
         ("trm cargo test", &[(false, "cargo", "test")]),
-        ("cat f", &[(true, "read", "")]),
+        ("trm read f", &[(false, "read", "")]),
+        ("cat f", &[]),
         (
             "cargo test && cargo build",
             &[(true, "cargo", "test"), (true, "cargo", "build")],
@@ -1025,6 +1026,7 @@ fn random_fixture(seed: u64) -> Fixture {
         "cargo test",
         "cargo build",
         "trm cargo test",
+        "trm read f",
         "cat f",
         "cargo test && cargo build",
         "cargo test && trm cargo build",

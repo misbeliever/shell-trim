@@ -1,19 +1,8 @@
 use std::fs;
-use std::path::PathBuf;
 
 use crate::config::Config;
+use crate::install::{Agent, CLAUDE_HOOK_SCRIPT, HookRun, agents, claude_hook_state};
 use crate::style::Theme;
-
-fn agent_rule_files(home: &std::path::Path) -> Vec<(&'static str, PathBuf)> {
-    vec![
-        ("codex", home.join(".codex/AGENTS.md")),
-        ("agy", home.join(".gemini/config/GEMINI.md")),
-        ("claude", home.join(".claude/CLAUDE.md")),
-        ("copilot", home.join(".copilot/copilot-instructions.md")),
-        ("pi", home.join(".pi/agent/AGENTS.md")),
-        ("cursor", home.join(".cursor/rules/trm.mdc")),
-    ]
-}
 
 fn rule_status(agent: &str, path: &std::path::Path) -> &'static str {
     use crate::install::{RuleBlock, rule_block_state};
@@ -40,27 +29,119 @@ fn claude_default_mode(settings: &std::path::Path) -> Option<String> {
 }
 
 pub fn installed_agents() -> Vec<(&'static str, &'static str)> {
-    let home = Config::home_dir();
-    agent_rule_files(&home)
+    agents()
         .into_iter()
-        .map(|(agent, path)| match rule_status(agent, &path) {
+        .map(|agent| match rule_status(agent.name, &agent.rules) {
             // Present, though out of date: what the report records is whether a block exists
-            "stale" => (agent, "installed"),
-            status => (agent, status),
+            "stale" => (agent.name, "installed"),
+            status => (agent.name, status),
         })
         .collect()
 }
 
 /// Each agent with a rule block and the estimated tokens that block holds.
 pub fn rule_block_costs() -> Vec<(&'static str, usize)> {
-    agent_rule_files(&Config::home_dir())
+    agents()
         .into_iter()
-        .filter_map(|(agent, path)| Some((agent, rule_tokens(&path)?)))
+        .filter_map(|agent| Some((agent.name, rule_tokens(&agent.rules)?)))
         .collect()
 }
 
 fn rule_tokens(path: &std::path::Path) -> Option<usize> {
     crate::install::installed_rule_tokens(&fs::read_to_string(path).ok()?)
+}
+
+/// Says that Claude Code's commands are rewritten only when every part of the hook is there.
+fn report_claude_hook(t: &Theme) -> Result<(), String> {
+    let line = |badge: String, label: &str, text: &str| {
+        crate::output::line(format_args!("  [{badge}] {label:<22} {text}"))
+    };
+    let (settings_path, script_path) = crate::install::claude_hook_paths();
+    let state = claude_hook_state(&settings_path, &script_path);
+    let run = state.as_ref().ok().and_then(|state| state.run);
+
+    let script = fs::read(&script_path).ok();
+    let script_ok = script.as_deref() == Some(CLAUDE_HOOK_SCRIPT.as_bytes())
+        && crate::sys::is_executable_file(&script_path);
+    let (badge, text) = if script_ok {
+        (t.green("ok "), "script installed and executable")
+    } else if script_path.exists() {
+        let text = if script.as_deref() == Some(CLAUDE_HOOK_SCRIPT.as_bytes()) {
+            "script installed but not executable — run 'trm install --hook'"
+        } else {
+            "script is not the one this trm installs — run 'trm install --hook'"
+        };
+        (t.amber("fix"), text)
+    } else if run == Some(HookRun::Script) {
+        let text = "settings.json runs a script that is missing — run 'trm install --hook'";
+        (t.amber("fix"), text)
+    } else if run == Some(HookRun::Direct) {
+        let text = "no script: settings.json runs 'trm hook claude' itself";
+        (t.dim("---"), text)
+    } else {
+        let text = "script not installed (optional: 'trm install --hook')";
+        (t.dim("---"), text)
+    };
+    line(badge, "claude hook", text)?;
+
+    let label = "claude hook settings";
+    let state = match state {
+        Ok(state) => state,
+        Err(error) => {
+            let text = format!("cannot verify settings: {error}");
+            return line(t.amber("fix"), label, &text);
+        }
+    };
+    if state.disabled && state.named {
+        let text = "\"disableAllHooks\" in settings.json turns every hook off";
+        return line(t.amber("fix"), label, text);
+    }
+    let Some(run) = run else {
+        let (badge, text) = if state.elsewhere {
+            let text = "trm's hook is under a matcher other than Bash — run 'trm install --hook'";
+            (t.amber("fix"), text)
+        } else if state.named {
+            let text = "settings.json names trm's hook in an entry trm does not know — see /hooks";
+            (t.amber("fix"), text)
+        } else {
+            let text = "not configured for PreToolUse/Bash — run 'trm install --hook'";
+            (t.dim("---"), text)
+        };
+        return line(badge, label, text);
+    };
+    let text = "configured for PreToolUse/Bash in settings.json";
+    line(t.green("ok "), label, text)?;
+    if run == HookRun::Script && !script_ok {
+        return Ok(());
+    }
+    let auto = claude_default_mode(&settings_path).as_deref() == Some("auto");
+    let text = if auto {
+        "in Auto (your default) only cargo, swift and git diff/show/log are rewritten"
+    } else {
+        "rewrites in Manual, Accept edits and Plan; in Auto only cargo, swift and git diff/show/log"
+    };
+    line(t.dim("inf"), "claude hook modes", text)
+}
+
+fn report_agy_hook(t: &Theme) -> Result<(), String> {
+    let path = crate::install::agy_hooks_path();
+    let (badge, text) = match crate::install::agy_hook_current(&path) {
+        Ok(Some(true)) => {
+            let text = "active in ~/.gemini/config/hooks.json".to_string();
+            (t.green("ok "), text)
+        }
+        Ok(Some(false)) => {
+            let text = "the entry in ~/.gemini/config/hooks.json is not the one this trm installs — run 'trm install --hook --only agy'";
+            (t.amber("fix"), text.to_string())
+        }
+        Ok(None) => {
+            let text = "not installed (optional: 'trm install --hook --only agy')".to_string();
+            (t.dim("---"), text)
+        }
+        Err(error) => (t.amber("fix"), format!("cannot verify hooks: {error}")),
+    };
+    outln!("  [{badge}] {:<12} {text}", "agy hook");
+    Ok(())
 }
 
 pub fn run() -> Result<(), String> {
@@ -103,7 +184,12 @@ pub fn run() -> Result<(), String> {
 
     // 2. Agent rule files
     outln!("\n{}", t.bold("Agent Rules:"));
-    for (agent, path) in agent_rule_files(&home) {
+    for Agent {
+        name: agent,
+        rules: path,
+        ..
+    } in agents()
+    {
         let cost = rule_tokens(&path).map_or_else(String::new, |tokens| {
             format!(" (about {tokens} tokens in context)")
         });
@@ -133,77 +219,8 @@ pub fn run() -> Result<(), String> {
         }
     }
 
-    let hook_path = home.join(".claude/hooks/trm-rewrite.sh");
-    if hook_path.exists() {
-        if crate::sys::is_executable_file(&hook_path) {
-            outln!(
-                "  [{}] {:<22} script installed and executable",
-                t.green("ok "),
-                "claude hook"
-            );
-        } else {
-            outln!(
-                "  [{}] {:<22} script installed but not executable — run 'trm install --hook'",
-                t.amber("fix"),
-                "claude hook"
-            );
-        }
-    } else {
-        outln!(
-            "  [{}] {:<22} script not installed (optional: 'trm install --hook')",
-            t.dim("---"),
-            "claude hook"
-        );
-    }
-
-    let claude_settings_path = home.join(".claude/settings.json");
-    match crate::install::claude_hook_configured(&claude_settings_path, &hook_path) {
-        Ok(true) => {
-            outln!(
-                "  [{}] {:<22} configured for PreToolUse/Bash in settings.json",
-                t.green("ok "),
-                "claude hook settings"
-            );
-            let auto = claude_default_mode(&claude_settings_path).as_deref() == Some("auto");
-            outln!(
-                "  [{}] {:<22} {}",
-                t.dim("inf"),
-                "claude hook modes",
-                if auto {
-                    "in Auto (your default) only cargo, swift and git diff/show/log are rewritten"
-                } else {
-                    "rewrites in Manual, Accept edits and Plan; in Auto only cargo, swift and git diff/show/log"
-                }
-            );
-        }
-        Ok(false) => outln!(
-            "  [{}] {:<22} not configured for PreToolUse/Bash — run 'trm install --hook'",
-            t.dim("---"),
-            "claude hook settings"
-        ),
-        Err(error) => outln!(
-            "  [{}] {:<22} cannot verify settings: {error}",
-            t.amber("fix"),
-            "claude hook settings"
-        ),
-    }
-
-    let agy_hooks_path = home.join(".gemini/config/hooks.json");
-    if agy_hooks_path.exists()
-        && fs::read_to_string(&agy_hooks_path).is_ok_and(|s| s.contains("trm-rewrite"))
-    {
-        outln!(
-            "  [{}] {:<12} active in ~/.gemini/config/hooks.json",
-            t.green("ok "),
-            "agy hook"
-        );
-    } else {
-        outln!(
-            "  [{}] {:<12} not installed (optional: 'trm install --hook --only agy')",
-            t.dim("---"),
-            "agy hook"
-        );
-    }
+    report_claude_hook(&t)?;
+    report_agy_hook(&t)?;
 
     // 3. Config & telemetry
     outln!("\n{}", t.bold("Config & Telemetry:"));

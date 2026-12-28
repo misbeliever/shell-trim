@@ -20,6 +20,9 @@ pub fn test_command(program: &str) -> Command {
         .env_remove("TRM_TELEMETRY_DIR")
         .env_remove("TRM_AUDIT_DIR")
         .env_remove("RIPGREP_CONFIG_PATH")
+        // Setup would write to the folders these name
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         // The tests may run inside Claude Code
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")

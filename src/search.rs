@@ -359,6 +359,12 @@ fn closes_only_own(pattern: &str) -> bool {
     true
 }
 
+/// Whether `trm rg` shortens this search for an agent, which reads a list of files as `rg`
+/// prints it. `false` for an option of trm's own, which `rg` does not know.
+pub(crate) fn shortens_rg(args: &[String]) -> bool {
+    rg_form(args).is_some_and(|form| !form.files && !form.patterns.is_empty())
+}
+
 /// The searches trm can shorten: every option is known, together with what its value
 /// is and what it does to the output. `None` means ripgrep runs as typed.
 fn rg_form(args: &[String]) -> Option<RgForm<'_>> {

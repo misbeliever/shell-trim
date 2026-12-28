@@ -62,6 +62,17 @@ pub(crate) fn shortens_ls(args: &[String]) -> bool {
     ls_form(args).is_some_and(|(long, _)| long)
 }
 
+/// Whether `trm ls` may shorten this listing: any `shortens_ls`, or a folder of more than
+/// `MAX_LS_ITEMS` names.
+pub(crate) fn may_shorten_ls(args: &[String]) -> bool {
+    ls_form(args).is_some()
+}
+
+/// Whether `trm find` groups what this search prints.
+pub(crate) fn shortens_find(args: &[String]) -> bool {
+    print0_args(args).is_some()
+}
+
 fn compact_ls_form(args: &[String]) -> Option<(bool, &str)> {
     let (long, dir) = ls_form(args)?;
     // A file, or a link to a directory, lists differently

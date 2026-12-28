@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum JsonValue {
@@ -77,6 +78,17 @@ impl JsonValue {
             JsonValue::Object(entries) => Some(entries),
             _ => None,
         }
+    }
+
+    /// The value of this key, added as `new` if it is missing; `None` if this is no object.
+    pub(crate) fn entry(&mut self, key: &str, new: JsonValue) -> Option<&mut JsonValue> {
+        let entries = self.as_object_mut()?;
+        let at = entries.iter().position(|(name, _)| name == key);
+        let at = at.unwrap_or_else(|| {
+            entries.push((key.to_string(), new));
+            entries.len() - 1
+        });
+        Some(&mut entries[at].1)
     }
 
     pub(crate) fn to_compact_string(&self) -> String {
@@ -288,6 +300,39 @@ impl<'a> JsonParser<'a> {
         };
         let val = p.parse_string().ok()?;
         Some((val, p.pos))
+    }
+
+    /// Where the value of `key` stands in the object that begins at `start`, so that it can
+    /// be changed and every other byte kept. `None` if the key is missing or there twice.
+    pub(crate) fn value_span(src: &'a str, start: usize, key: &str) -> Option<Range<usize>> {
+        let mut p = Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: start,
+            depth: 0,
+            keep: |_, _| true,
+        };
+        let mut found = None;
+        p.skip_ws();
+        p.expect(b'{').ok()?;
+        p.skip_ws();
+        while p.peek() != Some(b'}') {
+            let name = p.parse_string().ok()?;
+            p.skip_ws();
+            p.expect(b':').ok()?;
+            p.skip_ws();
+            let value = p.pos;
+            p.skip_value().ok()?;
+            if name == key && found.replace(value..p.pos).is_some() {
+                return None;
+            }
+            p.skip_ws();
+            if p.peek() == Some(b',') {
+                p.pos += 1;
+                p.skip_ws();
+            }
+        }
+        found
     }
 
     fn skip_ws(&mut self) {
@@ -668,6 +713,27 @@ mod tests {
 
         let reparsed = JsonParser::parse(&val.to_pretty_string(2)).unwrap();
         assert_eq!(reparsed, val);
+    }
+
+    #[test]
+    fn finds_where_a_value_stands() {
+        let src =
+            r#" { "a" : [ 1 , {"b":2} ] , "\u0062":"x\"}" , "c":{ } ,"d":"1","d":"2","n":7 } "#;
+        let value = |key| JsonParser::value_span(src, 0, key).map(|at| &src[at]);
+        assert_eq!(value("a"), Some(r#"[ 1 , {"b":2} ]"#));
+        assert_eq!(value("b"), Some(r#""x\"}""#));
+        assert_eq!(value("c"), Some("{ }"));
+        // Two values: neither is known to be the one a reader takes
+        assert_eq!(value("d"), None);
+        assert_eq!(value("x"), None);
+        let nested = src.find("{\"b\"").unwrap();
+        assert_eq!(
+            JsonParser::value_span(src, nested, "b").map(|at| &src[at]),
+            Some("2")
+        );
+        for bad in ["", "[]", "{", "{\"a\"", "{\"a\":", "{\"a\":1", "{1:2}"] {
+            assert_eq!(JsonParser::value_span(bad, 0, "a"), None, "{bad:?}");
+        }
     }
 
     #[test]

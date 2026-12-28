@@ -11,9 +11,6 @@ use file_args::{
 };
 use search::parse_search;
 
-pub(crate) use file_args::is_follow_flag;
-pub(crate) use search::is_trm_limit;
-
 pub use reports::{
     AuditOptions, ExportOptions, InspectOptions, ReportSince, StatsOptions, UiOptions,
 };

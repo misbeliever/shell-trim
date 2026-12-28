@@ -218,7 +218,8 @@ fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
     }
 }
 
-/// The real `cat` with all its own flags; trm's are dropped.
+/// The real `cat` with all its own flags; trm's are dropped. A `~` the shell left in a word
+/// is a name, here and in `head`, `tail` and `sed`, as it is to the real tools.
 pub(super) fn native_cat(
     args: &[String],
     slice: Option<(String, Option<String>)>,
@@ -232,7 +233,7 @@ pub(super) fn native_cat(
     let rest = args[flags.len()..].iter().cloned();
     Command::Native(NativeOptions {
         program: "cat",
-        args: own.chain(rest).map(|a| expand_home_path(&a)).collect(),
+        args: own.chain(rest).collect(),
         slice,
         raw_requested,
     })
@@ -248,17 +249,12 @@ pub(super) fn parse_cat_alias(args: &[String]) -> Result<Command, String> {
         .chain(files)
         .collect();
     let slice = match operands[..] {
-        [path] if !flags.iter().any(|a| a == "--no-stats") => Some((expand_home_path(path), None)),
+        [path] if !flags.iter().any(|a| a == "--no-stats") => Some((path.clone(), None)),
         _ => None,
     };
     // cat has no option that takes a value, so these are always trm's
     let raw = flags.iter().any(|a| a == "--raw" || a == "--all");
     Ok(native_cat(args, slice, raw))
-}
-
-pub(crate) fn is_follow_flag(arg: &str) -> bool {
-    arg.starts_with("--follow")
-        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['f', 'F']))
 }
 
 /// A form trm fully understands, so it knows which arguments are files.
@@ -279,14 +275,11 @@ fn native_command(
     let (flags, _) = split_at_double_dash(args);
     let is_trm = |a: &String| trm_flags.contains(&a.as_str());
     let leading = flags.iter().take_while(|a| is_trm(a)).count();
-    let files = simple.as_ref().map_or(&[][..], |s| &s.files);
     let mut native = Vec::with_capacity(args.len());
     let mut log_stats = true;
     for (i, a) in args.iter().enumerate() {
         if i < flags.len() && is_trm(a) && (i < leading || simple.is_some()) {
             log_stats &= a != "--no-stats";
-        } else if files.contains(&i) {
-            native.push(expand_home_path(a));
         } else {
             native.push(a.clone());
         }
@@ -295,10 +288,7 @@ fn native_command(
         .as_ref()
         .filter(|s| log_stats && s.files.len() <= 1)
         .map(|s| {
-            let path = s
-                .files
-                .first()
-                .map_or("-".into(), |&i| expand_home_path(&args[i]));
+            let path = s.files.first().map_or("-".into(), |&i| args[i].clone());
             (path, Some(s.range.clone()))
         });
     Ok(Command::Native(NativeOptions {

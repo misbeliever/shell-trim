@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::InstallOptions;
-use crate::config::Config;
+use crate::config::{Config, claude_home, codex_home};
 use crate::output::Progress;
 use crate::style::Theme;
 use crate::telemetry::estimate_tokens_for_lang;
@@ -22,9 +22,10 @@ macro_rules! progressln {
 
 mod hook_settings;
 
-pub(crate) use hook_settings::claude_hook_configured;
+pub(crate) use hook_settings::{HookRun, agy_hook_current, claude_hook_state};
 use hook_settings::{
-    prepare_agy_hook_install, prepare_agy_hook_removal, prepare_claude_hook_settings,
+    SettingsUpdate, prepare_agy_hook_install, prepare_agy_hook_removal,
+    prepare_claude_hook_install, prepare_claude_hook_removal,
 };
 
 const MARKER_START: &str = "<!-- trm:start -->";
@@ -45,7 +46,8 @@ Always prefix these shell commands with `trm`: `grep`, `ls`, `find`, `git status
 - Read a range with `trm read <file> -r A-B` (exact lines, so no `--raw` or `sed -n`) or a symbol with `trm read <file> -s <symbol>`.
 - Use `--all` for more results or `--raw` for exact output. Do not wrap piped commands (`| tail`, `| head`, `| grep`, `| cut`): run them natively or pass `--raw` after the subcommand (`trm git --raw log`).";
 
-const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
+const CLAUDE_HOOK_FILE: &str = "trm-rewrite.sh";
+pub(crate) const CLAUDE_HOOK_SCRIPT: &str = r#"#!/usr/bin/env bash
 # Optional Claude Code PreToolUse hook installed by `trm install --hook`.
 exec trm hook claude
 "#;
@@ -147,12 +149,17 @@ pub(crate) enum RuleBlock {
 pub(crate) fn rule_block_state(agent: &str, content: &str) -> RuleBlock {
     match find_rule_block(content, Path::new("")) {
         Ok(None) => RuleBlock::Missing,
-        Ok(Some((start, end))) if content[start..end] == rule_block_for(agent) => {
+        Ok(Some((start, end))) if is_block(&content[start..end], &rule_block_for(agent)) => {
             RuleBlock::Current
         }
         Ok(Some(_)) => RuleBlock::Stale,
         Err(_) => RuleBlock::Damaged,
     }
+}
+
+/// Whether this text is the block, which has the line ends of the file it is in.
+fn is_block(text: &str, block: &str) -> bool {
+    text.lines().eq(block.lines())
 }
 
 /// Estimated tokens the installed block adds to the agent's context.
@@ -165,192 +172,73 @@ fn want(only: &Option<String>, target: &str) -> bool {
     only.as_ref().is_none_or(|o| o == target)
 }
 
+/// An agent `trm` sets up, and where it reads its rules.
+pub(crate) struct Agent {
+    pub(crate) name: &'static str,
+    /// The agent's own folder, which exists where it is in use
+    folder: PathBuf,
+    pub(crate) rules: PathBuf,
+}
+
+/// The one list of agents that `trm install`, `trm uninstall` and `trm doctor` share.
+pub(crate) fn agents() -> [Agent; 6] {
+    let home = Config::home_dir();
+    let agent = |name, folder: PathBuf, rules| Agent {
+        name,
+        rules: folder.join(rules),
+        folder,
+    };
+    [
+        agent("codex", codex_home(), "AGENTS.md"),
+        agent("agy", home.join(".gemini"), "config/GEMINI.md"),
+        agent("claude", claude_home(), "CLAUDE.md"),
+        agent("copilot", home.join(".copilot"), "copilot-instructions.md"),
+        agent("pi", home.join(".pi"), "agent/AGENTS.md"),
+        agent("cursor", home.join(".cursor"), "rules/trm.mdc"),
+    ]
+}
+
+/// Claude Code's settings and the hook script they name.
+pub(crate) fn claude_hook_paths() -> (PathBuf, PathBuf) {
+    let folder = claude_home();
+    (
+        folder.join("settings.json"),
+        folder.join("hooks").join(CLAUDE_HOOK_FILE),
+    )
+}
+
+pub(crate) fn agy_hooks_path() -> PathBuf {
+    Config::home_dir().join(".gemini/config/hooks.json")
+}
+
+/// One line for a file that was handled.
+fn report(progress: &mut Progress, label: &str, status: &str, path: &Path) {
+    progressln!(
+        progress,
+        "  {:<13} {status:<9} {}",
+        format!("[{label}]"),
+        display_path(path, &Config::home_dir())
+    );
+}
+
 pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
     if !opts.dry_run && io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none() {
         play_install_banner();
     }
 
-    let home = Config::home_dir();
-    let claude_hook_update = if opts.hook && want(&opts.only, "claude") {
-        let claude_dir = home.join(".claude");
-        Some(prepare_claude_hook_settings(
-            &claude_dir.join("settings.json"),
-            &claude_dir.join("hooks/trm-rewrite.sh"),
-            false,
-        )?)
-    } else {
-        None
-    };
-    let gemini_dir = home.join(".gemini");
-    let agy_hooks_path = gemini_dir.join("config/hooks.json");
-    let agy_hook_update = if opts.hook
-        && want(&opts.only, "agy")
-        && (gemini_dir.exists() || opts.only.as_deref() == Some("agy"))
-    {
-        Some(prepare_agy_hook_install(&agy_hooks_path)?)
-    } else {
-        None
-    };
     let mut progress = Progress::new();
-    let mut actions = 0usize;
-
-    // 1. Codex: ~/.codex/AGENTS.md
-    if want(&opts.only, "codex") {
-        let codex_dir = home.join(".codex");
-        if codex_dir.exists() || opts.only.as_deref() == Some("codex") {
-            let target = codex_dir.join("AGENTS.md");
-            let status = upsert_rule_block(&target, &rule_block_for("codex"), opts.dry_run)?;
-            progressln!(
-                progress,
-                "  [codex]       {status:<9} {}",
-                display_path(&target, &home)
-            );
-            actions += 1;
+    let mut found = false;
+    // One agent's bad file does not keep the others from being set up
+    let mut problems = Vec::new();
+    for agent in agents() {
+        let named = opts.only.as_deref() == Some(agent.name);
+        if want(&opts.only, agent.name) && (named || agent.folder.exists()) {
+            found = true;
+            problems.extend(install_agent(&agent, opts, &mut progress).err());
         }
     }
 
-    // 2. Agy (Antigravity CLI): ~/.gemini/config/GEMINI.md
-    if want(&opts.only, "agy") {
-        let gemini_dir = home.join(".gemini");
-        if gemini_dir.exists() || opts.only.as_deref() == Some("agy") {
-            let target = gemini_dir.join("config").join("GEMINI.md");
-            let status = upsert_rule_block(&target, &rule_block_for("agy"), opts.dry_run)?;
-            progressln!(
-                progress,
-                "  [agy]         {status:<9} {}",
-                display_path(&target, &home)
-            );
-            actions += 1;
-        }
-    }
-
-    // 3. Claude Code: ~/.claude/CLAUDE.md
-    if want(&opts.only, "claude") {
-        let claude_dir = home.join(".claude");
-        if claude_dir.exists() || opts.only.as_deref() == Some("claude") {
-            let target = claude_dir.join("CLAUDE.md");
-            let status = upsert_rule_block(&target, &rule_block_for("claude"), opts.dry_run)?;
-            progressln!(
-                progress,
-                "  [claude]      {status:<9} {}",
-                display_path(&target, &home)
-            );
-            actions += 1;
-        }
-    }
-
-    // 4. GitHub Copilot CLI: ~/.copilot/copilot-instructions.md
-    if want(&opts.only, "copilot") {
-        let copilot_dir = home.join(".copilot");
-        if copilot_dir.exists() || opts.only.as_deref() == Some("copilot") {
-            let target = copilot_dir.join("copilot-instructions.md");
-            let status = upsert_rule_block(&target, &rule_block_for("copilot"), opts.dry_run)?;
-            progressln!(
-                progress,
-                "  [copilot]     {status:<9} {}",
-                display_path(&target, &home)
-            );
-            actions += 1;
-        }
-    }
-
-    // 5. Pi coding agent: ~/.pi/agent/AGENTS.md
-    if want(&opts.only, "pi") {
-        let pi_dir = home.join(".pi");
-        if pi_dir.exists() || opts.only.as_deref() == Some("pi") {
-            let target = pi_dir.join("agent").join("AGENTS.md");
-            let status = upsert_rule_block(&target, &rule_block_for("pi"), opts.dry_run)?;
-            progressln!(
-                progress,
-                "  [pi]          {status:<9} {}",
-                display_path(&target, &home)
-            );
-            actions += 1;
-        }
-    }
-
-    // 6. Cursor: ~/.cursor/rules/trm.mdc
-    if want(&opts.only, "cursor") {
-        let cursor_dir = home.join(".cursor");
-        if cursor_dir.exists() || opts.only.as_deref() == Some("cursor") {
-            let target = cursor_dir.join("rules").join("trm.mdc");
-            let block = rule_block_for("cursor");
-            let block = if target.exists() {
-                block
-            } else {
-                format!("{CURSOR_FRONT_MATTER}\n\n{block}")
-            };
-            let status = upsert_rule_block(&target, &block, opts.dry_run)?;
-            progressln!(
-                progress,
-                "  [cursor]      {status:<9} {}",
-                display_path(&target, &home)
-            );
-            progressln!(
-                progress,
-                "    note: Cursor desktop IDE may also need rule pasted into Settings -> Rules -> User Rules."
-            );
-            actions += 1;
-        }
-    }
-
-    // Optional Claude Code PreToolUse rewrite helper script
-    if opts.hook && want(&opts.only, "claude") {
-        let claude_dir = home.join(".claude");
-        if claude_dir.exists() || opts.only.as_deref() == Some("claude") {
-            let hook_path = claude_dir.join("hooks").join("trm-rewrite.sh");
-            let status = if opts.dry_run {
-                "would install"
-            } else {
-                if let Some(parent) = hook_path.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-                }
-                atomic_write_mode(&hook_path, CLAUDE_HOOK_SCRIPT.as_bytes(), 0o755)
-                    .map_err(|e| format!("cannot write {}: {e}", hook_path.display()))?;
-                "installed"
-            };
-            if !opts.dry_run {
-                let settings_path = claude_dir.join("settings.json");
-                let update = claude_hook_update
-                    .as_ref()
-                    .expect("preflighted Claude hook");
-                update.write(&settings_path)?;
-            }
-            progressln!(
-                progress,
-                "  [claude-hook] {status:<9} {}",
-                display_path(&hook_path, &home)
-            );
-            progressln!(
-                progress,
-                "  [claude-settings] {:<9} {}",
-                claude_hook_update
-                    .as_ref()
-                    .map(|update| if opts.dry_run && update.status != "unchanged" {
-                        "would configure"
-                    } else {
-                        update.status
-                    })
-                    .unwrap_or("unchanged"),
-                display_path(&claude_dir.join("settings.json"), &home)
-            );
-            actions += 1;
-        }
-    }
-
-    // Optional Agy PreToolUse hook in ~/.gemini/config/hooks.json
-    if let Some(update) = agy_hook_update {
-        let status = update.apply(&agy_hooks_path, opts.dry_run)?;
-        progressln!(
-            progress,
-            "  [agy-hook]    {status:<9} {}",
-            display_path(&agy_hooks_path, &home)
-        );
-        actions += 1;
-    }
-
-    if actions == 0 {
+    if !found {
         progressln!(
             progress,
             "No supported agent directories detected (~/.codex, ~/.gemini, ~/.claude, ~/.copilot, ~/.pi, ~/.cursor)."
@@ -361,7 +249,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
         );
     } else if opts.dry_run {
         progressln!(progress, "\n(dry-run: no files were modified)");
-    } else {
+    } else if problems.is_empty() {
         progressln!(
             progress,
             "\ntrm rules installed. Run 'trm uninstall' anytime to cleanly remove them."
@@ -370,7 +258,68 @@ pub fn run_install(opts: &InstallOptions) -> Result<(), String> {
             progressln!(progress, "{RIPGREP_HINT}");
         }
     }
+    all_done(problems)
+}
 
+/// `Err` with every problem, a line each.
+fn all_done(problems: Vec<String>) -> Result<(), String> {
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+fn install_agent(
+    agent: &Agent,
+    opts: &InstallOptions,
+    progress: &mut Progress,
+) -> Result<(), String> {
+    let (settings, script) = claude_hook_paths();
+    // Settings that cannot be edited are found before any file of this agent is changed
+    let claude_hook = (opts.hook && agent.name == "claude")
+        .then(|| prepare_claude_hook_install(&settings, &script))
+        .transpose()?;
+    let agy_hook = (opts.hook && agent.name == "agy")
+        .then(|| prepare_agy_hook_install(&agy_hooks_path()))
+        .transpose()?;
+
+    let header = (agent.name == "cursor").then_some(CURSOR_FRONT_MATTER);
+    let block = rule_block_for(agent.name);
+    let status = upsert_rule_block(&agent.rules, &block, header, opts.dry_run)?;
+    report(progress, agent.name, status, &agent.rules);
+    if agent.name == "cursor" {
+        progressln!(
+            progress,
+            "    note: Cursor desktop IDE may also need rule pasted into Settings -> Rules -> User Rules."
+        );
+    }
+
+    if let Some(update) = claude_hook {
+        if !opts.dry_run {
+            if let Some(parent) = script.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            atomic_write_mode(&script, CLAUDE_HOOK_SCRIPT.as_bytes(), 0o755)
+                .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+        }
+        let status = match update.apply(opts.dry_run)? {
+            status if opts.dry_run && status != "unchanged" => "would configure",
+            status => status,
+        };
+        let script_status = if opts.dry_run {
+            "would install"
+        } else {
+            "installed"
+        };
+        report(progress, "claude-hook", script_status, &script);
+        report(progress, "claude-settings", status, &settings);
+    }
+    if let Some(update) = agy_hook {
+        let status = update.apply(opts.dry_run)?;
+        report(progress, "agy-hook", status, &agy_hooks_path());
+    }
     Ok(())
 }
 
@@ -431,149 +380,79 @@ fn play_install_banner() {
 }
 
 pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
-    let home = Config::home_dir();
-    let claude_hook_update = if want(&opts.only, "claude") {
-        let claude_dir = home.join(".claude");
-        Some(prepare_claude_hook_settings(
-            &claude_dir.join("settings.json"),
-            &claude_dir.join("hooks/trm-rewrite.sh"),
-            true,
-        )?)
-    } else {
-        None
-    };
-    let agy_hooks_path = home.join(".gemini/config/hooks.json");
-    let agy_hook_update = if want(&opts.only, "agy") && agy_hooks_path.exists() {
-        Some(prepare_agy_hook_removal(&agy_hooks_path)?)
-    } else {
-        None
-    };
     let mut progress = Progress::new();
-
-    if want(&opts.only, "codex") {
-        let target = home.join(".codex").join("AGENTS.md");
-        if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run, None)?;
-            progressln!(
-                progress,
-                "  [codex]       {status:<9} {}",
-                display_path(&target, &home)
-            );
+    // What cannot be taken out of one file does not keep the rest installed
+    let mut problems = Vec::new();
+    for agent in agents() {
+        if !want(&opts.only, agent.name) {
+            continue;
         }
-    }
-
-    if want(&opts.only, "agy") {
-        let target = home.join(".gemini").join("config").join("GEMINI.md");
-        if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run, None)?;
-            progressln!(
-                progress,
-                "  [agy]         {status:<9} {}",
-                display_path(&target, &home)
-            );
-        }
-    }
-
-    if want(&opts.only, "claude") {
-        let target = home.join(".claude").join("CLAUDE.md");
-        if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run, None)?;
-            progressln!(
-                progress,
-                "  [claude]      {status:<9} {}",
-                display_path(&target, &home)
-            );
-        }
-    }
-
-    if want(&opts.only, "copilot") {
-        let target = home.join(".copilot").join("copilot-instructions.md");
-        if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run, None)?;
-            progressln!(
-                progress,
-                "  [copilot]     {status:<9} {}",
-                display_path(&target, &home)
-            );
-        }
-    }
-
-    if want(&opts.only, "pi") {
-        let target = home.join(".pi").join("agent").join("AGENTS.md");
-        if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run, None)?;
-            progressln!(
-                progress,
-                "  [pi]          {status:<9} {}",
-                display_path(&target, &home)
-            );
-        }
-    }
-
-    if want(&opts.only, "cursor") {
-        let target = home.join(".cursor").join("rules").join("trm.mdc");
-        if target.exists() {
-            let status = remove_rule_block(&target, opts.dry_run, Some(CURSOR_FRONT_MATTER))?;
-            progressln!(
-                progress,
-                "  [cursor]      {status:<9} {}",
-                display_path(&target, &home)
-            );
-        }
-    }
-
-    if want(&opts.only, "claude") {
-        let hook_path = home.join(".claude").join("hooks").join("trm-rewrite.sh");
-        let settings_path = home.join(".claude").join("settings.json");
-        let update = claude_hook_update
-            .as_ref()
-            .expect("preflighted Claude hook");
-        if !opts.dry_run {
-            update.write(&settings_path)?;
-        }
-        if update.content.is_some() {
-            progressln!(
-                progress,
-                "  [claude-settings] {:<9} {}",
-                if opts.dry_run {
-                    "would remove"
-                } else {
-                    update.status
-                },
-                display_path(&settings_path, &home)
-            );
-        }
-        if hook_path.exists() {
-            if !opts.dry_run {
-                fs::remove_file(&hook_path)
-                    .map_err(|e| format!("cannot remove {}: {e}", hook_path.display()))?;
+        if agent.rules.exists() {
+            let header = (agent.name == "cursor").then_some(CURSOR_FRONT_MATTER);
+            match remove_rule_block(&agent.rules, opts.dry_run, header) {
+                Ok(status) => report(&mut progress, agent.name, status, &agent.rules),
+                Err(e) => problems.push(e),
             }
-            progressln!(
-                progress,
-                "  [claude-hook] {:<9} {}",
-                "removed",
-                display_path(&hook_path, &home)
-            );
         }
-    }
-
-    if let Some(update) = agy_hook_update {
-        let status = update.apply(&agy_hooks_path, opts.dry_run)?;
-        if status != "unchanged" {
-            progressln!(
-                progress,
-                "  [agy-hook]    {status:<9} {}",
-                display_path(&agy_hooks_path, &home)
-            );
-        }
+        let hook = match agent.name {
+            "claude" => uninstall_claude_hook(opts.dry_run, &mut progress),
+            "agy" => prepare_agy_hook_removal(&agy_hooks_path()).and_then(|update| {
+                remove_hook(
+                    &update,
+                    "agy-hook",
+                    &agy_hooks_path(),
+                    opts.dry_run,
+                    &mut progress,
+                )
+            }),
+            _ => Ok(()),
+        };
+        problems.extend(hook.err());
     }
 
     if opts.dry_run {
         progressln!(progress, "\n(dry-run: no files were modified)");
-    } else {
+    } else if problems.is_empty() {
         progressln!(progress, "\ntrm rules removed.");
     }
+    all_done(problems)
+}
 
+/// Takes trm's hook out of a settings file and says so, if it was there.
+fn remove_hook(
+    update: &SettingsUpdate,
+    label: &str,
+    path: &Path,
+    dry_run: bool,
+    progress: &mut Progress,
+) -> Result<(), String> {
+    match update.apply(dry_run)? {
+        "unchanged" => {}
+        _ if dry_run => report(progress, label, "would remove", path),
+        status => report(progress, label, status, path),
+    }
+    Ok(())
+}
+
+/// The settings first: while they name the script, Claude Code runs it.
+fn uninstall_claude_hook(dry_run: bool, progress: &mut Progress) -> Result<(), String> {
+    let (settings, script) = claude_hook_paths();
+    let update = prepare_claude_hook_removal(&settings, &script)?;
+    remove_hook(&update, "claude-settings", &settings, dry_run, progress)?;
+    if update.still_names_claude_hook() {
+        return Err(format!(
+            "{} still names trm's hook in a place trm does not know; take that out, then retry. \
+             Until then the hook script stays",
+            settings.display()
+        ));
+    }
+    if !script.exists() {
+        return Ok(());
+    }
+    if !dry_run {
+        fs::remove_file(&script).map_err(|e| format!("cannot remove {}: {e}", script.display()))?;
+    }
+    report(progress, "claude-hook", "removed", &script);
     Ok(())
 }
 
@@ -626,33 +505,163 @@ fn find_block(
     }
 }
 
-/// Whether the end of `before` is inside an open Markdown code fence.
+/// Whether text at the left margin after `before` is inside a Markdown code block between
+/// fences. One opened in a list item or a quote ends with it, so it never holds that text;
+/// it is followed only so that its closing fence is not taken for an opening one.
 fn inside_code_fence(before: &str) -> bool {
-    let mut open: Option<(char, usize)> = None;
-    for line in before.lines() {
-        // Four or more spaces (or a tab) make it code text, not a delimiter
+    /// What a line must begin with to stay in the item or quote.
+    enum Around {
+        Quote,
+        Item(usize),
+    }
+    // A quote mark, after at most three spaces, and the space after it
+    let quoted = |line: &str| -> Option<String> {
+        let body = line.trim_start_matches(' ');
+        let body = body
+            .strip_prefix('>')
+            .filter(|_| line.len() - body.len() <= 3)?;
+        Some(body.strip_prefix(' ').unwrap_or(body).to_string())
+    };
+    // `- `, `* `, `+ `, `1. ` or `1) `: the width up to the item's text. An item may start
+    // with an empty line, and `- - -` is a line across the page. Right below a paragraph,
+    // an empty item or one with another number than 1 is part of that text
+    let item = |line: &str, below_text: bool| -> Option<usize> {
+        let body = line.trim_start_matches(' ');
+        let marks = body.replace(' ', "");
+        if marks.len() >= 3 && ["-", "*"].iter().any(|m| marks.replace(m, "").is_empty()) {
+            return None;
+        }
+        let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+        let mark = match digits {
+            0 => body.starts_with(['-', '*', '+']),
+            1..=9 => body[digits..].starts_with(['.', ')']),
+            _ => false,
+        };
+        let text = body.get(digits + 1..).filter(|_| mark)?;
+        let blanks = text.len() - text.trim_start_matches(' ').len();
+        let width = line.len() - body.len() + digits + 1;
+        // More than four spaces after the mark are one and an indented code block
+        let empty = text.trim().is_empty();
+        if below_text && (empty || !matches!(&body[..digits], "" | "1")) {
+            return None;
+        }
+        (line.len() - body.len() <= 3 && (blanks > 0 || empty))
+            .then(|| width + if blanks > 4 || empty { 1 } else { blanks })
+    };
+    // The character and length of a fence, and whether nothing follows it
+    let fence = |line: &str| -> Option<(char, usize, bool)> {
+        // Four or more spaces make it code text, not a delimiter
         let body = line.trim_start_matches(' ');
         if line.len() - body.len() > 3 {
+            return None;
+        }
+        let body = body.trim_end();
+        let mark = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let rest = body.trim_start_matches(mark);
+        let length = body.len() - rest.len();
+        // Backticks after the opening run make it inline code, not a fence
+        (length >= 3 && (mark == '~' || !rest.contains('`'))).then_some((
+            mark,
+            length,
+            rest.is_empty(),
+        ))
+    };
+
+    let mut around: Vec<Around> = Vec::new();
+    let mut open: Option<(char, usize)> = None;
+    // The last line only started an item, which a second empty line ends
+    let mut bare = false;
+    let mut paragraph = false;
+    for line in before.lines() {
+        let mut rest = expand_tabs(line);
+        // The items and quotes this line stays in
+        let mut kept = 0;
+        for block in &around {
+            let inner = match block {
+                Around::Quote => quoted(&rest),
+                // An empty line stays in the item
+                Around::Item(_) if rest.trim().is_empty() => {
+                    (!bare || kept + 1 < around.len()).then(String::new)
+                }
+                Around::Item(width) => rest
+                    .starts_with(&" ".repeat(*width))
+                    .then(|| rest[*width..].to_string()),
+            };
+            let Some(inner) = inner else {
+                break;
+            };
+            rest = inner;
+            kept += 1;
+        }
+        if let Some((mark, length)) = open
+            && kept == around.len()
+        {
+            if fence(&rest).is_some_and(|(m, n, alone)| m == mark && n >= length && alone) {
+                open = None;
+            }
             continue;
         }
-        let line = body.trim_end();
-        let Some(mark) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
-            continue;
-        };
-        let rest = line.trim_start_matches(mark);
-        let length = line.len() - rest.len();
-        if length < 3 {
-            continue;
+        let mut below_text = paragraph && kept == around.len();
+        around.truncate(kept);
+        bare = false;
+        loop {
+            if let Some(body) = quoted(&rest) {
+                rest = body;
+                around.push(Around::Quote);
+            } else if let Some(width) = item(&rest, below_text) {
+                rest = rest.get(width..).unwrap_or_default().to_string();
+                bare = rest.trim().is_empty();
+                around.push(Around::Item(width));
+            } else {
+                break;
+            }
+            below_text = false;
         }
-        match open {
-            // Backticks after the opening run make it inline code, not a fence
-            None if mark == '~' || !rest.contains('`') => open = Some((mark, length)),
-            Some((m, n)) if m == mark && length >= n && rest.is_empty() => open = None,
-            _ => {}
+        open = fence(&rest).map(|(mark, length, _)| (mark, length));
+        paragraph = open.is_none() && !rest.trim().is_empty() && !rest.trim().starts_with('#');
+    }
+    open.is_some() && around.is_empty()
+}
+
+/// Tabs as the spaces up to the next multiple of four columns, as Markdown reads indents.
+fn expand_tabs(line: &str) -> String {
+    let mut expanded = String::with_capacity(line.len());
+    let mut column = 0;
+    for c in line.chars() {
+        let width = if c == '\t' { 4 - column % 4 } else { 1 };
+        column += width;
+        if c == '\t' {
+            expanded.push_str(&" ".repeat(width));
+        } else {
+            expanded.push(c);
         }
     }
-    open.is_some()
+    expanded
 }
+
+/// Whether an existing file can be written, asked before anything is changed and for
+/// `--dry-run`.
+fn check_writable(target: &Path) -> io::Result<()> {
+    match OpenOptions::new().write(true).open(target) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a file `back_up` made stands beside `target`.
+fn has_backup(target: &Path) -> bool {
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        return false;
+    };
+    let start = format!("{}{BACKUP_MARK}", name.to_string_lossy());
+    fs::read_dir(folder).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&start))
+    })
+}
+
+const BACKUP_MARK: &str = ".trm-backup-";
 
 /// Save the original bytes beside `target` in a new owner-only file, so an edit based
 /// on a misread block can be undone. Never overwrites an earlier backup.
@@ -669,7 +678,7 @@ fn back_up(target: &Path, original: &[u8]) -> Result<(), String> {
     let mut attempt = 0u32;
     let (path, mut file) = loop {
         let mut name = target.as_os_str().to_owned();
-        name.push(format!(".trm-backup-{stamp}-{attempt}"));
+        name.push(format!("{BACKUP_MARK}{stamp}-{attempt}"));
         let path = PathBuf::from(name);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -700,7 +709,13 @@ fn back_up(target: &Path, original: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static str, String> {
+/// Puts the block into the file. `header` goes above it in a file without any text.
+fn upsert_rule_block(
+    path: &Path,
+    block: &str,
+    header: Option<&str>,
+    dry_run: bool,
+) -> Result<&'static str, String> {
     // Resolve symlinks once: the read, backup and write must use the same file
     let target = resolve_write_path(path, 0)
         .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
@@ -715,18 +730,14 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
     let existing = original.as_deref().unwrap_or_default();
 
     let markers = (
-        block
-            .lines()
-            .find(|line| line.starts_with("<!--"))
-            .unwrap_or(MARKER_START),
+        block.lines().next().unwrap_or(MARKER_START),
         block.lines().last().unwrap_or(MARKER_END),
     );
     let (new_content, status) = match find_block(existing, path, markers)? {
+        Some((s, end)) if is_block(&existing[s..end], block) => return Ok("unchanged"),
         Some((s, end)) => {
-            let updated = format!("{}{}{}", &existing[..s], block, &existing[end..]);
-            if updated == existing {
-                return Ok("unchanged");
-            }
+            let block = block.replace('\n', line_end(existing));
+            let updated = format!("{}{block}{}", &existing[..s], &existing[end..]);
             (updated, "updated")
         }
         None if inside_code_fence(existing) => {
@@ -736,31 +747,90 @@ fn upsert_rule_block(path: &Path, block: &str, dry_run: bool) -> Result<&'static
                 path.display()
             ));
         }
-        None => (append_block(existing, block), "installed"),
+        None => (
+            append_block(original.as_deref(), block, header),
+            "installed",
+        ),
     };
 
+    let failed = |e: io::Error| format!("cannot write {}: {e}", path.display());
+    check_writable(&target).map_err(failed)?;
     if dry_run {
         return Ok(status);
     }
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     if status == "updated" {
         back_up(&target, existing.as_bytes())?;
     }
-    write_unless_changed(&target, original.as_deref(), new_content.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write_unless_changed(&target, original.as_deref(), new_content.as_bytes()).map_err(failed)?;
     Ok(status)
 }
 
-fn append_block(existing: &str, block: &str) -> String {
-    let trimmed = existing.trim_end();
-    if trimmed.is_empty() {
-        format!("{block}\n")
-    } else {
-        format!("{trimmed}\n\n{block}\n")
+/// The line end a file has, by its first line.
+fn line_end(text: &str) -> &'static str {
+    match text.split_once('\n') {
+        Some((line, _)) if line.ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn without_line_end(text: &str) -> Option<&str> {
+    let text = text.strip_suffix('\n')?;
+    Some(text.strip_suffix('\r').unwrap_or(text))
+}
+
+/// The user's text, an empty line and the block, in such a way that `take_out` gives the
+/// same bytes back. An empty line after the block says that the text, even if empty, had no
+/// newline at its end. `existing` is `None` for a new file.
+fn append_block(existing: Option<&str>, block: &str, header: Option<&str>) -> String {
+    let text = existing.unwrap_or_default();
+    let eol = line_end(text);
+    let block = block.replace('\n', eol);
+    let unfinished = existing.is_some() && !text.ends_with('\n');
+    if let Some(header) = header.filter(|_| text.trim().is_empty()) {
+        // Only at the very top is it one
+        let after = if existing == Some("") { "\n" } else { text };
+        return format!("{header}\n\n{block}{eol}{after}");
+    }
+    match (text, unfinished) {
+        ("", false) => format!("{block}{eol}"),
+        ("", true) => format!("{block}{eol}{eol}"),
+        (_, false) => format!("{text}{eol}{block}{eol}"),
+        (_, true) => format!("{text}{eol}{eol}{block}{eol}{eol}"),
+    }
+}
+
+/// The user's text without the block between these positions and the empty lines
+/// `append_block` added. `None` if trm made the file and nothing was added to it.
+fn take_out(existing: &str, (start, end): (usize, usize), header: Option<&str>) -> Option<String> {
+    let before = &existing[..start];
+    let before = header
+        .and_then(|header| before.trim_end().strip_suffix(header))
+        .unwrap_or(before);
+    // The line end of the marker itself goes with it
+    let after = &existing[end..];
+    let after = after
+        .strip_prefix("\r\n")
+        .or_else(|| after.strip_prefix('\n'))
+        .unwrap_or(after);
+    // The text above the empty line before the block, if there is one
+    let above = without_line_end(before).filter(|above| above.ends_with('\n'));
+    let unfinished = matches!(after, "\n" | "\r\n");
+    match (before, after) {
+        ("", "") => None,
+        ("", _) if unfinished => Some(String::new()),
+        _ => Some(match above {
+            Some(above) if unfinished => without_line_end(above).unwrap_or(above).to_string(),
+            // Text right below the block would join the text above it
+            Some(above) if after.is_empty() || after.starts_with(['\n', '\r']) => {
+                format!("{above}{after}")
+            }
+            _ => format!("{before}{after}"),
+        }),
     }
 }
 
@@ -782,23 +852,17 @@ fn remove_block(
         .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
     let existing =
         fs::read_to_string(&target).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let Some((s, end)) = find_block(&existing, path, markers)? else {
+    let Some(block) = find_block(&existing, path, markers)? else {
         return Ok("absent");
     };
+    let cleaned = take_out(&existing, block, generated_header);
+    let delete = cleaned.is_none() && !path.is_symlink();
+    let cleaned = cleaned.unwrap_or_default();
 
-    let before = existing[..s].trim_end();
-    let before = generated_header
-        .and_then(|header| before.strip_suffix(header))
-        .map(str::trim_end)
-        .unwrap_or(before);
-    let after = existing[end..].trim_start();
-    let cleaned = match (before.is_empty(), after.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => format!("{after}\n"),
-        (false, true) => format!("{before}\n"),
-        (false, false) => format!("{before}\n\n{after}\n"),
-    };
-
+    let failed = |e: io::Error| format!("cannot write {}: {e}", path.display());
+    if !delete {
+        check_writable(&target).map_err(failed)?;
+    }
     if dry_run {
         return Ok("removed");
     }
@@ -808,23 +872,13 @@ fn remove_block(
         back_up(&target, existing.as_bytes())?;
     }
 
-    if cleaned.is_empty() {
-        let is_symlink = fs::symlink_metadata(path)
-            .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?
-            .file_type()
-            .is_symlink();
-        if is_symlink {
-            write_unless_changed(&target, Some(&existing), b"")
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        } else {
-            // A concurrent edit can still land between this check and deletion
-            check_unchanged(path, Some(&existing))
-                .and_then(|()| fs::remove_file(path))
-                .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-        }
+    if delete {
+        // A concurrent edit can still land between this check and deletion
+        check_unchanged(path, Some(&existing))
+            .and_then(|()| fs::remove_file(path))
+            .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
     } else {
-        write_unless_changed(&target, Some(&existing), cleaned.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        write_unless_changed(&target, Some(&existing), cleaned.as_bytes()).map_err(failed)?;
     }
     Ok("removed")
 }
@@ -850,7 +904,7 @@ pub(crate) fn set_map_note(root: &Path, enable: bool) -> Result<Vec<String>, Str
         if !usable(&path) {
             Ok("left unchanged, it links outside this checkout or nowhere")
         } else if enable {
-            upsert_rule_block(&path, MAP_NOTE, dry_run)
+            upsert_rule_block(&path, MAP_NOTE, None, dry_run)
         } else if fs::read(&path).is_ok_and(|bytes| {
             // A file without the note must never keep map from being turned off
             String::from_utf8_lossy(&bytes).contains(MAP_MARKERS.0)
@@ -1121,16 +1175,15 @@ mod tests {
             if let Some(original) = original {
                 fs::write(&path, original).unwrap();
             }
-            let update = prepare_claude_hook_settings(&path, &script, false).unwrap();
-            assert!(update.content.is_some());
+            let update = prepare_claude_hook_install(&path, &script).unwrap();
             fs::write(&path, newer).unwrap();
-            let err = update.write(&path).unwrap_err();
+            let err = update.apply(false).unwrap_err();
             assert!(err.contains("changed since preflight"), "{err}");
             assert_eq!(fs::read(&path).unwrap(), newer);
         }
         // Unchanged since preflight: written
-        let update = prepare_claude_hook_settings(&path, &script, false).unwrap();
-        update.write(&path).unwrap();
+        let update = prepare_claude_hook_install(&path, &script).unwrap();
+        update.apply(false).unwrap();
         assert!(
             fs::read_to_string(&path)
                 .unwrap()
@@ -1147,7 +1200,7 @@ mod tests {
 
         let create = prepare_agy_hook_install(&path).unwrap();
         fs::write(&path, newer).unwrap();
-        let err = create.apply(&path, false).unwrap_err();
+        let err = create.apply(false).unwrap_err();
         assert!(err.contains("changed since preflight"), "{err}");
         assert_eq!(fs::read(&path).unwrap(), newer);
 
@@ -1162,7 +1215,7 @@ mod tests {
             fs::write(&path, original).unwrap();
             let update = prepare(&path).unwrap();
             fs::write(&path, newer).unwrap();
-            let err = update.apply(&path, false).unwrap_err();
+            let err = update.apply(false).unwrap_err();
             assert!(err.contains("changed since preflight"), "{err}");
             assert_eq!(fs::read(&path).unwrap(), newer);
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -1171,7 +1224,7 @@ mod tests {
         fs::write(&path, "{}").unwrap();
         let update = prepare_agy_hook_install(&path).unwrap();
         fs::remove_file(&path).unwrap();
-        let err = update.apply(&path, false).unwrap_err();
+        let err = update.apply(false).unwrap_err();
         assert!(err.contains("changed since preflight"), "{err}");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir_all(dir).unwrap();
@@ -1251,6 +1304,116 @@ mod tests {
                 "{agent}: {block}"
             );
             assert!(block.contains("`trm git --raw log`"), "{agent}: {block}");
+        }
+    }
+
+    /// Every text comes back byte for byte, whatever the block was put after
+    #[test]
+    fn a_block_taken_out_leaves_the_text_as_it_was() {
+        let block = rule_block_for("claude");
+        let texts = [
+            None,
+            Some(""),
+            Some("\n"),
+            Some("\n\n"),
+            Some("text"),
+            Some("text\n"),
+            Some("text\n\n\n"),
+            Some("text  \u{a0}\n \n"),
+            Some("text  "),
+            Some("# P\r\ntext\r\n"),
+            Some("# P\r\n\r\ntext"),
+            Some("# P\r\n\r\n\r\n"),
+        ];
+        for header in [None, Some(CURSOR_FRONT_MATTER)] {
+            for text in texts {
+                let with = append_block(text, &block, header);
+                let at = find_rule_block(&with, Path::new("f")).unwrap().unwrap();
+                assert!(is_block(&with[at.0..at.1], &block), "{with:?}");
+                // More can be added at the end, on a line of its own
+                assert!(with.ends_with('\n'), "{with:?}");
+                if text.is_some_and(|text| text.contains("\r\n")) {
+                    assert_eq!(with.matches('\n').count(), with.matches("\r\n").count());
+                }
+                if header.is_some() && text.is_none_or(|text| text.trim().is_empty()) {
+                    assert!(with.starts_with("---\n"), "{with:?}");
+                    // One empty line stands for a file without a newline
+                    if text == Some("\n") {
+                        continue;
+                    }
+                }
+                let left = take_out(&with, at, header);
+                assert_eq!(left.as_deref(), text, "{with:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_after_a_block_stays_as_it_is() {
+        let block = "<!-- trm:start -->\nrules\n<!-- trm:end -->";
+        for (before, after, left) in [
+            // Code by its indentation
+            (
+                "",
+                "\n\n    code\n    more\n\nend\n",
+                "\n    code\n    more\n\nend\n",
+            ),
+            ("a\n\n", "\n\nb\n", "a\n\nb\n"),
+            ("a\n\n", "\n\n\tb", "a\n\n\tb"),
+            // Still two paragraphs
+            ("a\n\n", "\nb\n", "a\n\nb\n"),
+            ("a\n", "\nb", "a\nb"),
+            ("a\r\n\r\n", "\r\n\r\nb\r\n", "a\r\n\r\nb\r\n"),
+            ("a\n\n", "", "a\n"),
+            ("a\n", "\n", "a\n"),
+        ] {
+            let text = format!("{before}{block}{after}");
+            let at = find_rule_block(&text, Path::new("f")).unwrap().unwrap();
+            assert_eq!(take_out(&text, at, None).as_deref(), Some(left), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_fence_in_a_list_item_or_quote_ends_with_it() {
+        for closed in [
+            "- ```sh\n  npm test\n  ```\n",
+            "* ```\n  x\n  ```\n",
+            "+ ~~~\n  x\n  ~~~\n",
+            "1. ```sh\n   x\n\n   y\n   ```\n",
+            "12) ```sh\n    x\n    ```\n",
+            "- a\n- ```sh\n  x\n  ```\n- b\n",
+            "- - ```\n    x\n    ```\n",
+            "-\t```\n\tx\n\t```\n",
+            "> ```\n> x\n> ```\n",
+            "> - ```\n>   x\n>   ```\n",
+            // Never closed, but text at the margin is outside
+            "- ```sh\n  x\n",
+            "- ```sh\n  x\ntext\n",
+            "> ```\n> x\n",
+            "- ```sh\n  x\n```\ny\n```\n",
+            "-     ```\n",
+            "**bold**\n-- ```\n",
+            "- a\n  - b\n\n    ```\n    x\n",
+            "- a\n\n  ```\n  x\n> text\n",
+            "-\n  ```\n  x\n",
+        ] {
+            assert!(!inside_code_fence(closed), "{closed:?}");
+        }
+        for open in [
+            "```\n- ```sh\n  x\n",
+            "- ```sh\n  x\n  ```\n```\n",
+            "- ```sh\n  x\n```\n",
+            "~~~\n> ~~~\n",
+            "-```\n```\n",
+            "- a\n  ```sh\n```\n",
+            // Not in an item: it ended, is no item, or belongs to the text above it
+            "- \n\n  ```\n",
+            "-\n  ```\n1. a\n```\n",
+            "- - -\n  ```\n",
+            "text\n-\n  ```\n",
+            "text\n2. a\n   ```\n",
+        ] {
+            assert!(inside_code_fence(open), "{open:?}");
         }
     }
 

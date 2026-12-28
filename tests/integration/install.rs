@@ -262,10 +262,11 @@ fn run_on_claude_rules(home: &std::path::Path, args: &[&str]) -> std::process::O
 }
 
 fn backups_beside(target: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let start = format!("{}.trm-backup-", target.display());
     fs::read_dir(target.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.to_string_lossy().contains(".trm-backup-"))
+        .filter(|path| path.to_string_lossy().starts_with(&start))
         .collect()
 }
 
@@ -785,13 +786,13 @@ fn antigravity_hook_updates_refuse_invalid_or_lossy_json() {
     let codex = home.join(".codex/AGENTS.md");
     fs::create_dir_all(codex.parent().unwrap()).unwrap();
 
-    for (original, reason, uninstall_rewrites) in [
-        (r#"{"trm-rewrite":"#, "cannot parse", false),
-        (r#"{"trm-rewrite":{"n":01}}"#, "leading zero", false),
+    for (original, reason, holds_hook) in [
+        (r#"{"trm-rewrite":"#, "cannot parse", true),
+        (r#"{"trm-rewrite":{"n":01}}"#, "leading zero", true),
         (
             "{\"trm-rewrite\":{\"s\":\"a\tb\"}}",
             "unescaped control",
-            false,
+            true,
         ),
         ("[]", "root must be a JSON object", false),
         (
@@ -812,7 +813,7 @@ fn antigravity_hook_updates_refuse_invalid_or_lossy_json() {
     ] {
         for (args, rejects) in [
             (&["install", "--hook", "--only", "antigravity"][..], true),
-            (&["uninstall"][..], uninstall_rewrites),
+            (&["uninstall"][..], holds_hook),
         ] {
             fs::write(&hooks, original).unwrap();
             fs::write(&rules, &original_rules).unwrap();
@@ -831,21 +832,24 @@ fn antigravity_hook_updates_refuse_invalid_or_lossy_json() {
                     stderr.contains("hooks.json") && stderr.contains(reason),
                     "{stderr}"
                 );
+            }
+            if args[0] == "install" {
                 assert_eq!(fs::read(&rules).unwrap(), original_rules.as_bytes());
                 assert_eq!(fs::read(&codex).unwrap(), original_rules.as_bytes());
                 assert_eq!(backups_beside(&rules).len(), backups);
-            } else {
-                assert!(
-                    !fs::read_to_string(&rules)
-                        .unwrap()
-                        .contains("<!-- trm:start -->")
-                );
-                assert!(
-                    !fs::read_to_string(&codex)
-                        .unwrap()
-                        .contains("<!-- trm:start -->")
-                );
+                continue;
             }
+            // The rules go whatever the hooks hold, and success is not claimed with a hook left
+            for path in [&rules, &codex] {
+                let left = fs::read_to_string(path).unwrap();
+                assert!(!left.contains("<!-- trm:start -->"), "{left}");
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                stdout.contains("trm rules removed."),
+                !holds_hook,
+                "{stdout}"
+            );
         }
     }
 
@@ -899,17 +903,12 @@ fn claude_hook_install_merges_settings_idempotently_and_uninstall_removes_only_i
     fs::create_dir_all(&claude).unwrap();
     fs::write(
         &settings,
-        r#"{"theme":"dark","safe_number":9007199254740992,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"trm-rewrite.sh"}]}],"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"keep-write"}]},{"matcher":"Bash","hooks":[{"type":"command","command":"keep-bash"}]}]}}"#,
+        r#"{"theme":"dark","safe_number":9007199254740992,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"my-rewrite.sh"}]}],"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"keep-write"}]},{"matcher":"Bash","hooks":[{"type":"command","command":"keep-bash"}]}]}}"#,
     )
     .unwrap();
     let hook = claude.join("hooks/trm-rewrite.sh");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(&hook, "#!/bin/sh\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
 
     let doctor = trm_command()
         .env("TRM_HOME", &home)
@@ -919,7 +918,7 @@ fn claude_hook_install_merges_settings_idempotently_and_uninstall_removes_only_i
     assert!(doctor.status.success());
     let doctor = String::from_utf8(doctor.stdout).unwrap();
     assert!(
-        doctor.contains("script installed and executable"),
+        doctor.contains("[fix] claude hook            script is not the one this trm installs"),
         "{doctor}"
     );
     assert!(
@@ -992,7 +991,7 @@ fn claude_hook_install_merges_settings_idempotently_and_uninstall_removes_only_i
         "{remaining}"
     );
     assert!(
-        remaining.contains("\"command\": \"trm-rewrite.sh\""),
+        remaining.contains("\"command\": \"my-rewrite.sh\""),
         "{remaining}"
     );
     assert!(remaining.contains("keep-write"), "{remaining}");
@@ -1061,9 +1060,10 @@ fn claude_hook_rejects_bad_settings_before_touching_files() {
             .args(["uninstall", "--only", "claude"])
             .output()
             .unwrap();
-        assert!(!result.status.success(), "{name} uninstall should fail");
+        // They hold no hook of trm's, so there is nothing to take out of them
+        assert!(result.status.success(), "{name}: {:?}", result.stderr);
         assert_eq!(fs::read_to_string(&settings).unwrap(), contents);
-        assert_eq!(fs::read_to_string(&hook).unwrap(), "user script\n");
+        assert!(!hook.exists(), "{name}");
         let _ = fs::remove_dir_all(home);
     }
 }
@@ -1342,8 +1342,7 @@ fn the_claude_hook_in_auto_mode_rewrites_only_builds_tests_and_git_history() {
     // trm shortens a lot are worth that
     assert!(hook(Some("auto"), "cargo test").contains("trm cargo test"));
     assert!(hook(Some("auto"), "git diff").contains("trm git diff"));
-    assert_eq!(hook(Some("auto"), "cat Cargo.toml"), "");
-    assert_eq!(hook(Some("auto"), "sed -n 1,5p Cargo.toml"), "");
+    assert_eq!(hook(Some("auto"), "ls -l"), "");
     for mode in [
         None,
         Some("default"),
@@ -1356,10 +1355,9 @@ fn the_claude_hook_in_auto_mode_rewrites_only_builds_tests_and_git_history() {
             hook(mode, "cargo test").contains("trm cargo test"),
             "{mode:?}"
         );
-        assert!(
-            hook(mode, "cat Cargo.toml").contains("trm cat Cargo.toml"),
-            "{mode:?}"
-        );
+        assert!(hook(mode, "ls -l").contains("\"trm ls -l\""), "{mode:?}");
+        // The real tool prints the same
+        assert_eq!(hook(mode, "cat Cargo.toml"), "", "{mode:?}");
     }
 }
 
@@ -1509,4 +1507,528 @@ fn doctor_tells_damaged_stale_and_current_rules_apart() {
     fs::write(&rules, "my own rules\n").unwrap();
     assert!(claude_line(&run(&["doctor"]).1).contains("no trm block"));
     let _ = fs::remove_dir_all(&home);
+}
+
+/// Runs trm in this home, with more variables, and gives the exit, stdout and stderr.
+fn at_home(home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let out = trm_command()
+        .env("TRM_HOME", home)
+        .env("HOME", home)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn the_claude_hook_returns_every_field_of_the_tool_input() {
+    let input = r#"{"tool_name":"Bash","tool_input":{"timeout":600000,"command":"cargo build","run_in_background":true,"dangerouslyDisableSandbox":false,"description":"x"}}"#;
+    let mut child = trm_command()
+        .args(["hook", "claude"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"timeout\":600000,\"command\":\"trm cargo build\",\"run_in_background\":true,\"dangerouslyDisableSandbox\":false,\"description\":\"x\"}}}\n"
+    );
+}
+
+#[test]
+fn a_claude_hook_written_by_hand_is_recognized() {
+    let home = temp_dir("claude_hook_spellings");
+    let claude = home.join(".claude");
+    let settings = claude.join("settings.json");
+    let script = claude.join("hooks/trm-rewrite.sh");
+    let path = script.display().to_string();
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    let write = |matcher: &str, command: &str| {
+        let command = command.replace('"', "\\\"");
+        fs::write(
+            &settings,
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{{matcher}"hooks":[{{"type":"command","command":"{command}"}}]}}]}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    let quoted = format!("'{path}'");
+    let spellings = [
+        quoted.clone(),
+        path.clone(),
+        format!("\"{path}\""),
+        format!("bash {path}"),
+        "~/.claude/hooks/trm-rewrite.sh".into(),
+        "bash ~/.claude/hooks/trm-rewrite.sh".into(),
+        "$HOME/.claude/hooks/trm-rewrite.sh".into(),
+        "\"$HOME/.claude/hooks/trm-rewrite.sh\"".into(),
+        "\"$HOME\"/.claude/hooks/trm-rewrite.sh".into(),
+        "sh \"${HOME}/.claude/hooks/trm-rewrite.sh\"".into(),
+        "trm hook claude".into(),
+        "/opt/bin/trm hook claude".into(),
+    ];
+    let matchers = [
+        "",
+        r#""matcher":"","#,
+        r#""matcher":"*","#,
+        r#""matcher":"Bash","#,
+        r#""matcher":"Bash|Write","#,
+        r#""matcher":"Write, Bash","#,
+    ];
+    let cases = matchers
+        .iter()
+        .map(|matcher| (*matcher, &quoted))
+        .chain(spellings.iter().map(|command| (matchers[3], command)));
+    for (matcher, command) in cases {
+        write(matcher, command);
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        let before = fs::read_to_string(&settings).unwrap();
+        // It runs for Bash, so another entry would run it twice
+        let (ok, _, err) = at_home(&home, &["install", "--hook", "--only", "claude"]);
+        assert!(ok, "{err}");
+        assert_eq!(fs::read_to_string(&settings).unwrap(), before);
+        let doctor = at_home(&home, &["doctor"]).1;
+        assert!(doctor.contains("[ok ] claude hook settings"), "{doctor}");
+        assert!(doctor.contains("claude hook modes"), "{doctor}");
+
+        let (ok, out, err) = at_home(&home, &["uninstall", "--only", "claude"]);
+        assert!(ok && out.contains("trm rules removed."), "{out}{err}");
+        assert!(!script.exists());
+        let left = fs::read_to_string(&settings).unwrap_or_default();
+        assert!(!left.contains("trm"), "{matcher} {command}: {left}");
+        for backup in backups_beside(&settings) {
+            fs::remove_file(backup).unwrap();
+        }
+    }
+
+    // A pattern, or another tool, may not run it for Bash: it moves to an entry that does
+    for matcher in ["^Bash$", "Write", "Bash.*", "BashOutput"] {
+        write(&format!(r#""matcher":"{matcher}","#), &quoted);
+        let doctor = at_home(&home, &["doctor"]).1;
+        assert!(
+            doctor.contains("under a matcher other than Bash"),
+            "{doctor}"
+        );
+        assert!(!doctor.contains("claude hook modes"), "{doctor}");
+        assert!(at_home(&home, &["install", "--hook", "--only", "claude"]).0);
+        let after = fs::read_to_string(&settings).unwrap();
+        assert_eq!(after.matches("trm-rewrite.sh").count(), 1, "{after}");
+        assert!(after.contains(r#""matcher": "Bash""#), "{after}");
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn uninstall_keeps_the_claude_script_while_something_unknown_names_it() {
+    let home = temp_dir("claude_script_named");
+    let claude = home.join(".claude");
+    let settings = claude.join("settings.json");
+    let script = claude.join("hooks/trm-rewrite.sh");
+    assert!(at_home(&home, &["install", "--hook", "--only", "claude"]).0);
+    let named = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"X=1 ~/.claude/hooks/trm-rewrite.sh | tee log"}]}]}}"#;
+    let broken = r#"{"hooks":{"PreToolUse":[{"command":"~/.claude/hooks/trm-rewrite.sh"},]}}"#;
+    let direct = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"X=1 trm hook claude"}]}]}}"#;
+    for (text, why) in [
+        (direct, "still names trm's hook"),
+        (named, "still names trm's hook"),
+        (broken, "cannot parse"),
+    ] {
+        fs::write(&settings, text).unwrap();
+        let doctor = at_home(&home, &["doctor"]).1;
+        assert!(doctor.contains("[fix] claude hook settings"), "{doctor}");
+        assert!(!doctor.contains("not configured"), "{doctor}");
+        for dry_run in [true, false] {
+            let mut args = vec!["uninstall", "--only", "claude"];
+            args.extend(dry_run.then_some("--dry-run"));
+            let (ok, out, err) = at_home(&home, &args);
+            assert!(!ok && err.contains(why), "{err}");
+            assert!(!out.contains("trm rules removed."), "{out}");
+            assert!(script.exists());
+            assert_eq!(fs::read_to_string(&settings).unwrap(), text);
+            // The rules go all the same
+            assert_eq!(claude.join("CLAUDE.md").exists(), dry_run && text == direct);
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn settings_without_a_trm_hook_do_not_stop_an_uninstall() {
+    let home = temp_dir("settings_without_hook");
+    let claude = home.join(".claude");
+    let settings = claude.join("settings.json");
+    fs::create_dir_all(&claude).unwrap();
+    for text in [
+        "",
+        "\n",
+        r#"{"x":12345678901234567890}"#,
+        "{\"a\":1, // mine\n}",
+        "[]",
+        r#"{"hooks":[]}"#,
+    ] {
+        assert!(at_home(&home, &["install", "--only", "claude"]).0);
+        fs::write(&settings, text).unwrap();
+        let (ok, out, err) = at_home(&home, &["uninstall"]);
+        assert!(ok && out.contains("trm rules removed."), "{text:?}: {err}");
+        assert!(!claude.join("CLAUDE.md").exists());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), text);
+    }
+    // An empty file holds no settings yet
+    fs::write(&settings, "").unwrap();
+    let (ok, _, err) = at_home(&home, &["install", "--hook", "--only", "claude"]);
+    assert!(ok, "{err}");
+    assert!(
+        fs::read_to_string(&settings)
+            .unwrap()
+            .contains("trm-rewrite.sh")
+    );
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_bad_file_of_one_agent_does_not_stop_the_others() {
+    let home = temp_dir("one_bad_agent");
+    for folder in [".codex", ".gemini", ".claude", ".pi"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let codex = home.join(".codex/AGENTS.md");
+    let pi = home.join(".pi/agent/AGENTS.md");
+    let claude = home.join(".claude/CLAUDE.md");
+    assert!(at_home(&home, &["install"]).0);
+    let damaged = "<!-- trm:start -->\nmine\n";
+    fs::write(&codex, damaged).unwrap();
+    fs::write(&pi, damaged).unwrap();
+    for (command, installed) in [("uninstall", false), ("install", true)] {
+        let (ok, out, err) = at_home(&home, &[command]);
+        assert!(!ok, "{out}");
+        for path in [&codex, &pi] {
+            assert!(err.contains(&path.display().to_string()), "{err}");
+            assert_eq!(fs::read_to_string(path).unwrap(), damaged);
+        }
+        assert_eq!(claude.exists(), installed, "{out}");
+        assert_eq!(home.join(".gemini/config/GEMINI.md").exists(), installed);
+        assert!(!out.contains("trm rules"), "{out}");
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_written_is_told_before_anything_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_dir("read_only_rules");
+    let rules = home.join(".codex/AGENTS.md");
+    let settings = home.join(".claude/settings.json");
+    fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let old = "mine\n\n<!-- trm:start -->\nold\n<!-- trm:end -->\n";
+    for (path, text, agent) in [(&rules, old, "codex"), (&settings, "{}", "claude")] {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        for extra in [&["--dry-run"][..], &[]] {
+            let mut args = vec!["install", "--hook", "--only", agent];
+            args.extend(extra);
+            let (ok, _, err) = at_home(&home, &args);
+            // As root every file can be written
+            if fs::OpenOptions::new().write(true).open(path).is_err() {
+                assert!(!ok && err.contains("cannot write"), "{args:?}: {err}");
+                assert_eq!(fs::read_to_string(path).unwrap(), text);
+                assert!(backups_beside(path).is_empty(), "{args:?}");
+            }
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn install_then_uninstall_gives_every_rule_file_back_byte_for_byte() {
+    let home = temp_dir("rules_round_trip");
+    let repo = home.join("repo");
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let rules = home.join(".codex/AGENTS.md");
+    let map = |action: &str| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .current_dir(&repo)
+            .args(["map", action])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+    };
+    for text in [
+        "",
+        "# P\ntext",
+        "# P\r\ntext\r\n",
+        "# P  \n\n\n",
+        "\n",
+        "- ```sh\n  npm test\n  ```\n",
+    ] {
+        fs::write(&rules, text).unwrap();
+        assert!(
+            at_home(&home, &["install", "--only", "codex"]).0,
+            "{text:?}"
+        );
+        assert!(
+            at_home(&home, &["doctor"])
+                .1
+                .contains("codex        installed cleanly")
+        );
+        assert!(at_home(&home, &["uninstall", "--only", "codex"]).0);
+        assert_eq!(fs::read_to_string(&rules).unwrap(), text);
+
+        fs::write(repo.join("CLAUDE.md"), text).unwrap();
+        map("on");
+        map("on");
+        assert!(
+            fs::read_to_string(repo.join("CLAUDE.md"))
+                .unwrap()
+                .contains("`trm map`")
+        );
+        map("off");
+        assert_eq!(fs::read_to_string(repo.join("CLAUDE.md")).unwrap(), text);
+        assert!(!repo.join("AGENTS.md").exists());
+    }
+    // Text added below the block is the user's too, with its indentation
+    fs::remove_file(&rules).unwrap();
+    assert!(at_home(&home, &["install", "--only", "codex"]).0);
+    let mine = "\n    indented code\n    more\n\nend\n";
+    let installed = fs::read_to_string(&rules).unwrap();
+    fs::write(&rules, installed + mine).unwrap();
+    assert!(at_home(&home, &["uninstall", "--only", "codex"]).0);
+    assert_eq!(fs::read_to_string(&rules).unwrap(), mine);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_settings_file_is_kept_once_and_one_trm_made_is_removed() {
+    let home = temp_dir("settings_backup");
+    let settings = home.join(".claude/settings.json");
+    let hooks = home.join(".gemini/config/hooks.json");
+    let install = ["install", "--hook"];
+    for folder in [".claude", ".gemini/config"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    // Made by trm, so gone with it
+    assert!(at_home(&home, &install).0);
+    assert!(settings.exists() && hooks.exists());
+    assert!(at_home(&home, &["uninstall"]).0);
+    assert!(!settings.exists() && !hooks.exists());
+
+    // The user's own layout is saved before the first change, and only then
+    let own = "{\n    \"model\": \"opus\",\n    \"x\": [1, 2],\n    \"b\": 1.0\n}";
+    for text in ["{}", own] {
+        for path in [&settings, &hooks] {
+            fs::write(path, text).unwrap();
+        }
+        for _ in 0..2 {
+            let (ok, out, err) = at_home(&home, &install);
+            assert!(ok, "{err}");
+            for path in [&settings, &hooks] {
+                let backups = backups_beside(path);
+                assert_eq!(backups.len(), 1, "{out}");
+                assert_eq!(fs::read_to_string(&backups[0]).unwrap(), text);
+            }
+            let (ok, _, err) = at_home(&home, &["uninstall"]);
+            assert!(ok, "{err}");
+            let left = fs::read_to_string(&settings).unwrap();
+            assert!(!left.contains("trm") && left.contains("opus") == (text == own));
+            assert_eq!(fs::read_to_string(&hooks).unwrap(), left);
+        }
+        for path in [&settings, &hooks] {
+            fs::remove_file(&backups_beside(path)[0]).unwrap();
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_settings_stay_links() {
+    use std::os::unix::fs::symlink;
+    let home = temp_dir("linked_settings");
+    let dot = home.join("dot");
+    for folder in [".claude", ".gemini/config", "dot"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let links = [
+        (
+            home.join(".claude/settings.json"),
+            dot.join("s/settings.json"),
+        ),
+        (
+            home.join(".gemini/config/hooks.json"),
+            dot.join("hooks.json"),
+        ),
+    ];
+    for (link, target) in &links {
+        symlink(target, link).unwrap();
+    }
+    // They point nowhere yet: no settings, so nothing to take out, and a place to write to
+    let (ok, _, err) = at_home(&home, &["uninstall"]);
+    assert!(ok, "{err}");
+    for before in ["nothing", "{}"] {
+        if before == "{}" {
+            for (_, target) in &links {
+                fs::write(target, before).unwrap();
+            }
+        }
+        let (ok, _, err) = at_home(&home, &["install", "--hook"]);
+        assert!(ok, "{err}");
+        for (link, target) in &links {
+            assert!(link.is_symlink());
+            assert!(fs::read_to_string(target).unwrap().contains("trm"));
+        }
+        assert!(at_home(&home, &["doctor"]).1.contains("[ok ] agy hook"));
+        let (ok, _, err) = at_home(&home, &["uninstall"]);
+        assert!(ok, "{err}");
+        for (link, target) in &links {
+            assert!(link.is_symlink());
+            assert_eq!(fs::read_to_string(target).unwrap().trim(), "{}");
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn doctor_calls_a_hook_active_only_when_it_can_run() {
+    let home = temp_dir("doctor_hook_states");
+    let settings = home.join(".claude/settings.json");
+    let script = home.join(".claude/hooks/trm-rewrite.sh");
+    let hooks = home.join(".gemini/config/hooks.json");
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    let install = || assert!(at_home(&home, &["install", "--hook", "--only", "claude"]).0);
+    let doctor = || at_home(&home, &["doctor"]).1;
+    install();
+    assert!(doctor().contains("claude hook modes"));
+
+    fs::remove_file(&script).unwrap();
+    let missing = doctor();
+    assert!(
+        missing
+            .contains("[fix] claude hook            settings.json runs a script that is missing"),
+        "{missing}"
+    );
+    assert!(!missing.contains("claude hook modes"), "{missing}");
+
+    fs::write(&script, "").unwrap();
+    let empty = doctor();
+    assert!(
+        empty.contains("[fix] claude hook            script is not the one"),
+        "{empty}"
+    );
+    assert!(!empty.contains("claude hook modes"), "{empty}");
+
+    install();
+    let on = fs::read_to_string(&settings).unwrap();
+    fs::write(
+        &settings,
+        on.replacen('{', "{\"disableAllHooks\": true,", 1),
+    )
+    .unwrap();
+    let off = doctor();
+    assert!(
+        off.contains("[fix] claude hook settings   \"disableAllHooks\""),
+        "{off}"
+    );
+    assert!(!off.contains("claude hook modes"), "{off}");
+
+    assert!(at_home(&home, &["install", "--hook", "--only", "agy"]).0);
+    let current = fs::read_to_string(&hooks).unwrap();
+    assert!(doctor().contains("[ok ] agy hook     active"));
+    for (text, line) in [
+        (
+            r#"{"trm-rewrite":{}}"#.to_string(),
+            "[fix] agy hook     the entry in",
+        ),
+        (
+            current.replace("trm hook agy", "/old/trm hook agy"),
+            "[fix] agy hook     the entry in",
+        ),
+        (
+            r#"{"note":"see trm-rewrite"}"#.to_string(),
+            "[---] agy hook     not installed",
+        ),
+        (
+            "not json trm-rewrite".to_string(),
+            "[fix] agy hook     cannot verify hooks",
+        ),
+    ] {
+        fs::write(&hooks, &text).unwrap();
+        let doctor = doctor();
+        assert!(doctor.contains(line), "{text}: {doctor}");
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn setup_follows_the_folders_codex_and_claude_are_told_to_use() {
+    let home = temp_dir("moved_agent_folders");
+    let (codex, claude) = (home.join("cx"), home.join("cc"));
+    for folder in [&codex, &claude, &home.join(".codex"), &home.join(".claude")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .env("CODEX_HOME", &codex)
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run(&["install", "--hook"]);
+    let script = claude.join("hooks/trm-rewrite.sh");
+    for path in [&codex.join("AGENTS.md"), &claude.join("CLAUDE.md"), &script] {
+        assert!(path.exists(), "{}", path.display());
+    }
+    let settings = fs::read_to_string(claude.join("settings.json")).unwrap();
+    assert!(
+        settings.contains(&format!("'{}'", script.display())),
+        "{settings}"
+    );
+    for folder in [".codex", ".claude"] {
+        assert_eq!(fs::read_dir(home.join(folder)).unwrap().count(), 0);
+    }
+    let doctor = run(&["doctor"]);
+    assert_eq!(doctor.matches("installed cleanly").count(), 2, "{doctor}");
+    assert!(doctor.contains("claude hook modes"), "{doctor}");
+    // Without the variables these are not the folders in use, nor with empty ones
+    assert!(!at_home(&home, &["doctor"]).1.contains("installed cleanly"));
+    run(&["uninstall"]);
+    assert!(!codex.join("AGENTS.md").exists() && !script.exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn the_cursor_rule_always_starts_with_its_front_matter() {
+    let home = temp_dir("cursor_empty_rule");
+    let rules = home.join(".cursor/rules/trm.mdc");
+    fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    for text in ["", "  \n"] {
+        fs::write(&rules, text).unwrap();
+        for _ in 0..2 {
+            assert!(at_home(&home, &["install", "--only", "cursor"]).0);
+            let installed = fs::read_to_string(&rules).unwrap();
+            assert!(installed.starts_with("---\n"), "{installed}");
+            assert!(installed.contains("\nalwaysApply: true\n---\n\n<!-- trm:start -->"));
+            assert!(at_home(&home, &["uninstall", "--only", "cursor"]).0);
+            assert_eq!(fs::read_to_string(&rules).unwrap(), text);
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
 }

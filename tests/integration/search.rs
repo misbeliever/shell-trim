@@ -1487,3 +1487,16 @@ fn grep_cut_rows_show_plain_text_that_was_searched_for() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rg_help_is_ripgreps_own() {
+    for args in [&["--help"][..], &["-h"], &["--version"], &["-h", "foo"]] {
+        let run = |mut command: Command| {
+            let out = command.args(args).output().unwrap();
+            (out.stdout, out.stderr, out.status.code())
+        };
+        let mut ours = trm_command();
+        ours.arg("rg");
+        assert_eq!(run(ours), run(Command::new("rg")), "{args:?}");
+    }
+}

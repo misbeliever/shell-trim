@@ -1,36 +1,146 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::config::Config;
 use crate::json::{JsonParser, JsonValue, canonical_json_number};
 
-use super::{check_unchanged, write_unless_changed};
+use super::{
+    CLAUDE_HOOK_FILE, back_up, check_unchanged, check_writable, has_backup, resolve_write_path,
+    write_unless_changed,
+};
 
-pub(super) struct ClaudeSettingsUpdate {
-    pub(super) content: Option<Vec<u8>>,
-    pub(super) status: &'static str,
-    /// The file as preflight read it; `None` when there was none
-    original: Option<String>,
+/// A JSON settings file as preflight read it.
+struct Settings {
+    /// The file the path leads to, so that a link stays one
+    target: PathBuf,
+    linked: bool,
+    /// `None` when there was none
+    text: Option<String>,
 }
 
-impl ClaudeSettingsUpdate {
-    fn unchanged() -> Self {
-        Self {
-            content: None,
-            status: "unchanged",
-            original: None,
+impl Settings {
+    fn read(path: &Path) -> Result<Self, String> {
+        let target = resolve_write_path(path, 0)
+            .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+        let text = match fs::read_to_string(&target) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        Ok(Self {
+            linked: target != path,
+            target,
+            text,
+        })
+    }
+
+    /// What the file holds; an empty one holds no settings.
+    fn parse(&self, path: &Path) -> Result<JsonValue, String> {
+        match self.text.as_deref() {
+            Some(text) if !text.trim().is_empty() => {
+                JsonParser::parse(text).map_err(|e| format!("cannot parse {}: {e}", path.display()))
+            }
+            _ => Ok(JsonValue::Object(Vec::new())),
         }
     }
 
-    /// Write the new settings, unless the file changed since preflight read it.
-    pub(super) fn write(&self, path: &Path) -> Result<(), String> {
-        let Some(contents) = &self.content else {
-            return Ok(());
-        };
-        write_unless_changed(path, self.original.as_deref(), contents)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    fn unchanged(self) -> SettingsUpdate {
+        SettingsUpdate {
+            before: self,
+            after: None,
+            status: "unchanged",
+        }
     }
+
+    /// The change to `root`, unless writing it back would alter a value that is not trm's.
+    fn change(
+        self,
+        root: &JsonValue,
+        path: &Path,
+        removed: bool,
+    ) -> Result<SettingsUpdate, String> {
+        validate_lossless_json(self.text.as_deref().unwrap_or_default(), path)?;
+        check_writable(&self.target)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        // An existing file is backed up before its first change, so without a backup trm
+        // made this one
+        let own = removed
+            && root.as_object().is_some_and(<[_]>::is_empty)
+            && !self.linked
+            && !has_backup(&self.target);
+        Ok(SettingsUpdate {
+            after: Some((!own).then(|| root.to_pretty_string(2))),
+            status: match self.text {
+                _ if removed => "removed",
+                Some(_) => "updated",
+                None => "created",
+            },
+            before: self,
+        })
+    }
+}
+
+/// A change to a settings file, worked out before any file is written.
+pub(super) struct SettingsUpdate {
+    before: Settings,
+    /// `None` for no change, and then the new text, or none to delete the file
+    after: Option<Option<String>>,
+    status: &'static str,
+}
+
+impl SettingsUpdate {
+    /// Make the change, unless the file changed since preflight read it.
+    pub(super) fn apply(&self, dry_run: bool) -> Result<&'static str, String> {
+        let Some(after) = &self.after else {
+            return Ok(self.status);
+        };
+        let target = &self.before.target;
+        let original = self.before.text.as_deref();
+        let failed = |e: io::Error| format!("cannot write {}: {e}", target.display());
+        let Some(contents) = after else {
+            if !dry_run {
+                // A concurrent edit can still land between this check and deletion
+                check_unchanged(target, original)
+                    .and_then(|()| fs::remove_file(target))
+                    .map_err(|e| format!("cannot remove {}: {e}", target.display()))?;
+            }
+            return Ok(self.status);
+        };
+        if dry_run {
+            return Ok(self.status);
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        // The whole file is laid out anew, so keep the user's own layout once
+        if let Some(original) = original
+            && !has_backup(target)
+        {
+            check_unchanged(target, Some(original)).map_err(failed)?;
+            back_up(target, original.as_bytes())?;
+        }
+        write_unless_changed(target, original, contents.as_bytes()).map_err(failed)?;
+        Ok(self.status)
+    }
+
+    /// Whether Claude Code's settings still name trm's hook once the change is made.
+    pub(super) fn still_names_claude_hook(&self) -> bool {
+        let text = match &self.after {
+            Some(after) => after.as_deref(),
+            None => self.before.text.as_deref(),
+        };
+        names(text, CLAUDE_HOOK_NAMES)
+    }
+}
+
+const CLAUDE_HOOK_NAMES: &[&str] = &[CLAUDE_HOOK_FILE, "trm hook claude"];
+
+/// Whether the text holds one of these, where its entries cannot be told apart.
+fn names(text: Option<&str>, words: &[&str]) -> bool {
+    text.is_some_and(|text| words.iter().any(|word| text.contains(word)))
 }
 
 fn agy_hook_entry() -> JsonValue {
@@ -56,116 +166,62 @@ fn agy_hook_entry() -> JsonValue {
     )])
 }
 
-pub(super) enum AgyHookUpdate {
-    Unchanged,
-    Write {
-        root: JsonValue,
-        original: Option<String>,
-    },
-    Remove(String),
-}
+const AGY_HOOK: &str = "trm-rewrite";
 
-impl AgyHookUpdate {
-    pub(super) fn apply(self, path: &Path, dry_run: bool) -> Result<&'static str, String> {
-        match self {
-            Self::Unchanged => Ok("unchanged"),
-            Self::Write { root, original } => {
-                if !dry_run {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-                    }
-                    let contents = root.to_pretty_string(2);
-                    write_unless_changed(path, original.as_deref(), contents.as_bytes())
-                        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-                }
-                Ok(if original.is_some() {
-                    "updated"
-                } else {
-                    "created"
-                })
-            }
-            Self::Remove(original) => {
-                if !dry_run {
-                    // A concurrent edit can still land between this check and deletion.
-                    check_unchanged(path, Some(&original))
-                        .and_then(|()| fs::remove_file(path))
-                        .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
-                }
-                Ok("removed")
-            }
-        }
-    }
-}
-
-pub(super) fn prepare_agy_hook_install(path: &Path) -> Result<AgyHookUpdate, String> {
+pub(super) fn prepare_agy_hook_install(path: &Path) -> Result<SettingsUpdate, String> {
+    let settings = Settings::read(path)?;
+    let mut root = settings.parse(path)?;
+    let Some(entries) = root.as_object_mut() else {
+        return Err(format!("{} root must be a JSON object", path.display()));
+    };
     let entry = agy_hook_entry();
-    if path.exists() {
-        let existing =
-            fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let mut parsed = if existing.trim().is_empty() {
-            JsonValue::Object(Vec::new())
-        } else {
-            JsonParser::parse(&existing)
-                .map_err(|e| format!("cannot parse {}: {e}", path.display()))?
-        };
-        let Some(entries) = parsed.as_object_mut() else {
-            return Err(format!("{} root must be a JSON object", path.display()));
-        };
-        if let Some((_, val)) = entries.iter_mut().find(|(k, _)| k == "trm-rewrite") {
-            if *val == entry {
-                return Ok(AgyHookUpdate::Unchanged);
-            }
-            *val = entry;
-        } else {
-            entries.push(("trm-rewrite".to_string(), entry));
-        }
-        validate_lossless_json(&existing, path)?;
-        Ok(AgyHookUpdate::Write {
-            root: parsed,
-            original: Some(existing),
-        })
-    } else {
-        Ok(AgyHookUpdate::Write {
-            root: JsonValue::Object(vec![("trm-rewrite".to_string(), entry)]),
-            original: None,
-        })
+    match entries.iter_mut().find(|(name, _)| name == AGY_HOOK) {
+        Some((_, current)) if *current == entry => return Ok(settings.unchanged()),
+        Some((_, current)) => *current = entry,
+        None => entries.push((AGY_HOOK.to_string(), entry)),
     }
+    settings.change(&root, path, false)
 }
 
-pub(super) fn prepare_agy_hook_removal(path: &Path) -> Result<AgyHookUpdate, String> {
-    let existing =
-        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let Ok(mut parsed) = JsonParser::parse(&existing) else {
-        return Ok(AgyHookUpdate::Unchanged);
+pub(super) fn prepare_agy_hook_removal(path: &Path) -> Result<SettingsUpdate, String> {
+    let settings = Settings::read(path)?;
+    let mut root = match settings.parse(path) {
+        Ok(root) => root,
+        Err(e) if names(settings.text.as_deref(), &[AGY_HOOK]) => {
+            return Err(format!("{e}{STILL_THERE}"));
+        }
+        Err(_) => return Ok(settings.unchanged()),
     };
-    let Some(entries) = parsed.as_object_mut() else {
-        return Ok(AgyHookUpdate::Unchanged);
-    };
-    let before = entries.len();
-    entries.retain(|(k, _)| k != "trm-rewrite");
-    if entries.len() == before {
-        return Ok(AgyHookUpdate::Unchanged);
+    let entries = root.as_object_mut().map(|entries| {
+        let before = entries.len();
+        entries.retain(|(name, _)| name != AGY_HOOK);
+        entries.len() < before
+    });
+    if entries != Some(true) {
+        return Ok(settings.unchanged());
     }
-    if entries.is_empty() {
-        Ok(AgyHookUpdate::Remove(existing))
-    } else {
-        validate_lossless_json(&existing, path)?;
-        Ok(AgyHookUpdate::Write {
-            root: parsed,
-            original: Some(existing),
-        })
-    }
+    settings
+        .change(&root, path, true)
+        .map_err(|e| format!("{e}{STILL_THERE}"))
+}
+
+const STILL_THERE: &str = "; it still names trm's hook, so take that out by hand";
+
+/// Whether Antigravity's hooks hold the entry `trm install --hook` writes: `None` for no
+/// entry of that name.
+pub(crate) fn agy_hook_current(path: &Path) -> Result<Option<bool>, String> {
+    let root = Settings::read(path)?.parse(path)?;
+    Ok(root.get(AGY_HOOK).map(|entry| *entry == agy_hook_entry()))
+}
+
+fn absolute(script_path: &Path) -> Result<PathBuf, String> {
+    env::current_dir()
+        .map(|dir| dir.join(script_path))
+        .map_err(|e| format!("cannot resolve Claude hook path: {e}"))
 }
 
 fn claude_hook_command(script_path: &Path) -> Result<String, String> {
-    let absolute_path = if script_path.is_absolute() {
-        script_path.to_path_buf()
-    } else {
-        env::current_dir()
-            .map_err(|e| format!("cannot resolve Claude hook path: {e}"))?
-            .join(script_path)
-    };
+    let absolute_path = absolute(script_path)?;
     let script = absolute_path.to_str().ok_or_else(|| {
         format!(
             "Claude hook path is not valid UTF-8: {}",
@@ -188,53 +244,108 @@ fn claude_hook_entry(command: String) -> JsonValue {
     ])
 }
 
-fn claude_bash_group(group: &JsonValue) -> bool {
-    group.get("matcher").and_then(JsonValue::as_str) == Some("Bash")
+/// How a command in Claude Code's settings runs trm's hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookRun {
+    Script,
+    /// `trm hook claude`, without the script
+    Direct,
 }
 
-fn is_trm_claude_handler(handler: &JsonValue, command: &str) -> bool {
-    handler.get("type").and_then(JsonValue::as_str) == Some("command")
-        && handler
-            .get("command")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|value| value == command || value == "~/.claude/hooks/trm-rewrite.sh")
-}
-
-fn prune_trm_claude_handlers(
-    groups: &mut Vec<JsonValue>,
-    command: &str,
-    keep_one: bool,
-) -> (bool, bool) {
-    let mut kept = false;
-    let mut changed = false;
-    groups.retain_mut(|group| {
-        if !claude_bash_group(group) {
-            return true;
+/// Whether this handler is trm's: its script, however the path is written, or `trm` itself.
+fn trm_hook_run(handler: &JsonValue, script: &Path) -> Option<HookRun> {
+    /// Stands for the home folder, the one thing in such a command a shell would expand
+    const HOME: &str = "\u{1}";
+    if handler.get("type").and_then(JsonValue::as_str) != Some("command") {
+        return None;
+    }
+    let mut text = format!(" {}", handler.get("command")?.as_str()?).replace(" ~/", " \u{1}/");
+    // Inside single quotes `$HOME` is a name
+    if !text.contains('\'') {
+        for (written, home) in [
+            ("${HOME}", HOME),
+            ("$HOME/", "\u{1}/"),
+            ("$HOME\"", "\u{1}\""),
+        ] {
+            text = text.replace(written, home);
         }
-        let handlers = &mut group
-            .as_object_mut()
-            .expect("Claude group shape checked above")
-            .iter_mut()
-            .find(|(key, _)| key == "hooks")
-            .expect("Claude group hooks checked above")
-            .1;
-        let handlers = handlers
-            .as_array_mut()
-            .expect("Claude handlers checked above");
-        let before = handlers.len();
-        handlers.retain(|handler| {
-            if !is_trm_claude_handler(handler, command) {
+    }
+    let words = crate::hook::shell_words(&text)?;
+    let path = |word: &str| match word.strip_prefix(HOME) {
+        Some(rest) => Config::home_dir().join(rest.trim_start_matches('/')),
+        None => PathBuf::from(word),
+    };
+    let named = |word: &str, names: &[&str]| {
+        path(word)
+            .file_name()
+            .is_some_and(|name| names.iter().any(|known| name == *known))
+    };
+    match &words[..] {
+        [file] if path(file) == script => Some(HookRun::Script),
+        [shell, file] if named(shell, &["bash", "sh", "zsh"]) && path(file) == script => {
+            Some(HookRun::Script)
+        }
+        [trm, hook, target] if named(trm, &["trm"]) && hook == "hook" && target == "claude" => {
+            Some(HookRun::Direct)
+        }
+        _ => None,
+    }
+}
+
+/// Whether Claude Code is sure to run the hooks of this group for its Bash tool. A matcher
+/// with other characters than these is a regular expression, which is not read here.
+fn covers_bash(group: &JsonValue) -> bool {
+    let Some(matcher) = group.get("matcher") else {
+        return true;
+    };
+    let matcher = matcher.as_str().unwrap_or("?");
+    matches!(matcher, "" | "*")
+        || matcher
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-, |".contains(c))
+            && matcher.split(['|', ',']).any(|tool| tool.trim() == "Bash")
+}
+
+/// Takes trm's handlers out of every `PreToolUse` group, whatever its matcher, but for one
+/// that is sure to run for Bash if `keep_one`. Says whether one was kept, and whether
+/// anything changed. What has another shape than Claude Code reads is passed over.
+fn prune_trm_handlers(root: &mut JsonValue, script: &Path, keep_one: bool) -> (bool, bool) {
+    let (mut kept, mut changed) = (false, false);
+    let Some(settings) = root.as_object_mut() else {
+        return (kept, changed);
+    };
+    settings.retain_mut(|(name, hooks)| {
+        let Some(events) = hooks.as_object_mut().filter(|_| name == "hooks") else {
+            return true;
+        };
+        let events_before = events.len();
+        events.retain_mut(|(name, groups)| {
+            let Some(groups) = groups.as_array_mut().filter(|_| name == "PreToolUse") else {
                 return true;
-            }
-            if keep_one && !kept {
-                kept = true;
-                return true;
-            }
-            false
+            };
+            let groups_before = groups.len();
+            groups.retain_mut(|group| {
+                let covers = covers_bash(group);
+                let Some(handlers) = group
+                    .as_object_mut()
+                    .and_then(|fields| fields.iter_mut().find(|(name, _)| name == "hooks"))
+                    .and_then(|(_, handlers)| handlers.as_array_mut())
+                else {
+                    return true;
+                };
+                let handlers_before = handlers.len();
+                handlers.retain(|handler| {
+                    trm_hook_run(handler, script).is_none()
+                        || keep_one && covers && !std::mem::replace(&mut kept, true)
+                });
+                let removed = handlers.len() < handlers_before;
+                changed |= removed;
+                !removed || !handlers.is_empty()
+            });
+            // Only what trm's own entry leaves empty goes with it
+            keep_one || !groups.is_empty() || groups_before == 0
         });
-        let removed = handlers.len() < before;
-        changed |= removed;
-        !removed || !handlers.is_empty()
+        keep_one || !events.is_empty() || events_before == 0
     });
     (kept, changed)
 }
@@ -334,137 +445,96 @@ fn validate_claude_hook_structure(root: &JsonValue, path: &Path) -> Result<(), S
     Ok(())
 }
 
-pub(super) fn prepare_claude_hook_settings(
+pub(super) fn prepare_claude_hook_install(
     path: &Path,
     script_path: &Path,
-    remove: bool,
-) -> Result<ClaudeSettingsUpdate, String> {
-    let exists = match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
-    };
-    let original = if exists {
-        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
-    } else {
-        String::new()
-    };
-    let mut root = if exists {
-        JsonParser::parse(&original).map_err(|e| format!("cannot parse {}: {e}", path.display()))?
-    } else {
-        JsonValue::Object(Vec::new())
-    };
-    validate_lossless_json(&original, path)?;
+) -> Result<SettingsUpdate, String> {
+    let settings = Settings::read(path)?;
+    let mut root = settings.parse(path)?;
     validate_claude_hook_structure(&root, path)?;
-    let command = claude_hook_command(script_path)?;
-    let mut changed;
-
-    let root_entries = root
-        .as_object_mut()
-        .expect("Claude settings shape checked above");
-    let hooks_index = root_entries.iter().position(|(name, _)| name == "hooks");
-
-    if remove {
-        let Some(hooks_index) = hooks_index else {
-            return Ok(ClaudeSettingsUpdate::unchanged());
-        };
-        let hooks = root_entries[hooks_index]
-            .1
-            .as_object_mut()
-            .expect("Claude hooks shape checked above");
-        let Some(pre_index) = hooks.iter().position(|(name, _)| name == "PreToolUse") else {
-            return Ok(ClaudeSettingsUpdate::unchanged());
-        };
-        let entries = hooks[pre_index]
-            .1
-            .as_array_mut()
-            .expect("Claude PreToolUse shape checked above");
-        (_, changed) = prune_trm_claude_handlers(entries, &command, false);
-        if changed && entries.is_empty() {
-            hooks.remove(pre_index);
-            if hooks.is_empty() {
-                root_entries.remove(hooks_index);
-            }
-        }
-    } else {
-        if hooks_index.is_none() {
-            root_entries.push(("hooks".to_string(), JsonValue::Object(Vec::new())));
-        }
-        let hooks_index = hooks_index.unwrap_or(root_entries.len() - 1);
-        let hooks = root_entries[hooks_index]
-            .1
-            .as_object_mut()
-            .expect("Claude hooks shape checked above");
-        let pre_index = hooks.iter().position(|(name, _)| name == "PreToolUse");
-        if let Some(pre_index) = pre_index {
-            let entries = hooks[pre_index]
-                .1
-                .as_array_mut()
-                .expect("Claude PreToolUse shape checked above");
-            let kept_own;
-            (kept_own, changed) = prune_trm_claude_handlers(entries, &command, true);
-            if !kept_own {
-                entries.push(claude_hook_entry(command));
-                changed = true;
-            }
-        } else {
-            hooks.push((
-                "PreToolUse".to_string(),
-                JsonValue::Array(vec![claude_hook_entry(command)]),
-            ));
-            changed = true;
-        }
+    let entry = claude_hook_entry(claude_hook_command(script_path)?);
+    let (kept, changed) = prune_trm_handlers(&mut root, &absolute(script_path)?, true);
+    if !kept {
+        let groups = root
+            .entry("hooks", JsonValue::Object(Vec::new()))
+            .and_then(|hooks| hooks.entry("PreToolUse", JsonValue::Array(Vec::new())))
+            .and_then(JsonValue::as_array_mut)
+            .ok_or_else(|| format!("cannot add a hook to {}", path.display()))?;
+        groups.push(entry);
     }
-
-    if !changed {
-        return Ok(ClaudeSettingsUpdate::unchanged());
+    if kept && !changed {
+        return Ok(settings.unchanged());
     }
-    Ok(ClaudeSettingsUpdate {
-        original: exists.then_some(original),
-        content: Some(root.to_pretty_string(2).into_bytes()),
-        status: if remove {
-            "removed"
-        } else if exists {
-            "updated"
-        } else {
-            "created"
-        },
-    })
+    settings.change(&root, path, false)
 }
 
-pub(crate) fn claude_hook_configured(
+pub(super) fn prepare_claude_hook_removal(
+    path: &Path,
+    script_path: &Path,
+) -> Result<SettingsUpdate, String> {
+    let settings = Settings::read(path)?;
+    let mut root = match settings.parse(path) {
+        Ok(root) => root,
+        Err(e) if names(settings.text.as_deref(), CLAUDE_HOOK_NAMES) => {
+            return Err(format!("{e}{STILL_THERE}"));
+        }
+        Err(_) => return Ok(settings.unchanged()),
+    };
+    let (_, changed) = prune_trm_handlers(&mut root, &absolute(script_path)?, false);
+    if !changed {
+        return Ok(settings.unchanged());
+    }
+    settings
+        .change(&root, path, true)
+        .map_err(|e| format!("{e}{STILL_THERE}"))
+}
+
+/// What Claude Code's settings say about trm's hook.
+pub(crate) struct ClaudeHook {
+    /// How it runs for the Bash tool, if it is sure to
+    pub(crate) run: Option<HookRun>,
+    /// trm's handler stands in a group with another matcher
+    pub(crate) elsewhere: bool,
+    /// The settings name the hook anywhere
+    pub(crate) named: bool,
+    /// `disableAllHooks` is on
+    pub(crate) disabled: bool,
+}
+
+pub(crate) fn claude_hook_state(
     settings_path: &Path,
     script_path: &Path,
-) -> Result<bool, String> {
-    if !settings_path.exists() {
-        return Ok(false);
-    }
-    let contents = fs::read_to_string(settings_path)
-        .map_err(|e| format!("cannot read {}: {e}", settings_path.display()))?;
-    let root = JsonParser::parse(&contents)
-        .map_err(|e| format!("cannot parse {}: {e}", settings_path.display()))?;
-    validate_lossless_json(&contents, settings_path)?;
+) -> Result<ClaudeHook, String> {
+    let settings = Settings::read(settings_path)?;
+    let root = settings.parse(settings_path)?;
+    validate_lossless_json(settings.text.as_deref().unwrap_or_default(), settings_path)?;
     validate_claude_hook_structure(&root, settings_path)?;
-    let command = claude_hook_command(script_path)?;
-    let hooks = root.get("hooks").and_then(JsonValue::as_object);
-    let entries = hooks
-        .and_then(|fields| fields.iter().find(|(name, _)| name == "PreToolUse"))
-        .and_then(|(_, value)| value.as_array());
-    Ok(entries.is_some_and(|entries| {
-        entries
+    let script = absolute(script_path)?;
+    let mut state = ClaudeHook {
+        run: None,
+        elsewhere: false,
+        named: names(settings.text.as_deref(), CLAUDE_HOOK_NAMES),
+        disabled: root.get("disableAllHooks").and_then(JsonValue::as_bool) == Some(true),
+    };
+    let groups = root
+        .get("hooks")
+        .and_then(|hooks| hooks.get("PreToolUse"))
+        .and_then(JsonValue::as_array);
+    for group in groups.unwrap_or_default() {
+        let handlers = group.get("hooks").and_then(JsonValue::as_array);
+        for run in handlers
+            .unwrap_or_default()
             .iter()
-            .filter(|group| claude_bash_group(group))
-            .any(|group| {
-                group
-                    .get("hooks")
-                    .and_then(JsonValue::as_array)
-                    .is_some_and(|handlers| {
-                        handlers
-                            .iter()
-                            .any(|handler| is_trm_claude_handler(handler, &command))
-                    })
-            })
-    }))
+            .filter_map(|handler| trm_hook_run(handler, &script))
+        {
+            if covers_bash(group) {
+                state.run.get_or_insert(run);
+            } else {
+                state.elsewhere = true;
+            }
+        }
+    }
+    Ok(state)
 }
 
 fn validate_lossless_json(input: &str, path: &Path) -> Result<(), String> {

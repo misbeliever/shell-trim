@@ -1,6 +1,5 @@
 use std::io::{self, Read};
 
-use crate::cli::{is_follow_flag, is_trm_limit};
 use crate::config::Config;
 use crate::json::{JsonParser, JsonValue, json_string};
 use crate::search::is_shortenable_grep;
@@ -10,24 +9,6 @@ pub enum HookTarget {
     Agy,
     Claude,
 }
-
-const PREFIXES: &[&str] = &[
-    "cat ",
-    "head ",
-    "tail ",
-    "sed -n ",
-    "rg ",
-    "grep ",
-    "ls ",
-    "find ",
-    "swift build",
-    "swift test",
-    "swiftc ",
-    "cargo build",
-    "cargo test",
-    "cargo check",
-    "cargo clippy",
-];
 
 pub fn run(target: HookTarget) -> Result<(), String> {
     let mut input = String::new();
@@ -60,32 +41,39 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
             // the same response, which then cost a turn: there, rewrite only what `trm`
             // shortens a lot
             let auto = val.get("permission_mode").and_then(JsonValue::as_str) == Some("auto");
+            // A matcher such as `*` also sends the calls of other tools
+            let bash = val
+                .get("tool_name")
+                .is_none_or(|t| t.as_str() == Some("Bash"));
             let cmd = val
                 .get("tool_input")
                 .and_then(|v| v.get("command"))
-                .and_then(JsonValue::as_str);
-            let rewritten = cmd
-                .and_then(|c| rewrite_parts_with(c, true, claude_functions()))
+                .and_then(certain_text);
+            cmd.filter(|_| bash)
+                .and_then(|c| rewrite_parts_with(c, false, claude_functions()))
                 .filter(|(_, changed)| !auto || changed.iter().any(|c| shortens_a_lot(c)))
-                .map(|(rewritten, _)| rewritten);
-            match rewritten {
-                Some(rewritten) => format!(
-                    "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{{\"command\":{}}}}}}}",
-                    json_string(&rewritten)
-                ),
-                None => String::new(),
-            }
+                .and_then(|(rewritten, _)| claude_input_with(input, &rewritten))
+                .map(|updated| {
+                    format!(
+                        "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{updated}}}}}"
+                    )
+                })
+                .unwrap_or_default()
         }
         HookTarget::Agy => {
-            let cmd = val
-                .get("toolCall")
+            let call = val.get("toolCall");
+            let shell = call
+                .and_then(|v| v.get("name"))
+                .is_none_or(|name| name.as_str() == Some("run_command"));
+            let cmd = call
                 .and_then(|v| v.get("args"))
                 .and_then(|v| v.get("CommandLine"))
-                .and_then(JsonValue::as_str);
-            // Agy prepends a notice whenever a hook overwrites arguments, so leave
-            // zero-savings passthrough commands alone.
+                .and_then(certain_text);
+            // Agy prepends a notice whenever a hook overwrites arguments, so change only what
+            // is sure to be shortened. It merges these keys into the arguments it has
             match cmd
-                .and_then(|c| rewrite_parts_with(c, false, &[]))
+                .filter(|_| shell)
+                .and_then(|c| rewrite_parts_with(c, true, &[]))
                 .map(|(r, _)| r)
             {
                 Some(rewritten) => format!(
@@ -96,6 +84,24 @@ pub(crate) fn render_hook_output(target: HookTarget, input: &str) -> String {
             }
         }
     }
+}
+
+/// The text of a command, unless part of it was no valid Unicode and is lost.
+fn certain_text(command: &JsonValue) -> Option<&str> {
+    command.as_str().filter(|text| !text.contains('\u{fffd}'))
+}
+
+/// The input Claude Code sent, with another command. It replaces the whole input with the
+/// hook's, so the timeout and every other field come back byte for byte.
+fn claude_input_with(hook_input: &str, command: &str) -> Option<String> {
+    let whole = JsonParser::value_span(hook_input, 0, "tool_input")?;
+    let old = JsonParser::value_span(hook_input, whole.start, "command")?;
+    Some(format!(
+        "{}{}{}",
+        &hook_input[whole.start..old.start],
+        json_string(command),
+        &hook_input[old.end..whole.end]
+    ))
 }
 
 /// The names Claude Code's shell defines as functions, which run its own tools: `grep` skips
@@ -112,7 +118,7 @@ pub(crate) fn claude_functions() -> &'static [&'static str] {
 
 /// What the hooks make of a command where every name runs the program on `PATH`.
 pub fn rewrite_shell_command(cmd: &str) -> Option<String> {
-    rewrite_parts_with(cmd, true, &[]).map(|(rewritten, _)| rewritten)
+    rewrite_parts_with(cmd, false, &[]).map(|(rewritten, _)| rewritten)
 }
 
 /// Whether `trm` shortens this rewritten command enough to be worth a turn in Claude Code's
@@ -131,18 +137,20 @@ fn shortens_a_lot(command: &str) -> bool {
         "cargo" => crate::cargo_cmd::filters(args),
         "swift" | "swiftc" => crate::swift::filters(tool, args),
         "git" => matches!(
-            args.first().map(String::as_str),
+            args.get(crate::git_cmd::chdir_prefix_len(args))
+                .map(String::as_str),
             Some("diff" | "show" | "log")
         ),
         _ => false,
     }
 }
 
-/// The rewritten command, and each command in it that was changed. The names in `functions`
-/// stay as written: the agent's shell runs something of its own for them.
+/// The rewritten command, and each command in it that was changed. `surely` leaves out those
+/// `trm` may print as they are. The names in `functions` stay as written: the agent's shell
+/// runs something of its own for them.
 fn rewrite_parts_with(
     cmd: &str,
-    wrap_passthrough: bool,
+    surely: bool,
     functions: &[&str],
 ) -> Option<(String, Vec<String>)> {
     if cmd.is_empty() || cmd.contains('\n') || cmd.contains('`') || cmd.contains("$(") {
@@ -180,8 +188,7 @@ fn rewrite_parts_with(
             .split([' ', '\t'])
             .next()
             .is_some_and(|name| functions.contains(&name));
-        let wrapped =
-            (!function && should_wrap(direct, wrap_passthrough)).then(|| format!("trm {direct}"));
+        let wrapped = (!function && should_wrap(direct, surely)).then(|| format!("trm {direct}"));
         let command = wrapped.as_deref().unwrap_or(s);
         // Where `grep` is the agent's own, `trm grep` also searches the files that one
         // skips, and a limit could cut the real match behind theirs
@@ -379,7 +386,7 @@ fn ends_with_merge(mut rest: impl Iterator<Item = char>) -> bool {
 /// read them. What the shell would expand or treat specially is not: variables,
 /// substitutions, globs, `~`, braces, operators, comments, `!`, and zsh's `=cmd`, `^`, `#`
 /// and `''` inside single quotes (`RC_QUOTES`).
-fn shell_words(text: &str) -> Option<Vec<String>> {
+pub(crate) fn shell_words(text: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut chars = text.chars().peekable();
     loop {
@@ -429,62 +436,41 @@ fn shell_words(text: &str) -> Option<Vec<String>> {
     }
 }
 
-fn should_wrap(seg: &str, wrap_passthrough: bool) -> bool {
-    if seg.is_empty() || seg.starts_with("trm ") {
-        return false;
-    }
-    if !wrap_passthrough
-        && ["cat ", "head ", "tail ", "sed -n "]
-            .iter()
-            .any(|p| seg.starts_with(p))
-    {
-        return false;
-    }
-    if seg == "ls" || seg == "find" {
-        return true;
-    }
-    // The wrapper says which git forms it shortens
-    if let Some(args) = seg.strip_prefix("git ") {
-        // Words the shell could read differently are left alone
-        return shell_words(args).is_some_and(|args| {
-            // `trm` would take its own flags (`--raw`) and not pass them to git
-            !crate::cli::has_trm_flag(&args) && crate::git_cmd::shortens(&args)
-        });
-    }
-    if !PREFIXES.iter().any(|p| seg.starts_with(p)) {
-        return false;
-    }
+/// Whether `trm` shortens what this command prints, by the test each wrapper applies to its
+/// own arguments. What it would only pass on stays as written: that saves nothing, and an
+/// alias such as `cat=bat`, which the shell looks up for the first word alone, may know
+/// options the system's program does not. With `surely`, what depends on the output is left
+/// too.
+fn should_wrap(seg: &str, surely: bool) -> bool {
     // Where an argument would need expanding to know what it becomes, the command stays as
     // written
     let Some(words) = shell_words(seg) else {
         return false;
     };
-    let program = words.first().map(String::as_str);
-    // `trm` would take its own flags (`--raw`) and not pass them to the tool
-    if crate::cli::has_trm_flag(&words) {
+    let [program, args @ ..] = words.as_slice() else {
+        return false;
+    };
+    // A quoted name may still be a function of the shell. `trm` would take its own flags
+    // (`--raw`) and not pass them on
+    if !seg.starts_with(program.as_str()) || crate::cli::has_trm_flag(args) {
         return false;
     }
-    // A native `--max` is grep's own `--max-count`; as `trm grep` it would change meaning
-    if program == Some("grep")
-        && (!is_shortenable_grep(words[1..].iter().map(String::as_str))
-            || words
-                .iter()
-                .take_while(|w| *w != "--")
-                .any(|w| is_trm_limit(w)))
-    {
-        return false;
+    let first = args.first().map(String::as_str);
+    match program.as_str() {
+        "git" => crate::git_cmd::shortens(args),
+        "cargo" => {
+            matches!(first, Some("build" | "test" | "check" | "clippy"))
+                && crate::cargo_cmd::filters(args)
+        }
+        "swift" => crate::swift::filters(program, args),
+        "rg" => crate::search::shortens_rg(args),
+        // A native `--max` is grep's own `--max-count`, which is not on this list either
+        "grep" => !args.is_empty() && is_shortenable_grep(args.iter().map(String::as_str)),
+        "ls" if surely => crate::fs_cmd::shortens_ls(args),
+        "ls" => crate::fs_cmd::may_shorten_ls(args),
+        "find" => crate::fs_cmd::shortens_find(args),
+        _ => false,
     }
-    if program == Some("tail") && words.iter().any(|w| is_follow_flag(w)) {
-        return false;
-    }
-    if program == Some("find")
-        && words
-            .iter()
-            .any(|w| w == "-delete" || w.starts_with("-exec") || w.starts_with("-ok"))
-    {
-        return false;
-    }
-    true
 }
 
 #[cfg(test)]
@@ -494,19 +480,19 @@ mod tests {
     #[test]
     fn rewrites_raw_commands_and_chains_safely() {
         assert_eq!(
-            rewrite_shell_command("cat src/main.rs && cargo test"),
-            Some("trm cat src/main.rs && trm cargo test".to_string())
+            rewrite_shell_command("ls -l src && cargo test"),
+            Some("trm ls -l src && trm cargo test".to_string())
         );
         assert_eq!(
-            rewrite_shell_command("cat \"résumé.txt\" && cargo test"),
-            Some("trm cat \"résumé.txt\" && trm cargo test".to_string())
+            rewrite_shell_command("ls \"résumé\" && cargo test"),
+            Some("trm ls \"résumé\" && trm cargo test".to_string())
         );
         assert_eq!(
             rewrite_shell_command("git show HEAD"),
             Some("trm git show HEAD".to_string())
         );
         assert_eq!(rewrite_shell_command("git show HEAD:src/main.rs"), None);
-        assert_eq!(rewrite_shell_command("cat a.txt | trm"), None);
+        assert_eq!(rewrite_shell_command("ls a | trm"), None);
         assert_eq!(
             rewrite_shell_command("rg \"foo|bar\" src/"),
             Some("trm rg \"foo|bar\" src/".to_string())
@@ -523,36 +509,32 @@ mod tests {
             "cargo check \"--raw\"",
             "swift build --raw",
             "swiftc --raw main.swift",
-            "cat --raw a.rs",
-            "cat '--all' a.rs",
-            "head --no-stats a.rs",
-            "tail --raw -n 5 a.rs",
-            "sed -n 1,5p --no-stats a.rs",
+            "cargo test '--all'",
             "ls --all",
             "find . --raw",
             "rg foo --all",
             "grep foo --raw a.rs",
             // The shell joins, unescapes or expands these into `--raw`
             "cargo test --r''aw --help",
-            "cat --r\"\"aw a.rs",
-            "cat \\--raw a.rs",
+            "git diff --r\"\"aw",
+            "git diff \\--raw",
             "cargo test --r{a,}w",
             "cargo test --ra? --help",
             // A variable could hold `--raw`
-            "cat $F *.rs",
-            "cat \"$F\"",
+            "cargo test $F *.rs",
+            "cargo test \"$F\"",
             // With zsh's extended globs, every name but these
-            "cat ^*.rs",
+            "cargo test ^*.rs",
             // A quoted `--` is not the end of options
             "cargo test \"a -- b\" --raw --help foo*",
-            "cat 'x -- y' --raw z*.rs",
+            "cargo test 'x -- y' --raw z*.rs",
             "grep \"a -- b\" --max 5 foo f",
             // With a file named `--raw`, these globs are it: a POSIX class, an escaped `]`,
             // zsh's `x#` (no `x` or more) and bash's `nocaseglob`
-            "cat --r[[:alpha:]]w file",
-            "cat --r[a\\]]w file",
-            "cat --rx#aw file",
-            "cat --RA? file",
+            "cargo test --r[[:alpha:]]w",
+            "cargo test --r[a\\]]w",
+            "cargo test --rx#aw",
+            "cargo test --RA?",
         ] {
             assert_eq!(rewrite_shell_command(cmd), None, "{cmd}");
         }
@@ -563,7 +545,7 @@ mod tests {
                 "cargo clippy --all-targets",
                 "trm cargo clippy --all-targets",
             ),
-            ("cat -- --raw", "trm cat -- --raw"),
+            ("git diff -- --raw", "trm git diff -- --raw"),
             // Only the command with the joined flag stays as written: it fails as it would
             // have, and the chain stops there
             (
@@ -571,7 +553,7 @@ mod tests {
                 "cargo test --r''aw --help && trm cargo check",
             ),
             // Quotes and escapes that cannot hide a flag
-            ("cat \"a\"b.rs '*'", "trm cat \"a\"b.rs '*'"),
+            ("cargo test \"a\"b '*'", "trm cargo test \"a\"b '*'"),
         ] {
             assert_eq!(
                 rewrite_shell_command(cmd).as_deref(),
@@ -690,18 +672,18 @@ mod tests {
         }
         // Other commands of the line keep what they have
         assert_eq!(
-            rewrite_shell_command("  cat a\u{a0} &&\tgit status \t").as_deref(),
-            Some("  trm cat a\u{a0} &&\ttrm git status \t")
+            rewrite_shell_command("  ls a\u{a0} &&\tgit status \t").as_deref(),
+            Some("  trm ls a\u{a0} &&\ttrm git status \t")
         );
     }
 
     #[test]
     fn rewrites_a_chain_only_when_every_command_is_plain() {
         for (command, rewritten) in [
-            ("cd /r; cat a;ls", "cd /r; trm cat a;trm ls"),
+            ("cd /r; ls -l a;ls", "cd /r; trm ls -l a;trm ls"),
             (
-                "echo ====== ; sed -n 1,5p f;",
-                "echo ====== ; trm sed -n 1,5p f;",
+                "echo ====== ; sed -n 1,5p f; git log;",
+                "echo ====== ; sed -n 1,5p f; trm git log;",
             ),
             ("git status -s; cargo test", "git status -s; trm cargo test"),
             ("cargo test 2>&1", "trm cargo test 2>&1"),
@@ -717,16 +699,16 @@ mod tests {
                 "cargo check 2>&1&&cargo test 2>&1",
                 "trm cargo check 2>&1&&trm cargo test 2>&1",
             ),
-            ("echo a#b; cat f1", "echo a#b; trm cat f1"),
+            ("echo a#b; ls f1", "echo a#b; trm ls f1"),
             (
                 "mkdir -p x && npm ci && cargo test",
                 "mkdir -p x && npm ci && trm cargo test",
             ),
             (
-                "cat 'a;b' && cat 'f(1)'; true",
-                "trm cat 'a;b' && trm cat 'f(1)'; true",
+                "ls 'a;b' && ls 'f(1)'; true",
+                "trm ls 'a;b' && trm ls 'f(1)'; true",
             ),
-            ("echo a\\;b; cat F G.rs", "echo a\\;b; trm cat F G.rs"),
+            ("echo a\\;b; ls F", "echo a\\;b; trm ls F"),
         ] {
             assert_eq!(
                 rewrite_shell_command(command).as_deref(),
@@ -735,32 +717,32 @@ mod tests {
             );
         }
         for command in [
-            "cat a; cat b | head",
-            "cat a; cat b > out",
-            "cat a & cat b; cat c",
-            "case x in x) cat a;; esac",
-            "echo 'cat a; cat b'",
-            "export PATH=/x; cat f",
-            "PATH=/x; cat f",
-            "unset PATH; cat f",
-            "source env.sh; cat f",
-            ". ./env.sh; cat f",
-            "eval x; cat f",
-            "alias cat=x; cat f",
-            "hash -p /bin/echo cat; cat f",
-            "printf -v PATH x; cat f",
-            "cat() { :; }; cat f",
-            "cat () ( : ); cat f",
-            "function cat { :; }; cat f",
-            "if true; then PATH=/x; fi; cat f",
-            "for i in 1; do :; cat f; done",
-            "{ cat f; }",
-            "echo ${v:-a}; cat f",
-            "echo $[PATH=1]; cat f",
-            "echo hi # note; cat f",
+            "ls a; ls b | head",
+            "ls a; ls b > out",
+            "ls a & ls b; ls c",
+            "case x in x) ls a;; esac",
+            "echo 'ls a; ls b'",
+            "export PATH=/x; ls f",
+            "PATH=/x; ls f",
+            "unset PATH; ls f",
+            "source env.sh; ls f",
+            ". ./env.sh; ls f",
+            "eval x; ls f",
+            "alias ls=x; ls f",
+            "hash -p /bin/echo ls; ls f",
+            "printf -v PATH x; ls f",
+            "ls() { :; }; ls f",
+            "ls () ( : ); ls f",
+            "function ls { :; }; ls f",
+            "if true; then PATH=/x; fi; ls f",
+            "for i in 1; do :; ls f; done",
+            "{ ls f; }",
+            "echo ${v:-a}; ls f",
+            "echo $[PATH=1]; ls f",
+            "echo hi # note; ls f",
             "cargo fmt --check 2>&1",
             "cargo run 2>&1",
-            "cat f 2>&1",
+            "ls f 2>&1",
             "cargo test 2>&1 | tail -30",
             "cargo test 2>&1 > out",
             "cargo test 2>&1 &",
@@ -770,14 +752,14 @@ mod tests {
             "cargo test 1>&2",
             "cargo test >&2",
             "/usr/bin/cargo test 2>&1",
-            "cat f 2>&1; cargo test 2>&1",
-            "cat f # note",
-            "true;# cat f",
-            "true && export PATH=/x && cat f",
+            "ls f 2>&1; cargo test 2>&1",
+            "ls f # note",
+            "true;# ls f",
+            "true && export PATH=/x && ls f",
             "export A=1 && cargo test",
             "source env.sh && cargo test",
-            "echo ${v:-a&&cat b}",
-            "cat a & cat b && ls",
+            "echo ${v:-a&&ls b}",
+            "ls a & ls b && ls",
             "./build.sh && cargo test",
         ] {
             assert_eq!(rewrite_shell_command(command), None, "{command}");
@@ -813,9 +795,9 @@ mod tests {
     fn a_long_pattern_is_left_as_written_at_once() {
         // Reading every way 100 stars could spread over a flag took minutes
         let commands = [
-            format!("cat {}x", "*".repeat(100)),
-            format!("cat {}x", "*".repeat(10_000)),
-            format!("cat {}x", "*-".repeat(5_000)),
+            format!("ls {}x", "*".repeat(100)),
+            format!("ls {}x", "*".repeat(10_000)),
+            format!("ls {}x", "*-".repeat(5_000)),
         ];
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -895,14 +877,14 @@ mod tests {
     fn rewrites_pass_the_same_words_in_bash_and_zsh() {
         use std::os::unix::fs::PermissionsExt;
         let rewritten = [
-            "cat a.rs",
-            "cat \"a b.rs\" 'c d.rs'",
-            "cat 'it'\"'\"'s.rs' résumé.txt a\u{a0}b",
-            "cat \"a -- b\" c.rs '*'",
-            "cat -- --raw",
-            "head -n 5 \"src/a b.rs\"",
-            "tail -n 20 a.log",
-            "sed -n 1,5p a.rs",
+            "ls \"a b\"",
+            "git diff \"a b.rs\" 'c d.rs'",
+            "git diff 'it'\"'\"'s.rs' résumé.txt a\u{a0}b",
+            "cargo test \"a -- b\" c.rs '*'",
+            "git diff -- --raw",
+            "git -C src diff",
+            // Only the listing is rewritten
+            "cat a.rs && ls -l",
             "grep -rn \"foo|bar\" src",
             "grep -n \"foo\\|bar\" a.rs",
             "rg 'fn \\w+' src",
@@ -911,24 +893,24 @@ mod tests {
             "cargo test -- --raw",
             "cargo build 2>&1",
             "cd src && cargo clippy -- -D warnings",
-            "echo a\\;b; cat a.rs",
+            "echo a\\;b; ls src",
             "git diff -- \"src/a b.rs\"",
             "git show HEAD",
             "swift build",
             // Only `cargo check` is rewritten: the native `cargo test` keeps its `--raw`
             "cargo test --r''aw --help && cargo check",
         ];
-        let stars = format!("cat {}x", "*".repeat(100));
+        let stars = format!("ls {}x", "*".repeat(100));
         let as_written = [
             // `trm` would take these flags for itself
             "cargo test --raw --help",
             "cargo test --r''aw --help",
             "cargo test \"a -- b\" --raw --help",
             "cargo check \"--raw\"",
-            "cat \\--raw a.rs",
-            "cat --r\"\"aw a.rs",
-            "cat '--all' a.rs",
-            "head --no-stats a.rs",
+            "cargo test \\--raw",
+            "cargo test --r\"\"aw",
+            "cargo test '--all'",
+            "cargo test --no-stats",
             "swift build --raw",
             "ls --all",
             "grep foo --raw a.rs",
@@ -936,20 +918,20 @@ mod tests {
             "git diff --raw",
             // What these become depends on expanding them
             "cargo test \"a -- b\" --raw --help foo*",
-            "cat --r[[:alpha:]]w file",
-            "cat --r[a\\]]w file",
-            "cat --rx#aw file",
-            "cat --RA? file",
+            "cargo test --r[[:alpha:]]w",
+            "cargo test --r[a\\]]w",
+            "cargo test --rx#aw",
+            "cargo test --RA?",
             "cargo test --r{a,}w",
-            "cat \"$F\"",
-            "cat $F a.rs",
-            "cat ~/x",
-            "cat *.rs",
-            "head -n 5 src/*.rs",
+            "ls \"$F\"",
+            "git diff $F a.rs",
+            "ls ~/x",
+            "ls *.rs",
+            "git diff src/*.rs",
             "cargo test -- foo*",
-            "cat ^a",
-            "cat 'a''b'",
-            "cat f#1",
+            "ls ^a",
+            "ls 'a''b'",
+            "ls f#1",
             &stars,
         ];
         let dir = std::env::temp_dir().join(format!("trm_hook_contract_{}", std::process::id()));
@@ -1007,7 +989,8 @@ mod tests {
                         let options = call.iter().take_while(|w| *w != "--");
                         assert!(
                             !crate::cli::has_trm_flag(&call)
-                                && !(call[0] == "grep" && options.clone().any(|w| is_trm_limit(w))),
+                                && !(call[0] == "grep"
+                                    && options.clone().any(|w| w.starts_with("--max"))),
                             "{shell}: {command} -> {through_trm}: trm would take from {call:?}"
                         );
                         call
@@ -1096,6 +1079,22 @@ mod tests {
             "head -20 src/main.rs",
             "tail -20 src/main.rs",
             "sed -n '1,20p' src/main.rs",
+            "swiftc a.swift",
+            "swift build --show-bin-path",
+            "cargo test -- --nocapture",
+            "cargo testfoo",
+            "rg --json foo",
+            "rg -c foo",
+            "rg -l foo",
+            "rg --files",
+            "ls",
+            "ls src",
+            "ls -t",
+            "ls -l a b",
+            "find",
+            "find . -ls",
+            "find . -print",
+            "find . -name x -delete",
         ] {
             assert_eq!(
                 agy(passthrough),
@@ -1142,20 +1141,22 @@ mod tests {
             ("cd src && cargo clippy", Some("cd src && trm cargo clippy")),
             (
                 "cat Cargo.toml && cargo check",
-                Some("trm cat Cargo.toml && trm cargo check"),
+                Some("cat Cargo.toml && trm cargo check"),
             ),
             ("swift test", Some("trm swift test")),
             ("swift build", Some("trm swift build")),
             ("git diff", Some("trm git diff")),
             ("git log", Some("trm git log")),
+            ("git -C src diff", Some("trm git -C src diff")),
+            ("git -C a -C b show", Some("trm git -C a -C b show")),
             ("git show HEAD", Some("trm git show HEAD")),
             // Returned exactly or close to it: not worth the turn other calls would cost
             ("sed -n 1,5p a.rs", None),
             ("cat a.rs", None),
             ("git status", None),
             ("ls -la", None),
-            // Only `cat` would change here
-            ("trm cargo test && cat a.rs", None),
+            // Only `ls` would change here
+            ("trm cargo test && ls -l", None),
             // `trm` would take `--raw` for itself
             ("cargo test --raw --help", None),
             (
@@ -1205,8 +1206,141 @@ mod tests {
             );
         }
         // Each of these is rewritten outside auto mode, so auto mode is what leaves them
-        for cmd in ["sed -n 1,5p a.rs", "cat a.rs", "git status", "ls -la"] {
+        for cmd in ["git status", "ls -la", "ls", "rg foo src"] {
             assert!(!claude("plan", cmd).is_empty(), "{cmd}");
+        }
+    }
+
+    /// Claude Code replaces the whole input with the hook's
+    #[test]
+    fn claude_gets_every_other_field_back_byte_for_byte() {
+        for (before, after) in [
+            ("", ""),
+            (r#""timeout":600000,"run_in_background":true,"#, ""),
+            ("", r#","dangerouslyDisableSandbox":true,"description":"x""#),
+            // As written, whatever it is
+            (
+                r#" "n" : [1.0, 1e3, 12345678901234567890, "\ud800 \u00e9\/"] ,"#,
+                r#" , "command2":{"command":"cargo test"} "#,
+            ),
+        ] {
+            for (command, rewritten) in [
+                (r#""cargo test""#, r#""trm cargo test""#),
+                (
+                    r#""\u0063argo test \"a\/b\"""#,
+                    r#""trm cargo test \"a/b\"""#,
+                ),
+            ] {
+                let input = |c: &str| format!("{{{before}\"command\":{c}{after}}}");
+                assert_eq!(
+                    render_hook_output(
+                        HookTarget::Claude,
+                        &format!(
+                            "{{\"tool_name\":\"Bash\",\"tool_input\": {} ,\"cwd\":\"/\"}}",
+                            input(command)
+                        )
+                    ),
+                    format!(
+                        "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{}}}}}",
+                        input(rewritten)
+                    )
+                );
+            }
+        }
+        // What cannot be given back as it was sent stays as it is
+        for input in [
+            r#"{"tool_input":{"command":"cargo test","command":"cargo test"}}"#,
+            r#"{"tool_input":{"command":"cargo test"},"tool_input":{"command":"cargo test"}}"#,
+            r#"{"tool_input":{"command":"cargo test '\ud800'"}}"#,
+        ] {
+            assert_eq!(render_hook_output(HookTarget::Claude, input), "", "{input}");
+        }
+    }
+
+    #[test]
+    fn only_the_shell_tools_are_rewritten() {
+        for (tool, rewritten) in [("Bash", true), ("mcp__ssh__run", false), ("Bash2", false)] {
+            let input =
+                format!(r#"{{"tool_name":"{tool}","tool_input":{{"command":"cargo test"}}}}"#);
+            let out = render_hook_output(HookTarget::Claude, &input);
+            assert_eq!(!out.is_empty(), rewritten, "{tool}: {out}");
+        }
+        for (tool, rewritten) in [("run_command", true), ("other", false)] {
+            let input = format!(
+                r#"{{"toolCall":{{"name":"{tool}","args":{{"CommandLine":"cargo test"}}}}}}"#
+            );
+            let out = render_hook_output(HookTarget::Agy, &input);
+            assert_eq!(out.contains("overwrite"), rewritten, "{tool}: {out}");
+        }
+    }
+
+    /// A rewrite of what `trm` only passes on saves nothing. It can break a command: an alias
+    /// such as `ls=eza` or `cat=bat` no longer applies after `trm`
+    #[test]
+    fn leaves_what_trm_would_only_pass_on() {
+        for command in [
+            "cat a.rs",
+            "cat -r 1:2 a.rs",
+            "cat '~/a.rs'",
+            "head -n1 '~/a.rs'",
+            "tail -n1 \\~/a.rs",
+            "sed -n 1p '~/a.rs'",
+            "ls --tree -L 1 src",
+            "ls -l --git src",
+            "ls -t",
+            "ls a b",
+            "rg",
+            "rg --help",
+            "rg -h",
+            "rg --version",
+            "rg --json foo",
+            "rg -c foo",
+            "rg -o foo",
+            "rg --files",
+            "rg -l foo",
+            "rg -n",
+            // Options only `trm rg` has
+            "rg --max 5 foo .",
+            "rg --max=5 foo .",
+            "rg --max-chars 40 foo",
+            "rg --per-file 2 foo",
+            "rg --per-file=2 foo",
+            "rg --block foo",
+            "rg foo --no-block",
+            "rg --all foo",
+            "find",
+            "find . -ls",
+            "find . -exec rm x ';'",
+            "cargo test -- --nocapture",
+            "cargo testfoo",
+            "cargo fmt --check",
+            "cargo",
+            "swiftc a.swift",
+            "swift build --show-bin-path",
+            "swift testfoo",
+            "\"ls\" -l",
+            "g'it' status",
+        ] {
+            assert_eq!(rewrite_shell_command(command), None, "{command}");
+        }
+        for command in [
+            "ls",
+            "ls -la src",
+            "ls -1",
+            "find . -name x",
+            "rg foo",
+            "rg -n --hidden -g '*.rs' foo src",
+            // These are the pattern, not options
+            "rg -e --max src",
+            "rg -- --help",
+            "cargo test foo",
+            "swift test",
+        ] {
+            assert_eq!(
+                rewrite_shell_command(command),
+                Some(format!("trm {command}")),
+                "{command}"
+            );
         }
     }
 
