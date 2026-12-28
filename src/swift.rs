@@ -112,41 +112,69 @@ struct SwiftFilter {
     /// SwiftPM resolves dependencies before it builds: after that a `Fetching <path>`
     /// line is the program's own
     building: bool,
+    /// The tests have begun, so SwiftPM has built everything: a `[2/5] …` line is a test's
+    testing: bool,
+    /// The last `[3/11] Testing …` of `--parallel`, which names each XCTest test once it is
+    /// done and prints no total
+    parallel: Option<(usize, usize)>,
     passed: usize,
     /// The total of each XCTest run: there is one for every test target
     totals: Vec<String>,
-    /// The outermost suite has just ended, so the total of the run comes next
-    ended: bool,
+    /// A suite has just ended, so its total comes next, and whether it is the outermost one,
+    /// whose total is that of the run
+    ended: Option<bool>,
     /// The last total of any suite, for output without an outermost one
     last_total: Option<String>,
     xctest: Runs,
     swift_testing: Runs,
 }
 
-/// The runs of a test framework. A test that ends its whole program leaves a run without a
-/// total, in the output of all others: only the sums tell how many tests are in none.
+/// The runs of a test framework that have begun and have no total so far: a test that ends
+/// its whole program leaves none.
 #[derive(Default)]
 struct Runs {
-    begun: usize,
-    ended: usize,
-    /// The tests that began
-    tests: usize,
-    /// Those in a total
-    counted: usize,
+    any: bool,
+    open: Vec<Began>,
+}
+
+/// The tests of a run so far.
+#[derive(Default)]
+struct Began {
+    started: usize,
+    /// Swift Testing counts these in its total, but they never start
+    skipped: usize,
 }
 
 impl Runs {
+    fn begin(&mut self) {
+        self.any = true;
+        self.open.push(Began::default());
+    }
+
     fn end(&mut self, tests: usize) {
-        self.ended += 1;
-        self.counted += tests;
+        // A test can start another run. The total then tells which of the two has ended
+        let same = |run: &Began| run.started + run.skipped == tests;
+        let at = self.open.iter().rposition(same);
+        if let Some(at) = at.or(self.open.len().checked_sub(1)) {
+            self.open.remove(at);
+        }
     }
 
     /// `4 XCTest tests began in a run without a total`.
     fn without_total(&self, framework: &str) -> Option<String> {
-        let tests = self.tests.saturating_sub(self.counted);
-        let plural = if tests == 1 { "" } else { "s" };
-        (self.begun > self.ended && tests > 0)
-            .then(|| format!("  {tests} {framework} test{plural} began in a run without a total\n"))
+        let runs = self.open.len();
+        let tests: usize = self.open.iter().map(|run| run.started).sum();
+        let (plural, what) = match (tests, runs) {
+            (_, 0) => return None,
+            (0, 1) => return Some(format!("  a run of {framework} has no total\n")),
+            (0, _) => return Some(format!("  {runs} runs of {framework} have no total\n")),
+            (1, _) => ("", "a run"),
+            (_, 1) => ("s", "a run"),
+            _ => ("s", "runs"),
+        };
+        Some(format!(
+            "  {tests} {framework} test{plural} began in {what} without a total\n"
+        ))
     }
 }
 
@@ -161,7 +189,15 @@ fn number_after<'a>(line: &'a str, before: &str) -> Option<(usize, &'a str)> {
 /// The tests in the total of an XCTest suite: `Executed 4 tests, with 0 failures …`.
 fn executed(line: &str) -> Option<usize> {
     let (tests, rest) = number_after(line, "Executed ")?;
-    (rest.starts_with(" test, with ") || rest.starts_with(" tests, with ")).then_some(tests)
+    let with = rest.starts_with(" test, with ") || rest.starts_with(" tests, with ");
+    (with && rest.contains(" unexpected) in ") && rest.ends_with(" seconds")).then_some(tests)
+}
+
+/// `[3/11] Testing DemoTests.T/testA`: how many tests are done, and how many there are.
+fn parallel_step(line: &str) -> Option<(usize, usize)> {
+    let (done, rest) = number_after(line.strip_prefix('[')?, "")?;
+    let (all, rest) = number_after(rest.strip_prefix('/')?, "")?;
+    rest.starts_with("] Testing ").then_some((done, all))
 }
 
 impl SwiftFilter {
@@ -174,26 +210,49 @@ impl SwiftFilter {
 
     /// Counts the runs and their tests, wherever their lines begin.
     fn count(&mut self, line: &str) {
-        for suite in ["All tests", "Selected tests"] {
-            if let Some((_, event)) = line.split_once(&format!("Test Suite '{suite}' ")) {
-                self.xctest.begun += usize::from(event.starts_with("started at "));
-                self.ended |= event.starts_with("passed at ") || event.starts_with("failed at ");
+        if let Some((_, suite)) = line.split_once("Test Suite '") {
+            let whole = ["All tests' ", "Selected tests' "]
+                .iter()
+                .find_map(|name| suite.strip_prefix(name));
+            if whole.is_some_and(|event| event.starts_with("started at ")) {
+                self.testing = true;
+                self.xctest.begin();
+            }
+            if suite.contains("' passed at ") || suite.contains("' failed at ") {
+                self.ended = Some(whole.is_some());
             }
         }
-        if let Some((_, case)) = line.split_once("Test Case '") {
-            let began = case.ends_with("' started.") || case.contains("' started at ");
-            self.xctest.tests += usize::from(began);
+        if let Some((_, case)) = line.split_once("Test Case '")
+            && (case.ends_with("' started.") || case.contains("' started at "))
+        {
+            self.testing = true;
+            if let Some(run) = self.xctest.open.last_mut() {
+                run.started += 1;
+            }
         }
+        let testing = &mut self.swift_testing;
         if let Some((_, event)) = line.split_once("\u{25C7} Test ") {
-            self.swift_testing.begun += usize::from(event == "run started.");
-            let began = event.ends_with(" started.") && !event.starts_with("run started");
+            if event == "run started." {
+                self.testing = true;
+                testing.begin();
             // One test can have several cases
-            self.swift_testing.tests += usize::from(began && !event.starts_with("case "));
+            } else if event.ends_with(" started.")
+                && !event.starts_with("case ")
+                && let Some(run) = testing.open.last_mut()
+            {
+                run.started += 1;
+            }
+        }
+        if let Some((_, event)) = line.split_once("\u{279C} Test ")
+            && (event.ends_with(" skipped.") || event.contains(" skipped: "))
+            && let Some(run) = testing.open.last_mut()
+        {
+            run.skipped += 1;
         }
         if let Some((tests, rest)) = number_after(line, " Test run with ")
             && (rest.contains(" passed after ") || rest.contains(" failed after "))
         {
-            self.swift_testing.end(tests);
+            testing.end(tests);
         }
     }
 }
@@ -202,11 +261,14 @@ impl Filter for SwiftFilter {
     fn line(&mut self, _stderr: bool, line: &str) -> Keep {
         if self.test {
             self.count(line.trim());
-            if let Some(tests) = executed(line) {
+            // Only right after the end of a suite: a test can print such a line too
+            if let Some(tests) = executed(line.trim_end())
+                && let Some(whole) = self.ended.take()
+            {
                 // After other text the line is shown as it is
                 let own = line.trim().starts_with("Executed ");
                 let total = own.then(|| format!("{}\n", line.trim()));
-                if std::mem::take(&mut self.ended) {
+                if whole {
                     self.xctest.end(tests);
                     self.totals.extend(total);
                 } else {
@@ -279,7 +341,10 @@ impl Filter for SwiftFilter {
         let progress = margin && is_build_noise(trimmed);
         self.building |= progress;
         let resolving = margin && !self.building && is_resolution_line(trimmed);
-        let noise = progress || resolving || margin && self.test && complete;
+        let noise = (progress || resolving || margin && self.test && complete) && !self.testing;
+        if noise && self.test {
+            self.parallel = parallel_step(trimmed).or(self.parallel);
+        }
         if noise { Keep::Progress } else { Keep::Show }
     }
 
@@ -291,7 +356,13 @@ impl Filter for SwiftFilter {
         }
         self.totals.dedup_by(|a, b| !some(a) && !some(b));
         let mut summary = self.totals.concat();
-        if self.xctest.begun == 0 {
+        if let Some((done, all)) = self.parallel {
+            summary.insert_str(
+                0,
+                &format!("{done} of {all} XCTest tests ran in parallel\n"),
+            );
+        }
+        if !self.xctest.any {
             summary.extend(self.last_total.take());
         }
         summary.extend(self.xctest.without_total("XCTest"));
@@ -302,11 +373,8 @@ impl Filter for SwiftFilter {
         if !self.test || !success || shown_stdout {
             return None;
         }
-        Some(if self.passed > 0 {
-            format!("All {} tests passed.\n", self.passed)
-        } else {
-            "Tests passed.\n".to_string()
-        })
+        // Without any, the name given to `--filter` matched no test: SwiftPM says so on stderr
+        (self.passed > 0).then(|| format!("All {} tests passed.\n", self.passed))
     }
 }
 
@@ -485,6 +553,9 @@ Fetching /api/v1/users/42
         let testing = "◇ Test run started.\n◇ Test one() started.\n◇ Test two() started.\n✔ Test one() passed after 0.001 seconds.\n";
         let ended =
             "✘ Test run with 2 tests in 0 suites failed after 0.001 seconds with 1 issue.\n";
+        let skipped =
+            "➜ Suite Off skipped.\n➜ Test c() skipped.\n➜ Test d(_:) skipped: \"later\"\n";
+        let theirs = "[2/5] connecting\nExecuted 5 tests, with 2 failures in my runner\nExecuted 5 tests, with 0 failures (0 unexpected) in 0.001 (0.001) seconds\nBuild complete!\nBuilding for debugging...\n";
         let (two, four) = (executed(2) + "\n", executed(4) + "\n");
         let none = start("All tests") + &end("All tests", &executed(0));
         let no_total = "  4 XCTest tests began in a run without a total\n";
@@ -547,7 +618,62 @@ Fetching /api/v1/users/42
                 format!("{testing}{testing}{}", ended.replace('✘', "✔") + ended),
                 ended.replace('✘', "✔") + ended,
             ),
-            (start("All tests"), String::new()),
+            (
+                start("All tests"),
+                "  a run of XCTest has no total\n".to_string(),
+            ),
+            // `exit(0)` before the first test: nothing else tells it from a run that passed
+            (
+                format!("{whole}{}{}", start("All tests"), start("All tests")),
+                format!("{four}  2 runs of XCTest have no total\n"),
+            ),
+            (
+                format!("{testing}{ended}\u{25C7} Test run started.\n"),
+                format!("{ended}  a run of Swift Testing has no total\n"),
+            ),
+            (
+                format!("{cut}{cut}"),
+                "  8 XCTest tests began in runs without a total\n".to_string(),
+            ),
+            // Skipped tests are in a total, but never begin
+            (
+                format!(
+                    "{testing}{skipped}{}{testing}",
+                    ended.replace("2 tests", "4 tests")
+                ),
+                format!(
+                    "{skipped}{}  2 Swift Testing tests began in a run without a total\n",
+                    ended.replace("2 tests", "4 tests")
+                ),
+            ),
+            (
+                format!("{testing}{skipped}{testing}{ended}"),
+                format!("{skipped}{ended}  2 Swift Testing tests began in a run without a total\n"),
+            ),
+            // A test can start another run, which is cut off: the total is that of its own
+            (
+                format!("{testing}\u{25C7} Test run started.\n\u{25C7} Test x() started.\n{ended}"),
+                format!("{ended}  1 Swift Testing test began in a run without a total\n"),
+            ),
+            (
+                format!(
+                    "{testing}{skipped}\u{25C7} Test run started.\n\u{25C7} Test x() started.\n{}",
+                    ended.replace("2 tests", "4 tests")
+                ),
+                format!(
+                    "{skipped}{}  1 Swift Testing test began in a run without a total\n",
+                    ended.replace("2 tests", "4 tests")
+                ),
+            ),
+            // What a test prints is no total and no progress, however it looks
+            (
+                whole.replacen("Test Case", &format!("{theirs}Test Case"), 1),
+                format!("{theirs}{four}"),
+            ),
+            (
+                format!("{testing}{theirs}{ended}"),
+                format!("{theirs}{ended}"),
+            ),
             (
                 whole.replace("\t Executed", "log Executed"),
                 format!("log {two}log {two}log {four}log {four}"),
@@ -573,5 +699,47 @@ Fetching /api/v1/users/42
             let out = filtered(&mut SwiftFilter::new(true), &[(false, &raw)], false);
             assert_eq!(out, expected, "{raw}");
         }
+    }
+
+    /// `--parallel` names each XCTest test when it is done, and prints no total.
+    #[test]
+    fn tests_run_in_parallel_are_counted() {
+        let run =
+            |raw: &str, success| filtered(&mut SwiftFilter::new(true), &[(false, raw)], success);
+        let raw = "[4/5] Linking Demo\nBuild complete! (2.52 sec)\n[1/3] Testing D.T/testA\n[2/3] Testing D.T/testB\n[3/3] Testing D.T/testC\n";
+        let none = "\u{25C7} Test run started.\n\u{2714} Test run with 0 tests in 0 suites passed after 0.001 seconds.\n";
+        let shown = none.lines().last().unwrap();
+        assert_eq!(
+            run(&format!("{raw}{none}"), true),
+            format!("{shown}\n3 of 3 XCTest tests ran in parallel\n")
+        );
+        assert_eq!(run(raw, true), "3 of 3 XCTest tests ran in parallel\n");
+        // What SwiftPM wrote to the other stream can arrive in between
+        let pieces = [(false, raw), (true, "Build complete! (2.52 sec)\n")];
+        assert_eq!(
+            filtered(&mut SwiftFilter::new(true), &pieces, true),
+            "3 of 3 XCTest tests ran in parallel\n"
+        );
+        // A failing test's own run follows, with a total for that test alone
+        let failed = "Test Suite 'Selected tests' started at 2026-12-28 11:06:33.011.\nTest Case '-[D.T testB]' started.\nA.swift:6: error: -[D.T testB] : failed - boom\nTest Case '-[D.T testB]' failed (0.391 seconds).\nTest Suite 'Selected tests' failed at 2026-12-28 11:06:33.408.\n\t Executed 1 test, with 1 failure (0 unexpected) in 0.391 (0.396) seconds\n";
+        let out = run(&format!("{raw}{failed}"), false);
+        assert!(out.contains("failed - boom"), "{out}");
+        assert!(
+            out.ends_with("3 of 3 XCTest tests ran in parallel\nExecuted 1 test, with 1 failure (0 unexpected) in 0.391 (0.396) seconds\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn no_test_that_ran_is_not_called_a_pass() {
+        // The name given to `--filter` matched nothing, which SwiftPM says on stderr
+        let pieces = [
+            (true, "[4/5] Linking Demo\nBuild complete! (2.52 sec)\n"),
+            (true, "warning: No matching test cases were run\n"),
+        ];
+        assert_eq!(
+            filtered(&mut SwiftFilter::new(true), &pieces, true),
+            "warning: No matching test cases were run\n"
+        );
     }
 }

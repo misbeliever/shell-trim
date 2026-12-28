@@ -35,7 +35,7 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
         }
         let raw = lines[i];
         let trimmed = raw.trim();
-        let indent = raw.len() - raw.trim_start().len();
+        let indent = indent(raw);
 
         if indent == 0 && (trimmed.starts_with("import ") || trimmed.starts_with("from ")) {
             if import_start.is_none() {
@@ -63,8 +63,7 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
                     j += 1;
                     continue;
                 }
-                let j_indent = lines[j].len() - lines[j].trim_start().len();
-                if j_indent <= indent {
+                if self::indent(lines[j]) <= indent {
                     break;
                 }
                 end = statement_end(j);
@@ -84,6 +83,12 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
 
     flush_imports(&mut out, &mut import_start, import_end, &mut import_count);
     out
+}
+
+/// The indentation of a line. Python counts it from the last form feed.
+fn indent(line: &str) -> usize {
+    let space = &line[..line.len() - line.trim_start().len()];
+    space.len() - space.rfind('\x0c').map_or(0, |at| at + 1)
 }
 
 /// A line that Git puts at the margin around the two sides of a conflict.
@@ -111,6 +116,11 @@ struct Statement {
     brackets: usize,
     /// The line before ended in `\`
     escaped: bool,
+    /// Three quotes in a field begin another string, as Python 3.12 allows, though the
+    /// string around the field began with the same
+    nests: bool,
+    /// Such quotes were read
+    unsure: bool,
 }
 
 impl Statement {
@@ -204,29 +214,52 @@ impl Statement {
         }
     }
 
-    /// Three quotes in a field end the string the field is in, if it began with the same: a
-    /// `}` is missing, as while a file is edited. Python 3.12 allows them to begin another
-    /// string there, but then they come in pairs and the end is the same.
+    /// Three quotes in a field end the string the field is in, if it began with the same and
+    /// this statement does not nest them: a `}` is missing, as while a file is edited.
     fn end_long(&mut self, quote: u8) -> bool {
         let same =
             |open: &Open| matches!(open, Open::Text { quote: q, long: true, .. } if *q == quote);
         let at = self.open.iter().rposition(same);
+        self.unsure |= at.is_some();
+        if self.nests {
+            return false;
+        }
         self.open.truncate(at.unwrap_or(self.open.len()));
         at.is_some()
     }
+}
+
+/// Whether the statement that begins with `lines` is whole if three quotes in a field begin
+/// another string: it comes to an end, and nothing is defined in a field.
+fn nests(lines: &[&str]) -> bool {
+    let mut scan = Statement {
+        nests: true,
+        ..Statement::default()
+    };
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 && scan.open.len() > 1 && defines(line) {
+            return false;
+        }
+        scan.line(line);
+        if !scan.goes_on() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the line begins a function or class, if it is code.
+fn defines(line: &str) -> bool {
+    let line = line.trim_start();
+    ["def ", "class ", "async def "]
+        .iter()
+        .any(|word| line.starts_with(word))
 }
 
 /// For each line: whether it goes on with the statement of the line before it, inside a
 /// string or brackets or after a `\`. Its indentation then means nothing, and its first
 /// word is no keyword.
 fn continued_lines(lines: &[&str]) -> Vec<bool> {
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let defines = |line: &str| {
-        let line = line.trim_start();
-        ["def ", "class ", "async def "]
-            .iter()
-            .any(|word| line.starts_with(word))
-    };
     // `@name`: a decorator, as far as the statement before it is known to be broken
     let decorates = |line: &str| {
         let name = line.trim_start().strip_prefix('@');
@@ -247,6 +280,8 @@ fn continued_lines(lines: &[&str]) -> Vec<bool> {
     let mut start = 0;
     // Up to this line, one indented no further than its statement begins another
     let mut broken = 0;
+    // A statement did not end with such strings in it, so the file is broken or older
+    let mut never_nests = false;
     let mut i = 0;
     loop {
         // No definition stands in brackets, and no file ends in them: one was left open, as
@@ -283,6 +318,19 @@ fn continued_lines(lines: &[&str]) -> Vec<bool> {
             start = i;
         }
         scan.line(line);
+        if std::mem::take(&mut scan.unsure) && !scan.nests && !never_nests {
+            if nests(&lines[start..]) {
+                // Read the statement again, now that its strings are known to nest
+                scan = Statement {
+                    nests: true,
+                    ..Statement::default()
+                };
+                i = start;
+                continue;
+            }
+            never_nests = true;
+        }
+        scan.nests &= scan.goes_on();
         i += 1;
     }
 }
@@ -315,7 +363,7 @@ fn find_python_decorator_start(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let indent = line.len() - line.trim_start().len();
+        let indent = indent(line);
         if !trimmed.starts_with('@') || indent != decl_indent {
             break;
         }

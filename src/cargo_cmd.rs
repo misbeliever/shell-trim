@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, ExitCode};
 
@@ -190,11 +191,9 @@ struct CargoFilter {
     in_build_output: bool,
     saw_result: bool,
     counts: Counts,
-    /// How many runs have begun without a result line so far: a test can start another run,
-    /// and one that ends its whole program leaves none
-    open: usize,
-    /// The passed and ignored tests that libtest named, for the runs without a result
-    named: Counts,
+    /// The runs that have begun and have no result line so far: a test can start another
+    /// run, and one that ends its whole program leaves none
+    open: Vec<Run>,
     /// How many tests were ignored for each reason given
     reasons: BTreeMap<String, usize>,
 }
@@ -207,6 +206,27 @@ struct Counts {
     ignored: usize,
     measured: usize,
     filtered: usize,
+}
+
+impl Counts {
+    /// The tests of the run: `running N tests` said how many.
+    fn tests(&self) -> usize {
+        self.passed + self.failed + self.ignored + self.measured
+    }
+}
+
+/// A run that `running N tests` began.
+#[derive(Default)]
+struct Run {
+    tests: usize,
+    /// The passed and ignored tests whose lines are hidden
+    passed: usize,
+    ignored: usize,
+    /// Results of another number of tests: a test can print one, and another harness can
+    /// count differently. They are shown, and count only if the run gets none of its own
+    others: Vec<Counts>,
+    /// Cargo has gone on to another program: what follows is not from this run
+    past: bool,
 }
 
 /// The part of libtest's output that starts with `failures:`: what each failing test
@@ -251,9 +271,6 @@ impl Failures {
 impl CargoFilter {
     fn count(&mut self, counts: Counts) {
         self.saw_result = true;
-        // A run of no tests was not counted
-        let any = counts.passed + counts.failed + counts.ignored + counts.measured > 0;
-        self.open -= usize::from(any && self.open > 0);
         self.counts.passed += counts.passed;
         self.counts.failed += counts.failed;
         self.counts.ignored += counts.ignored;
@@ -261,24 +278,88 @@ impl CargoFilter {
         self.counts.filtered += counts.filtered;
     }
 
-    /// `without a "test result" line: 2 passed; 1 ignored`, for the tests that were named and
-    /// are in no total: their lines are hidden. Which run they are from is not known, as a
-    /// test can start one that is cut off.
-    fn without_result(&self) -> Option<String> {
-        let counts: Vec<String> = [
-            (self.named.passed, self.counts.passed, "passed"),
-            (self.named.ignored, self.counts.ignored, "ignored"),
-        ]
-        .iter()
-        .filter(|(named, told, _)| named > told)
-        .map(|(named, told, what)| format!("{} {what}", named - told))
-        .collect();
-        if !counts.is_empty() {
-            let counts = counts.join("; ");
-            return Some(format!("  without a \"test result\" line: {counts}\n"));
+    /// Takes a result line. `false` if it is not known to be that of a run.
+    fn result(&mut self, counts: Counts) -> bool {
+        let tests = counts.tests();
+        let last = |past: bool| {
+            let same = |run: &Run| run.tests == tests && run.past == past;
+            self.open.iter().rposition(same)
+        };
+        // A test that runs Cargo prints the start of other programs too, so a run can end
+        // after them
+        if let Some(at) = last(false).or_else(|| last(true)) {
+            let run = self.open.remove(at);
+            // Its tests that end after a run they started was cut off were taken for those
+            // of that run
+            let mut passed = counts.passed.saturating_sub(run.passed);
+            let mut ignored = counts.ignored.saturating_sub(run.ignored);
+            for inner in &mut self.open[at..] {
+                let own = (passed.min(inner.passed), ignored.min(inner.ignored));
+                (passed, ignored) = (passed - own.0, ignored - own.1);
+                (inner.passed, inner.ignored) = (inner.passed - own.0, inner.ignored - own.1);
+            }
+        } else if tests > 0
+            && let Some(run) = self.open.iter_mut().rfind(|run| !run.past)
+        {
+            run.others.push(counts);
+            return false;
         }
-        let none = self.open > 0 && !self.saw_result;
-        none.then(|| "  no \"test result\" line\n".to_string())
+        self.count(counts);
+        true
+    }
+
+    /// Counts hidden tests for the run they are from. `false` if there is none they can be
+    /// from: a program printed the line itself.
+    fn named(&mut self, passed: usize, ignored: usize) -> bool {
+        let room =
+            |run: &&mut Run| !run.past && run.passed + run.ignored + passed + ignored <= run.tests;
+        let run = self.open.iter_mut().rfind(room);
+        run.map(|run| {
+            run.passed += passed;
+            run.ignored += ignored;
+        })
+        .is_some()
+    }
+
+    /// `a run of 4 tests has no "test result" line: 2 passed; 1 ignored`, for the runs that
+    /// were cut off: the lines of those tests are hidden.
+    fn without_result(&mut self) -> Option<String> {
+        let mut cut = Vec::new();
+        for run in std::mem::take(&mut self.open) {
+            let own = |c: &Counts| c.passed >= run.passed && c.ignored >= run.ignored;
+            if run.tests > 0 && !run.others.iter().any(own) {
+                cut.push((run.tests, run.passed, run.ignored));
+            }
+            run.others.iter().for_each(|&counts| self.count(counts));
+        }
+        let (tests, passed, ignored) = cut.iter().fold((0, 0, 0), |sum, run| {
+            (sum.0 + run.0, sum.1 + run.1, sum.2 + run.2)
+        });
+        let plural = if tests == 1 { "" } else { "s" };
+        let mut line = match cut.len() {
+            0 => return None,
+            1 => format!("  a run of {tests} test{plural} has no \"test result\" line"),
+            runs => format!("  {runs} runs with {tests} tests have no \"test result\" line"),
+        };
+        let counts: Vec<String> = [(passed, "passed"), (ignored, "ignored")]
+            .iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, what)| format!("{count} {what}"))
+            .collect();
+        if !counts.is_empty() {
+            line.push_str(&format!(": {}", counts.join("; ")));
+        }
+        line.push('\n');
+        Some(line)
+    }
+
+    /// Cargo's line for the next program it runs ends the runs of the one before. Only from
+    /// one pipe is the order of the two streams known.
+    fn next_program(&mut self, status: &str) {
+        let status = status.trim_start();
+        if self.merged && (status.starts_with("Running ") || status.starts_with("Doc-tests ")) {
+            self.open.iter_mut().for_each(|run| run.past = true);
+        }
     }
 
     fn new(test: bool) -> Self {
@@ -291,6 +372,8 @@ impl CargoFilter {
 
 impl Filter for CargoFilter {
     fn line(&mut self, stderr: bool, line: &str) -> Keep {
+        let raw = line;
+        let line = &*uncolored(raw);
         let trimmed = line.trim();
         if stderr || self.merged {
             // Every line of a build script's output is its own, however it looks: a
@@ -314,6 +397,9 @@ impl Filter for CargoFilter {
             }
             // `Finished` ends a build's output, but `cargo test` goes on to its tests
             let finished = trimmed.starts_with("Finished ");
+            if status {
+                self.next_program(line);
+            }
             return if status && (self.test || !finished) {
                 Keep::Progress
             } else {
@@ -330,8 +416,21 @@ impl Filter for CargoFilter {
             && self.failures.as_ref().is_none_or(Failures::end)
         {
             self.failures = None;
-            self.count(counts);
-            return Keep::Progress;
+            let known = self.result(counts);
+            return if known { Keep::Progress } else { Keep::Show };
+        }
+        let running = trimmed
+            .strip_prefix("running ")
+            .and_then(|rest| rest.strip_suffix(" tests").or(rest.strip_suffix(" test")))
+            .and_then(|tests| tests.parse::<usize>().ok());
+        // Also after a `failures:` that a program printed before it was cut off
+        if let Some(tests) = running
+            && self.failures.as_ref().is_none_or(Failures::end)
+        {
+            self.open.push(Run {
+                tests,
+                ..Run::default()
+            });
         }
         if trimmed == "failures:" {
             self.failures.get_or_insert_default();
@@ -341,36 +440,34 @@ impl Filter for CargoFilter {
             failures.result = result.or(failures.result);
             return Keep::Show;
         }
-        let running = trimmed
-            .strip_prefix("running ")
-            .and_then(|rest| rest.strip_suffix(" tests").or(rest.strip_suffix(" test")));
-        if let Some(tests) = running.and_then(|tests| tests.parse::<usize>().ok()) {
-            self.open += usize::from(tests > 0);
+        if running.is_some() {
             return Keep::Hide;
         }
         if trimmed.is_empty() {
             return Keep::Hide;
         }
-        // Outside a run such lines are a program's own
-        if self.open == 0 {
-            return Keep::Show;
-        }
-        if let Some(reason) = ignore_reason(line) {
-            *self.reasons.entry(reason.to_string()).or_default() += 1;
-            self.named.ignored += 1;
-            return Keep::Hide;
-        }
-        let test = trimmed.strip_prefix("test ");
-        match test.and_then(|test| test.rsplit_once("... ")) {
-            Some((_, "ok")) => {
-                self.named.passed += 1;
+        // libtest colors the verdict of a test, never its name
+        let colored = |line: &str| {
+            line.split("... ")
+                .next()
+                .is_some_and(|n| n.contains('\x1b'))
+        };
+        if let Some(test) = trimmed.strip_prefix("test ")
+            && !colored(raw)
+        {
+            let reason = ignore_reason(line);
+            let hidden = match test.rsplit_once("... ") {
+                _ if reason.is_some() => self.named(0, 1),
+                Some((_, "ok")) => self.named(1, 0),
+                Some((_, "ignored")) => self.named(0, 1),
+                _ => false,
+            };
+            if hidden {
+                if let Some(reason) = reason {
+                    *self.reasons.entry(reason.to_string()).or_default() += 1;
+                }
                 return Keep::Hide;
             }
-            Some((_, "ignored")) => {
-                self.named.ignored += 1;
-                return Keep::Hide;
-            }
-            _ => {}
         }
         // `cargo test -q` marks each test with one character, then says how far it is:
         // `.i 2/9`. From one pipe, what Cargo prints after a run that was cut off stands in
@@ -380,10 +477,12 @@ impl Filter for CargoFilter {
         let progress = after.bytes().all(|b| b"/ 0123456789".contains(&b));
         if !marks.is_empty() && (progress || after.starts_with("error: ") || is_status_line(after))
         {
-            self.named.passed += marks.matches('.').count();
-            self.named.ignored += marks.matches('i').count();
-            if progress && !marks.contains('F') {
+            let own = self.named(marks.matches('.').count(), marks.matches('i').count());
+            if own && progress && !marks.contains('F') {
                 return Keep::Hide;
+            }
+            if is_status_line(after) {
+                self.next_program(after);
             }
         }
         Keep::Show
@@ -396,8 +495,9 @@ impl Filter for CargoFilter {
     fn summary(&mut self, success: bool, _shown_stdout: bool) -> Option<String> {
         // Another test harness may not name the failing tests at the end
         if let Some(counts) = self.failures.take().and_then(|failures| failures.result) {
-            self.count(counts);
+            self.result(counts);
         }
+        let without_result = self.without_result();
         let mut summary = String::new();
         if self.saw_result {
             let Counts {
@@ -423,12 +523,39 @@ impl Filter for CargoFilter {
             }
             summary.push('\n');
         }
-        summary.extend(self.without_result());
+        summary.extend(without_result);
         for (reason, count) in &self.reasons {
             summary.push_str(&format!("  {count} ignored: {reason}\n"));
         }
         (!summary.is_empty()).then_some(summary)
     }
+}
+
+/// The line without the codes that color it, as with `--color=always`: `ESC[…m`, and the
+/// `ESC(B` that some terminals need as well.
+fn uncolored(line: &str) -> Cow<'_, str> {
+    if !line.contains('\x1b') {
+        return Cow::Borrowed(line);
+    }
+    let mut pieces = line.split('\x1b');
+    let mut plain = pieces.next().unwrap_or_default().to_string();
+    for piece in pieces {
+        let code = |piece: &str| {
+            let end = piece
+                .strip_prefix('[')?
+                .find(|c: char| !matches!(c, '0'..='9' | ';'))?
+                + 1;
+            piece[end..].starts_with('m').then_some(end + 1)
+        };
+        match code(piece).or(piece.starts_with("(B").then_some(2)) {
+            Some(end) => plain.push_str(&piece[end..]),
+            None => {
+                plain.push('\x1b');
+                plain.push_str(piece);
+            }
+        }
+    }
+    Cow::Owned(plain)
 }
 
 /// The reason in libtest's line for a test with `#[ignore = "reason"]`:
@@ -792,7 +919,11 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         let run = |results: &[&str]| {
             let raw: String = results
                 .iter()
-                .map(|counts| format!("running 0 tests\ntest result: ok. {counts}\n"))
+                .map(|counts| {
+                    let tests = parse_test_result_counts(&format!("test result: ok. {counts}"));
+                    let tests = tests.unwrap().tests();
+                    format!("running {tests} tests\ntest result: ok. {counts}\n")
+                })
                 .collect();
             filtered(&mut CargoFilter::new(true), &[(false, &raw)], true)
         };
@@ -805,7 +936,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         let raw = format!("running 1 test\nrunning 0 tests\ntest result: ok. {none}\n");
         assert_eq!(
             filtered(&mut CargoFilter::new(true), &[(false, &raw)], false),
-            "test result: FAILED. 0 passed; 0 failed\n"
+            "test result: FAILED. 0 passed; 0 failed\n  a run of 1 test has no \"test result\" line\n"
         );
         // Not when a test matched, or there are none to filter
         for (results, want) in [
@@ -902,8 +1033,14 @@ test result: FAILED. 0 passed; 1 failed; 7 ignored
         let raw = "running 2 tests\ntest a ... ignored, needs network\n";
         assert_eq!(
             filtered(&mut CargoFilter::new(true), &[(false, raw)], false),
-            "  without a \"test result\" line: 1 ignored\n  1 ignored: needs network\n"
+            "  a run of 2 tests has no \"test result\" line: 1 ignored\n  1 ignored: needs network\n"
         );
+    }
+
+    /// The end of the line about runs without a result.
+    fn no_result(runs: &str, counts: &str) -> String {
+        let has = if runs.starts_with('a') { "has" } else { "have" };
+        format!("  {runs} {has} no \"test result\" line{counts}\n")
     }
 
     #[test]
@@ -911,7 +1048,9 @@ test result: FAILED. 0 passed; 1 failed; 7 ignored
         let done = "running 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
         let cut = "running 4 tests\ntest c ... ok\ntest d ... FAILED\ntest e ... ignored\n";
         let total = "test result: FAILED. 2 passed; 0 failed\n";
-        let line = "  without a \"test result\" line: 1 passed; 1 ignored\n";
+        let line = &no_result("a run of 4 tests", ": 1 passed; 1 ignored");
+        let none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let failed = |passed: usize| format!("test result: FAILED. {passed} passed; 0 failed\n");
         for (raw, expected) in [
             (format!("{done}{cut}"), format!("test d ... FAILED\n{total}{line}")),
             // As with `--no-fail-fast`
@@ -920,53 +1059,79 @@ test result: FAILED. 0 passed; 1 failed; 7 ignored
             // A test that starts another run, which has its own result
             (
                 format!("running 1 test\n{done}test z ... ok\ntest result: ok. 1 passed; 0 failed\n"),
-                "test result: FAILED. 3 passed; 0 failed\n".to_string(),
+                failed(3),
             ),
             // `cargo test -q`
             (
                 "running 90 tests\n....i 5/90\nm::x --- FAILED\n..\n".to_string(),
-                "m::x --- FAILED\n  without a \"test result\" line: 6 passed; 1 ignored\n"
-                    .to_string(),
+                format!(
+                    "m::x --- FAILED\n{}",
+                    no_result("a run of 90 tests", ": 6 passed; 1 ignored")
+                ),
             ),
             (
                 format!("{cut}{cut}"),
-                "test d ... FAILED\ntest d ... FAILED\n  without a \"test result\" line: 2 passed; 2 ignored\n"
-                    .to_string(),
+                format!(
+                    "test d ... FAILED\ntest d ... FAILED\n{}",
+                    no_result("2 runs with 8 tests", ": 2 passed; 2 ignored")
+                ),
             ),
             (
                 "running 3 tests\n..error: test failed, to rerun pass `--lib`\n".to_string(),
-                "..error: test failed, to rerun pass `--lib`\n  without a \"test result\" line: 2 passed\n"
-                    .to_string(),
+                format!(
+                    "..error: test failed, to rerun pass `--lib`\n{}",
+                    no_result("a run of 3 tests", ": 2 passed")
+                ),
             ),
+            // It ended before any test did, as with `exit(0)`: no other line says so
             (
                 "running 3 tests\n".to_string(),
-                "  no \"test result\" line\n".to_string(),
+                no_result("a run of 3 tests", ""),
+            ),
+            (
+                format!("running 3 tests\n{none}"),
+                failed(0) + &no_result("a run of 3 tests", ""),
+            ),
+            (
+                format!("{done}running 1 test\n{done}{none}"),
+                failed(4) + &no_result("a run of 1 test", ""),
             ),
             (
                 "running 3 tests\n...     Running tests/b.rs (target/debug/deps/b-1)\n".to_string(),
-                "...     Running tests/b.rs (target/debug/deps/b-1)\n  without a \"test result\" line: 3 passed\n"
-                    .to_string(),
+                format!(
+                    "...     Running tests/b.rs (target/debug/deps/b-1)\n{}",
+                    no_result("a run of 3 tests", ": 3 passed")
+                ),
             ),
             // A program that a test starts can be cut off too
             (
                 "running 2 tests\ntest a ... ok\nrunning 3 tests\ntest x ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed\n".to_string(),
-                "test result: FAILED. 2 passed; 0 failed\n  without a \"test result\" line: 1 passed\n".to_string(),
+                failed(2) + &no_result("a run of 3 tests", ": 1 passed"),
             ),
-            // The usual test of a program that ends itself: it starts its own binary again
+            (
+                "running 2 tests\ntest a ... ok\nrunning 3 tests\ntest x ... ignored\ntest b ... ignored\ntest result: ok. 1 passed; 0 failed; 1 ignored\n".to_string(),
+                "test result: FAILED. 1 passed; 0 failed; 1 ignored\n".to_string()
+                    + &no_result("a run of 3 tests", ": 1 ignored"),
+            ),
+            // A test that starts its own binary again to see it end: one of the two runs has
+            // no result
             (
                 "running 1 test\n\nrunning 1 test\ntest exits ... ok\n\ntest result: ok. 1 passed; 0 failed\n".to_string(),
-                "test result: FAILED. 1 passed; 0 failed\n".to_string(),
+                failed(1) + &no_result("a run of 1 test", ""),
             ),
             // The tests of a program with its own harness are hidden, so they are counted
             (
                 "running 3 tests\ntest a ... ok\ntest b ... ok\ntest spec ... ok\n1 spec ok\n".to_string(),
-                "1 spec ok\n  without a \"test result\" line: 3 passed\n".to_string(),
+                format!("1 spec ok\n{}", no_result("a run of 3 tests", ": 3 passed")),
             ),
-            // A result from a program that opened no run is not that of the one before
+            // A result of too few tests is not that of the run
             (
                 "running 3 tests\ntest a ... ok\ntest b ... ok\ntest x ... ok\ntest result: ok. 1 passed; 0 failed\n".to_string(),
-                "test result: FAILED. 1 passed; 0 failed\n  without a \"test result\" line: 2 passed\n"
-                    .to_string(),
+                format!(
+                    "test result: ok. 1 passed; 0 failed\n{}{}",
+                    failed(1),
+                    no_result("a run of 3 tests", ": 3 passed")
+                ),
             ),
             // With its own harness, a program can print anything
             (
@@ -975,28 +1140,44 @@ test result: FAILED. 0 passed; 1 failed; 7 ignored
             ),
             (
                 "running 2 tests\n.E.\nid: 7\ntest odd ... name ... ok\n".to_string(),
-                ".E.\nid: 7\n  without a \"test result\" line: 1 passed\n".to_string(),
+                format!(".E.\nid: 7\n{}", no_result("a run of 2 tests", ": 1 passed")),
+            ),
+            // More tests than the run has are not its own
+            (
+                "running 2 tests\ntest a ... ok\n...\ntest b ... ignored, slow\ntest c ... ok\n".to_string(),
+                format!(
+                    "...\ntest c ... ok\n{}  1 ignored: slow\n",
+                    no_result("a run of 2 tests", ": 1 passed; 1 ignored")
+                ),
             ),
             // The result of a run without tests ends no other
             (
-                "running 2 tests\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed\ntest a ... ok\n".to_string(),
-                "test result: FAILED. 0 passed; 0 failed\n  without a \"test result\" line: 1 passed\n"
-                    .to_string(),
+                format!("running 2 tests\n{none}test a ... ok\n"),
+                failed(0) + &no_result("a run of 2 tests", ": 1 passed"),
             ),
             // `-q` before Rust named the failing tests there
             (
                 "running 4 tests\n.F.\n".to_string(),
-                ".F.\n  without a \"test result\" line: 2 passed\n".to_string(),
+                format!(".F.\n{}", no_result("a run of 4 tests", ": 2 passed")),
             ),
             // `--fail-fast`
             (
                 "running 9 tests\ntest a ... ok\ntest d ... FAILED\ntest result: FAILED. 1 passed; 1 failed\n".to_string(),
-                "test d ... FAILED\ntest result: FAILED. 1 passed; 1 failed\n".to_string(),
+                "test d ... FAILED\ntest result: FAILED. 1 passed; 1 failed\ntest result: FAILED. 1 passed; 1 failed\n".to_string(),
             ),
             // What a program says is no run
             (
                 "running integration tests\nrunning 0 tests\n".to_string(),
                 "running integration tests\n".to_string(),
+            ),
+            // A program that was cut off after its own `failures:`
+            (
+                format!("running 1 test\nfailures:\nrunning 2 tests\ntest result: ok. 2 passed; 0 failed\n{done}"),
+                format!(
+                    "failures:\nrunning 2 tests\n{}{}",
+                    failed(4),
+                    no_result("a run of 1 test", "")
+                ),
             ),
         ] {
             let out = filtered(&mut CargoFilter::new(true), &[(false, &raw)], false);
@@ -1004,8 +1185,215 @@ test result: FAILED. 0 passed; 1 failed; 7 ignored
         }
     }
 
+    /// Each run is told by its own number of tests, so nothing that a run prints or leaves
+    /// out changes what is said about it or another one.
+    #[test]
+    fn what_tests_print_makes_no_run_look_cut_off() {
+        let ok = |n: usize| {
+            format!(
+                "\ntest result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"
+            )
+        };
+        let passed = |n: usize| format!("test result: ok. {n} passed; 0 failed\n");
+        let ui = "test ui/a.rs ... ok\ntest ui/b.rs ... ok\ntest ui/c.rs ... ok\n";
+        let two = "test a ... ok\ntest b ... ok\n";
+        for (raw, expected) in [
+            // As a test of macros prints, which compiles files; more than the run has are shown
+            (
+                format!("running 2 tests\n{ui}{two}{}", ok(2)),
+                format!("test ui/c.rs ... ok\n{two}{}", passed(2)),
+            ),
+            (format!("running 9 tests\n{ui}{two}{}", ok(9)), passed(9)),
+            (
+                format!("running 2 tests\n...\n{two}{}", ok(2)),
+                format!("...\n{}", passed(2)),
+            ),
+            // A line that a test prints like a result is not in the total
+            (
+                format!(
+                    "running 2 tests\ntest result: ok. 7 passed; 0 failed\n{two}{}",
+                    ok(2)
+                ),
+                format!("test result: ok. 7 passed; 0 failed\n{}", passed(2)),
+            ),
+            // Tests that libtest names after other text are missing from no other run
+            (
+                format!(
+                    "running 2 tests\nlogtest a ... ok\nlogtest b ... ok\n{}running 3 tests\n{two}",
+                    ok(2)
+                ),
+                format!(
+                    "logtest a ... ok\nlogtest b ... ok\n{}{}",
+                    passed(2),
+                    no_result("a run of 3 tests", ": 2 passed")
+                ),
+            ),
+            (
+                format!(
+                    "running 300 tests\n{}running 3 tests\n{two}{}",
+                    ok(300),
+                    ok(4)
+                ),
+                format!(
+                    "{}{}",
+                    ok(4).trim_start().trim_end().to_string() + "\n",
+                    passed(304)
+                ),
+            ),
+            // `--color=always`
+            (
+                format!("running 2 tests\n{two}{}", ok(2)).replace("ok", "\x1b[32mok\x1b(B\x1b[m"),
+                passed(2),
+            ),
+            // Only the verdict is libtest's to color
+            (
+                format!(
+                    "running 2 tests\ntest \x1b[0m\x1b[1mui/a.rs\x1b[0m ... \x1b[32mok\x1b[0m\n{two}{}",
+                    ok(2)
+                ),
+                format!(
+                    "test \x1b[0m\x1b[1mui/a.rs\x1b[0m ... \x1b[32mok\x1b[0m\n{}",
+                    passed(2)
+                ),
+            ),
+        ] {
+            let out = filtered(&mut CargoFilter::new(true), &[(false, &raw)], true);
+            assert_eq!(out, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn from_one_pipe_the_next_program_ends_the_runs_of_the_one_before() {
+        let run = |raw: &str| {
+            let mut filter = CargoFilter::new(true);
+            filter.merged = true;
+            filtered(&mut filter, &[(false, raw)], true)
+        };
+        let next = "     Running tests/h.rs (target/debug/deps/h-1)\n";
+        let own = "test parse ... ok\n......\ntest x ... ignored, slow\n";
+        let total = "test result: ok. 3 passed; 0 failed\n";
+        for (cut, line) in [
+            ("running 9 tests\ntest a ... ok\n", ": 1 passed"),
+            ("running 9 tests\n", ""),
+        ] {
+            for next in [next, "   Doc-tests demo\n"] {
+                assert_eq!(
+                    run(&format!("{cut}{next}{own}")),
+                    format!("{own}{}", no_result("a run of 9 tests", line))
+                );
+                // Another harness can print a result and no `running` line
+                assert_eq!(
+                    run(&format!("{cut}{next}{own}{total}")),
+                    format!("{own}{total}{}", no_result("a run of 9 tests", line))
+                );
+            }
+        }
+        // From two pipes the order of the lines is not known
+        let pieces = [
+            (false, "running 2 tests\ntest a ... ok\n"),
+            (true, next),
+            (
+                false,
+                "test b ... ok\ntest result: ok. 2 passed; 0 failed\n",
+            ),
+        ];
+        assert_eq!(
+            filtered(&mut CargoFilter::new(true), &pieces, true),
+            "test result: ok. 2 passed; 0 failed\n"
+        );
+        // With `-q` tests have marks, and the next line follows them
+        assert_eq!(
+            run(&format!("running 9 tests\n..{next}{own}")),
+            format!(
+                "..{next}{own}{}",
+                no_result("a run of 9 tests", ": 2 passed")
+            )
+        );
+        // A test can run Cargo itself, and its own run goes on after that
+        let inner =
+            "running 2 tests\ntest x ... ok\ntest y ... ok\ntest result: ok. 2 passed; 0 failed\n";
+        assert_eq!(
+            run(&format!(
+                "running 1 test\n{next}{inner}test a ... ok\ntest result: ok. 1 passed; 0 failed\n"
+            )),
+            format!("test a ... ok\n{total}")
+        );
+    }
+
+    #[test]
+    fn only_the_codes_for_color_are_removed() {
+        for (line, plain) in [
+            ("\x1b[1m\x1b[32mok\x1b(B\x1b[m.", "ok."),
+            ("\x1b[38;5;9mé\x1b[0m", "é"),
+            ("\x1b[2Kx\x1b", "\x1b[2Kx\x1b"),
+            ("\x1b[31", "\x1b[31"),
+            ("a", "a"),
+        ] {
+            assert_eq!(uncolored(line), plain, "{line:?}");
+        }
+    }
+
+    /// The runs of a random output, as they were written.
+    #[derive(Default)]
+    struct Made {
+        raw: String,
+        /// The tests in results: passed and ignored
+        total: [usize; 2],
+        /// The runs without a result: how many, their tests, and those passed and ignored
+        cut: [usize; 4],
+        /// A run was cut off inside one of as many tests, so whose lines are whose is unknown
+        alike: bool,
+    }
+
+    /// Adds a run of up to five tests, which can start others. With `noise`, tests print
+    /// lines like those of libtest, and some runs do not name their tests.
+    fn add_run(random: &mut dyn FnMut(u64) -> u64, made: &mut Made, around: &[usize], noise: bool) {
+        let tests = random(6) as usize;
+        let ends = tests == 0 || random(4) > 0;
+        let named = !noise || !ends || random(3) > 0;
+        let done = if ends {
+            tests
+        } else {
+            random(tests as u64) as usize
+        };
+        let mut own = [0; 3];
+        let cut_before = made.cut[0];
+        made.raw.push_str(&format!("running {tests} tests\n"));
+        for test in 0..done {
+            // A result printed in a run that has none is taken for its own
+            let may_print = noise && ends && made.cut[0] == cut_before;
+            match random(12) {
+                0 if may_print => made.raw.push_str("test result: ok. 70 passed; 0 failed\n"),
+                1 if may_print => made.raw.push_str("test ui/x.rs ... ok\n....\n"),
+                2 if around.len() < 2 => {
+                    let around = [around, &[tests]].concat();
+                    add_run(random, made, &around, noise);
+                }
+                _ => {}
+            }
+            let verdict = random(6).saturating_sub(3) as usize;
+            own[verdict] += 1;
+            if named || verdict == 1 {
+                let word = ["ok", "FAILED", "ignored"][verdict];
+                made.raw.push_str(&format!("test t{test} ... {word}\n"));
+            }
+        }
+        let [passed, failed, ignored] = own;
+        if ends {
+            let word = if failed > 0 { "FAILED" } else { "ok" };
+            made.raw.push_str(&format!("\ntest result: {word}. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; 0 filtered out\n\n"));
+            made.total[0] += passed;
+            made.total[1] += ignored;
+        } else {
+            let own = [1, tests, passed, ignored];
+            (0..4).for_each(|i| made.cut[i] += own[i]);
+            made.alike |= around.contains(&tests);
+        }
+    }
+
     /// Every test is in the output, in the total or in the line about unfinished runs,
-    /// however the runs follow one another and wherever one is cut off.
+    /// however the runs follow one another, wherever one is cut off and whatever a test
+    /// prints or starts.
     #[test]
     fn no_test_is_left_out_of_the_counts() {
         let mut seed = 7u64;
@@ -1013,46 +1401,55 @@ test result: FAILED. 0 passed; 1 failed; 7 ignored
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            seed % below
+            seed % below.max(1)
         };
-        let number = |text: &str, after: &str| -> usize {
-            let sum = |line: &str| {
-                let before = line.split(after).next().filter(|b| b.len() < line.len());
-                before.and_then(|b| b.rsplit(' ').next()?.parse::<usize>().ok())
-            };
-            text.lines().filter_map(sum).sum::<usize>()
+        let number = |line: &str, after: &str| -> usize {
+            let before = line.split(after).next().filter(|b| b.len() < line.len());
+            let word = before.and_then(|b| b.rsplit(' ').next());
+            word.map_or(0, |word| word.parse().unwrap())
         };
-        for case in 0..2000 {
-            let (mut raw, mut seen, mut failed) = (String::new(), [0usize; 3], 0);
-            for _ in 0..random(4) {
-                let mut own = [0usize; 3];
-                let tests = random(6);
-                raw.push_str(&format!("running {tests} tests\n"));
-                let cut = random(4) == 0;
-                for test in 0..tests.saturating_sub(u64::from(cut)) {
-                    let verdict = random(6).saturating_sub(3) as usize;
-                    own[verdict] += 1;
-                    let word = ["ok", "FAILED", "ignored"][verdict];
-                    raw.push_str(&format!("test t{test} ... {word}\n"));
-                }
-                if !cut {
-                    let [passed, failed, ignored] = own;
-                    let word = if failed > 0 { "FAILED" } else { "ok" };
-                    raw.push_str(&format!("\ntest result: {word}. {passed} passed; {failed} failed; {ignored} ignored; 0 measured; 0 filtered out\n\n"));
-                }
-                (0..3).for_each(|i| seen[i] += own[i]);
-                // Every failing test is in the output by name
-                failed += own[1];
+        let mut compared = 0;
+        for case in 0..6000 {
+            let mut made = Made::default();
+            let noise = case % 2 == 1;
+            for _ in 0..1 + random(4) {
+                add_run(&mut random, &mut made, &[], noise);
             }
-            let out = filtered(&mut CargoFilter::new(true), &[(false, &raw)], false);
-            assert_eq!(
-                out.matches("... FAILED").count(),
-                failed,
-                "case {case}:\n{raw}"
-            );
-            let told = [" passed", " ignored"].map(|what| number(&out, what));
-            assert_eq!(told, [seen[0], seen[2]], "case {case}:\n{raw}\n=>\n{out}");
+            // Then a line that looks like a result can be on either of the two runs
+            if noise && made.alike {
+                continue;
+            }
+            let raw = &made.raw;
+            let out = filtered(&mut CargoFilter::new(true), &[(false, raw)], false);
+            let failed = |text: &str| text.matches("... FAILED").count();
+            assert_eq!(failed(&out), failed(raw), "case {case}:\n{raw}");
+
+            let total = out
+                .lines()
+                .rfind(|line| line.starts_with("test result: FAILED."));
+            let total = [" passed", " ignored"].map(|what| number(total.unwrap_or(""), what));
+            assert_eq!(total, made.total, "case {case}:\n{raw}\n=>\n{out}");
+
+            let [runs, tests, passed, ignored] = made.cut;
+            let line = out
+                .lines()
+                .find(|line| line.contains(" no \"test result\" line"));
+            let begins = match (runs, tests) {
+                (0, _) => String::new(),
+                (1, 1) => "  a run of 1 test has".to_string(),
+                (1, _) => format!("  a run of {tests} tests has"),
+                _ => format!("  {runs} runs with {tests} tests have"),
+            };
+            assert_eq!(line.is_some(), runs > 0, "case {case}:\n{raw}\n=>\n{out}");
+            let line = line.unwrap_or("");
+            assert!(line.starts_with(&begins), "case {case}:\n{raw}\n=>\n{out}");
+            if !noise && !made.alike {
+                let told = [" passed", " ignored"].map(|what| number(line, what));
+                assert_eq!(told, [passed, ignored], "case {case}:\n{raw}\n=>\n{out}");
+                compared += usize::from(runs > 0);
+            }
         }
+        assert!(compared > 500, "{compared}");
     }
 
     #[test]

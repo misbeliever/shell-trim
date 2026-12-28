@@ -2747,7 +2747,7 @@ exit 101
             .filter(|l| {
                 !l.ends_with("... ok") && !l.contains("Compiling") && !l.starts_with("running")
             })
-            .chain(["  without a \"test result\" line: 1 passed"])
+            .chain(["  a run of 2 tests has no \"test result\" line: 1 passed"])
             .collect();
         assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
     }
@@ -2819,7 +2819,7 @@ exit 101
             .filter(|l| {
                 !l.contains("Compiling") && !l.ends_with("... ok") && !l.starts_with("running")
             })
-            .chain(["  without a \"test result\" line: 1 passed"])
+            .chain(["  a run of 2 tests has no \"test result\" line: 1 passed"])
             .collect();
         assert_eq!(ours.lines().collect::<Vec<_>>(), kept, "{ours}");
     }

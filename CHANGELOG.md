@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Match each run of `trm cargo test` with its own result.** 0.3.42 compared sums over all test programs, which could be wrong both ways. A passing test that prints `test x ... ok` or `...` itself no longer brings a line about missing tests, nor does `-- --color=always`. A test program that ends before any test finishes, as with `exit(0)`, is now told even when others passed: `a run of 3 tests has no "test result" line`. Lines that look like a result but have another number of tests are shown and not added to the total. Lines of a program with its own harness are shown after a run that was cut off too, when both streams go to one place.
+- **Count skipped Swift tests.** In `trm swift test`, tests skipped in one target hid that tests of another had no total, or made the number too low. A run that ends before its first test is now told as well.
+- **Show what Swift tests print.** Lines such as `[2/5] connecting` or `Executed 5 tests, with 2 failures in my runner` were taken for SwiftPM's own once the tests ran.
+- **Say how many XCTest tests ran with `--parallel`**, such as `11 of 11 XCTest tests ran in parallel`. Swift prints no total there, so the output could read as if none had.
+- **Do not print `Tests passed.` when no test ran.** `trm swift test --filter` did for a name that matches nothing, next to Swift's own warning.
+- **Read nested Python strings with the same triple quotes.** Python 3.12 allows `f"""{g("""#fff""")}"""`; an outline and `trm read -s` lost the functions after it. A form feed before `def` no longer counts as indentation.
+- **Keep the empty line above a binary file's message** in `trm rg` on a terminal, as `rg` prints it.
+
 ## v0.3.42 — Complete Test Totals and Whole Python Functions
 
 ### Fixes

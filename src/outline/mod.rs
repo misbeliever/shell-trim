@@ -2936,6 +2936,79 @@ export class DataService {
 
     /// A file that is being edited: a mistake in one function leaves the others as they are.
     #[test]
+    fn python_strings_nest_in_strings_with_the_same_quotes() {
+        // Python 3.12 allows it. What the inner string holds is no code
+        for inner in [
+            "{g(\"\"\"color: #fff\"\"\")}",
+            "{g(\"\"\"u\"v\"\"\")}",
+            "{g(\"\"\"\n(\n#\n\"\"\")}",
+            "{g(f\"\"\"{h(\"\"\"# {\"\"\")} #\"\"\")} {g(\"\"\"it's\"\"\")}",
+            "{g(\"\"\"#\"\"\"):{w}}",
+        ] {
+            let py = format!(
+                "def a():\n    return f\"\"\"\n{inner}\n\"\"\"\n\ndef b():\n    x = 0\n    return 1\n"
+            );
+            let lines: Vec<&str> = py.lines().collect();
+            let end = inner.lines().count() + 3;
+            let want = [("a", (1, end)), ("b", (end + 2, end + 4))];
+            assert_symbols(&lines, Language::Python, &want);
+        }
+        // Without the `}` the quotes end the string, also when others follow
+        let py = [
+            "def a():",
+            "    return f\"\"\"{g(\"\"\"",
+            "def b():",
+            "    \"\"\"T.\"\"\"",
+            "    return f\"\"\"{x}\"\"\"",
+            "def c():",
+            "    return 1",
+        ];
+        let want = [("a", (1, 2)), ("b", (3, 5)), ("c", (6, 7))];
+        assert_symbols(&py, Language::Python, &want);
+    }
+
+    /// What follows can end such a string by chance: a function in it says it is broken.
+    #[test]
+    fn a_python_string_left_open_takes_no_function_with_it() {
+        let py = [
+            "def a():",
+            "    return f\"\"\"{x\"\"\"",
+            "def b():",
+            "    \"\"\"T. }\"\"\"",
+            "    return 1",
+        ];
+        assert_symbols(&py, Language::Python, &[("a", (1, 2)), ("b", (3, 5))]);
+    }
+
+    #[test]
+    fn python_counts_indentation_from_a_form_feed() {
+        let py = [
+            "def f():",
+            "    pass",
+            "\x0cdef h():",
+            "    pass",
+            "\x0c",
+            "\x0c@dec",
+            "def i():",
+            "    pass",
+            "class C:",
+            "  \x0c    def m(self):",
+            "        pass",
+            "\x0c    def n(self):",
+            "        pass",
+        ];
+        let want = [
+            ("f", (1, 2)),
+            ("h", (3, 4)),
+            ("i", (6, 8)),
+            ("C", (9, 13)),
+            ("m", (10, 11)),
+            ("n", (12, 13)),
+        ];
+        assert_symbols(&py, Language::Python, &want);
+    }
+
+    #[test]
     fn a_python_statement_left_open_costs_only_itself() {
         for broken in [
             "x = foo(1,",

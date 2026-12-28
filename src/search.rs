@@ -103,7 +103,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     if terminal
         && form.heading
         && !files
-        && let Some(headed) = terminal_layout(&output.stdout)
+        && let Some(headed) = terminal_layout(&output.stdout, form.in_order())
     {
         native = headed;
     }
@@ -265,6 +265,8 @@ struct RgForm<'a> {
     numbered: bool,
     /// On a terminal rg prints a file's name above its rows
     heading: bool,
+    /// The files are sorted
+    sorted: bool,
     paths: Vec<&'a str>,
     patterns: Vec<&'a str>,
     /// How the patterns are read: `-i`, `-S`, `-s`, `-w` and `-F`, as short options in order
@@ -278,6 +280,11 @@ impl<'a> RgForm<'a> {
             [path] if path != "-" => path,
             _ => "<stdin>",
         }
+    }
+
+    /// Whether rg searches one file after another, as it does to sort them.
+    fn in_order(&self) -> bool {
+        self.sorted || std::thread::available_parallelism().is_ok_and(|n| n.get() == 1)
     }
 
     /// The byte where the first match in each line begins, if that can be told.
@@ -390,6 +397,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
     const GROUP_LONG_VALUE: &[&str] = &["max-count", "after-context", "before-context", "context"];
 
     let (mut files, mut expand, mut numbered, mut heading) = (false, true, false, true);
+    let mut sorted = false;
     // The first word is the pattern, unless an option gives one
     let (mut words, mut patterns, mut reading) = (Vec::new(), Vec::new(), Vec::new());
     let mut args = args.iter();
@@ -413,6 +421,10 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
                     return None;
                 }
                 expand &= !GROUP_LONG_VALUE.contains(&name);
+                // The last one counts
+                if name.starts_with("sort") {
+                    sorted = value != "none";
+                }
                 if name == "regexp" {
                     patterns.push(value);
                 }
@@ -474,6 +486,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
         expand,
         numbered,
         heading,
+        sorted,
         paths: words,
         patterns,
         reading,
@@ -900,26 +913,28 @@ struct Row<'a> {
 /// row of one, though its name can start like a row. A row can hold the same text, as in a
 /// log of an earlier search, but what comes before it then names no file.
 fn is_binary_notice(line: &[u8]) -> bool {
+    binary_notice(line).is_some()
+}
+
+/// The file that such a line is about.
+fn binary_notice(line: &[u8]) -> Option<&[u8]> {
     const FOUND: &[u8] = b" (found \"\\0\" byte around offset ";
-    let names_a_file = |before: &[u8]| {
-        [
-            &b": binary file matches"[..],
-            b": WARNING: stopped searching binary file after match",
-        ]
-        .iter()
-        .find_map(|says| before.strip_suffix(*says))
-        .is_some_and(|name| Path::new(OsStr::from_bytes(name)).exists())
-    };
-    line.trim_ascii_end().ends_with(b")")
-        && line
-            .windows(FOUND.len())
-            .rposition(|at| at == FOUND)
-            .is_some_and(|end| names_a_file(&line[..end]))
+    let end = line.windows(FOUND.len()).rposition(|at| at == FOUND)?;
+    let name = [
+        &b": binary file matches"[..],
+        b": WARNING: stopped searching binary file after match",
+    ]
+    .iter()
+    .find_map(|says| line[..end].strip_suffix(*says))?;
+    let known =
+        line.trim_ascii_end().ends_with(b")") && Path::new(OsStr::from_bytes(name)).exists();
+    known.then_some(name)
 }
 
 /// The same rows as rg prints them on a terminal: the name once above a file's rows, and an
-/// empty line between files. `None` where rg names no file.
-fn terminal_layout(output: &[u8]) -> Option<Vec<u8>> {
+/// empty line between files. `None` where rg names no file. `in_order`: rg searched one file
+/// after another, and then puts no empty line above what it says about a binary file.
+fn terminal_layout(output: &[u8], in_order: bool) -> Option<Vec<u8>> {
     let mut headed = Vec::with_capacity(output.len());
     let mut last: Option<(&[u8], usize)> = None;
     let mut gap = false;
@@ -930,12 +945,16 @@ fn terminal_layout(output: &[u8]) -> Option<Vec<u8>> {
         }
         let Some(nul) = line.iter().position(|&b| b == 0) else {
             // What rg says about a binary file, right below its rows if it has any
-            if !is_binary_notice(line) {
-                return None;
-            }
-            headed.extend_from_slice(if gap { b"--\n" } else { b"" });
+            let name = binary_notice(line)?;
+            let rows = last.is_some_and(|(file, line)| file == name && line != usize::MAX);
+            let above: &[u8] = match rows {
+                true if gap => b"--\n",
+                false if !in_order && !headed.is_empty() => b"\n",
+                _ => b"",
+            };
+            headed.extend_from_slice(above);
             headed.extend_from_slice(line);
-            last = last.map(|(file, _)| (file, usize::MAX));
+            last = Some((name, usize::MAX));
             gap = false;
             continue;
         };
@@ -1390,10 +1409,41 @@ mod tests {
     fn a_terminal_gets_each_name_once_above_its_rows() {
         let rows = "a\x001-x\na\x002:y\n\0\na\x009:y\n\0\nb\x003:y\n\0\nb\x003:y\n";
         assert_eq!(
-            terminal_layout(rows.as_bytes()).unwrap(),
+            terminal_layout(rows.as_bytes(), false).unwrap(),
             b"a\n1-x\n2:y\n--\n9:y\n\nb\n3:y\n\nb\n3:y\n"
         );
-        assert_eq!(terminal_layout(b"3:y\n"), None);
+        assert_eq!(terminal_layout(b"3:y\n", false), None);
+        // The tests run in the folder of the package
+        let said = |name: &str| {
+            format!("{name}: binary file matches (found \"\\0\" byte around offset 6)\n")
+        };
+        let (main, cli) = (said("src/main.rs"), said("src/cli.rs"));
+        let rows = format!("{main}src/cli.rs\x003:y\n{cli}{main}src/map.rs\x003:y\n");
+        for (in_order, gap) in [(false, "\n"), (true, "")] {
+            assert_eq!(
+                String::from_utf8(terminal_layout(rows.as_bytes(), in_order).unwrap()).unwrap(),
+                format!("{main}\nsrc/cli.rs\n3:y\n{cli}{gap}{main}\nsrc/map.rs\n3:y\n")
+            );
+            let only = format!("{main}{cli}");
+            assert_eq!(
+                String::from_utf8(terminal_layout(only.as_bytes(), in_order).unwrap()).unwrap(),
+                format!("{main}{gap}{cli}")
+            );
+        }
+        // A file given twice
+        assert_eq!(
+            terminal_layout(format!("{main}{main}").as_bytes(), false).unwrap(),
+            format!("{main}\n{main}").as_bytes()
+        );
+        for (args, sorted) in [
+            (&["x"][..], false),
+            (&["--sort", "path", "x"], true),
+            (&["--sortr=path", "x"], true),
+            (&["--sort=path", "--sort", "none", "x"], false),
+        ] {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            assert_eq!(rg_form(&args).unwrap().sorted, sorted, "{args:?}");
+        }
     }
 
     #[test]
