@@ -851,13 +851,13 @@ fn a_cut_diff_names_the_command_that_shows_it_whole() {
         "cat web/x.ts | trm git diff --no-index - top.txt || true",
     );
     assert!(
-        once.ends_with("run it again as `trm git --all diff …`]\n"),
+        once.ends_with("run the same line again with git written as `trm git --all`]\n"),
         "{once}"
     );
     fs::write(dir.join("top.txt"), long("last")).unwrap();
     let once = shell("", "echo top.txt | trm git diff -O/dev/stdin");
     assert!(
-        once.ends_with("run it again as `trm git --all diff …`]\n"),
+        once.ends_with("run the same line again with git written as `trm git --all`]\n"),
         "{once}"
     );
     git(&["checkout", "-q", "--", "."]);
@@ -1008,4 +1008,530 @@ fn git_status_does_not_call_unlisted_files_clean() {
         assert_eq!(trm(args), native, "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A repository of a test, where `git`, and `trm` as a shell finds it, run on their own.
+#[cfg(unix)]
+struct Repo(PathBuf);
+
+#[cfg(unix)]
+impl Repo {
+    fn new(label: &str) -> Self {
+        let repo = Self(temp_dir(label));
+        repo.init();
+        repo
+    }
+
+    fn init(&self) {
+        self.git(&["init", "-q", "-b", "main"]);
+        self.git(&["config", "user.email", "a@b"]);
+        self.git(&["config", "user.name", "a"]);
+        self.git(&["config", "commit.gpgsign", "false"]);
+    }
+
+    /// Another one in a folder of this one.
+    fn nested(&self, folder: &str) -> Self {
+        let repo = Self(self.0.join(folder));
+        fs::create_dir_all(&repo.0).unwrap();
+        repo.init();
+        repo
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> std::process::Output {
+        let bin = std::path::Path::new(trm_bin()).parent().unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        common::test_command(program)
+            .env("PATH", path)
+            .env("LC_ALL", "C")
+            .env("GIT_EDITOR", "true")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn text(&self, program: &str, args: &[&str]) -> String {
+        let out = self.run(program, args);
+        assert!(out.status.success(), "{program} {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        self.text("git", args)
+    }
+
+    fn trm(&self, args: &[&str]) -> String {
+        self.text("trm", &[&["git"], args].concat())
+    }
+
+    /// What the commands named between backticks in the last line print.
+    fn named(&self, out: &str) -> Vec<String> {
+        let notice = out.lines().last().unwrap_or_default();
+        assert!(notice.starts_with("[trm: "), "{out}");
+        let commands = notice.split('`').skip(1).step_by(2);
+        commands
+            .map(|command| self.text("sh", &["-c", command]))
+            .collect()
+    }
+
+    fn write(&self, file: &str, body: &str) {
+        let path = self.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    fn commit(&self, message: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
+    /// 200 lines, more than a trimmed diff shows of a file.
+    fn long(word: &str) -> String {
+        (0..200).map(|i| format!("{word} {i}\n")).collect()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_status_names_a_cherry_pick_or_revert_between_two_of_its_commits() {
+    let repo = Repo::new("git_sequence");
+    repo.write("f", "base\n");
+    repo.commit("base");
+    repo.git(&["checkout", "-qb", "top"]);
+    for word in ["one", "two", "three"] {
+        repo.write("f", word);
+        repo.commit(word);
+    }
+    repo.git(&["checkout", "-q", "main"]);
+    for word in ["main", "newer"] {
+        repo.write("f", word);
+        repo.commit(word);
+    }
+    for (args, state) in [
+        (&["cherry-pick", "top~2", "top~1", "top"][..], "cherry-pick"),
+        (&["revert", "--no-edit", "main~1", "main"], "revert"),
+    ] {
+        assert!(!repo.run("git", args).status.success(), "{args:?}");
+        repo.write("f", "resolved\n");
+        repo.commit("resolved");
+        let native = repo.git(&["status"]);
+        assert!(native.contains("currently in progress"), "{native}");
+        assert_eq!(
+            repo.trm(&["status"]),
+            format!("branch: main (clean)\nstate: {state} in progress\n")
+        );
+        repo.git(&[state, "--quit"]);
+        assert_eq!(repo.trm(&["status"]), "branch: main (clean)\n");
+        repo.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_status_names_a_cherry_pick_or_revert_when_refs_are_not_files() {
+    let repo = Repo(temp_dir("git_reftable"));
+    // Git before 2.45 has no other storage
+    if !repo
+        .run(
+            "git",
+            &["init", "-q", "-b", "main", "--ref-format=reftable"],
+        )
+        .status
+        .success()
+    {
+        return;
+    }
+    repo.init();
+    repo.write("f", "base\n");
+    repo.commit("base");
+    // Only the name of a branch
+    repo.git(&["branch", "CHERRY_PICK_HEAD"]);
+    repo.git(&["checkout", "-qb", "side"]);
+    repo.write("f", "side\n");
+    repo.commit("side");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("f", "main\n");
+    repo.commit("main");
+    assert_eq!(repo.trm(&["status"]), "branch: main (clean)\n");
+    for (args, state) in [
+        (&["cherry-pick", "side"][..], "cherry-pick"),
+        (&["revert", "--no-commit", "HEAD"], "revert"),
+    ] {
+        repo.run("git", args);
+        repo.write("f", "resolved\n");
+        repo.git(&["add", "f"]);
+        assert_eq!(
+            repo.trm(&["status"]),
+            format!("branch: main\nstaged (1): M f\nstate: {state} in progress\n")
+        );
+        repo.git(&["reset", "-q", "--hard"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_status_tells_what_changed_in_a_submodule() {
+    let repo = Repo::new("git_status_submodule");
+    let lib = repo.nested("lib");
+    lib.write("f", "one\n");
+    lib.commit("one");
+    repo.commit("lib");
+    lib.write("new", "");
+    let status = |entry: &str| format!("branch: main\nmodified (1): M lib{entry}\n");
+    assert_eq!(repo.trm(&["status"]), status(" (untracked content)"));
+    lib.write("f", "two\n");
+    assert_eq!(repo.trm(&["status"]), status(" (modified content)"));
+    lib.commit("two");
+    assert_eq!(repo.trm(&["status"]), status(""));
+
+    // A summary the user asked for has no short form
+    repo.git(&["config", "status.submoduleSummary", "true"]);
+    let native = repo.git(&["status"]);
+    assert!(native.contains("> two"), "{native}");
+    assert_eq!(repo.trm(&["status"]), native);
+    assert_eq!(repo.trm(&["--all", "status"]), native);
+    repo.git(&["config", "status.submoduleSummary", "false"]);
+    assert_eq!(repo.trm(&["status"]), status(""));
+}
+
+/// The name is in the index only: not every disk takes it.
+#[cfg(unix)]
+#[test]
+fn git_status_does_not_change_a_staged_name_that_is_not_utf8() {
+    let repo = Repo::new("git_status_index_bytes");
+    repo.git(&["config", "core.quotePath", "false"]);
+    let script = r#"printf "100644 $(git hash-object -w --stdin </dev/null)\tcaf\351.txt\0" |
+        git update-index -z --index-info"#;
+    repo.text("sh", &["-c", script]);
+    let native = repo.run("git", &["status"]).stdout;
+    assert!(native.windows(5).any(|w| w == b"caf\xe9."));
+    assert_eq!(repo.run("trm", &["git", "status"]).stdout, native);
+}
+
+#[cfg(unix)]
+#[test]
+fn notices_of_status_and_log_name_commands_that_work_as_printed() {
+    let repo = Repo::new("git_notices");
+    for i in 0..30 {
+        repo.write(&format!("a b/{i}"), "");
+    }
+    for args in [
+        &["status", "-uall"][..],
+        &["status", "-uall", "--", "a b"],
+        &["status", "-u", "a b/*"],
+    ] {
+        let cut = repo.trm(args);
+        assert!(cut.contains("(+10 more)"), "{args:?}: {cut}");
+        let whole = &repo.named(&cut)[0];
+        assert!(whole.contains("untracked (30): "), "{args:?}: {whole}");
+        assert!(!whole.contains("more)"), "{args:?}: {whole}");
+    }
+    repo.commit("one");
+    repo.commit("two");
+    for args in [&["log", "-2"][..], &["log", "-n", "1"]] {
+        let short = repo.trm(args);
+        assert_eq!(repo.named(&short), [repo.git(args)], "{short}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plain_git_log_says_when_messages_are_left_out() {
+    let repo = Repo::new("git_log_subjects");
+    repo.commit("first");
+    let oneline = || repo.git(&["log", "--oneline", "-20"]);
+    // Nothing but subjects: nothing to say
+    assert_eq!(repo.trm(&["log"]), oneline());
+    repo.git(&["notes", "add", "-m", "a note"]);
+    let notice = "[trm: subjects only — `trm git log -20` for whole messages]\n";
+    assert_eq!(repo.trm(&["log"]), oneline() + notice);
+    assert!(repo.named(&repo.trm(&["log"]))[0].contains("\na note\n"));
+    repo.git(&["notes", "remove"]);
+    repo.commit("second\n\nthe reason");
+    assert_eq!(repo.trm(&["log"]), oneline() + notice);
+    // Whatever format is set, the command prints the message
+    for format in ["fuller", "oneline", "short", "format:%h"] {
+        repo.git(&["config", "format.pretty", format]);
+        let short = repo.trm(&["log"]);
+        assert!(short.starts_with(&oneline()), "{format}: {short}");
+        assert!(repo.named(&short)[0].contains("the reason"), "{format}");
+    }
+    repo.git(&["config", "--unset", "format.pretty"]);
+    for i in 0..19 {
+        repo.commit(&format!("c{i}"));
+    }
+    let short = repo.trm(&["log"]);
+    assert!(
+        short.ends_with(
+            "[trm: the newest 20 commits, subjects only — `trm git log -20` for whole messages, `trm git --raw log` for the full list]\n"
+        ),
+        "{short}"
+    );
+    let commands = repo.named(&short);
+    assert!(commands[0].contains("the reason"), "{}", commands[0]);
+    assert_eq!(commands[1], repo.git(&["log"]));
+    // The message is not of one of the commits shown
+    repo.commit("c19");
+    let short = repo.trm(&["log"]);
+    assert!(short.contains("[trm: the newest 20 commits — "), "{short}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_counted_git_log_marks_notes_and_names_authors_as_git_does() {
+    let repo = Repo::new("git_log_notes");
+    repo.commit("one\n\nbody");
+    repo.git(&["notes", "add", "-m", "a note\n\nof two lines"]);
+    // A message without a newline at its end
+    let commit = repo.text(
+        "sh",
+        &["-c", "printf two | git commit-tree -p HEAD 'HEAD^{tree}'"],
+    );
+    repo.git(&["reset", "-q", "--soft", commit.trim()]);
+    repo.git(&["notes", "add", "-m", "short"]);
+    repo.commit("three");
+    let log = repo.trm(&["log", "-3"]);
+    let (three, rest) = log.split_once("\ncommit ").unwrap();
+    let (two, one) = rest.split_once("\ncommit ").unwrap();
+    assert!(three.ends_with(" a\nthree\n"), "{log}");
+    assert!(two.ends_with(" a\ntwo\nNotes:\nshort\n"), "{log}");
+    assert!(
+        one.contains(" a\none\n\nbody\nNotes:\na note\n\nof two lines\n\n[trm: "),
+        "{log}"
+    );
+    assert!(!log.contains('\0'), "{log:?}");
+
+    repo.write(".mailmap", "New Name <a@b>\n");
+    assert!(repo.trm(&["log", "-1"]).contains(" New Name\n"));
+    repo.git(&["config", "log.mailmap", "false"]);
+    assert!(repo.git(&["log", "-1"]).contains("Author: a <a@b>"));
+    assert!(repo.trm(&["log", "-1"]).contains(" a\nthree\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cut_diff_of_a_changed_submodule_names_a_command_that_shows_it() {
+    let repo = Repo::new("git_cut_submodule");
+    let lib = repo.nested("my lib");
+    let nested = lib.nested("inner");
+    for word in ["old", "new"] {
+        nested.write("n", word);
+        nested.commit(word);
+        lib.write("big.txt", &Repo::long(word));
+        lib.write("zz.txt", &Repo::long(word));
+        if word == "old" {
+            lib.commit(word);
+            repo.commit("lib");
+        }
+    }
+    repo.git(&["config", "diff.submodule", "diff"]);
+    repo.git(&["config", "diff.ignoreSubmodules", "none"]);
+    let check = |state: &str| {
+        let cut = repo.trm(&["diff"]);
+        assert!(cut.contains(state), "{state}: {cut:.300}");
+        let whole = &repo.named(&cut)[0];
+        assert!(whole.contains("\n+new 199\n"), "{state}: {whole}");
+    };
+    // Nothing committed: the line has no range
+    check("Submodule my lib contains modified content\n");
+    lib.write("untracked", "");
+    check("Submodule my lib contains untracked content\n");
+    lib.git(&["checkout", "-q", "big.txt"]);
+    // This one comes after a submodule of the submodule
+    check("Submodule my lib contains modified content\n");
+    lib.write("big.txt", &Repo::long("new"));
+    lib.commit("new");
+    check(":\n");
+    // The other way it has more words after the range
+    repo.git(&["add", "my lib"]);
+    repo.git(&["commit", "-qm", "newer"]);
+    lib.git(&["checkout", "-q", "HEAD~1"]);
+    let cut = repo.trm(&["diff"]);
+    assert!(cut.contains(" (rewind):\n"), "{cut:.300}");
+    assert!(repo.named(&cut)[0].contains("\n+old 199\n"), "{cut}");
+}
+
+#[cfg(unix)]
+#[test]
+fn what_an_external_diff_program_prints_stays_apart_from_the_file_before_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new("git_diff_driver");
+    let hunk = "@@ -1,2 +1,2 @@\n-foo\n+bar\n";
+    let driver = repo.0.join(".git/driver");
+    let program = |first: &str| {
+        let script = format!("#!/bin/sh\nprintf '%s' \"{first}{hunk}\"\n");
+        fs::write(&driver, script).unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    repo.write(".gitattributes", "*.foo diff=foo\n");
+    repo.git(&["config", "diff.foo.command", driver.to_str().unwrap()]);
+    for file in ["a.txt", "b.sh", "c.foo", "moved"] {
+        repo.write(file, &Repo::long(file));
+    }
+    repo.commit("base");
+    repo.write("a.txt", &Repo::long("new"));
+    repo.write("c.foo", "new");
+    let native = "--- a/c.foo\n+++ b/c.foo\nindex x\n";
+    program("--- a/$1\n+++ b/$1\nindex x\n");
+    let modes = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(repo.0.join("b.sh"), modes).unwrap();
+    let diff = repo.trm(&["diff"]);
+    let expected = format!("=== b.sh ===\nold mode 100644\nnew mode 100755\n{native}{hunk}");
+    assert!(diff.contains(&expected), "{diff}");
+
+    // An empty new file, and a move, have no hunk either
+    repo.git(&["checkout", "-q", "b.sh"]);
+    repo.write("b0", "");
+    repo.git(&["add", "-N", "b0"]);
+    let diff = repo.trm(&["diff"]);
+    let expected = format!("=== b0 ===\nnew file mode 100644\n{native}{hunk}");
+    assert!(diff.contains(&expected), "{diff}");
+    repo.git(&["add", "-A"]);
+    repo.git(&["mv", "moved", "b1"]);
+    let diff = repo.trm(&["diff", "--cached"]);
+    let expected = format!("rename to b1\n{native}{hunk}");
+    assert!(diff.contains(&expected), "{diff}");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_show_leaves_text_that_only_looks_like_a_diff() {
+    let repo = Repo::new("git_show_text");
+    let patch = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+    repo.write("p.patch", patch);
+    repo.write("long", &Repo::long("old"));
+    repo.commit("base");
+    repo.write("long", &Repo::long("new"));
+    repo.commit("diff --git a/x b/x");
+    let blob = repo.git(&["rev-parse", "HEAD:p.patch"]);
+    repo.git(&["tag", "-m", "a file", "blob", blob.trim()]);
+    repo.git(&["tag", "-m", patch, "patch"]);
+    repo.git(&["tag", "-m", "plain", "plain"]);
+    let native = |args: &[&str]| assert_eq!(repo.trm(args), repo.git(args), "{args:?}");
+    native(&["show", blob.trim()]);
+    native(&["show", "blob"]);
+    native(&["show", "patch"]);
+    native(&["show", "HEAD", "patch"]);
+    native(&["show", "-U1", "patch", "--", "long"]);
+    // An indented message, and a tag that says nothing of the kind
+    for args in [
+        &["show"][..],
+        &["show", "plain"],
+        &["show", "HEAD", "long"],
+        &["show", "HEAD", "--", "long"],
+        &["show", "-U1"],
+        &["-C", ".", "show", "HEAD", "long"],
+    ] {
+        let cut = repo.trm(args);
+        assert!(cut.contains("more diff lines in long)"), "{args:?}: {cut}");
+        assert!(repo.named(&cut)[0].contains("\n+new 199\n"), "{args:?}");
+    }
+    repo.git(&["config", "format.pretty", "%B"]);
+    native(&["show"]);
+    native(&["show", "HEAD~1", "HEAD"]);
+    let first = repo.trm(&["show", "HEAD~1"]);
+    assert!(first.contains("=== long ==="), "{first}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_merge_with_a_binary_file_does_not_swallow_the_text_after_it() {
+    let repo = Repo::new("git_merge_binary");
+    repo.commit("base");
+    repo.git(&["checkout", "-qb", "side"]);
+    repo.write("z.bin", "side\0");
+    repo.commit("side");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("z.bin", "main\0");
+    repo.commit("main");
+    repo.run("git", &["merge", "side"]);
+    // The same in the merge that is not committed yet
+    let diff = repo.trm(&["diff"]);
+    assert_eq!(diff, "diff --cc z.bin\nBinary files differ\n");
+    repo.write("z.bin", "both\0");
+    repo.commit("merged");
+    let message = "index the table\n--- a/foo\nrest";
+    repo.git(&["tag", "-m", message, "v1"]);
+    repo.write("long", &Repo::long("new"));
+    repo.commit("long");
+    let shown = repo.trm(&["show", "HEAD~1", "v1", "HEAD"]);
+    assert!(shown.contains(message), "{shown}");
+}
+
+#[cfg(unix)]
+#[test]
+fn options_for_the_header_lines_of_a_diff_print_them() {
+    let repo = Repo::new("git_diff_headers_asked");
+    repo.write("long", &Repo::long("old"));
+    repo.commit("base");
+    repo.write("long", &Repo::long("new"));
+    repo.commit("next");
+    for option in ["--full-index", "--abbrev=20", "--abbrev"] {
+        for args in [&["diff", option, "HEAD~1"][..], &["show", option]] {
+            let native = repo.git(args);
+            assert!(native.contains("\nindex "), "{native}");
+            assert_eq!(repo.trm(args), native, "{args:?}");
+        }
+    }
+    let args = ["show", "--cc", "--combined-all-paths", "HEAD"];
+    assert_eq!(repo.trm(&args), repo.git(&args));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cut_diff_against_dev_null_names_a_command_that_works() {
+    let repo = Repo::new("git_dev_null");
+    repo.write("big", &Repo::long("new"));
+    let script = "trm git diff --no-index /dev/null big || true";
+    let cut = repo.text("sh", &["-c", script]);
+    let notice = "[trm: diff cut — full: `trm git --all diff --no-index /dev/null big`]";
+    assert_eq!(cut.lines().last(), Some(notice));
+    let command = format!("{} || true", notice.split('`').nth(1).unwrap());
+    let whole = repo.text("sh", &["-c", &command]);
+    assert!(whole.contains("\n+new 199\n"), "{whole}");
+    repo.commit("big");
+    repo.write("big", &Repo::long("old"));
+    let cut = repo.trm(&["diff", "-O/dev/null"]);
+    assert!(repo.named(&cut)[0].contains("\n+old 199\n"), "{cut}");
+}
+
+#[cfg(unix)]
+#[test]
+fn lockfiles_are_left_out_whatever_way_git_writes_their_name() {
+    let repo = Repo::new("git_lock_names");
+    repo.write("caf\u{e9}/Cargo.lock", &Repo::long("old"));
+    repo.write("notes", &Repo::long("notes"));
+    repo.commit("base");
+    repo.write("caf\u{e9}/Cargo.lock", &Repo::long("new"));
+    let diff = repo.trm(&["diff"]);
+    assert!(
+        diff.starts_with(r#"=== "caf\303\251/Cargo.lock" (skipped, +200/-200 "#),
+        "{diff}"
+    );
+    assert!(repo.named(&diff)[0].contains("\n+new 199\n"), "{diff}");
+    repo.git(&["checkout", "-q", "."]);
+    // The `diff` line is `notes Cargo.lock` here
+    repo.git(&["mv", "notes", "Cargo.lock"]);
+    repo.write(
+        "Cargo.lock",
+        &Repo::long("notes").replacen("notes", "new", 60),
+    );
+    repo.git(&["add", "-A"]);
+    let diff = repo.trm(&["diff", "--no-prefix", "HEAD"]);
+    assert!(
+        diff.starts_with("=== Cargo.lock (skipped, +60/-60 "),
+        "{diff}"
+    );
+    assert!(diff.contains("rename from notes\n"), "{diff}");
+    assert!(!diff.contains("\n+new"), "{diff}");
+    assert!(repo.named(&diff)[0].contains("\n+new 59\n"));
 }

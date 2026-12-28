@@ -1346,9 +1346,15 @@ fn native_status_groups(long: &str) -> Vec<String> {
             "both modified" => "UU",
             _ => panic!("{line}"),
         };
-        // What changed inside a submodule
-        let path = path.split(" (").next().unwrap().trim_start();
-        entries.push(format!("{state} {}", quoted(path)));
+        let (path, inside) = path.split_once(" (").unwrap_or((path, ""));
+        // What changed inside a submodule, which git's short form does not say after new
+        // commits
+        let inside = match inside {
+            "" => String::new(),
+            _ if inside.starts_with("new commits") => String::new(),
+            _ => format!(" ({inside}"),
+        };
+        entries.push(format!("{state} {}{inside}", quoted(path.trim_start())));
     }
     groups.sort_by_key(|(name, _)| {
         ["conflicts", "staged", "modified", "untracked"]
@@ -1436,7 +1442,7 @@ fn git_status_says_how_to_see_a_cut_list_and_all_shows_it() {
     many("untracked", "new\n");
 
     let status = |args: &[&str]| text(&trm(&dir, args).stdout);
-    let notice = |command: &str| format!("[trm: lists cut — '{command}' for all files]\n");
+    let notice = |command: &str| format!("[trm: lists cut — `{command}` for all files]\n");
     let native = native_status_groups(&git(&dir, &["status"]));
     assert_eq!(native.len(), 4);
 
@@ -1455,7 +1461,7 @@ fn git_status_says_how_to_see_a_cut_list_and_all_shows_it() {
     assert_eq!(cut.matches(" more)").count(), 4, "{cut}");
     assert!(cut.contains(&notice("trm git --all status")), "{cut}");
     let cut = status(&["git", "status", "."]);
-    assert!(cut.contains(&notice("trm git --all status …")), "{cut}");
+    assert!(cut.contains(&notice("trm git --all status .")), "{cut}");
     let whole = status(&["git", "status", "edit", "modified0*"]);
     assert!(!whole.contains("[trm:"), "{whole}");
     let _ = fs::remove_dir_all(&dir);
@@ -1611,7 +1617,7 @@ fn a_plain_git_log_shows_twenty_commits_and_says_when_there_are_more() {
         .trim()
         .parse()
         .unwrap();
-    let notice = "[trm: showing the newest 20 commits — 'trm git --raw log' for the full list]\n";
+    let notice = "[trm: the newest 20 commits — `trm git --raw log` for the full list]\n";
     for total in [start, 20, 21, 25] {
         let have: usize = git(&dir, &["rev-list", "--count", "HEAD"])
             .trim()
@@ -1644,7 +1650,6 @@ fn a_counted_git_log_keeps_every_commit_and_message() {
         git(&dir, &["commit", "-qm", &body, "--allow-empty"]);
     }
     git(&dir, &["notes", "add", "-m", "a note"]);
-    let notice = "[trm: short commit headers — 'trm git --raw log …' for full]\n";
     for count in [
         &["-1"][..],
         &["-n", "25"],
@@ -1660,7 +1665,12 @@ fn a_counted_git_log_keeps_every_commit_and_message() {
             "--format=commit %h %ad %aN%n%B%N",
         ];
         args.extend_from_slice(count);
-        let expected = git(&dir, &args) + notice;
+        let notice = format!(
+            "[trm: short commit headers — `trm git --raw log {}` for full]\n",
+            count.join(" ")
+        );
+        // The newest commit has the note
+        let expected = git(&dir, &args).replacen("\na note", "\nNotes:\na note", 1) + &notice;
         let mut ours = vec!["git", "log"];
         ours.extend_from_slice(count);
         let ours = text(&trm(&dir, &ours).stdout);
@@ -1671,12 +1681,12 @@ fn a_counted_git_log_keeps_every_commit_and_message() {
         assert!(ours.len() < git(&dir, &native).len(), "{count:?}");
     }
     assert_eq!(text(&trm(&dir, &["git", "log", "-0"]).stdout), "");
-    // Output in another encoding keeps its bytes
+    // Output in another encoding comes from git itself
     git(&dir, &["commit", "-qm", "caf\u{e9}", "--allow-empty"]);
     git(&dir, &["config", "i18n.logOutputEncoding", "latin1"]);
     let out = trm(&dir, &["git", "log", "-1"]);
     assert!(out.stdout.windows(4).any(|w| w == b"caf\xe9"));
-    assert!(text(&out.stderr).contains("short commit headers"));
+    assert_eq!(out.stdout, run(&dir, "git", &["log", "-1"]).stdout);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2714,6 +2724,11 @@ fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
         let args = ["show", "HEAD", "HEAD~1", "HEAD~2"];
         let native = git(&dir, &args);
         let ours = trm(&dir, &[&["git"][..], &args].concat()).stdout;
+        // Here the line `index of the body` could be one of a diff
+        if ["email", "tformat:%B"].contains(&format) {
+            assert_eq!(text(&ours), native, "{format}");
+            continue;
+        }
         assert!(ours.len() < native.len(), "{format}");
         // Everything but the diffs' own lines is there, in order
         let ours = text(&ours);
@@ -2741,6 +2756,7 @@ fn a_configured_pretty_format_loses_no_commit_and_never_prints_more() {
     git(&dir, &["commit", "-qm", "caf\u{e9}", "--allow-empty"]);
     git(&dir, &["config", "i18n.logOutputEncoding", "latin1"]);
     let out = trm(&dir, &["git", "log"]);
+    assert!(text(&out.stderr).contains("`trm git log -21` for whole messages"));
     assert!(out.stdout.windows(4).any(|w| w == b"caf\xe9"));
     assert!(text(&out.stderr).contains("newest 21 commits"));
 }
