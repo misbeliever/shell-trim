@@ -1024,6 +1024,10 @@ impl Repo {
 
     fn init(&self) {
         self.git(&["init", "-q", "-b", "main"]);
+        self.configure();
+    }
+
+    fn configure(&self) {
         self.git(&["config", "user.email", "a@b"]);
         self.git(&["config", "user.name", "a"]);
         self.git(&["config", "commit.gpgsign", "false"]);
@@ -1150,7 +1154,8 @@ fn git_status_names_a_cherry_pick_or_revert_when_refs_are_not_files() {
     {
         return;
     }
-    repo.init();
+    // Not `init` again: Git 2.56 then takes the refs for files
+    repo.configure();
     repo.write("f", "base\n");
     repo.commit("base");
     // Only the name of a branch
