@@ -1265,3 +1265,225 @@ fn rg_block_does_not_wait_for_a_pipe_that_was_read() {
     writer.join().unwrap().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Runs `trm rg --block` and gives what it printed and what it said on stderr.
+fn rg_block(dir: &std::path::Path, args: &[&str]) -> (String, String) {
+    let out = trm_command()
+        .current_dir(dir)
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .args(["rg", "--no-stats", "--block"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}");
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (text(out.stdout), text(out.stderr))
+}
+
+#[test]
+fn rg_rows_keep_the_end_of_their_lines() {
+    let dir = temp_dir("rg_line_ends");
+    let line = |i| format!("\t\t        value {i} \t \n");
+    let lines: String = (0..5).map(line).collect();
+    fs::write(dir.join("ws"), format!("{lines}  \t\n\u{a0}end\u{a0}\r\n")).unwrap();
+    let kept: String = (0..5)
+        .map(|i| format!("{}:value {i} \t \n", i + 1))
+        .collect();
+    for flags in [&[][..], &["--all"], &["--max", "9"]] {
+        let (out, _) = rg_pair(&dir, flags, &["-n", r"\s+$", "ws"]);
+        assert_eq!(out, format!("{kept}6:  \t\n7:\u{a0}end\u{a0}\r\n"));
+    }
+    // A long line is cut around the blanks at its end
+    fs::write(dir.join("ws"), format!("{} \t \n", "x".repeat(400))).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", r"\s+$", "ws"]);
+    assert!(
+        out.starts_with("1:[+223 chars] …xx") && out.ends_with("x \t \n"),
+        "{out:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A block is meant for a function: long lines around a short match are not shown.
+#[test]
+fn rg_blocks_have_a_limit_in_bytes() {
+    let dir = temp_dir("rg_block_bytes");
+    let wide = |c: &str| format!("{}\n", c.repeat(50_000)).repeat(8);
+    fs::write(
+        dir.join("min.js"),
+        format!("{}needle()\n{}", wide("a"), wide("b")),
+    )
+    .unwrap();
+    let (out, err) = rg_block(&dir, &["needle", "min.js"]);
+    assert_eq!(out, "9:needle()\n");
+    assert_eq!(
+        err,
+        "trm rg: --block not applied: min.js has a block of over 12 KB around the match\n"
+    );
+    // What fits is shown, and the rest is counted
+    fs::write(dir.join("a.js"), "function f() {\n  needle();\n}\n").unwrap();
+    let (out, err) = rg_block(&dir, &["needle", "min.js", "a.js"]);
+    let shown = "a.js [L1-L3] (match L2):\nfunction f() {\n  needle();\n}\n";
+    assert_eq!(
+        out,
+        format!("{shown}[trm: +1 more matches — pass --no-block for grouped list]\n")
+    );
+    assert_eq!(err, "");
+    // Automatic expansion never leaves a match out
+    let config = dir.join("on.toml");
+    fs::write(&config, "[rg]\nauto_block = true\n").unwrap();
+    for (files, want) in [
+        (&["min.js"][..], "9:needle()\n"),
+        (&["a.js"], shown),
+        (
+            &["a.js", "min.js"],
+            "a.js:2:  needle();\nmin.js:9:needle()\n",
+        ),
+    ] {
+        let out = trm_command()
+            .current_dir(&dir)
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .env("TRM_CONFIG", &config)
+            .args(["rg", "--no-stats", "--sort", "path", "needle"])
+            .args(files)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{files:?}");
+        assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rg_blocks_count_only_matches_that_are_not_shown() {
+    let dir = temp_dir("rg_block_count");
+    let calls = |n: usize| -> String { (0..n).map(|i| format!("    needle{i}();\n")).collect() };
+    let whole = format!("fn f() {{\n{}}}\n", calls(5));
+    fs::write(dir.join("blk.rs"), &whole).unwrap();
+    let (out, err) = rg_block(&dir, &["needle", "blk.rs"]);
+    assert_eq!(out, format!("blk.rs [L1-L7] (match L2):\n{whole}"));
+    assert_eq!(err, "");
+    // Three functions of 48 lines: two of them make the limit of 120
+    let function = |name: &str| {
+        let body = "    let x = 1;\n".repeat(45);
+        format!("fn {name}() {{\n    needle();\n{body}}}\n")
+    };
+    let (a, b, c) = (function("a"), function("b"), function("c"));
+    fs::write(dir.join("three.rs"), format!("{a}{b}{c}")).unwrap();
+    let (out, err) = rg_block(&dir, &["needle", "three.rs"]);
+    assert_eq!(
+        out,
+        format!(
+            "three.rs [L1-L48] (match L2):\n{a}\nthree.rs [L49-L96] (match L50):\n{b}\
+             [trm: +1 more matches — pass --no-block for grouped list]\n"
+        )
+    );
+    assert_eq!(err, "");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rg_blocks_that_overlap_are_one() {
+    let dir = temp_dir("rg_block_overlap");
+    let text = |lines: std::ops::RangeInclusive<usize>| -> String {
+        let line = |i| match i {
+            22 | 32 | 77 => format!("needle {i}\n"),
+            _ => format!("line {i}\n"),
+        };
+        lines.map(line).collect()
+    };
+    fs::write(dir.join("big.txt"), text(1..=100)).unwrap();
+    let (out, _) = rg_block(&dir, &["needle", "big.txt"]);
+    assert_eq!(
+        out,
+        format!(
+            "big.txt [L14-L40] (match L22, L32):\n{}\nbig.txt [L69-L85] (match L77):\n{}",
+            text(14..=40),
+            text(69..=85)
+        )
+    );
+    // A function next to such a window
+    let body = "    let x = 1;\n".repeat(10);
+    let file = format!("fn a() {{\n{body}}}\n// needle\n\nfn b() {{\n    needle();\n{body}}}\n");
+    fs::write(dir.join("f.rs"), &file).unwrap();
+    let (out, _) = rg_block(&dir, &["needle", "f.rs"]);
+    let shown: String = file.split_inclusive('\n').skip(4).collect();
+    assert_eq!(out, format!("f.rs [L5-L27] (match L13, L16):\n{shown}"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rg_blocks_read_a_file_as_rg_does_or_say_why_not() {
+    let dir = temp_dir("rg_block_reasons");
+    let body = "fn needle() {\n    x();\n}\n";
+    fs::write(dir.join("bom.rs"), format!("\u{feff}{body}")).unwrap();
+    let (out, err) = rg_block(&dir, &["needle", "bom.rs"]);
+    assert_eq!(out, format!("bom.rs [L1-L3] (match L1):\n{body}"));
+    assert_eq!(err, "");
+    fs::write(dir.join("lat.rs"), b"// \xe9\nfn a() {\n    needle();\n}\n").unwrap();
+    let (out, err) = rg_block(&dir, &["needle", "lat.rs"]);
+    assert_eq!(out, "3:    needle();\n");
+    assert_eq!(err, "trm rg: --block not applied: lat.rs is not UTF-8\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn grep_cut_rows_show_plain_text_that_was_searched_for() {
+    let dir = temp_dir("grep_cut_rows");
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .current_dir(&dir)
+            .args(["grep", "--no-stats", "--max-chars"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (z, q) = ("z".repeat(300), "q".repeat(50));
+    fs::create_dir(dir.join("d")).unwrap();
+    fs::write(dir.join("d/long.txt"), format!("a\n{z} needle {q}\n")).unwrap();
+    let window = format!(
+        "{} needle {}… [+17 chars]\n",
+        "z".repeat(19),
+        "q".repeat(33)
+    );
+    for (args, row) in [
+        (&["60", "needle", "d/long.txt"][..], ""),
+        (&["67", "-Hn", "needle", "./d/long.txt"], "./d/long.txt:2:"),
+        (&["62", "-n", "needle", "d/long.txt"], "2:"),
+    ] {
+        let out = run(args);
+        let cut = out.strip_prefix(row).unwrap_or_else(|| panic!("{out}"));
+        let (front, rest) = cut.split_once(" chars] …").unwrap();
+        assert!(rest.contains(" needle "), "{out}");
+        let front: usize = front.strip_prefix("[+").unwrap().parse().unwrap();
+        let (shown, back) = rest.split_once("… [+").unwrap();
+        let back: usize = back.strip_suffix(" chars]\n").unwrap().parse().unwrap();
+        assert_eq!(front + shown.len() + back, 358, "{out}");
+        if row.is_empty() {
+            assert_eq!(rest, window, "{out}");
+        }
+    }
+    // Indentation counts too, and does not take the room of the text
+    fs::write(
+        dir.join("ind.txt"),
+        format!("{}needle {q}\n", " ".repeat(200)),
+    )
+    .unwrap();
+    let indented = format!(
+        "[+180 chars] …{}needle {}… [+17 chars]\n",
+        " ".repeat(20),
+        "q".repeat(33)
+    );
+    for pattern in ["needle", "ne*dle"] {
+        assert_eq!(run(&["60", pattern, "ind.txt"]), indented);
+    }
+    assert_eq!(
+        run(&["20", "needle", "ind.txt"]),
+        format!(
+            "[+194 chars] …      needle {}… [+43 chars]\n",
+            "q".repeat(7)
+        )
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

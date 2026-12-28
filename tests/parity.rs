@@ -2587,7 +2587,7 @@ fn rg_says_when_an_explicit_block_cannot_be_shown() {
     assert!(!text(&out.stdout).contains("unrelated"));
     assert_eq!(
         text(&out.stderr),
-        "trm rg: --block not applied: these matches have no block to show\n"
+        "trm rg: --block not applied: standard input has no file to open\n"
     );
     let _ = fs::remove_dir_all(&dir);
 }

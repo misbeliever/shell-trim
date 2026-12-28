@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
@@ -17,6 +17,7 @@ const AUTO_BLOCK_MAX_MATCHES: usize = 3;
 const BLOCK_MAX_SPAN_LINES: usize = 60;
 const BLOCK_FALLBACK_RADIUS: usize = 8;
 const BLOCK_TOTAL_LINE_CAP: usize = 120;
+const BLOCK_TOTAL_KB_CAP: usize = 12;
 
 pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     if opts.grep {
@@ -132,7 +133,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         }
         (Some(text), true) => match file_list(text) {
             Some(list) => {
-                let formatted = format_files_list(&list, opts.all);
+                let formatted = format_files_list(&list, opts.all, form.sorted);
                 if formatted.len() >= raw_bytes {
                     (None, "raw")
                 } else {
@@ -173,17 +174,9 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             // Auto-expand to enclosing blocks when eligible, or when explicitly forced.
             let try_block = expand && opts.block.unwrap_or(automatic_block && cfg.rg_auto_block);
             let expanded = try_block
-                .then(|| {
-                    try_expand_blocks(
-                        text,
-                        only,
-                        opts.block == Some(true),
-                        asks_for_order(&opts.rg_args),
-                    )
-                })
-                .flatten();
+                .then(|| try_expand_blocks(text, only, opts.block == Some(true), form.sorted));
             match expanded {
-                Some(expanded) => {
+                Some(Ok(expanded)) => {
                     // Only an explicit `--block` expands when a limit was given
                     warn_unapplied(
                         opts,
@@ -192,11 +185,10 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
                     );
                     (Some(expanded), "block")
                 }
-                None => {
-                    let why = if expand {
-                        "these matches have no block to show"
-                    } else {
-                        "-v, context and -m searches are not expanded; results are grouped"
+                rows_only => {
+                    let why = match &rows_only {
+                        Some(Err(why)) => why,
+                        _ => "-v, context and -m searches are not expanded; results are grouped",
                     };
                     warn_unapplied(opts, why, Unapplied::Block);
                     let (rendered, mode, tuning) =
@@ -616,6 +608,7 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
         .map_err(|e| crate::wrap::run_error("grep", e))?;
     let sizes = stream_capped(
         BufReader::new(&mut child),
+        &GrepRows::read(opts.rg_args.iter().map(String::as_str)),
         opts.max_total.unwrap_or(usize::MAX),
         opts.max_chars.unwrap_or(usize::MAX),
     );
@@ -644,6 +637,7 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
 /// Returns (input lines, input bytes, output bytes).
 fn stream_capped(
     mut input: impl BufRead,
+    rows: &GrepRows<'_>,
     max_total: usize,
     max_chars: usize,
 ) -> Result<(usize, usize, usize), String> {
@@ -668,7 +662,7 @@ fn stream_capped(
         let cut = (text.len() > max_chars && !text.contains(&0))
             .then(|| std::str::from_utf8(text).ok())
             .flatten()
-            .and_then(|text| crate::style::truncate_chars(text.trim(), max_chars))
+            .and_then(|text| rows.cut(text, max_chars))
             .map(|cut| cut + "\n")
             .filter(|cut| cut.len() < line.len());
         let shown = cut.as_ref().map_or(&line[..], |cut| cut.as_bytes());
@@ -682,6 +676,120 @@ fn stream_capped(
         out_bytes += notice.len();
     }
     Ok((lines, raw_bytes, out_bytes))
+}
+
+/// What rows of a grep that trm may shorten begin with, and the plain text to find in them.
+#[derive(Default)]
+struct GrepRows<'a> {
+    named: bool,
+    numbered: bool,
+    any_case: bool,
+    whole_words: bool,
+    /// Empty where the pattern is not plain text
+    texts: Vec<&'a str>,
+}
+
+impl<'a> GrepRows<'a> {
+    /// Reads only what `is_shortenable_grep` lets through.
+    fn read(args: impl IntoIterator<Item = &'a str>) -> Self {
+        let (mut words, mut switches) = (Vec::new(), String::new());
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.strip_prefix('-') {
+                None | Some("") => words.push(arg),
+                Some(long) if long.starts_with('-') => {}
+                Some(short) => {
+                    switches.push_str(short);
+                    if short.ends_with(['A', 'B', 'C']) {
+                        args.next();
+                    }
+                }
+            }
+        }
+        let has = |letter| switches.contains(letter);
+        let pattern = words.first().copied().unwrap_or_default();
+        let (either, special) = if has('F') {
+            ("\n", "")
+        } else if has('E') {
+            ("|", "\\.[]*^$+?(){}")
+        } else {
+            ("\\|", "\\.[]*^$")
+        };
+        let mut texts: Vec<&str> = pattern.split(either).collect();
+        if has('v') || texts.iter().any(|t| t.contains(|c| special.contains(c))) {
+            texts.clear();
+        }
+        Self {
+            // grep also names files when it gets several
+            named: has('r') || has('R') || has('H') || words.len() > 2,
+            numbered: has('n'),
+            any_case: has('i'),
+            whole_words: has('w'),
+            texts,
+        }
+    }
+
+    /// The bytes of `src/a.rs:12:`, or `None` if they cannot be told from the text.
+    fn prefix(&self, row: &str) -> Option<usize> {
+        // A path is hardly ever longer, and each place is looked up on disk
+        const PATH_MAX: usize = 1024;
+        let mut end = 0;
+        if self.named {
+            let is_name = |name: &str| name == "(standard input)" || Path::new(name).exists();
+            end = row
+                .match_indices([':', '-'])
+                .map(|(at, _)| at)
+                .take_while(|&at| at <= PATH_MAX)
+                .filter(|&at| is_name(&row[..at]))
+                .last()?
+                + 1;
+        }
+        if self.numbered {
+            let digits = row[end..].bytes().take_while(u8::is_ascii_digit).count();
+            end += digits;
+            if digits == 0 || !row[end..].starts_with([':', '-']) {
+                return None;
+            }
+            end += 1;
+        }
+        Some(end)
+    }
+
+    /// Where the plain text that was searched for first stands.
+    fn first_match(&self, text: &str) -> Option<usize> {
+        let folded = |text: &str| match self.any_case {
+            true => text.to_ascii_lowercase(),
+            false => text.to_string(),
+        };
+        let text = folded(text);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let stands_alone = |at: usize, len: usize| {
+            !text[..at].ends_with(is_word) && !text[at + len..].starts_with(is_word)
+        };
+        self.texts
+            .iter()
+            .filter_map(|wanted| {
+                text.match_indices(&folded(wanted))
+                    .map(|(at, _)| at)
+                    .find(|&at| !self.whole_words || stands_alone(at, wanted.len()))
+            })
+            .min()
+    }
+
+    /// The row cut to `limit` characters, or `None` if it fits. Its file and line number
+    /// stay, and so does the match if it is known where that is.
+    fn cut(&self, row: &str, limit: usize) -> Option<String> {
+        let window = self.prefix(row).and_then(|end| {
+            let (prefix, text) = row.split_at(end);
+            // The smallest limit that can be asked for
+            let room = limit.checked_sub(prefix.chars().count());
+            let room = room.filter(|&room| room >= 20)?;
+            let indent = text.len() - text.trim_start().len();
+            let at = self.first_match(text).unwrap_or(indent);
+            crate::style::truncate_around(text, room, at).map(|text| format!("{prefix}{text}"))
+        });
+        window.or_else(|| crate::style::truncate_chars(row, limit))
+    }
 }
 
 /// grep output may be shortened only when every flag just selects files or lines.
@@ -772,7 +880,7 @@ fn format_grouped_or_raw(
         chars: opts.max_chars.unwrap_or(cfg.rg_max_chars),
         chars_asked: opts.max_chars.is_some(),
     };
-    let keep_order = asks_for_order(&opts.rg_args);
+    let keep_order = form.sorted;
     let find = |lines: &[&str]| form.first_matches(lines);
     let only = form.only_path();
     let formatted = format_matches(raw_str, only, limits, keep_order, &find);
@@ -803,97 +911,160 @@ fn format_grouped_or_raw(
     }
 }
 
+/// Lines of a file that are shown whole, 1-based and inclusive.
+struct Block<'a> {
+    path: &'a str,
+    start: usize,
+    end: usize,
+    /// The lines of the matches it was opened for
+    matches: Vec<usize>,
+}
+
 /// When a search is laser-focused (1..=3 hits, or `--block` forced), expand each hit to its
 /// enclosing function/method block (or ±8 raw lines) so the agent can edit in 1 tool call.
 /// Like grouped output, the hits opened are the first by path unless `keep_order`.
-fn try_expand_blocks(raw: &str, only: &str, forced: bool, keep_order: bool) -> Option<String> {
+/// The error says why the rows are shown instead.
+fn try_expand_blocks(
+    raw: &str,
+    only: &str,
+    forced: bool,
+    keep_order: bool,
+) -> Result<String, String> {
+    const NO_BLOCK: &str = "these matches have no block to show";
     let mut hits: Vec<(&str, usize, &str)> = Vec::new();
-    for row in parse_rows(raw, only)? {
+    for row in parse_rows(raw, only).ok_or(NO_BLOCK)? {
         // Never open ripgrep's stdin label as a local file.
         if row.path == "<stdin>" {
-            return None;
+            return Err("standard input has no file to open".into());
         }
         if row.sep == ':' {
-            hits.push((row.path, row.num.parse().ok()?, row.text));
+            hits.push((row.path, row.num.parse().map_err(|_| NO_BLOCK)?, row.text));
         }
     }
-    if hits.is_empty() {
-        return None;
+    if hits.is_empty() || !forced && hits.len() > AUTO_BLOCK_MAX_MATCHES {
+        return Err(NO_BLOCK.into());
     }
     if !keep_order {
         // Stable: hits in one file stay in line order
         hits.sort_by_key(|hit| hit.0);
     }
-    if !forced && hits.len() > AUTO_BLOCK_MAX_MATCHES {
-        return None;
-    }
 
-    let mut out = String::new();
-    let mut emitted_blocks: Vec<(String, usize, usize)> = Vec::new();
-    let mut total_lines_emitted = 0usize;
-
-    for (path, line_num, captured) in hits.iter().take(AUTO_BLOCK_MAX_MATCHES) {
-        // A named pipe has nothing left to read, and would wait for it
-        if !fs::metadata(path).is_ok_and(|file| file.is_file()) {
-            return None;
+    // Read once, so that all blocks of a file are from the same moment
+    let mut files: BTreeMap<&str, String> = BTreeMap::new();
+    let mut blocks: Vec<Block<'_>> = Vec::new();
+    for &(path, line, captured) in hits.iter().take(AUTO_BLOCK_MAX_MATCHES) {
+        let refuse = |why: &str| format!("{} {why}", crate::style::escape_controls(path));
+        if !files.contains_key(path) {
+            files.insert(path, read_as_rg(path).map_err(refuse)?);
         }
-        let Ok(content) = fs::read_to_string(path) else {
-            return None;
-        };
-        let raw_lines = crate::read::split_lines_preserving_cr(&content);
+        let lines = crate::read::split_lines_preserving_cr(&files[path]);
         // A file can change after rg exits, even without changing its line count.
-        if raw_lines.get(line_num.checked_sub(1)?) != Some(captured) {
-            return None;
+        if line == 0 || lines.get(line - 1) != Some(&captured) {
+            return Err(refuse("no longer has the line that rg printed"));
         }
-        let clean_lines: Vec<&str> = raw_lines
+        let clean_lines: Vec<&str> = lines
             .iter()
             .map(|l| l.strip_suffix('\r').unwrap_or(l))
             .collect();
         let lang = Language::detect(path, None);
-        let (start, end) =
-            outline::enclosing_block(&clean_lines, lang, *line_num, BLOCK_MAX_SPAN_LINES)
-                .unwrap_or_else(|| {
-                    let s = line_num.saturating_sub(BLOCK_FALLBACK_RADIUS).max(1);
-                    let e = (*line_num + BLOCK_FALLBACK_RADIUS).min(raw_lines.len());
-                    (s, e)
-                });
+        let (start, end) = outline::enclosing_block(&clean_lines, lang, line, BLOCK_MAX_SPAN_LINES)
+            .unwrap_or_else(|| {
+                let s = line.saturating_sub(BLOCK_FALLBACK_RADIUS).max(1);
+                let e = (line + BLOCK_FALLBACK_RADIUS).min(lines.len());
+                (s, e)
+            });
 
-        // Deduplicate if another hit already covered this exact block
-        if emitted_blocks
+        if blocks
             .iter()
-            .any(|(p, s, e)| p == path && *s <= *line_num && *line_num <= *e)
+            .any(|b| b.path == path && b.start <= start && end <= b.end)
         {
             continue;
         }
-
-        let span = end.saturating_sub(start) + 1;
-        if total_lines_emitted + span > BLOCK_TOTAL_LINE_CAP {
-            return None;
+        // Blocks that share lines become one, so that no line is printed twice
+        let shares = |b: &Block<'_>| b.path == path && b.start <= end && start <= b.end;
+        let place = blocks.iter().position(shares).unwrap_or(blocks.len());
+        let mut block = Block {
+            path,
+            start,
+            end,
+            matches: Vec::new(),
+        };
+        for shared in blocks.iter().filter(|b| shares(b)) {
+            block.start = block.start.min(shared.start);
+            block.end = block.end.max(shared.end);
+            block.matches.extend(&shared.matches);
         }
+        block.matches.push(line);
 
+        let (mut total_lines, mut total_bytes) = (0, 0);
+        for b in blocks.iter().filter(|b| !shares(b)).chain([&block]) {
+            let shown = block_lines(b, &files);
+            total_lines += shown.len();
+            total_bytes += shown.iter().map(|l| l.len() + 1).sum::<usize>();
+        }
+        if total_lines > BLOCK_TOTAL_LINE_CAP || total_bytes > BLOCK_TOTAL_KB_CAP * 1024 {
+            if blocks.is_empty() {
+                let why = format!("has a block of over {BLOCK_TOTAL_KB_CAP} KB around the match");
+                return Err(refuse(&why));
+            }
+            break;
+        }
+        blocks.retain(|b| !shares(b));
+        blocks.insert(place, block);
+    }
+
+    let is_shown = |path: &str, line: usize| {
+        let mut blocks = blocks.iter();
+        blocks.any(|b| b.path == path && b.start <= line && line <= b.end)
+    };
+    let left_out = hits.iter().filter(|hit| !is_shown(hit.0, hit.1)).count();
+    if left_out > 0 && !forced {
+        return Err(NO_BLOCK.into());
+    }
+    let mut out = String::new();
+    for block in &blocks {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&format!("{path} [L{start}-L{end}] (match L{line_num}):\n"));
-        for l in &raw_lines[start - 1..end] {
+        let Block {
+            path, start, end, ..
+        } = block;
+        let matches: Vec<String> = block.matches.iter().map(|n| format!("L{n}")).collect();
+        let matches = matches.join(", ");
+        out.push_str(&format!("{path} [L{start}-L{end}] (match {matches}):\n"));
+        for l in block_lines(block, &files) {
             out.push_str(l);
             out.push('\n');
         }
-        total_lines_emitted += span;
-        emitted_blocks.push(((*path).to_string(), start, end));
     }
+    if left_out > 0 {
+        out.push_str(&format!(
+            "[trm: +{left_out} more matches — pass --no-block for grouped list]\n"
+        ));
+    }
+    Ok(out)
+}
 
-    if emitted_blocks.is_empty() {
-        None
-    } else {
-        if hits.len() > AUTO_BLOCK_MAX_MATCHES {
-            out.push_str(&format!(
-                "[trm: +{} more matches — pass --no-block for grouped list]\n",
-                hits.len() - AUTO_BLOCK_MAX_MATCHES
-            ));
-        }
-        Some(out)
+fn block_lines<'a>(block: &Block<'_>, files: &'a BTreeMap<&str, String>) -> Vec<&'a str> {
+    let content = files.get(block.path).map_or("", String::as_str);
+    let mut lines = crate::read::split_lines_preserving_cr(content);
+    lines.truncate(block.end);
+    lines.split_off(block.start - 1)
+}
+
+/// The text of a file with the lines rg counts, or why there is none.
+fn read_as_rg(path: &str) -> Result<String, &'static str> {
+    // A named pipe has nothing left to read, and would wait for it
+    if !fs::metadata(path).is_ok_and(|file| file.is_file()) {
+        return Err("is not a regular file");
     }
+    let bytes = fs::read(path).map_err(|_| "cannot be read again")?;
+    let text = String::from_utf8(bytes).map_err(|_| "is not UTF-8")?;
+    // rg leaves out a byte-order mark
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(text) => text.to_string(),
+        None => text,
+    })
 }
 
 /// One row of rg's output.
@@ -1090,10 +1261,13 @@ fn omitted_rows(matches: usize, context: usize) -> String {
     }
 }
 
-/// Whether the search asks rg for a file order (`--sort`, `--sortr`), which trm then keeps.
-/// A pattern that looks like one only keeps rg's order, as before.
-fn asks_for_order(args: &[String]) -> bool {
-    args.iter().any(|arg| arg.starts_with("--sort"))
+/// A row without its indentation. The end stays as it is, and so does a line of nothing but
+/// blanks: a search for `\s+$` is about them.
+fn without_indent(line: &str) -> &str {
+    match line.trim_start_matches([' ', '\t']) {
+        "" | "\r" => line,
+        text => text,
+    }
 }
 
 /// `None` unless every row is understood and at least one is a row. Files are listed by
@@ -1209,7 +1383,7 @@ fn format_matches(
         for row in &items[..take] {
             out.push_str(row.num);
             out.push(row.sep);
-            let text = row.text.trim();
+            let text = without_indent(row.text);
             if text.len() > limits.chars && text.chars().count() > limits.chars {
                 long.push((out.len(), row.text));
             } else {
@@ -1261,8 +1435,8 @@ fn format_matches(
         let mut whole = String::with_capacity(out.len() + long.len() * limits.chars);
         let mut done = 0;
         for ((place, line), at) in long.iter().zip(first_matches(&lines)) {
-            let text = line.trim();
-            let indent = line.len() - line.trim_start().len();
+            let text = without_indent(line);
+            let indent = line.len() - text.len();
             let at = at.unwrap_or(0).saturating_sub(indent);
             // A line just over the limit can be shorter than its cut form with the note
             let cut = crate::style::truncate_around(text, limits.chars, at)
@@ -1284,26 +1458,30 @@ fn format_matches(
     Some((out, tuning))
 }
 
-fn format_files_list(raw: &str, show_all: bool) -> String {
-    let files: Vec<&str> = raw.split_terminator('\n').collect();
+/// Paths by folder, cut at 80. `keep_order` keeps the order rg was asked for, which can
+/// name a folder again.
+fn format_files_list(raw: &str, show_all: bool, keep_order: bool) -> String {
+    let mut files: Vec<(String, String)> = raw
+        .split_terminator('\n')
+        .map(|f| {
+            let p = Path::new(f);
+            let dir = p
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| ".".to_string());
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.to_string());
+            (dir, name)
+        })
+        .collect();
     if files.len() <= 20 {
         return raw.to_string();
     }
-
-    // Group by parent directory to eliminate repeated directory prefixes
-    let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for f in &files {
-        let p = Path::new(f);
-        let dir = p
-            .parent()
-            .map(|d| d.to_string_lossy().into_owned())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| ".".to_string());
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| (*f).to_string());
-        by_dir.entry(dir).or_default().push(name);
+    if !keep_order {
+        files.sort_unstable();
     }
 
     let max_files = if show_all {
@@ -1311,38 +1489,33 @@ fn format_files_list(raw: &str, show_all: bool) -> String {
     } else {
         DEFAULT_MAX_FILES_LIST
     };
+    let (shown, hidden) = files.split_at(files.len().min(max_files));
     let mut out = String::new();
-    let mut shown = 0usize;
-    let mut hidden_files = 0usize;
-    let mut hidden_dirs = 0usize;
-
-    for (dir, names) in by_dir {
-        if shown >= max_files {
-            hidden_files += names.len();
-            hidden_dirs += 1;
-            continue;
-        }
-        let budget = max_files - shown;
-        let take = names.len().min(budget);
-        out.push_str(&crate::fs_cmd::quote_name(&dir));
+    let mut left = shown.len();
+    // Group by parent directory to eliminate repeated directory prefixes
+    for group in shown.chunk_by(|a, b| a.0 == b.0) {
+        let dir = &group[0].0;
+        out.push_str(&crate::fs_cmd::quote_name(dir));
         out.push_str("/ ");
-        let shown_names: Vec<String> = names[..take]
+        let names: Vec<String> = group
             .iter()
-            .map(|n| crate::fs_cmd::quote_name(n))
+            .map(|(_, name)| crate::fs_cmd::quote_name(name))
             .collect();
-        out.push_str(&shown_names.join(", "));
-        if names.len() > take {
-            let rem = names.len() - take;
+        out.push_str(&names.join(", "));
+        left -= group.len();
+        let rem = hidden.iter().take_while(|f| f.0 == *dir).count();
+        if left == 0 && rem > 0 {
             out.push_str(&format!(" (+{rem} more)"));
-            hidden_files += rem;
         }
         out.push('\n');
-        shown += take;
     }
 
-    if hidden_files > 0 {
+    if !hidden.is_empty() {
+        let dirs: BTreeSet<&str> = hidden.iter().map(|(dir, _)| dir.as_str()).collect();
         out.push_str(&format!(
-            "[trm: +{hidden_files} more files across {hidden_dirs} dirs — pass --all or narrow path]\n"
+            "[trm: +{} more files across {} dirs — pass --all or narrow path]\n",
+            hidden.len(),
+            dirs.len()
         ));
     }
 
@@ -1453,26 +1626,151 @@ mod tests {
             per_dir.iter().enumerate().map(names).collect()
         };
         let short = list(&[20]);
-        assert_eq!(format_files_list(&short, false), short);
-        let cut = format_files_list(&list(&[50, 40, 30, 5]), false);
+        assert_eq!(format_files_list(&short, false, false), short);
+        let cut = format_files_list(&list(&[50, 40, 30, 5]), false, false);
         assert!(cut.contains("d1/ f00, "), "{cut}");
         assert!(cut.contains("f29 (+10 more)\n"), "{cut}");
         assert!(
-            cut.ends_with("[trm: +45 more files across 2 dirs — pass --all or narrow path]\n"),
+            cut.ends_with("[trm: +45 more files across 3 dirs — pass --all or narrow path]\n"),
             "{cut}"
         );
         // Cut within the last folder
-        let last = format_files_list(&list(&[90]), false);
+        let last = format_files_list(&list(&[90]), false, false);
         assert!(
-            last.contains("[trm: +10 more files across 0 dirs"),
+            last.contains("[trm: +10 more files across 1 dirs"),
             "{last}"
         );
-        let all = format_files_list(&(list(&[50, 40]) + "top\n"), true);
+        let all = format_files_list(&(list(&[50, 40]) + "top\n"), true, false);
         assert_eq!(all.matches(", f").count(), 88, "{all}");
         assert!(
             all.starts_with("./ top\n") && !all.contains("more"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn a_file_list_keeps_the_order_that_was_asked_for() {
+        let pairs = |n: usize| -> String {
+            let pair = |i| format!("a/f{i:03}\nz/f{i:03}\nz/g{i:03}\n");
+            (0..n).rev().map(pair).collect()
+        };
+        let all = format_files_list(&pairs(8), false, true);
+        assert!(
+            all.starts_with("a/ f007\nz/ f007, g007\na/ f006\n"),
+            "{all}"
+        );
+        // The first 80 as rg lists them; the cut falls between the two files of one folder
+        let cut = format_files_list(&pairs(39), false, true);
+        assert!(
+            cut.contains("z/ f012 (+1 more)\n[trm: +37 more files across 2 dirs"),
+            "{cut}"
+        );
+        // Otherwise by path, however rg came by them
+        let sorted = format_files_list(&pairs(8), false, false);
+        assert!(sorted.starts_with("a/ f000, f001, "), "{sorted}");
+    }
+
+    #[test]
+    fn grep_rows_keep_their_file_and_line_when_cut_around_a_match() {
+        let rows = |args: &str| {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            move |row: &str, limit| GrepRows::read(args.iter().map(String::as_str)).cut(row, limit)
+        };
+        let (x, y) = ("x".repeat(100), "y".repeat(100));
+        // The tests run in the folder of the package
+        for (args, row, want) in [
+            (
+                "needle f",
+                format!("{x}needle{y}"),
+                "[+87 chars] …xxxxxxxxxxxxxneedleyyyyyyyyyyyyyyyyyyyyy… [+79 chars]",
+            ),
+            (
+                "-n -A 3 needle f",
+                format!("7:{x}needle{y}"),
+                "7:[+88 chars] …xxxxxxxxxxxxneedleyyyyyyyyyyyyyyyyyyyy… [+80 chars]",
+            ),
+            (
+                "-rn needle .",
+                format!("Cargo.toml-7-{x}needle"),
+                "Cargo.toml-7-[+79 chars] …xxxxxxxxxxxxxxxxxxxxxneedle",
+            ),
+            // Names are looked for in the text only
+            (
+                "-rn toml .",
+                format!("Cargo.toml:7:{x}toml"),
+                "Cargo.toml:7:[+77 chars] …xxxxxxxxxxxxxxxxxxxxxxxtoml",
+            ),
+            (
+                "-ni -B1 NeeDle f",
+                format!("7:{x}neeDLE"),
+                "7:[+68 chars] …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneeDLE",
+            ),
+            (
+                "-w needle f",
+                format!("needles{x} needle"),
+                "[+74 chars] …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx needle",
+            ),
+            (
+                "-E no|needle f",
+                format!("{x}needle"),
+                "[+66 chars] …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedle",
+            ),
+            (
+                "no\\|needle( f",
+                format!("{x}needle("),
+                "[+67 chars] …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedle(",
+            ),
+            // Not known where: the start, or what follows the indentation
+            (
+                "n.*le f",
+                format!("{x}needle"),
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+66 chars]",
+            ),
+            (
+                "n.*le f",
+                format!("{}{x}", " ".repeat(50)),
+                "[+37 chars] …             xxxxxxxxxxxxxxxxxxxxxxxxxxx… [+73 chars]",
+            ),
+            (
+                "-v needle f",
+                format!("{x}needle"),
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+66 chars]",
+            ),
+            // The name of the file cannot be told from the text, or leaves no room
+            (
+                "-rn needle .",
+                format!("no/such:7:{x}needle"),
+                "no/such:7:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx… [+76 chars]",
+            ),
+            (
+                "needle src/search.rs f",
+                format!("src/search.rs-7{x}needle"),
+                "src/search.rs-[+81 chars] …xxxxxxxxxxxxxxxxxxxxneedle",
+            ),
+            (
+                "needle tests/integration/search.rs f",
+                format!("tests/integration/search.rs:{x}needle"),
+                "tests/integration/search.rs:xxxxxxxxxxxx… [+94 chars]",
+            ),
+        ] {
+            assert_eq!(rows(args)(&row, 40).as_deref(), Some(want), "{args}");
+        }
+        assert_eq!(rows("-rn needle .")("Cargo.toml:7:needle", 40), None);
+    }
+
+    #[test]
+    fn only_indentation_is_cut_from_a_row() {
+        for (line, shown) in [
+            ("\t  x \t ", "x \t "),
+            ("  x\r", "x\r"),
+            // Nothing but blanks: what a search for them is about
+            (" \t ", " \t "),
+            ("  \r", "  \r"),
+            ("", ""),
+            ("\u{a0} x\u{a0}", "\u{a0} x\u{a0}"),
+        ] {
+            assert_eq!(without_indent(line), shown, "{line:?}");
+        }
     }
 
     #[test]
@@ -1553,10 +1851,6 @@ mod tests {
         assert!(capped.starts_with("lib/c.rs"), "{capped}");
         let (kept, _) = format_matches(rows, "<stdin>", limits(50), true, &from_start).unwrap();
         assert!(kept.starts_with("src/b.rs"), "{kept}");
-
-        assert!(asks_for_order(&["--sort".into(), "path".into()]));
-        assert!(asks_for_order(&["--sortr=modified".into()]));
-        assert!(!asks_for_order(&["-n".into(), "needle".into()]));
     }
 
     #[test]
@@ -1603,7 +1897,7 @@ mod tests {
                 "{odd:?}"
             );
             assert!(
-                try_expand_blocks(&mixed, "<stdin>", true, false).is_none(),
+                try_expand_blocks(&mixed, "<stdin>", true, false).is_err(),
                 "{odd:?}"
             );
         }
