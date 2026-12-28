@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.41 — Matches in View and Safer Reads
 
 ### Changes
 
