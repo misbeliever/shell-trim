@@ -75,7 +75,11 @@ trm read src/big.ts --outline
 # Outline only the symbols that overlap lines 400-600, with the file's line numbers
 trm read src/big.ts --outline -r 400-600
 # Or use --minimal, --aggressive, or --raw (also --all)
+# After --, every argument is a path
+trm read --outline -- -odd-name.rs
 ```
+
+**What counts as a comment.** `--minimal` and `--aggressive` keep comments that a tool acts on: Go directives such as `//go:embed`, the C code above `import "C"`, `// swift-tools-version`, `// @ts-ignore` and the like, and `# syntax=` or `# escape=` at the top of a Dockerfile. Where text and comment cannot be told apart, as with `//` beside JSX tags or a shell quote that shells read differently, the text is shown, in shell up to the end of the file. Ruby, Perl, fish and `.conf`/`.env` files keep all their comments.
 
 **Exact bytes.** `--raw`, `-r`, `--head` and `--tail` print the selected bytes unchanged, including CRLF line endings, invalid UTF-8 and a missing final newline. Adding `-L`, `-c` or `--max-lines`, choosing a text mode, or using `auto` or `-s` produces text: if invalid bytes show up in it as `�`, a notice says so. `trm read` skips binary files (a NUL byte near the start); `trm cat` copies any file exactly.
 
@@ -86,10 +90,10 @@ trm read src/big.ts --outline -r 400-600
 **How `auto` mode stays edit-safe:**
 | Condition | Effective Mode | Behavior |
 |---|---|---|
-| `-r`, `--head`, `--tail`, `-s` | `raw` / `symbol` | Exact unmodified lines—never breaks exact-match edits (`-s` returns the declarations that define the name, e.g. Go `-s T` returns `type T` and its receiver methods; if none does, those that mention it) |
+| `-r`, `--head`, `--tail`, `-s` | `raw` / `symbol` | Exact unmodified lines—never breaks exact-match edits (`-s` returns the declarations that define the name, e.g. Go `-s T` returns `type T` and its receiver methods; if none does, those that mention it). In shell, SQL, TOML and other files without an outline, `-s` says that it cannot look |
 | `≤ 80` lines | `raw` | Zero overhead on small files |
 | `≤ 80` lines & `≥ 12 KB` | `minified` | Truncates wide minified blobs safely in `auto` mode (`--raw` for full) |
-| `81–260` lines | `minimal` | Leaves out lines that hold only non-doc comments, with a notice, and blank runs. A comment beside code stays whole (`--aggressive` strips it); **never-expand guard** falls back to `raw` if trimming wouldn't shrink output |
+| `81–260` lines | `minimal` | Leaves out lines that hold only non-doc comments, and all but the first line of a blank run, and counts them in a notice. The lines it shows are the file's own, with their trailing white space. A comment beside code stays whole (`--aggressive` strips it); **never-expand guard** falls back to `raw` if trimming wouldn't shrink output |
 | `> 260` lines | `outline` | Collapses imports & bodies into declarations + `[Lstart-Lend]` ranges |
 
 > First-class support for **Swift** (nested `/* /* */ */` comments, `///` docs, `// MARK:`, protocols, actors, extensions), **Rust**, **TypeScript/JS**, **Python**, **Go**, **C/C++/Obj-C**, **Shell**, **SQL**, **Markdown**, **JSON**, and **YAML**.

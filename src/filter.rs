@@ -1,7 +1,9 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::lang::{CommentStyle, Language};
+use crate::outline::python;
+use crate::scanner::shell::ShellScanner;
 use crate::scanner::{Kind, Scanner};
 
 const LONG_LINE_THRESHOLD: usize = 500;
@@ -72,18 +74,27 @@ pub fn filter_lines(
 }
 
 /// What a line of a language with `//` comments holds.
+struct SlashLine {
+    holds: Holds,
+    /// It goes on with a block comment that began above
+    in_comment: bool,
+    /// Where the first comment begins that is not shown, if the line begins and ends outside
+    /// of a block comment
+    cut: Option<usize>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Holds {
     Code,
-    /// A `//` comment and nothing else
-    LineComment,
-    /// A part of a block comment, or nothing
+    /// A comment that ends with the line, and nothing else
+    Comment,
+    /// A part of a longer comment, or nothing
     Other,
 }
 
 /// Whether lines after these, which begin a file, can change what is left out of the first
 /// `end`: the end of a comment or docstring tells that it is one, and in JSX so does a
-/// closing tag. A comment that began after `end` does not matter.
+/// closing tag. What began after `end` does not matter.
 pub fn comment_goes_on(
     lines: &[&str],
     end: usize,
@@ -109,56 +120,83 @@ fn strip_comments(
         CommentStyle::Slash => {
             strip_slash_comments(lines, start_line_num, lang, strength, verbatim)
         }
-        CommentStyle::Hash { python_docstrings } => strip_hash_comments(
-            lines,
-            start_line_num,
-            lang,
-            python_docstrings,
-            strength,
-            verbatim,
-        ),
+        CommentStyle::Python => strip_python_comments(lines, start_line_num, strength, verbatim),
+        CommentStyle::Shell => {
+            let rows = strip_shell_comments(lines, start_line_num, strength, verbatim);
+            (rows, None)
+        }
+        style @ (CommentStyle::Yaml | CommentStyle::Toml) => {
+            let yaml = style == CommentStyle::Yaml;
+            let rows = strip_hash_comments(lines, start_line_num, yaml, strength, verbatim);
+            (rows, None)
+        }
         CommentStyle::Sql => strip_sql_comments(lines, start_line_num, strength, verbatim),
         CommentStyle::None => {
             let numbered = (start_line_num..).zip(lines);
-            let kept = numbered.map(|(num, line)| (num, Some(line.trim_end().to_string())));
+            let kept = numbered.map(|(num, line)| (num, Some(line.to_string())));
             (kept.collect(), None)
         }
     }
 }
 
-/// In JSX, `//` between two tags is text on the page and not a comment: shows the lines after
-/// one tag, or before the next, that were taken for comments. Returns the first that the next
-/// line of code can still show.
+/// In JSX, `//` or `/*` between two tags is text on the page and not a comment: shows the
+/// lines after one tag, or before the next, that were taken for comments, and those where it
+/// may stand beside such text. Returns the first that the next line of code can still show.
 fn keep_jsx_text(
     rows: &mut [(usize, Option<String>)],
     lines: &[&str],
-    holds: &[Holds],
+    known: &[SlashLine],
 ) -> Option<usize> {
     // Whether what comes next is between tags, as far as the lines before it tell
     let mut inside = false;
+    // The same where each open `{` was: its `}` leads back to there
+    let mut outer: Vec<bool> = Vec::new();
     // The first of the comment lines right before this one
     let mut dropped: Option<usize> = None;
     for at in 0..rows.len() {
-        match (holds[at], rows[at].1.as_deref().map(str::trim)) {
-            (Holds::LineComment, None) if inside => {
-                rows[at].1 = Some(lines[at].trim_end().to_string());
+        if known[at].holds == Holds::Code
+            && let Some((code, rest)) = known[at].cut.map(|cut| lines[at].split_at(cut))
+            && (inside || after_jsx_tag(code).is_some() || rest.contains("</"))
+        {
+            rows[at].1 = Some(lines[at].to_string());
+        }
+        match (known[at].holds, rows[at].1.as_deref().map(str::trim)) {
+            // `// text</p>`
+            (Holds::Comment, None)
+                if inside || lines[at].contains("</") || lines[at].contains("/>") =>
+            {
+                rows[at].1 = Some(lines[at].to_string());
             }
-            (Holds::LineComment, None) => {
+            (Holds::Comment, None) => {
                 dropped.get_or_insert(at);
             }
             // Without its comments: `{` for the start of a long `{/* … */}`
             (Holds::Code, Some(line)) => {
                 let braces = |brace| line.matches(brace).count();
-                if ends_with_jsx_tag(line) {
+                let goes_on =
+                    |line: &str| !line.ends_with([';', '{', '}', '(', ')', '[', ']', ':']);
+                let text = after_jsx_tag(line);
+                let mut back = false;
+                for (at, c) in line.bytes().enumerate() {
+                    match c {
+                        b'{' => outer.push(inside || text.is_some_and(|text| text <= at)),
+                        b'}' => back = outer.pop().unwrap_or(false),
+                        _ => {}
+                    }
+                }
+                if ends_with_jsx_tag(line)
+                    || text.is_some() && goes_on(line)
+                    || back && line.ends_with('}')
+                {
                     inside = true;
                 } else if !(line.ends_with('}') && braces('{') == braces('}')) {
-                    inside &= !line.ends_with([';', '{', '}', '(', ')', '[', ']', ',', ':']);
+                    inside &= goes_on(line);
                 }
                 let closes = line.starts_with("</");
                 if let Some(first) = dropped.take().filter(|_| closes) {
                     for row in first..at {
-                        if holds[row] == Holds::LineComment {
-                            rows[row].1 = Some(lines[row].trim_end().to_string());
+                        if known[row].holds == Holds::Comment {
+                            rows[row].1 = Some(lines[row].to_string());
                         }
                     }
                 }
@@ -167,6 +205,29 @@ fn keep_jsx_text(
         }
     }
     dropped
+}
+
+/// Where a line may go on with text: after its first tag, such as `<p>` or `</p>`, or after
+/// the last part of a long one, such as `a="b">`.
+fn after_jsx_tag(line: &str) -> Option<usize> {
+    let last = line.rfind('>')?;
+    let mut before = None;
+    for (at, c) in line[..=last].char_indices() {
+        let next = line[at + c.len_utf8()..].chars().next();
+        let opens = c == '<' && next.is_some_and(|c| c.is_alphabetic() || matches!(c, '/' | '>'));
+        // Not `Array<string>`
+        let generic = before.is_some_and(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+        if opens && !generic {
+            return line[at..].find('>').map(|end| at + end + 1);
+        }
+        if c == '>' && matches!(before, None | Some('"' | '\'' | '}')) {
+            return Some(at + 1);
+        }
+        if !c.is_whitespace() || before.is_some() {
+            before = Some(c);
+        }
+    }
+    None
 }
 
 /// Whether a line ends with a tag such as `<p>`, `</b>`, `<br />` or the last line of a long
@@ -279,7 +340,7 @@ fn collapse_items(
                                 omit_end = num;
                             } else {
                                 prev_was_blank = true;
-                                out.push(FilteredItem::line(num, String::new()));
+                                out.push(FilteredItem::line(num, text));
                             }
                         }
                     }
@@ -293,16 +354,6 @@ fn collapse_items(
     }
 
     flush_omit(&mut out, &mut omit_start, omit_end);
-
-    // Trim leading/trailing blank lines
-    let spare_blank = |item: Option<&FilteredItem>| matches!(item, Some(FilteredItem::Line { num, text, .. }) if text.is_empty() && !verbatim.contains(num));
-    while spare_blank(out.first()) {
-        out.remove(0);
-    }
-    while spare_blank(out.last()) {
-        out.pop();
-    }
-
     out
 }
 
@@ -317,6 +368,33 @@ fn is_kept_slash_line_comment(comment: &str) -> bool {
         || body.starts_with("SAFETY:")
 }
 
+/// Whether a tool acts on a `//` comment, so that it says more than a comment does.
+fn is_directive(lang: Language, comment: &str) -> bool {
+    let Some(text) = comment.strip_prefix("//") else {
+        return false;
+    };
+    let words = text.trim_start();
+    match lang {
+        // Those `gofmt` knows, such as `//go:embed` and `//export`
+        Language::Go => {
+            let named = |rest: &str| {
+                let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+                rest.split_once(':').is_some_and(|(tool, name)| {
+                    !tool.is_empty() && tool.chars().all(plain) && name.starts_with(plain)
+                })
+            };
+            ["line ", "extern ", "export "]
+                .iter()
+                .any(|word| text.starts_with(word))
+                || named(text)
+                || words.starts_with("+build ")
+        }
+        Language::Swift => words.starts_with("swift-tools-version"),
+        Language::TypeScript | Language::JavaScript => words.starts_with("@ts-"),
+        _ => false,
+    }
+}
+
 fn strip_slash_comments(
     lines: &[&str],
     start_line_num: usize,
@@ -324,40 +402,64 @@ fn strip_slash_comments(
     strength: FilterStrength,
     verbatim: &mut HashSet<usize>,
 ) -> (Stripped, Option<usize>) {
+    let minimal = strength == FilterStrength::Minimal;
     let mut scanner = Scanner::new(lang);
     let mut results = Vec::with_capacity(lines.len());
     // The line on which the open block comment began
     let mut comment_start: Option<usize> = None;
-    let mut holds = Vec::with_capacity(lines.len());
+    let mut known = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
         let line_num = start_line_num + idx;
         let started_in_text = scanner.in_text() || scanner.in_interpolation();
+        let in_comment = scanner.in_comment();
         let mut out = String::with_capacity(line.len());
-        let mut held = Holds::Other;
-        scanner.line(line, |kind, part| {
-            let part = &line[part];
-            match kind {
-                Kind::Code | Kind::Text if !part.trim().is_empty() => held = Holds::Code,
-                Kind::LineComment if held == Holds::Other => held = Holds::LineComment,
-                _ => {}
-            }
+        let mut holds = Holds::Other;
+        let mut cut = None;
+        // Whether a comment was left out right before this part
+        let mut gap = false;
+        scanner.line(line, |kind, range| {
+            let part = &line[range.clone()];
             let kept = match kind {
-                Kind::Code | Kind::Text => true,
-                Kind::LineComment => is_kept_slash_line_comment(part),
-                Kind::BlockComment { doc } => doc,
+                Kind::Code | Kind::Text => {
+                    if !part.trim().is_empty() {
+                        holds = Holds::Code;
+                    }
+                    true
+                }
+                Kind::LineComment => {
+                    minimal && is_kept_slash_line_comment(part) || is_directive(lang, part)
+                }
+                Kind::BlockComment { doc } => minimal && doc,
             };
-            let code = matches!(kind, Kind::Code | Kind::Text);
-            if kept && (code || strength == FilterStrength::Minimal) {
-                out.push_str(part);
+            if !kept {
+                cut.get_or_insert(range.start);
+                gap = true;
+                return;
             }
+            // A comment parts two words as a space does: `return/* a */0`
+            if std::mem::take(&mut gap)
+                && out.ends_with(|c: char| !c.is_whitespace())
+                && part.starts_with(|c: char| !c.is_whitespace())
+            {
+                out.push(' ');
+            }
+            out.push_str(part);
         });
+        let one_line = !in_comment && !scanner.in_comment();
+        if one_line && holds == Holds::Other && !line.trim().is_empty() {
+            holds = Holds::Comment;
+        }
         if started_in_text || scanner.in_text() || scanner.in_interpolation() {
             verbatim.insert(line_num);
             results.push((line_num, Some(line.to_string())));
         } else {
-            results.push((line_num, shown(line, out, strength)));
+            results.push((line_num, shown(line, &out, strength)));
         }
-        holds.push(held);
+        known.push(SlashLine {
+            holds,
+            in_comment,
+            cut: cut.filter(|_| one_line),
+        });
         if scanner.in_comment() {
             comment_start.get_or_insert(idx);
         } else if let Some(start) = comment_start.take() {
@@ -367,10 +469,38 @@ fn strip_slash_comments(
     if let Some(start) = comment_start {
         restore(&mut results[start..], &lines[start..]);
     }
-    let jsx = matches!(lang, Language::TypeScript | Language::JavaScript)
-        .then(|| keep_jsx_text(&mut results, lines, &holds))
-        .flatten();
-    (results, comment_start.into_iter().chain(jsx).min())
+    let undecided = match lang {
+        Language::TypeScript | Language::JavaScript => keep_jsx_text(&mut results, lines, &known),
+        Language::Go => keep_cgo_preambles(&mut results, lines, &known, verbatim),
+        _ => None,
+    };
+    (results, comment_start.into_iter().chain(undecided).min())
+}
+
+/// The comment right above `import "C"` is C code, which Go compiles. Returns the first line
+/// of one that the next line can still show to be that.
+fn keep_cgo_preambles(
+    rows: &mut [(usize, Option<String>)],
+    lines: &[&str],
+    known: &[SlashLine],
+    verbatim: &mut HashSet<usize>,
+) -> Option<usize> {
+    let mut comment: Option<usize> = None;
+    for at in 0..rows.len() {
+        let line = lines[at].trim();
+        if known[at].holds != Holds::Code && (known[at].in_comment || !line.is_empty()) {
+            comment.get_or_insert(at);
+        } else if let Some(first) = comment.take() {
+            let import = line.strip_prefix("import").unwrap_or(line).trim_start();
+            let after = import.strip_prefix("\"C\"").map(str::trim_start);
+            // A list of strings has a comma or bracket after it
+            if after.is_some_and(|rest| rest.is_empty() || rest.starts_with([';', '/'])) {
+                restore(&mut rows[first..at], &lines[first..at]);
+                verbatim.extend(rows[first..at].iter().map(|(num, _)| *num));
+            }
+        }
+    }
+    comment
 }
 
 /// A block comment that shares its first or last line with code is shown to its other end:
@@ -399,344 +529,210 @@ fn restore(rows: &mut [(usize, Option<String>)], lines: &[&str]) {
 
 /// What is shown of a line that reads `code` without its comments. A minimal read leaves
 /// out whole lines, which the gaps it reports count, and never part of one.
-fn shown(line: &str, code: String, strength: FilterStrength) -> Option<String> {
+fn shown(line: &str, code: &str, strength: FilterStrength) -> Option<String> {
     if code.trim().is_empty() && !line.trim().is_empty() {
         return None;
     }
-    let shown = match strength {
-        FilterStrength::Minimal => line,
-        FilterStrength::Aggressive => &code,
-    };
-    Some(shown.trim_end().to_string())
+    // Only the space before a comment goes with it
+    let whole = strength == FilterStrength::Minimal || code.len() == line.len();
+    Some(if whole { line } else { code.trim_end() }.to_string())
 }
 
-fn strip_hash_comments(
+/// What is shown of a line whose `#` comment, if it has one, begins after `code`.
+fn without_hash_comment(
+    line_num: usize,
+    line: &str,
+    code: &str,
+    strength: FilterStrength,
+) -> Option<String> {
+    let comment = line[code.len()..].trim_start_matches('#').trim_start();
+    let kept = line_num == 1 && line.starts_with("#!")
+        || comment.starts_with("TODO:")
+        || comment.starts_with("FIXME:");
+    let kept = kept && strength == FilterStrength::Minimal;
+    shown(line, if kept { line } else { code }, strength)
+}
+
+fn strip_shell_comments(
     lines: &[&str],
     start_line_num: usize,
-    lang: Language,
-    python_docstrings: bool,
+    strength: FilterStrength,
+    verbatim: &mut HashSet<usize>,
+) -> Stripped {
+    let mut scanner = ShellScanner::default();
+    let mut results = Vec::with_capacity(lines.len());
+    // Only the first lines of a Dockerfile can hold these
+    let mut directives = start_line_num == 1;
+    for (line_num, line) in (start_line_num..).zip(lines) {
+        directives = directives && is_dockerfile_directive(line);
+        let text = match scanner.line(line) {
+            Some(_) if directives => Some(line.to_string()),
+            Some(code) => without_hash_comment(line_num, line, code, strength),
+            None => {
+                verbatim.insert(line_num);
+                Some(line.to_string())
+            }
+        };
+        results.push((line_num, text));
+    }
+    results
+}
+
+/// `# syntax=…` and the like, which change how a Dockerfile is read.
+fn is_dockerfile_directive(line: &str) -> bool {
+    let name = line.trim_start().strip_prefix('#');
+    let name = name.and_then(|rest| rest.split_once('='));
+    name.is_some_and(|(name, _)| {
+        ["syntax", "escape", "check"]
+            .iter()
+            .any(|known| name.trim().eq_ignore_ascii_case(known))
+    })
+}
+
+/// Also leaves out docstrings in an aggressive read.
+fn strip_python_comments(
+    lines: &[&str],
+    start_line_num: usize,
     strength: FilterStrength,
     verbatim: &mut HashSet<usize>,
 ) -> (Stripped, Option<usize>) {
-    let shell = lang == Language::Shell;
-    let yaml = lang == Language::Yaml;
-    let toml = lang == Language::Toml;
-    let mut in_double = false; // quotes are carried across lines for shell and YAML
-    let mut in_single = false;
-    let mut ansi_quote = false; // shell `$'…'`, the one single quote with escapes
-    // (closing word, indentation flag, whether a trailing `\\` joins body lines)
-    let mut heredocs: VecDeque<(String, Option<char>, bool)> = VecDeque::new();
+    let aggressive = strength == FilterStrength::Aggressive;
+    let read = python::read_statements(lines);
+    let mut results = Vec::with_capacity(lines.len());
+    // The index of the line after the last docstring
+    let mut docstring_end = 0;
+    for (idx, (line, known)) in lines.iter().zip(&read.lines).enumerate() {
+        let line_num = start_line_num + idx;
+        let start = line.trim_start();
+        if aggressive
+            && idx >= docstring_end
+            && !known.inner
+            && (start.starts_with("\"\"\"") || start.starts_with("'''"))
+            && let Some(count) = docstring_lines(&lines[idx..])
+        {
+            docstring_end = idx + count;
+        }
+        let text = if idx < docstring_end {
+            None
+        } else if known.whole {
+            verbatim.insert(line_num);
+            Some(line.to_string())
+        } else {
+            let code = &line[..known.comment.unwrap_or(line.len())];
+            without_hash_comment(line_num, line, code, strength)
+        };
+        results.push((line_num, text));
+    }
+    // It is a docstring only if it ends
+    let docstring = read.in_text.filter(|_| aggressive);
+    (results, read.undecided.into_iter().chain(docstring).min())
+}
+
+/// YAML and TOML.
+fn strip_hash_comments(
+    lines: &[&str],
+    start_line_num: usize,
+    yaml: bool,
+    strength: FilterStrength,
+    verbatim: &mut HashSet<usize>,
+) -> Stripped {
+    // The quote of the open string. Only YAML carries it across lines
+    let mut quote: Option<u8> = None;
+    // The same for the three quotes of TOML
+    let mut long_quote: Option<u8> = None;
     let mut scalar_indent: Option<usize> = None;
     let mut lost = false; // a body whose end we cannot tell: keep the rest as is
-    let mut continuing = false; // the previous line ended in an unpaired `\\`
-    let mut glued = false; // … directly after a word, which this line then extends
     let mut results = Vec::with_capacity(lines.len());
-    let mut triple_quote: Option<&[u8; 3]> = None;
-    let mut triple_start = 0; // the index of the line on which it began
-    let mut docstring_end = 0; // the index of the line after it
-    let mut brackets = 0usize; // open in Python code: what is in them is no docstring
 
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let line_num = start_line_num + idx;
-        let trimmed = raw_line.trim();
-        let orig_has_non_ws = !trimmed.is_empty();
-        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
-
-        if scalar_indent.is_some_and(|parent| orig_has_non_ws && indent <= parent) {
+    for (line_num, line) in (start_line_num..).zip(lines) {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if scalar_indent.is_some_and(|parent| !line.trim().is_empty() && indent <= parent) {
             scalar_indent = None;
         }
-        let in_heredoc = !heredocs.is_empty();
-        if lost || scalar_indent.is_some() || in_heredoc {
-            if let Some((end, strip, joins)) = heredocs.front() {
-                let line = match strip {
-                    Some('-') => raw_line.trim_start_matches('\t'),
-                    Some(_) => raw_line.trim_start(), // Ruby `<<~`
-                    None => raw_line,
-                };
-                // A joined line cannot be told from the closing word: keep the rest
-                let backslashes = raw_line.len() - raw_line.trim_end_matches('\\').len();
-                if *joins && backslashes % 2 == 1 {
-                    lost = true;
-                }
-                if line == end {
-                    heredocs.pop_front();
-                }
-            }
+        if lost || scalar_indent.is_some() {
             verbatim.insert(line_num);
-            results.push((line_num, Some(raw_line.to_string())));
+            results.push((line_num, Some(line.to_string())));
             continue;
         }
 
-        // Keep shebang on line 1 in minimal mode
-        if line_num == 1 && raw_line.starts_with("#!") {
-            if strength == FilterStrength::Minimal {
-                results.push((line_num, Some(raw_line.trim_end().to_string())));
-            } else {
-                results.push((line_num, None));
-            }
-            continue;
-        }
-
-        // In aggressive mode for Python, strip standalone docstrings
-        if python_docstrings && strength == FilterStrength::Aggressive {
-            if idx < docstring_end {
-                results.push((line_num, None));
-                continue;
-            }
-            if triple_quote.is_none()
-                && !continuing
-                && brackets == 0
-                && (trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''"))
-                && let Some(count) = docstring_lines(&lines[idx..])
-            {
-                docstring_end = idx + count;
-                results.push((line_num, None));
-                continue;
-            }
-        }
-
-        let bytes = raw_line.as_bytes();
-        let len = bytes.len();
+        let bytes = line.as_bytes();
         let mut i = 0;
-        let mut out = String::with_capacity(len);
         // First byte of the current and the previous word outside strings
         let (mut word, mut previous_word) = (0u8, 0u8);
-        // Where the last shell `\\x` ended: that character cannot end a word
-        let mut escaped_end = None;
-        let mut commented = false;
-        let mut unsure = false; // a line this reader cannot take apart: kept whole
-        // A Python string goes on to the next line only after a backslash
-        if !shell && !yaml && !continuing {
-            in_double = false;
-            in_single = false;
+        let mut comment = None;
+        if !yaml {
+            quote = None;
         }
-        let started_in_quote = in_double || in_single || triple_quote.is_some();
+        let started_in_quote = quote.is_some() || long_quote.is_some();
 
-        while i < len {
-            if let Some(q) = triple_quote {
-                if i + 2 < len && &bytes[i..i + 3] == q {
-                    out.push_str(std::str::from_utf8(q).unwrap());
-                    triple_quote = None;
-                    i += 3;
-                    continue;
-                }
-                // TOML literal strings have no escapes
-                let escapes = !(toml && q == b"'''");
-                if escapes && bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if in_double {
-                // A heredoc inside `"$(…)"` is beyond this scanner
-                if shell
-                    && bytes[i..].starts_with(b"<<")
-                    && (raw_line.contains("$(") || raw_line.contains('`'))
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if let Some(q) = long_quote.or(quote) {
+                let long = long_quote.is_some();
+                // Single quotes have no escapes, except for the `''` of YAML
+                if byte == b'\\' && q == b'"' || yaml && q == b'\'' && bytes[i..].starts_with(b"''")
                 {
-                    lost = true;
-                }
-                if bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    in_double = false;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if in_single {
-                if yaml && bytes[i..].starts_with(b"''") {
-                    out.push_str("''");
                     i += 2;
-                    continue;
-                }
-                let escapes = if shell { ansi_quote } else { !yaml };
-                if escapes && bytes[i] == b'\\' && i + 1 < len {
-                    let ch = raw_line[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if bytes[i] == b'\'' {
-                    in_single = false;
-                }
-                let ch = raw_line[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            if (python_docstrings || toml) && i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
-                triple_quote = Some(b"\"\"\"");
-                triple_start = idx;
-                out.push_str("\"\"\"");
-                i += 3;
-                continue;
-            }
-            if (python_docstrings || toml) && i + 2 < len && &bytes[i..i + 3] == b"'''" {
-                triple_quote = Some(b"'''");
-                triple_start = idx;
-                out.push_str("'''");
-                i += 3;
-                continue;
-            }
-            if shell && bytes[i] == b'\\' && i + 1 < len {
-                let ch = raw_line[i + 1..].chars().next().unwrap();
-                out.push('\\');
-                out.push(ch);
-                i += 1 + ch.len_utf8();
-                escaped_end = Some(i);
-                continue;
-            }
-            if shell && bytes[i..].starts_with(b"<<") {
-                if bytes[i..].starts_with(b"<<<") {
-                    out.push_str("<<<");
+                } else if long && bytes[i..].starts_with(&[q; 3]) {
+                    long_quote = None;
                     i += 3;
-                    continue;
-                }
-                match heredoc_opener(&raw_line[i..]) {
-                    Some((end, strip, joins, used)) => {
-                        heredocs.push_back((end, strip, joins));
-                        out.push_str(&raw_line[i..i + used]);
-                        i += used;
+                } else {
+                    if !long && byte == q {
+                        quote = None;
                     }
-                    None => {
-                        lost = true;
-                        out.push_str("<<");
-                        i += 2;
-                    }
+                    i += 1;
                 }
+                continue;
+            }
+            if !yaml && (bytes[i..].starts_with(b"\"\"\"") || bytes[i..].starts_with(b"'''")) {
+                long_quote = Some(byte);
+                i += 3;
                 continue;
             }
             let starts_word = i == 0 || matches!(bytes[i - 1], b' ' | b'\t');
-            if starts_word && !matches!(bytes[i], b' ' | b'\t') {
+            if starts_word && !matches!(byte, b' ' | b'\t') {
                 previous_word = word;
-                word = bytes[i];
+                word = byte;
             }
             // In YAML a quote opens a string only where a value starts, or after a
             // tag or anchor. Checked at quotes only: it looks back along the line
-            let opens_string = matches!(bytes[i], b'"' | b'\'')
+            let opens_string = matches!(byte, b'"' | b'\'')
                 && (!yaml
                     || matches!(
-                        out.trim_end().bytes().last(),
+                        bytes[..i].trim_ascii_end().last(),
                         None | Some(b':' | b'-' | b'[' | b'{' | b',' | b'?')
                     )
                     || matches!(if starts_word { previous_word } else { word }, b'!' | b'&'));
-            // Since Python 3.12 the `{…}` fields of an f-string are code, whose strings
-            // can use the same quote: read the whole literal at once
-            if opens_string && python_docstrings && f_string_prefix(bytes, i) {
-                match f_string_end(bytes, i) {
-                    Some(end) => {
-                        out.push_str(&raw_line[i..end]);
-                        i = end;
-                        continue;
-                    }
-                    // Read on as a plain string, which still sees a `"""` later on
-                    None => unsure = true,
-                }
-            }
-            if opens_string && bytes[i] == b'"' {
-                in_double = true;
-                out.push('"');
-                i += 1;
-                continue;
-            }
-            if opens_string && bytes[i] == b'\'' {
-                ansi_quote = shell && i > 0 && bytes[i - 1] == b'$';
-                in_single = true;
-                out.push('\'');
-                i += 1;
-                continue;
-            }
-
-            // In shell and YAML `#` starts a comment only at the start of a word
-            let boundary = match i.checked_sub(1) {
-                None => !glued,
-                Some(at) => matches!(bytes[at], b' ' | b'\t'),
-            };
-            let word_start = escaped_end != Some(i)
-                && (boundary
-                    || (shell
-                        && i > 0
-                        && matches!(bytes[i - 1], b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>')));
-            if bytes[i] == b'#' && (word_start || !(shell || yaml)) {
-                commented = true;
-                let rest = &raw_line[i..];
-                let body = rest.trim_start_matches('#').trim_start();
-                if strength == FilterStrength::Minimal
-                    && (body.starts_with("TODO:") || body.starts_with("FIXME:"))
-                {
-                    out.push_str(rest);
-                }
+            if opens_string {
+                quote = Some(byte);
+            } else if byte == b'#' && (starts_word || !yaml) {
+                // In YAML `#` starts a comment only at the start of a word
+                comment = Some(i);
                 break;
             }
-
-            match bytes[i] {
-                b'(' | b'[' | b'{' => brackets += 1,
-                b')' | b']' | b'}' => brackets = brackets.saturating_sub(1),
-                _ => {}
-            }
-            let ch = raw_line[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
 
-        let open_quote = (shell || yaml) && (in_double || in_single);
-        if yaml && !open_quote && opens_block_scalar(&out) {
+        let code = &line[..comment.unwrap_or(line.len())];
+        let open_quote = yaml && quote.is_some();
+        if yaml && !open_quote && opens_block_scalar(code) {
             // At the document root no indentation marks the end
-            let code = out.trim();
+            let code = code.trim();
             if indent == 0 && (code.starts_with("---") || code.starts_with(['|', '>'])) {
                 lost = true;
             } else {
                 scalar_indent = Some(indent);
             }
         }
-        // A trailing unpaired `\\` joins the next line to this one. Such a chain is
-        // kept as written: comment boundaries in it are not what they look like
-        let trailing = raw_line.len() - raw_line.trim_end_matches('\\').len();
-        let continues = (shell || python_docstrings) && !commented && trailing % 2 == 1;
-        if continues {
-            let before = raw_line[..len - 1].bytes().next_back();
-            // A line holding only `\\` passes the previous state on
-            glued = before.map_or(glued, |b| !matches!(b, b' ' | b'\t'));
-        } else {
-            glued = false;
-        }
-        let in_chain = std::mem::replace(&mut continuing, continues) || continues;
-        // A heredoc body starts after its command ends. A continuation or an open
-        // quote postpones that, so keep everything from here as written
-        if shell && !heredocs.is_empty() && (continues || open_quote) {
-            lost = true;
-        }
-        if started_in_quote || open_quote || triple_quote.is_some() || lost || in_chain || unsure {
+        if started_in_quote || open_quote || long_quote.is_some() || lost {
             verbatim.insert(line_num);
-            results.push((line_num, Some(raw_line.to_string())));
-            continue;
+            results.push((line_num, Some(line.to_string())));
+        } else {
+            let text = without_hash_comment(line_num, line, code, strength);
+            results.push((line_num, text));
         }
-
-        results.push((line_num, shown(raw_line, out, strength)));
     }
-
-    // It is a docstring only if it ends
-    let open =
-        python_docstrings && strength == FilterStrength::Aggressive && triple_quote.is_some();
-    (results, open.then_some(triple_start))
+    results
 }
 
 /// How many of the lines the docstring takes that begins the first of them, or `None` if the
@@ -761,156 +757,6 @@ fn docstring_lines(lines: &[&str]) -> Option<usize> {
         rest = next?;
     }
     None
-}
-
-/// Whether the quote at `at` opens a Python f-string or t-string: `f"`, `rf'`, `Tr"`…
-fn f_string_prefix(b: &[u8], at: usize) -> bool {
-    let ident = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
-    let start = at - b[..at].iter().rev().take_while(|c| ident(c)).count();
-    let prefix = &b[start..at];
-    matches!(prefix.len(), 1 | 2)
-        && prefix.iter().all(|c| b"fFrRtT".contains(c))
-        && prefix.iter().any(|c| b"fFtT".contains(c))
-}
-
-/// How deep f-strings and their fields may nest before this reader gives up
-const F_STRING_DEPTH: usize = 32;
-
-/// The byte after the one-line f-string whose quote is at `at`, reading its `{…}` fields
-/// as code. `None` if it does not end on this line, or holds what this reader does not
-/// know, such as a triple quote, a comment or a quote in a format spec.
-fn f_string_end(b: &[u8], at: usize) -> Option<usize> {
-    f_string_end_at(b, at, 0)
-}
-
-fn f_string_end_at(b: &[u8], at: usize, depth: usize) -> Option<usize> {
-    let quote = b[at];
-    if depth > F_STRING_DEPTH || b[at..].starts_with(&[quote; 3]) {
-        return None;
-    }
-    let raw = b[..at]
-        .iter()
-        .rev()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .any(|c| matches!(c, b'r' | b'R'));
-    let mut i = at + 1;
-    while i < b.len() {
-        match b[i] {
-            // `\N{BULLET}` names a character
-            b'\\' if !raw && b[i + 1..].starts_with(b"N{") => {
-                i += 3 + b[i + 3..].iter().position(|c| *c == b'}')? + 1;
-            }
-            // `\{` escapes nothing: the `{` still opens a field
-            b'\\' if b.get(i + 1) == Some(&b'{') => i += 1,
-            b'\\' => i += 2,
-            c if c == quote => return Some(i + 1),
-            b'{' if b.get(i + 1) == Some(&b'{') => i += 2,
-            b'{' => i = f_string_field_end(b, i + 1, depth + 1)?,
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// The byte after the `}` that closes an f-string field whose code starts at `i`.
-fn f_string_field_end(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {
-    if depth > F_STRING_DEPTH {
-        return None;
-    }
-    let mut nested = 0usize;
-    while i < b.len() {
-        match b[i] {
-            quote @ (b'"' | b'\'') if b[i..].starts_with(&[quote; 3]) => {
-                if f_string_prefix(b, i) {
-                    return None;
-                }
-                i += 3;
-                while !b[i..].starts_with(&[quote; 3]) {
-                    i += if *b.get(i)? == b'\\' { 2 } else { 1 };
-                    if i >= b.len() {
-                        return None;
-                    }
-                }
-                i += 3;
-            }
-            b'"' | b'\'' if f_string_prefix(b, i) => i = f_string_end_at(b, i, depth)?,
-            quote @ (b'"' | b'\'') => {
-                i += 1;
-                loop {
-                    match b.get(i)? {
-                        b'\\' => i += 2,
-                        c if *c == quote => break,
-                        _ => i += 1,
-                    }
-                }
-                i += 1;
-            }
-            b'(' | b'[' | b'{' => {
-                nested += 1;
-                i += 1;
-            }
-            b')' | b']' => {
-                nested = nested.checked_sub(1)?;
-                i += 1;
-            }
-            b'}' if nested == 0 => return Some(i + 1),
-            b'}' => {
-                nested -= 1;
-                i += 1;
-            }
-            // A conversion or format spec, `{x!r}` or `{x:>{w}}`: text, not code
-            b'!' if nested == 0 && b.get(i + 1) != Some(&b'=') => {
-                return f_string_spec_end(b, i + 1, depth);
-            }
-            b':' if nested == 0 => return f_string_spec_end(b, i + 1, depth),
-            b'#' => return None,
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// The byte after the `}` that closes a field whose format spec starts at `i`. A spec is
-/// text with fields of its own; a quote or backslash in one is beyond this reader.
-fn f_string_spec_end(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {
-    while i < b.len() {
-        match b[i] {
-            b'{' => i = f_string_field_end(b, i + 1, depth + 1)?,
-            b'}' => return Some(i + 1),
-            b'"' | b'\'' | b'\\' => return None,
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// Parses `<<WORD`, `<<-'WORD'`, `<<~WORD` or `<<\\WORD` at the start of `text`:
-/// the closing word, the indentation flag, whether the body is unquoted (so a trailing
-/// `\` joins its lines) and the bytes used. `None` if unsure.
-fn heredoc_opener(text: &str) -> Option<(String, Option<char>, bool, usize)> {
-    let mut rest = &text[2..];
-    let strip = rest.chars().next().filter(|c| matches!(c, '-' | '~'));
-    if strip.is_some() {
-        rest = &rest[1..];
-    }
-    rest = rest.trim_start_matches([' ', '\t']);
-    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
-    let joins = !rest.starts_with(['\'', '"', '\\']);
-    let (word, after) = match rest.chars().next()? {
-        quote @ ('\'' | '"') => rest[1..].split_once(quote)?,
-        first => {
-            if first == '\\' {
-                rest = &rest[1..];
-            }
-            rest.split_at(rest.find(|c| !is_word(c)).unwrap_or(rest.len()))
-        }
-    };
-    let ends_cleanly = after
-        .chars()
-        .next()
-        .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')'));
-    (!word.is_empty() && ends_cleanly)
-        .then(|| (word.to_string(), strip, joins, text.len() - after.len()))
 }
 
 /// Whether a YAML line ends in a block scalar indicator such as `|`, `>-` or `|2+`.
@@ -1020,6 +866,14 @@ impl SqlScan {
                         if *depth == 0 {
                             self.state = SqlState::Code;
                             kept_from = Some(i);
+                            // It parts two words as a space does: `select/* a */1`
+                            let blank = |c: char| c.is_whitespace();
+                            if !out.is_empty()
+                                && !out.ends_with(blank)
+                                && !line[i..].starts_with(blank)
+                            {
+                                out.push(' ');
+                            }
                         }
                     } else if byte == b'/' && next == Some(b'*') && dialect.nested_comments {
                         *depth += 1;
@@ -1264,7 +1118,7 @@ fn strip_sql_comments(
         } else if standard != other {
             results.push((line_num, raw()));
         } else {
-            results.push((line_num, shown(line, standard, strength)));
+            results.push((line_num, shown(line, &standard, strength)));
         }
         if let Some(start) = ended {
             keep_comment_beside_code(&mut results[start..], &lines[start..], strength);
@@ -2070,7 +1924,8 @@ mod tests {
         let line = format!("x = {}", "f\"{".repeat(200_000));
         let lines = [line.as_str(), "y = 1  # c"];
         let kept = code_lines(Language::Python, &lines);
-        assert!(kept == [line.as_str(), "y = 1"]);
+        // Nothing closed them, so the next line may be in them too
+        assert!(kept == lines);
     }
 
     #[test]

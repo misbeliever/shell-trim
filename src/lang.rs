@@ -28,8 +28,11 @@ pub enum Language {
 pub enum CommentStyle {
     /// `//` and `/* ... */`
     Slash,
-    /// `#` line comments (Python, Shell, YAML, TOML)
-    Hash { python_docstrings: bool },
+    /// `#` line comments, each language with strings of its own
+    Python,
+    Shell,
+    Yaml,
+    Toml,
     /// `--` and `/* ... */`
     Sql,
     /// No comment stripping (JSON, Markdown, Generic)
@@ -73,10 +76,11 @@ impl Language {
             }
             "cs" => Language::CSharp,
             "kt" | "kts" | "kotlin" => Language::Kotlin,
-            "sh" | "bash" | "zsh" | "fish" | "shell" => Language::Shell,
+            "sh" | "bash" | "zsh" | "shell" => Language::Shell,
             // Ruby, Perl and config files are not shell: a `#` can be inside `qw()`,
-            // `%w[]`, a regex, POD or a value. With no lexer for them, nothing is cut.
-            "rb" | "pl" | "pm" | "conf" | "env" => Language::Code,
+            // `%w[]`, a regex, POD or a value. Nor is fish, where `'it\'s'` is one string.
+            // With no lexer for them, nothing is cut.
+            "rb" | "pl" | "pm" | "conf" | "env" | "fish" => Language::Code,
             "yml" | "yaml" => Language::Yaml,
             "json" | "jsonc" => Language::Json,
             "md" | "mdx" | "markdown" => Language::Markdown,
@@ -117,12 +121,10 @@ impl Language {
             | Language::CLike
             | Language::CSharp
             | Language::Kotlin => CommentStyle::Slash,
-            Language::Python => CommentStyle::Hash {
-                python_docstrings: true,
-            },
-            Language::Shell | Language::Yaml | Language::Toml => CommentStyle::Hash {
-                python_docstrings: false,
-            },
+            Language::Python => CommentStyle::Python,
+            Language::Shell => CommentStyle::Shell,
+            Language::Yaml => CommentStyle::Yaml,
+            Language::Toml => CommentStyle::Toml,
             Language::Sql => CommentStyle::Sql,
             Language::Json | Language::Markdown | Language::Code | Language::Generic => {
                 CommentStyle::None

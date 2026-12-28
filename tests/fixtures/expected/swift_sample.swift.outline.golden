@@ -12,4 +12,4 @@
      L49-51|   private func reload()
      L54-58| extension DashboardView
      L55-57|   func summary() -> String
-[trm: outline of 58 lines (swift) — 'trm read tests/fixtures/swift_sample.swift -r START-END' or '-s <symbol>' for raw code]
+[trm: outline of 58 lines (swift) — `trm read tests/fixtures/swift_sample.swift -r START-END` or `-s <symbol>` for raw code]

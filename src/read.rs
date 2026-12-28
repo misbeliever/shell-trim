@@ -483,7 +483,8 @@ fn run_single(
             None => slice_start_1based,
         };
         let shown = slice_start_1based..slice_start_1based + slice_lines.len();
-        let items = filter::filter_lines(&clean_lines, first, shown.clone(), lang, strength);
+        let mut items = filter::filter_lines(&clean_lines, first, shown.clone(), lang, strength);
+        restore_cr(&mut items, &all_lines, first);
         let formatted = format_filtered(items, shown, opts.line_numbers);
         let est_bytes = printed_bytes(&formatted);
         if !opts.line_numbers && est_bytes >= baseline_bytes {
@@ -544,8 +545,13 @@ fn run_single(
                         }
                         None => path.to_string(),
                     };
+                    let reason = if lang.supports_outline() {
+                        format!("no outline symbols found in {place} ({total_lines} lines)")
+                    } else {
+                        format!("no outline for this kind of file: {place} ({total_lines} lines)")
+                    };
                     vec![Row::footer(format!(
-                        "[trm: no outline symbols found in {place} ({total_lines} lines) — use --minimal or --raw]"
+                        "[trm: {reason} — use --minimal or --raw]"
                     ))]
                 } else {
                     let mut v: Vec<Row> = outlined.into_iter().map(Row::unnumbered).collect();
@@ -555,8 +561,9 @@ fn run_single(
                         _ => ("symbol", "raw code"),
                     };
                     v.push(Row::footer(format!(
-                        "[trm: outline of {scope} ({}) — 'trm read {path} -r START-END' or '-s <{target}>' for {result}]",
-                        lang.name()
+                        "[trm: outline of {scope} ({}) — `trm read {} -r START-END` or `-s <{target}>` for {result}]",
+                        lang.name(),
+                        path_argument(path)
                     )));
                     if mode == ReadMode::Auto
                         && outline_by_bytes
@@ -1361,6 +1368,11 @@ fn run_symbol_read(
     marker: Option<char>,
     opts: &ReadOptions,
 ) -> Result<(), String> {
+    if !lang.supports_outline() {
+        return Err(format!(
+            "-s cannot look for '{sym}': trm does not know the declarations in this kind of file, '{path}' — search it with 'trm rg', then read the lines with -r"
+        ));
+    }
     let total_lines = all_lines.len();
     let clean_lines = strip_cr_lines(all_lines);
     let exact_yaml = if lang == Language::Yaml {
@@ -1393,7 +1405,9 @@ fn run_symbol_read(
     }
 
     if ranges.is_empty() {
-        let mut msg = format!("symbol '{sym}' not found in '{path}'");
+        // It can still be in the file: a local variable, say, is in no outline
+        let mut msg = format!("symbol '{sym}' not found in the outline of '{path}'");
+        let argument = path_argument(path);
         let suggestions = outline::suggest_symbols(
             &clean_lines,
             lang,
@@ -1408,10 +1422,12 @@ fn run_symbol_read(
                 msg.push('\n');
             }
             msg.push_str(&format!(
-                "(use 'trm read {path} -r START-END' or '-s <name>')"
+                "(use `trm read {argument} -r START-END` or `-s <name>`)"
             ));
         } else {
-            msg.push_str(&format!(" (try 'trm read {path} --outline')"));
+            msg.push_str(&format!(
+                " (see `trm read {argument} --outline`, or search with `trm rg`)"
+            ));
         }
         return Err(msg);
     }
@@ -1430,10 +1446,12 @@ fn run_symbol_read(
     for m in missing {
         let sugg = outline::suggest_symbols(&clean_lines, lang, m, 2);
         if sugg.is_empty() {
-            rows.push(Row::footer(format!("[trm: symbol '{m}' not found]")));
+            rows.push(Row::footer(format!(
+                "[trm: symbol '{m}' not found in the outline]"
+            )));
         } else {
             rows.push(Row::footer(format!(
-                "[trm: symbol '{m}' not found — closest: {}]",
+                "[trm: symbol '{m}' not found in the outline — closest: {}]",
                 sugg.join(" | ")
             )));
         }
@@ -1453,6 +1471,15 @@ fn run_symbol_read(
         opts.log_stats,
         None,
     )
+}
+
+/// A path as an argument of `trm read` in a command to copy.
+fn path_argument(path: &str) -> String {
+    if path.starts_with('-') && path != "-" {
+        // Not an option
+        return crate::git_cmd::quote_argument(&format!("./{path}"));
+    }
+    crate::git_cmd::quote_argument(path)
 }
 
 /// What tells the comments of a range apart, which takes the file from its start.
@@ -1664,7 +1691,7 @@ fn format_minified_lines(
             let omitted = char_count - cap;
             format!("{}… (+{omitted} chars)", &line[..byte_end])
         } else {
-            line.to_string()
+            raw_line.to_string()
         };
         let lineno = start_line + idx;
         let text = if line_numbers {
@@ -1753,6 +1780,23 @@ fn strip_cr_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
         .iter()
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect()
+}
+
+/// Gives whole lines their CR back, which the filter reads them without. `lines` are the
+/// file's from line `first` on.
+fn restore_cr(items: &mut [FilteredItem], lines: &[&str], first: usize) {
+    for item in items {
+        if let FilteredItem::Line {
+            num,
+            text,
+            cut: 0,
+            times: 1,
+        } = item
+            && lines[*num - first].ends_with('\r')
+        {
+            text.push('\r');
+        }
+    }
 }
 
 fn read_input(path: &str) -> Result<Vec<u8>, String> {
@@ -1970,6 +2014,18 @@ mod tests {
             (
                 Language::TypeScript,
                 "<p>\n// a\n</p>\n  x();\n// b\n\n// c\n</p>\n// d\ny();\n/* e\n// f\n*/\n</b>\n// g",
+            ),
+            (
+                Language::TypeScript,
+                "const a = <p>\n  1 // a\n  {b.map((c) => (\n    <i>c</i>\n  ))}\n  // d\n  e,\n  /* f */\n  <b/>\n</p>;\n// g",
+            ),
+            (
+                Language::Go,
+                "a()\n// b\n\n/*\n c\n\n d\n*/\nimport \"C\"\n// e\n// f\n\"C\"\n// g",
+            ),
+            (
+                Language::Python,
+                "x = f\"\"\"{g(\"\"\"#a\n# b\n\"\"\")}\n# c\n\"\"\"\n# d\ny = f(\n\"\"\"e\"\"\"\n# f\ndef h():\n  \"\"\"i\"\"\"",
             ),
             (
                 Language::Python,

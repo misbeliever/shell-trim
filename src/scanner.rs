@@ -1,6 +1,8 @@
 //! Tells code, text and comments apart in languages with `//` comments. The comment
 //! filter and the outlines both read files through it, so they cannot disagree.
 
+pub(crate) mod shell;
+
 use crate::lang::Language;
 use std::ops::Range;
 
@@ -21,7 +23,8 @@ pub(crate) enum Kind {
 struct Quote {
     byte: u8,
     count: usize,
-    /// `#` after the closing quote; an escape needs as many after its backslash.
+    /// `#` after the closing quote; an escape needs as many after its backslash, but not in
+    /// a regex.
     hashes: usize,
     escapes: bool,
     multiline: bool,
@@ -354,6 +357,15 @@ impl Scanner {
             // Only the first of a run, so that a long one is counted once
             b'#' if self.lang == Language::Swift && !b[..i].ends_with(b"#") => {
                 let hashes = count_hashes(rest);
+                // The regex `#/…/#`, over several lines if nothing follows its start
+                if let Some(text) = rest[hashes..].strip_prefix(b"/") {
+                    let multiline = text.trim_ascii().is_empty();
+                    let regex = Quote {
+                        byte: b'/',
+                        ..quote(1, hashes, true, multiline)
+                    };
+                    return Some(Start::Quote(regex, hashes + 1));
+                }
                 let count = if rest[hashes..].starts_with(b"\"\"\"") {
                     3
                 } else {
@@ -384,6 +396,14 @@ impl Scanner {
                     && starts_js_regex(line, i) =>
                 {
                     let end = js_regex_end(b, i);
+                    self.unclosed_regexes += usize::from(end.is_none());
+                    end.map(Start::Regex)
+                }
+                _ if self.lang == Language::Swift
+                    && self.unclosed_regexes < MAX_UNCLOSED_REGEXES
+                    && starts_swift_regex(b, i) =>
+                {
+                    let end = swift_regex_end(b, i);
                     self.unclosed_regexes += usize::from(end.is_none());
                     end.map(Start::Regex)
                 }
@@ -459,6 +479,7 @@ impl Scanner {
             (Language::CSharp, b'"') if quote.dollars > 0 => Some((b'{', b'}')),
             _ => None,
         };
+        let escape_hashes = if quote.byte == b'/' { 0 } else { quote.hashes };
         // `${` opens code in a JS template and in any Kotlin string, `\(` in a Swift one
         let dollar = brackets == Some((b'{', b'}')) && self.lang != Language::CSharp;
         while i < b.len() {
@@ -501,8 +522,8 @@ impl Scanner {
                 }
                 next = i + run - 1;
             }
-            if quote.escapes && b[i] == b'\\' && count_hashes(&b[i + 1..]) >= quote.hashes {
-                next += quote.hashes;
+            if quote.escapes && b[i] == b'\\' && count_hashes(&b[i + 1..]) >= escape_hashes {
+                next += escape_hashes;
                 opens = self.lang == Language::Swift && b.get(next) == Some(&b'(');
                 if !(opens && brackets.is_some()) {
                     i = (next + 1).min(b.len());
@@ -572,6 +593,42 @@ fn in_url_scheme(b: &[u8], at: usize) -> bool {
         && b.get(first + 2).is_some_and(|c| !c.is_ascii_whitespace())
 }
 
+/// Whether the `/` at `at` can start a Swift regex: by Swift's own rule it stands before its
+/// operand and not after one, so it does not divide.
+fn starts_swift_regex(b: &[u8], at: usize) -> bool {
+    let prefix = |at: usize| {
+        let before = b[..at].last();
+        before.is_none_or(|c| c.is_ascii_whitespace() || b"([{,;:".contains(c))
+            || b[..at].ends_with(b"*/")
+    };
+    prefix(at) || b[..at].ends_with(b"!") && prefix(at - 1)
+}
+
+/// Where the Swift regex whose `/` is at `at` ends. `None` if it is an operator, as Swift
+/// decides it: with a space at an end, a `)` too many, or no other `/` on the line.
+fn swift_regex_end(b: &[u8], at: usize) -> Option<usize> {
+    let blank = |c: u8| matches!(c, b' ' | b'\t');
+    if b.get(at + 1).is_none_or(|c| blank(*c)) {
+        return None;
+    }
+    let mut in_class = false;
+    let mut brackets = 0usize;
+    let mut i = at + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'/' => return (!blank(b[i - 1])).then_some(i + 1),
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'(' if !in_class => brackets += 1,
+            b')' if !in_class => brackets = brackets.checked_sub(1)?,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Whether the `/` at `at` can start a JS regex: it neither divides nor belongs to a JSX tag.
 fn starts_js_regex(line: &str, at: usize) -> bool {
     // Looking back further takes very long on a long line
@@ -596,7 +653,22 @@ fn starts_js_regex(line: &str, at: usize) -> bool {
         let word = &text[rest.len()..];
         if rest.ends_with('.') { "" } else { word }
     }
-    // Other words such as `in` and `new` can be text in JSX
+    // These begin a statement. In the middle of one they can be text in JSX, as can `in`
+    let starts_statement = || {
+        let word = last_word(before);
+        let rest = before[..before.len() - word.len()].trim_end();
+        matches!(word, "else" | "do" | "void" | "throw" | "delete")
+            && (rest.is_empty() || rest.ends_with([';', '{', '}', ')']))
+            || word == "default" && last_word(rest) == "export"
+    };
+    // `a > /b/.exec(c)`, but not the end of a tag
+    let compares = || {
+        let rest = &before[..before.len() - 1];
+        let operand = rest.trim_end();
+        operand.len() < rest.len()
+            && operand.ends_with(|c: char| c.is_alphanumeric() || "_$)]".contains(c))
+            && !operand.contains('<')
+    };
     let in_for = || before.contains("for (") || before.contains("for await (");
     let starts = match before.chars().next_back() {
         _ if last_word(before) == "of" && in_for() => true,
@@ -607,6 +679,7 @@ fn starts_js_regex(line: &str, at: usize) -> bool {
         {
             true
         }
+        _ if starts_statement() => true,
         None => true,
         // `if (…) /a/.test(b)`, but not `(a + b) / c`
         Some(')') => {
@@ -624,7 +697,7 @@ fn starts_js_regex(line: &str, at: usize) -> bool {
             })
         }
         Some('+' | '-') if before.ends_with("++") || before.ends_with("--") => false,
-        Some('>') => before.ends_with("=>"),
+        Some('>') => before.ends_with("=>") || compares(),
         // In a path such as `src/**/a`
         Some('*') if before.ends_with("**") || before.ends_with("/*") => false,
         Some(c) => "([{,=:;!&|?+-*%^~".contains(c),
@@ -739,6 +812,9 @@ mod tests {
             "f(«/* a»",
             "«*/» b);",
             "u ? v : «// yes»",
+            "} else ‹/`/›.test(s); throw ‹/\"/›; «// yes»",
+            "export default ‹/`/›; a.else / b / c; a > ‹/`/›.exec(s) «// yes»",
+            "<p a={b} > /{c / 2}</p>",
         ];
         check(Language::TypeScript, &lines);
         check(Language::JavaScript, &lines);
@@ -761,6 +837,24 @@ mod tests {
                 "h = ‹\"\\(›open",
                 "i = 1 «// yes»",
                 "#if DEBUG",
+            ],
+        );
+    }
+
+    #[test]
+    fn swift_regexes_are_text_and_operators_are_not() {
+        check(
+            Language::Swift,
+            &[
+                "a = ‹#/https?://\\S+\\/#\"/#›.b «// yes»",
+                "c = ‹##/a/#b\"/##› + ‹/\\/*\"/›.d «// yes»",
+                "e = ‹#/›",
+                "‹  // no \" /* {›",
+                "‹/#›; !‹/\"/›; f(‹/[)]\"/›, ‹/(/›) «// yes»",
+                // Swift ends one at any `/`, and has none with a space at an end
+                "g = ‹/[/›; h / i / j; k/l/m; f(/A.b, /C.d); f(/A.b) + g(/C.d) «// yes»",
+                "n = ‹#/open›",
+                "o «// yes»",
             ],
         );
     }

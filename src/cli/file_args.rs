@@ -109,6 +109,10 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
             }
             "--no-stats" => log_stats = false,
             "-" => paths.push("-".into()),
+            "--" => {
+                paths.extend_from_slice(&args[i + 1..]);
+                break;
+            }
             s if s.starts_with("--mode=") => {
                 mode = ReadMode::parse(&s["--mode=".len()..])?;
             }

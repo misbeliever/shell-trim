@@ -997,7 +997,8 @@ fn quoted(args: &[String]) -> String {
         .collect()
 }
 
-fn quote_argument(argument: &str) -> String {
+/// An argument as a shell takes it, in quotes only where it needs them.
+pub(crate) fn quote_argument(argument: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,~".contains(c);
     // A shell may expand a `~` after `=` or `:` too
     let expands =

@@ -1341,9 +1341,11 @@ fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
     fs::create_dir(dir.join("src")).unwrap();
     let log = dir.join("events.jsonl");
     let file = dir.join("src/example.py");
+    // A minimal read must leave something out to be one
     let text = (0..35)
         .map(|i| format!("def example_{i}():\n    return {i}\n\n"))
-        .collect::<String>();
+        .collect::<String>()
+        + &"# about the examples\n".repeat(4);
     fs::write(&file, &text).unwrap();
     let run = |args: &[&str]| {
         let result = telemetry_command(&log)

@@ -1,6 +1,6 @@
 mod brace;
 mod data;
-mod python;
+pub(crate) mod python;
 
 use crate::lang::Language;
 use crate::scanner::{Kind, Scanner};

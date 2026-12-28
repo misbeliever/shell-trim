@@ -22,7 +22,8 @@ pub(super) fn outline_python(lines: &[&str]) -> Vec<String> {
         }
     };
 
-    let continued = continued_lines(lines);
+    let read = read_statements(lines).lines;
+    let continued: Vec<bool> = read.iter().map(|line| line.continued).collect();
     // The last line of the statement that begins on a line
     let statement_end = |start: usize| {
         let more = continued[start + 1..].iter().take_while(|&&more| more);
@@ -134,15 +135,23 @@ impl Statement {
         matches!(self.open.last(), Some(Open::Text { .. })) || self.open.iter().rev().any(long)
     }
 
-    fn line(&mut self, line: &str) {
+    /// Whether this line and the next are only right as they are written: in a string, or
+    /// joined by a `\`.
+    fn joins(&self) -> bool {
+        self.escaped || !self.open.is_empty()
+    }
+
+    /// Reads the next line and returns where its comment starts.
+    fn line(&mut self, line: &str) -> Option<usize> {
         self.escaped = false;
+        let mut comment = None;
         let b = line.trim_end_matches('\r').as_bytes();
         let mut i = 0;
         while i < b.len() {
             let rest = &b[i..];
             if rest == b"\\" {
                 self.escaped = true;
-                return;
+                return None;
             }
             i += 1;
             match self.open.last_mut() {
@@ -194,7 +203,10 @@ impl Statement {
                         _ => &mut self.brackets,
                     };
                     match rest[0] {
-                        b'#' => break,
+                        b'#' => {
+                            comment = Some(i - 1);
+                            break;
+                        }
                         b'(' | b'[' | b'{' => *depth += 1,
                         b')' | b']' | b'}' => *depth = depth.saturating_sub(1),
                         _ => {}
@@ -212,6 +224,7 @@ impl Statement {
             let field = usize::from(kept > 0 && kept < self.open.len() - 1);
             self.open.truncate(kept + field);
         }
+        comment
     }
 
     /// Three quotes in a field end the string the field is in, if it began with the same and
@@ -230,22 +243,23 @@ impl Statement {
 }
 
 /// Whether the statement that begins with `lines` is whole if three quotes in a field begin
-/// another string: it comes to an end, and nothing is defined in a field.
-fn nests(lines: &[&str]) -> bool {
+/// another string: it comes to an end, and nothing is defined in a field. `None` if the lines
+/// end before it does.
+fn nests(lines: &[&str]) -> Option<bool> {
     let mut scan = Statement {
         nests: true,
         ..Statement::default()
     };
     for (i, line) in lines.iter().enumerate() {
         if i > 0 && scan.open.len() > 1 && defines(line) {
-            return false;
+            return Some(false);
         }
         scan.line(line);
         if !scan.goes_on() {
-            return true;
+            return Some(true);
         }
     }
-    false
+    None
 }
 
 /// Whether the line begins a function or class, if it is code.
@@ -256,23 +270,45 @@ fn defines(line: &str) -> bool {
         .any(|word| line.starts_with(word))
 }
 
-/// For each line: whether it goes on with the statement of the line before it, inside a
-/// string or brackets or after a `\`. Its indentation then means nothing, and its first
-/// word is no keyword.
-fn continued_lines(lines: &[&str]) -> Vec<bool> {
+/// What is known of a line of Python.
+#[derive(Clone, Default)]
+pub(crate) struct Line {
+    /// It goes on with the statement of the line before it, inside a string or brackets or
+    /// after a `\`. Its indentation then means nothing, and its first word is no keyword.
+    continued: bool,
+    /// The same, by any reading of a statement that is broken
+    pub(crate) inner: bool,
+    /// A string or a `\` takes it over a line end, by any such reading: it is only right as
+    /// it is written
+    pub(crate) whole: bool,
+    /// Where its comment starts
+    pub(crate) comment: Option<usize>,
+}
+
+/// The lines of a Python file, for its outline and for the comment filter.
+pub(crate) struct Statements {
+    pub(crate) lines: Vec<Line>,
+    /// The first line of a statement that may read differently once the lines after these
+    /// are known
+    pub(crate) undecided: Option<usize>,
+    /// The first line of a statement that is still in a string where the lines end
+    pub(crate) in_text: Option<usize>,
+}
+
+pub(crate) fn read_statements(lines: &[&str]) -> Statements {
     // `@name`: a decorator, as far as the statement before it is known to be broken
     let decorates = |line: &str| {
         let name = line.trim_start().strip_prefix('@');
         name.is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
     };
-    let mut out = vec![false; lines.len()];
+    let mut out = vec![Line::default(); lines.len()];
     // The lines that begin inside a string: none of them is code to go back to
     let mut text = vec![false; lines.len()];
     let blank = |line: &str| line.trim().is_empty();
     // A statement left open ends before the empty lines above line `i`
-    let end = |out: &mut [bool], i: usize| {
+    let end = |out: &mut [Line], i: usize| {
         for at in (0..i).rev().take_while(|&at| blank(lines[at])) {
-            out[at] = false;
+            out[at].continued = false;
         }
     };
     let mut scan = Statement::default();
@@ -282,6 +318,7 @@ fn continued_lines(lines: &[&str]) -> Vec<bool> {
     let mut broken = 0;
     // A statement did not end with such strings in it, so the file is broken or older
     let mut never_nests = false;
+    let mut undecided = None;
     let mut i = 0;
     loop {
         // No definition stands in brackets, and no file ends in them: one was left open, as
@@ -303,7 +340,11 @@ fn continued_lines(lines: &[&str]) -> Vec<bool> {
             }
         }
         let Some(line) = lines.get(i) else {
-            return out;
+            return Statements {
+                lines: out,
+                undecided,
+                in_text: scan.in_text().then_some(start),
+            };
         };
         // The bracket that ends a statement can stand at its margin
         let closes = line.trim_start().starts_with([')', ']', '}']);
@@ -312,14 +353,21 @@ fn continued_lines(lines: &[&str]) -> Vec<bool> {
             scan = Statement::default();
             end(&mut out, i);
         }
-        out[i] = scan.goes_on();
+        out[i].continued = scan.goes_on();
+        out[i].inner |= scan.goes_on();
+        out[i].whole |= scan.joins();
         text[i] = scan.in_text();
-        if !out[i] {
+        if !out[i].continued {
             start = i;
         }
-        scan.line(line);
+        out[i].comment = scan.line(line);
+        out[i].whole |= scan.joins();
         if std::mem::take(&mut scan.unsure) && !scan.nests && !never_nests {
-            if nests(&lines[start..]) {
+            let nests = nests(&lines[start..]);
+            if nests.is_none() {
+                undecided.get_or_insert(start);
+            }
+            if nests == Some(true) {
                 // Read the statement again, now that its strings are known to nest
                 scan = Statement {
                     nests: true,

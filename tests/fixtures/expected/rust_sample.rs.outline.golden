@@ -8,4 +8,4 @@
      L30-35|   pub fn insert(&mut self, key: &'a str, val: &str)
      L38-45| impl fmt::Display for Status
      L39-44|   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
-[trm: outline of 45 lines (rust) — 'trm read tests/fixtures/rust_sample.rs -r START-END' or '-s <symbol>' for raw code]
+[trm: outline of 45 lines (rust) — `trm read tests/fixtures/rust_sample.rs -r START-END` or `-s <symbol>` for raw code]

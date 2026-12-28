@@ -238,7 +238,8 @@ pub const HELP_TEXT: &str = "\
 trm — fast, language-aware shell output trimmer for AI coding agents
 
 USAGE:
-  trm read <file|-> [files...] [options]   shortened, language-aware reading
+  trm read [options] [--] <file|-> [files...]
+                                           shortened, language-aware reading
   trm cat|head|tail|sed <args...>          the real tool, exact output
   trm read-mode outline|raw|auto|status <language> [dir]
   trm map on|off|status [dir]            manage the map setting for a Git checkout
