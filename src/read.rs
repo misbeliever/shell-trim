@@ -13,7 +13,6 @@ use crate::config::ConfigSnapshot;
 use crate::filter;
 use crate::lang::Language;
 use crate::outline;
-use crate::read_delta::{DeltaRead, Fingerprint};
 use crate::telemetry;
 
 const BINARY_SNIFF_BYTES: usize = 8192;
@@ -80,7 +79,6 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
             total_lines: 0,
             raw_bytes: bytes,
             out_bytes: bytes,
-            overlap_bytes: 0,
             config: None,
         }
         .log();
@@ -198,27 +196,15 @@ fn run_single(
 
     let mode = opts.mode;
     if mode == ReadMode::Raw && opts.range.is_none() && opts.symbol.is_none() && unformatted(opts) {
-        return run_raw_stream(path, opts, config);
+        return run_raw_stream(path, opts);
     }
 
     // A symbol is searched for in the whole file; a range only needs its own lines
     let range = opts.range.filter(|_| opts.symbol.is_none());
     let exact = matches!(mode, ReadMode::Auto | ReadMode::Raw) && unformatted(opts);
-    let range_cache = range.and_then(|_| {
-        if path == "-" || !exact || is_agent_instruction(path) || crate::output::stdout_is_saved() {
-            return None;
-        }
-        let snapshot = config.get_or_init(|| ConfigSnapshot::load(opts.log_stats));
-        let observe = opts.log_stats && std::env::var("TRM_NO_TELEMETRY").as_deref() != Ok("1");
-        (opts.delta || snapshot.settings.delta_ranges || observe)
-            .then(|| DeltaRead::load_range(path))
-            .flatten()
-    });
     let input = match range {
         Some(r) => {
-            let scan = if range_cache.is_some() {
-                RangeScan::Fingerprint
-            } else if mode == ReadMode::Outline {
+            let scan = if mode == ReadMode::Outline {
                 // Without an outline for the language, only the line count is needed
                 if Language::detect(path, opts.lang_override.as_deref()).supports_outline() {
                     RangeScan::Whole
@@ -254,89 +240,6 @@ fn run_single(
         && exact
     {
         let lang = Language::detect(path, opts.lang_override.as_deref());
-        if let (Some(cache), Some(hash)) = (range_cache, input.hash) {
-            let total_lines = input.total_lines.expect("fingerprinting scans to EOF");
-            let snapshot = config.get().expect("range cache requires configuration");
-            let enabled =
-                (opts.delta || snapshot.settings.delta_ranges) && !telemetry::session_is_shared();
-            let now = telemetry::now_secs();
-            let end = r.end.unwrap_or(total_lines).min(total_lines);
-            let mut out_bytes = input.bytes.len();
-            let mut saved = 0;
-            // An explicit --raw range is measured but always printed in full
-            let replace = enabled && mode == ReadMode::Auto;
-            let seen = cache.seen_ranges(hash, now);
-            let mut remembered = seen.clone();
-            crate::read_delta::mark_seen(&mut remembered, r.start, end, now);
-            // Seen lines inside the request, with touching ranges joined so one marker
-            // covers them; each part keeps its own time
-            let mut runs: Vec<Vec<crate::read_delta::SeenRange>> = Vec::new();
-            for &(seen_start, seen_end, since) in &seen {
-                let (first, last) = (seen_start.max(r.start), seen_end.min(end));
-                if first > last {
-                    continue;
-                }
-                match runs.last_mut() {
-                    Some(run) if run.last().is_some_and(|part| part.1 + 1 == first) => {
-                        run.push((first, last, since));
-                    }
-                    _ => runs.push(vec![(first, last, since)]),
-                }
-            }
-            // The lines of the request the session was already shown
-            let repeated: usize = runs
-                .iter()
-                .map(|run| line_span(&input.bytes, r.start, run[0].0, run[run.len() - 1].1).len())
-                .sum();
-            let mut replaced = 0;
-            // Nothing new in the request: the agent lost those lines, or its own limit on
-            // output hid them, so they are printed again
-            if matches!(&runs[..], [run] if run[0].0 == r.start && run[run.len() - 1].1 == end) {
-                runs.clear();
-            }
-            // Seen ranges are sorted and disjoint, so their spans come in byte order
-            let mut printed = 0;
-            for run in &runs {
-                let (first, last) = (run[0].0, run[run.len() - 1].1);
-                let Some((span, marker)) = overlap_marker(&input.bytes, r.start, end, first, last)
-                else {
-                    continue;
-                };
-                saved += span.len() - marker.len();
-                if replace {
-                    replaced += span.len();
-                    crate::output::write(&input.bytes[printed..span.start])?;
-                    crate::output::write(marker.as_bytes())?;
-                    printed = span.end;
-                    // Omitted lines still expire at the time they were last shown
-                    for &(part_start, part_end, since) in run {
-                        crate::read_delta::mark_seen(&mut remembered, part_start, part_end, since);
-                    }
-                }
-            }
-            crate::output::write_flush(&input.bytes[printed..])?;
-            if replace {
-                out_bytes -= saved;
-            }
-            cache.remember_ranges(hash, now, &remembered);
-            if opts.log_stats {
-                telemetry::ReadEvent {
-                    path: &log_identity(path).0,
-                    lang: lang.name(),
-                    req_mode: mode.as_str(),
-                    eff_mode: if replace && saved > 0 { "delta" } else { "raw" },
-                    range: Some(r.format()),
-                    total_lines,
-                    raw_bytes: input.bytes.len(),
-                    out_bytes,
-                    // Shown lines printed again, whatever delta left out
-                    overlap_bytes: repeated - replaced,
-                    config: (!opts.delta).then_some(snapshot),
-                }
-                .log();
-            }
-            return Ok(());
-        }
         return emit_exact(
             path,
             lang,
@@ -563,56 +466,6 @@ fn run_single(
         }
     };
 
-    let delta_enabled = (opts.delta || cfg.delta) && !telemetry::session_is_shared();
-    let delta_read = if eff_mode_label.is_none()
-        && eff_mode == ReadMode::Raw
-        && matches!(opts.mode, ReadMode::Auto | ReadMode::Raw)
-        && range.is_none()
-        && opts.max_chars.is_none()
-        && opts.max_lines.is_none()
-        && !opts.line_numbers
-        && !is_agent_instruction(path)
-        && path != "-"
-        && (delta_enabled || opts.mode == ReadMode::Raw)
-    {
-        DeltaRead::load(path, delta_enabled).map(|entry| {
-            let mut fingerprint = Fingerprint::new();
-            fingerprint.write(&input.bytes);
-            (entry, fingerprint.finish())
-        })
-    } else {
-        None
-    };
-    if delta_enabled
-        && mode == ReadMode::Auto
-        && let Some((now, since)) = delta_read.as_ref().and_then(|(entry, content)| {
-            let now = telemetry::now_secs();
-            entry
-                .unchanged_since(*content, now)
-                .map(|since| (now, since))
-        })
-    {
-        let message = format!(
-            "[trm: unchanged since full read {} in this session; use --raw if you do not have it]",
-            telemetry::fmt_age(since, now)
-        );
-        if message.len() + 1 < baseline_bytes {
-            return emit_and_log(
-                path,
-                lang,
-                "auto",
-                "delta",
-                None,
-                total_lines,
-                baseline_bytes,
-                &[message],
-                None,
-                opts.log_stats,
-                (!opts.delta).then_some(snapshot),
-            );
-        }
-    }
-
     if mode == ReadMode::Auto
         && eff_mode == ReadMode::Raw
         && eff_mode_label.is_none()
@@ -626,7 +479,7 @@ fn run_single(
             requested_mode,
             range.map(|r| r.format()),
             total_lines,
-            (!opts.delta).then_some(snapshot),
+            Some(snapshot),
         )?;
     } else {
         let output_lines = limited(output_rows, opts, !skip_max_chars_in_limits);
@@ -641,18 +494,14 @@ fn run_single(
             &output_lines,
             marker,
             opts.log_stats,
-            (!opts.delta).then_some(snapshot),
+            Some(snapshot),
         )?;
-    }
-    if let Some((entry, content)) = delta_read {
-        entry.remember(content, telemetry::now_secs());
     }
     Ok(())
 }
 
 /// What a read works from: the whole file, or the lines of a range.
 struct Input {
-    hash: Option<u64>,
     bytes: Vec<u8>,
     /// In the file, when `bytes` is only a part of it
     total_lines: Option<usize>,
@@ -663,7 +512,6 @@ struct Input {
 impl Input {
     fn whole(bytes: Vec<u8>) -> Self {
         Self {
-            hash: None,
             total_lines: None,
             file_bytes: bytes.len(),
             binary: bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0),
@@ -707,8 +555,6 @@ enum RangeScan {
     Whole,
     /// Keep the range's lines, and count the file's
     Count,
-    /// Keep the range's lines, and fingerprint the whole file
-    Fingerprint,
 }
 
 /// Scan the file once, keeping the lines `scan` asks for.
@@ -719,7 +565,6 @@ fn read_range(path: &str, range: LineRange, scan: RangeScan) -> Result<Input, St
 }
 
 fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io::Result<Input> {
-    let mut hash = matches!(scan, RangeScan::Fingerprint).then(Fingerprint::new);
     let end = range.end.unwrap_or(usize::MAX);
     let mut bytes = Vec::new();
     let (mut file_bytes, mut newlines) = (0usize, 0usize);
@@ -732,9 +577,6 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
         };
         if chunk.is_empty() {
             break Some(newlines + usize::from(mid_line));
-        }
-        if let Some(hash) = &mut hash {
-            hash.write(chunk);
         }
         binary |= prefix_contains_nul(chunk, file_bytes);
         // Binary input is skipped whatever was asked: reading on could hold it all
@@ -758,38 +600,11 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
         }
     };
     Ok(Input {
-        hash: hash.map(Fingerprint::finish),
         bytes,
         total_lines,
         file_bytes,
         binary,
     })
-}
-
-fn overlap_marker(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-    prior_start: usize,
-    prior_end: usize,
-) -> Option<(std::ops::Range<usize>, String)> {
-    let first = start.max(prior_start);
-    let last = end.min(prior_end);
-    if first > last {
-        return None;
-    }
-    let span = line_span(bytes, start, first, last);
-    let marker =
-        format!("[trm: lines {first}-{last} unchanged; use -r {first}-{last} to reprint]\n");
-    (marker.len() < span.len()).then_some((span, marker))
-}
-
-/// Where lines `first..=last` are in `bytes`, which start at line `start`.
-fn line_span(bytes: &[u8], start: usize, first: usize, last: usize) -> std::ops::Range<usize> {
-    let mut lines = bytes.split_inclusive(|&byte| byte == b'\n');
-    let offset: usize = lines.by_ref().take(first - start).map(<[u8]>::len).sum();
-    let length: usize = lines.take(last - first + 1).map(<[u8]>::len).sum();
-    offset..offset + length
 }
 
 /// Whether nothing was asked for that edits the selected lines.
@@ -868,7 +683,6 @@ fn emit_exact(
             total_lines,
             raw_bytes: bytes.len(),
             out_bytes: bytes.len(),
-            overlap_bytes: 0,
             config,
         }
         .log();
@@ -888,11 +702,7 @@ fn read_some(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 /// `--raw` of a whole file: its bytes, copied through in chunks, so memory does not
 /// grow with it.
-fn run_raw_stream(
-    path: &str,
-    opts: &ReadOptions,
-    config: &OnceCell<ConfigSnapshot>,
-) -> Result<(), String> {
+fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
     let failed = |e| read_failed(path, e);
     let mut input = open_input(path).map_err(failed)?;
     let mut buf = vec![0u8; CHUNK_BYTES];
@@ -912,19 +722,10 @@ fn run_raw_stream(
             .map(|meta| meta.len() as usize);
         return skip_binary(size);
     }
-    let snapshot = (path != "-" && !is_agent_instruction(path))
-        .then(|| config.get_or_init(|| ConfigSnapshot::load(opts.log_stats)));
     let (mut bytes, mut newlines) = (0usize, 0usize);
     let mut last = b'\n';
-    let mut delta_read = snapshot.and_then(|snapshot| {
-        DeltaRead::load(path, opts.delta || snapshot.settings.delta)
-            .map(|entry| (entry, Fingerprint::new()))
-    });
     while count > 0 {
         let chunk = &buf[..count];
-        if let Some((_, fingerprint)) = delta_read.as_mut() {
-            fingerprint.write(chunk);
-        }
         bytes += chunk.len();
         newlines += chunk.iter().filter(|&&b| b == b'\n').count();
         last = chunk[count - 1];
@@ -947,13 +748,9 @@ fn run_raw_stream(
             total_lines: newlines + usize::from(last != b'\n'),
             raw_bytes: bytes,
             out_bytes: bytes,
-            overlap_bytes: 0,
-            config: snapshot.filter(|_| !opts.delta),
+            config: None,
         }
         .log();
-    }
-    if let Some((entry, fingerprint)) = delta_read {
-        entry.remember(fingerprint.finish(), telemetry::now_secs());
     }
     Ok(())
 }
@@ -1702,7 +1499,6 @@ fn emit_and_log(
             total_lines,
             raw_bytes: baseline_bytes,
             out_bytes,
-            overlap_bytes: 0,
             config,
         }
         .log();
@@ -1711,7 +1507,7 @@ fn emit_and_log(
     Ok(())
 }
 
-pub(crate) fn split_lines_preserving_cr(content: &str) -> Vec<&str> {
+fn split_lines_preserving_cr(content: &str) -> Vec<&str> {
     content
         .split_inclusive('\n')
         .map(|line| line.strip_suffix('\n').unwrap_or(line))
@@ -1813,10 +1609,9 @@ mod tests {
         assert_eq!(input.total_lines, None);
         assert_eq!(reader.into_inner().position(), 9);
 
-        let input = scan_range(Cursor::new(data), range, RangeScan::Fingerprint).unwrap();
+        let input = scan_range(Cursor::new(data), range, RangeScan::Count).unwrap();
         assert_eq!(input.total_lines, Some(3));
         assert_eq!(input.bytes, b"two\r\n");
-        assert!(input.hash.is_some());
         let input = scan_range(Cursor::new(data), range, RangeScan::Whole).unwrap();
         assert_eq!(input.total_lines, Some(3));
         assert_eq!(input.bytes, data);
@@ -1829,11 +1624,7 @@ mod tests {
             start: 1,
             end: Some(5),
         };
-        for scan in [
-            RangeScan::Selected,
-            RangeScan::Whole,
-            RangeScan::Fingerprint,
-        ] {
+        for scan in [RangeScan::Selected, RangeScan::Whole, RangeScan::Count] {
             let input = scan_range(Cursor::new(&zeros), range, scan).unwrap();
             assert!(input.binary);
             assert_eq!(input.total_lines, None);

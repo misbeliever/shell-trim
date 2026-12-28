@@ -12,12 +12,9 @@ pub struct Config {
     pub outline_lines: usize,
     pub minified_bytes: usize,
     pub outline_bytes: usize,
-    pub delta: bool,
-    pub delta_ranges: bool,
     pub rg_max_total: usize,
     pub rg_per_file: usize,
     pub rg_max_chars: usize,
-    pub rg_auto_block: bool,
     pub reread_window_secs: u64,
     /// Days of full telemetry records to keep; `None` keeps them all.
     pub history_days: Option<u64>,
@@ -73,10 +70,6 @@ impl ConfigSnapshot {
         self.settings.trial_profile(key, self.source.as_deref()?)
     }
 
-    pub(crate) fn trial_profiles(&self, keys: [&str; 2]) -> Option<[String; 2]> {
-        Some([self.trial_profile(keys[0])?, self.trial_profile(keys[1])?])
-    }
-
     pub(crate) fn action(&self, change: ConfigChange) -> Option<ConfigAction> {
         Some(ConfigAction {
             target: self.source.clone()?,
@@ -117,12 +110,9 @@ impl Default for Config {
             outline_lines: 260,
             minified_bytes: 12_288,
             outline_bytes: 10_240,
-            delta: false,
-            delta_ranges: false,
             rg_max_total: 50,
             rg_per_file: 6,
             rg_max_chars: 180,
-            rg_auto_block: false,
             reread_window_secs: 180,
             history_days: Some(90),
         }
@@ -189,15 +179,6 @@ impl Config {
 
     fn trial_profile(&self, key: &str, path: &std::path::Path) -> Option<String> {
         let values = match key {
-            "delta-ranges" => self.delta_ranges.to_string(),
-            "delta" => format!(
-                "{}:{}:{}:{}:{}",
-                self.delta,
-                self.small_lines,
-                self.outline_lines,
-                self.outline_bytes,
-                self.minified_bytes
-            ),
             "outline" => format!(
                 "{}:{}:{}:{}",
                 self.small_lines, self.outline_lines, self.outline_bytes, self.minified_bytes
@@ -205,10 +186,6 @@ impl Config {
             "search-limits" => format!(
                 "{}:{}:{}",
                 self.rg_max_total, self.rg_per_file, self.rg_max_chars
-            ),
-            "auto-block" => format!(
-                "{}:{}:{}:{}",
-                self.rg_auto_block, self.rg_max_total, self.rg_per_file, self.rg_max_chars
             ),
             _ => return None,
         };
@@ -258,12 +235,9 @@ impl Config {
                 Some("outline_lines") => set(&mut cfg.outline_lines, val),
                 Some("outline_bytes") => set(&mut cfg.outline_bytes, val),
                 Some("minified_bytes") => set(&mut cfg.minified_bytes, val),
-                Some("delta") => set(&mut cfg.delta, val),
-                Some("delta_ranges") => set(&mut cfg.delta_ranges, val),
                 Some("rg_max_total") => set(&mut cfg.rg_max_total, val),
                 Some("rg_per_file") => set(&mut cfg.rg_per_file, val),
                 Some("rg_max_chars") => set(&mut cfg.rg_max_chars, val),
-                Some("rg_auto_block") => set(&mut cfg.rg_auto_block, val),
                 Some("reread_window_secs") => set(&mut cfg.reread_window_secs, val),
                 // 0, or a value that cannot be read, deletes nothing
                 Some("history_days") => {
@@ -307,17 +281,14 @@ impl Config {
 }
 
 /// The flat names of all settings.
-const SETTINGS: [&str; 12] = [
+const SETTINGS: [&str; 9] = [
     "small_lines",
     "outline_lines",
     "outline_bytes",
     "minified_bytes",
-    "delta",
-    "delta_ranges",
     "rg_max_total",
     "rg_per_file",
     "rg_max_chars",
-    "rg_auto_block",
     "reread_window_secs",
     "history_days",
 ];
@@ -333,7 +304,6 @@ fn setting_name<'a>(section: &'a str, key: &'a str) -> Option<&'a str> {
         ("rg", "max_total") => Some("rg_max_total"),
         ("rg", "per_file") => Some("rg_per_file"),
         ("rg", "max_chars") => Some("rg_max_chars"),
-        ("rg", "auto_block") => Some("rg_auto_block"),
         ("" | "read" | "rg" | "stats", "markdown_outline_bytes") => Some("outline_bytes"),
         ("" | "read" | "rg" | "stats", name) => Some(name),
         _ => None,
@@ -355,68 +325,25 @@ pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
 /// Stands for the home folder when there is none: below a device, nothing can be read or made.
 const NO_HOME: &str = "/dev/null/no-home";
 
-pub fn run_delta(enabled: Option<bool>) -> Result<(), String> {
-    let path = Config::path();
-    let (state, ranges) = edit_config(&path, "delta", None, |content| {
-        let active = Config::parse(content);
-        let Some(value) = enabled else {
-            return Ok(((active.delta, active.delta_ranges), None));
-        };
-        let updated = edit_delta(content, value)?;
-        Ok(((value, active.delta_ranges && value), Some(updated)))
-    })?;
-    outln!(
-        "Delta: {} ({})",
-        if state { "on" } else { "off" },
-        path.display()
-    );
-    if ranges {
-        outln!(
-            "Range delta: on (delta_ranges = true). Not recommended: an agent can cut long output, so a reminder can stand for lines it never got. Run 'trm delta off' to turn both off."
-        );
-    }
-    Ok(())
-}
-
-/// Turn delta on or off; off means no lines left out at all, ranges included
-fn edit_delta(content: &str, enabled: bool) -> Result<String, &'static str> {
-    let mut updated = edit_setting(
-        content,
-        "read",
-        "delta",
-        "delta",
-        if enabled { "true" } else { "false" },
-    )?;
-    if !enabled && Config::parse(content).delta_ranges {
-        updated = edit_setting(&updated, "read", "delta_ranges", "delta_ranges", "false")?;
-    }
-    Ok(updated)
-}
-
 pub(crate) const RECOMMENDED_RG_TOTAL: usize = 100;
 pub(crate) const RECOMMENDED_RG_PER_FILE: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigChange {
-    Delta(bool),
     OutlineThreshold,
     SearchLimits { total: bool, per_file: bool },
-    DisableAutoBlock,
 }
 
 impl ConfigChange {
     fn key(self) -> &'static str {
         match self {
-            Self::Delta(_) => "delta",
             Self::OutlineThreshold => "outline",
             Self::SearchLimits { .. } => "search-limits",
-            Self::DisableAutoBlock => "auto-block",
         }
     }
 
     fn edit(self, content: &str) -> Result<String, &'static str> {
         match self {
-            Self::Delta(enabled) => edit_delta(content, enabled),
             Self::OutlineThreshold => {
                 edit_setting(content, "read", "outline_lines", "outline_lines", "260")
             }
@@ -443,9 +370,6 @@ impl ConfigChange {
                 }
                 Ok(updated)
             }
-            Self::DisableAutoBlock => {
-                edit_setting(content, "rg", "auto_block", "rg_auto_block", "false")
-            }
         }
     }
 }
@@ -465,89 +389,66 @@ impl ConfigAction {
         &self.target
     }
 
-    pub(crate) fn is_delta(&self) -> bool {
-        matches!(self.change, ConfigChange::Delta(_))
-    }
-
     pub(crate) fn apply(&self) -> Result<(), String> {
         self.apply_to(&Config::path())
     }
 
     fn apply_to(&self, path: &std::path::Path) -> Result<(), String> {
-        edit_config(path, self.change.key(), Some(self), |content| {
-            Ok(((), Some(self.change.edit(content)?)))
-        })
-    }
-}
-
-fn edit_config<T>(
-    path: &std::path::Path,
-    trial: &str,
-    action: Option<&ConfigAction>,
-    edit: impl FnOnce(&str) -> Result<(T, Option<String>), &'static str>,
-) -> Result<T, String> {
-    let error = |e: io::Error| format!("{}: {e}", path.display());
-    let original_path = crate::install::resolve_write_path(path, 0).map_err(error)?;
-    let original = match fs::metadata(&original_path) {
-        Ok(meta) if meta.is_file() => Some(fs::read_to_string(&original_path).map_err(error)?),
-        Ok(_) => return Err(format!("{} is not a regular file", path.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => None,
-        Err(e) => return Err(error(e)),
-    };
-    let content = original.as_deref().unwrap_or_default();
-    if let Some(action) = action
-        && (trial_path(&original_path).as_deref() != Some(action.target())
-            || Config::parse(content)
-                .trial_profile(trial, action.target())
-                .as_deref()
-                != Some(action.expected_profile.as_str()))
-    {
-        return Err(STALE_CONFIG_ACTION.into());
-    }
-    let (result, updated) = edit(content).map_err(|why| format!("{}: {why}", path.display()))?;
-    if let Some(updated) = updated.filter(|new| new != content) {
+        let error = |e: io::Error| format!("{}: {e}", path.display());
+        let original_path = crate::install::resolve_write_path(path, 0).map_err(error)?;
+        let original = match fs::metadata(&original_path) {
+            Ok(meta) if meta.is_file() => Some(fs::read_to_string(&original_path).map_err(error)?),
+            Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => None,
+            Err(e) => return Err(error(e)),
+        };
+        let content = original.as_deref().unwrap_or_default();
+        let trial = self.change.key();
+        let profile = |content: &str| Config::parse(content).trial_profile(trial, &self.target);
+        let before = &self.expected_profile;
+        if trial_path(&original_path).as_ref() != Some(&self.target)
+            || profile(content).as_ref() != Some(before)
+        {
+            return Err(STALE_CONFIG_ACTION.into());
+        }
+        let edited = self
+            .change
+            .edit(content)
+            .map_err(|why| format!("{}: {why}", path.display()))?;
+        if edited == content {
+            return Ok(());
+        }
         let marker = format!("# trm-trial {trial} ");
         let newline = if content.contains("\r\n") {
             "\r\n"
         } else {
             "\n"
         };
-        let mut updated: String = updated
+        let mut updated: String = edited
             .split_inclusive('\n')
             .filter(|line| !line.starts_with(&marker))
             .collect();
-        if let Some(action) = action {
-            if !updated.ends_with('\n') {
-                updated.push_str(newline);
-            }
-            let after = Config::parse(&updated)
-                .trial_profile(trial, action.target())
-                .ok_or("unknown config trial setting")?;
-            let before = &action.expected_profile;
-            updated.push_str(&format!(
-                "{marker}{} {before} {after}{newline}",
-                crate::telemetry::now_secs()
-            ));
+        if !updated.ends_with('\n') {
+            updated.push_str(newline);
         }
+        let after = profile(&updated).ok_or("unknown config trial setting")?;
+        updated.push_str(&format!(
+            "{marker}{} {before} {after}{newline}",
+            crate::telemetry::now_secs()
+        ));
 
-        let write_path = action.map_or(path, ConfigAction::target);
-        if let Some(parent) = write_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(parent) = self.target.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(error)?;
         }
         crate::install::atomic_write_with_mode(
-            write_path,
+            &self.target,
             updated.as_bytes(),
             original.is_none().then_some(0o600),
             |file, bytes| file.write_all(bytes),
             |destination| {
                 let current = crate::install::resolve_write_path(path, 0)?;
-                let valid_target = if let Some(action) = action {
-                    destination == action.target()
-                        && trial_path(&current).as_deref() == Some(action.target())
-                } else {
-                    original_path == destination && current == destination
-                };
-                if valid_target {
+                if destination == self.target && trial_path(&current).as_ref() == Some(&self.target)
+                {
                     match (&original, fs::read(destination)) {
                         (Some(before), Ok(now)) if before.as_bytes() == now => return Ok(()),
                         (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -559,9 +460,8 @@ fn edit_config<T>(
                 ))
             },
         )
-        .map_err(error)?;
+        .map_err(error)
     }
-    Ok(result)
 }
 
 pub(crate) struct ConfigTrial {
@@ -670,11 +570,6 @@ fn edit_setting(
                 dotted_table |= root_dotted;
                 if setting_name(&section.to_ascii_lowercase(), &normalized) == Some(legacy) {
                     let trimmed = value.trim();
-                    if matches!(field, "delta" | "delta_ranges")
-                        && !matches!(trimmed.trim_matches(['"', '\'']), "true" | "false")
-                    {
-                        return Err("delta settings must be boolean");
-                    }
                     let start = offset + body.len() - value.trim_start().len();
                     value_range = Some(start..start + trimmed.len());
                 }
@@ -722,41 +617,8 @@ mod tests {
     use super::{Config, edit_setting};
 
     #[test]
-    fn every_way_to_turn_delta_off_turns_range_delta_off() {
-        use super::{ConfigChange, edit_delta};
-        for content in [
-            "[read]\ndelta = true\ndelta_ranges = true\n",
-            "read.delta_ranges = true\n",
-            "read.delta_ranges = true\n\n[rg]\nmax_total = 50\n",
-            "delta_ranges = true\n",
-        ] {
-            for off in [
-                edit_delta(content, false).unwrap(),
-                ConfigChange::Delta(false).edit(content).unwrap(),
-            ] {
-                let config = Config::parse(&off);
-                assert!(
-                    !config.delta && !config.delta_ranges,
-                    "{content:?} -> {off:?}"
-                );
-                assert_eq!(
-                    Config::parse(&off).rg_max_total,
-                    Config::parse(content).rg_max_total
-                );
-            }
-        }
-        assert_eq!(
-            edit_delta("read.delta_ranges = true\n\n[rg]\nmax_total = 50\n", false).unwrap(),
-            "read.delta_ranges = false\n\nread.delta = false\n[rg]\nmax_total = 50\n"
-        );
-        // On leaves the range setting as it is
-        let on = edit_delta("read.delta_ranges = true\n", true).unwrap();
-        assert_eq!(on, "read.delta_ranges = true\nread.delta = true\n");
-    }
-
-    #[test]
     fn a_flat_name_counts_below_a_table_that_trm_added() {
-        let content = "[read]\ndelta = true\nhistory_days = 0\nrg_max_total = 60\n";
+        let content = "[read]\nsmall_lines = 90\nhistory_days = 0\nrg_max_total = 60\n";
         let (config, problems) = Config::parse_with_problems(content);
         assert_eq!((config.history_days, config.rg_max_total), (None, 60));
         assert!(problems.is_empty(), "{problems:?}");
@@ -764,9 +626,40 @@ mod tests {
         let edited = edit_setting(content, "rg", "max_total", "rg_max_total", "100").unwrap();
         assert_eq!(edited, content.replace("60", "100"));
         // A table trm does not know can mean anything
-        let (config, problems) = Config::parse_with_problems("[old]\ndelta = true\n");
-        assert!(!config.delta);
-        assert_eq!(problems, ["line 2: 'old.delta' is not a setting of trm"]);
+        let (config, problems) = Config::parse_with_problems("[old]\nsmall_lines = 90\n");
+        assert_eq!(config.small_lines, 80);
+        assert_eq!(
+            problems,
+            ["line 2: 'old.small_lines' is not a setting of trm"]
+        );
+    }
+
+    #[test]
+    fn an_edit_finds_the_line_that_counts_or_leaves_the_file_alone() {
+        let edit = |content| edit_setting(content, "read", "outline_lines", "outline_lines", "260");
+        for (before, after) in [
+            ("", "[read]\noutline_lines = 260\n"),
+            (
+                "[read]\nsmall_lines = 90\n",
+                "[read]\noutline_lines = 260\nsmall_lines = 90\n",
+            ),
+            (
+                "outline_lines = 200 # flat\n[rg]\n",
+                "outline_lines = 260 # flat\n[rg]\n",
+            ),
+            ("read.outline_lines = 200\n", "read.outline_lines = 260\n"),
+            (
+                "read.small_lines = 90\n\n[rg]\nmax_total = 50\n",
+                "read.small_lines = 90\n\nread.outline_lines = 260\n[rg]\nmax_total = 50\n",
+            ),
+            (
+                "# Header\r\n[read] # Keep\r\n  outline_lines  =  200  # Keep\r\n[stats]\r\nreread_window_secs = 75",
+                "# Header\r\n[read] # Keep\r\n  outline_lines  =  260  # Keep\r\n[stats]\r\nreread_window_secs = 75",
+            ),
+        ] {
+            assert_eq!(edit(before).unwrap(), after, "{before:?}");
+        }
+        assert!(edit("example = '''\n[read]\noutline_lines = 200\n'''\n").is_err());
     }
 
     #[test]
@@ -799,11 +692,12 @@ mod tests {
 
     #[test]
     fn a_byte_order_mark_hides_no_setting() {
-        let content = "\u{feff}delta = true\nrg_max_total = 60\n";
+        let content = "\u{feff}small_lines = 90\nrg_max_total = 60\n";
         let (config, problems) = Config::parse_with_problems(content);
-        assert!(config.delta && problems.is_empty(), "{problems:?}");
-        let edited = edit_setting(content, "read", "delta", "delta", "false").unwrap();
-        assert_eq!(edited, content.replace("true", "false"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((config.small_lines, config.rg_max_total), (90, 60));
+        let edited = edit_setting(content, "read", "small_lines", "small_lines", "70").unwrap();
+        assert_eq!(edited, content.replace("90", "70"));
         let added = edit_setting(content, "rg", "per_file", "rg_per_file", "12").unwrap();
         assert_eq!(added, format!("{content}[rg]\nper_file = 12\n"));
     }
@@ -844,39 +738,68 @@ mod tests {
         let first = dir.join("first.toml");
         let second = dir.join("second.toml");
         let active = dir.join("active.toml");
-        let enabled = "[read]\ndelta = true\n";
+        let before = "[read]\noutline_lines = 200\n";
         for path in [&first, &second] {
-            fs::write(path, enabled).unwrap();
+            fs::write(path, before).unwrap();
         }
         let snapshot = ConfigSnapshot {
-            settings: Config::parse(enabled),
+            settings: Config::parse(before),
             source: Some(first.canonicalize().unwrap()),
         };
-        let action = snapshot.action(ConfigChange::Delta(false)).unwrap();
+        let action = snapshot.action(ConfigChange::OutlineThreshold).unwrap();
 
         symlink(&second, &active).unwrap();
         assert_eq!(action.apply_to(&active).unwrap_err(), STALE_CONFIG_ACTION);
-        assert_eq!(fs::read_to_string(&first).unwrap(), enabled);
-        assert_eq!(fs::read_to_string(&second).unwrap(), enabled);
+        assert_eq!(fs::read_to_string(&first).unwrap(), before);
+        assert_eq!(fs::read_to_string(&second).unwrap(), before);
 
         fs::remove_file(&active).unwrap();
         symlink(&first, &active).unwrap();
-        let disabled = "[read]\ndelta = false\n";
-        fs::write(&first, disabled).unwrap();
+        let changed = "[read]\noutline_lines = 260\n";
+        fs::write(&first, changed).unwrap();
         assert_eq!(action.apply_to(&active).unwrap_err(), STALE_CONFIG_ACTION);
-        assert_eq!(fs::read_to_string(&first).unwrap(), disabled);
+        assert_eq!(fs::read_to_string(&first).unwrap(), changed);
 
         let unrelated = "[stats]\nreread_window_secs = 900\n";
-        fs::write(&first, format!("{enabled}{unrelated}")).unwrap();
+        fs::write(&first, format!("{before}{unrelated}")).unwrap();
         action.apply_to(&active).unwrap();
         let after = fs::read_to_string(&first).unwrap();
         assert!(
-            after.starts_with(&format!("{disabled}{unrelated}")),
+            after.starts_with(&format!("{changed}{unrelated}")),
             "{after}"
         );
-        assert!(after.contains("# trm-trial delta "), "{after}");
-        assert_eq!(fs::read_to_string(&second).unwrap(), enabled);
+        assert!(after.contains("# trm-trial outline "), "{after}");
+        assert_eq!(fs::read_to_string(&second).unwrap(), before);
         assert!(active.is_symlink());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_action_creates_a_missing_config_file() {
+        use super::{ConfigChange, ConfigSnapshot, trial_path};
+        use std::{env, fs, os::unix::fs::PermissionsExt};
+
+        let dir = env::temp_dir().join(format!("trm_config_new_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("missing/trm/config.toml");
+        let snapshot = ConfigSnapshot {
+            settings: Config::default(),
+            source: trial_path(&path),
+        };
+        let change = ConfigChange::SearchLimits {
+            total: true,
+            per_file: false,
+        };
+        snapshot.action(change).unwrap().apply_to(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("[rg]\nmax_total = 100\n# trm-trial search-limits "),
+            "{text}"
+        );
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -885,22 +808,22 @@ mod tests {
         let config = "# keep\r\nrg_max_total = 50 # cap\r\n[rg]\r\nper_file = 6\r\n[read]\r\noutline_lines = 200\r\n";
         let config = edit_setting(config, "rg", "max_total", "rg_max_total", "100").unwrap();
         let config = edit_setting(&config, "rg", "per_file", "rg_per_file", "12").unwrap();
-        let config = edit_setting(&config, "rg", "auto_block", "rg_auto_block", "false").unwrap();
+        let config = edit_setting(&config, "rg", "max_chars", "rg_max_chars", "90").unwrap();
         let config =
             edit_setting(&config, "read", "outline_lines", "outline_lines", "260").unwrap();
         assert_eq!(
             config,
-            "# keep\r\nrg_max_total = 100 # cap\r\n[rg]\r\nauto_block = false\r\nper_file = 12\r\n[read]\r\noutline_lines = 260\r\n"
+            "# keep\r\nrg_max_total = 100 # cap\r\n[rg]\r\nmax_chars = 90\r\nper_file = 12\r\n[read]\r\noutline_lines = 260\r\n"
         );
         let config = Config::parse(&config);
         assert_eq!(
             (
                 config.rg_max_total,
                 config.rg_per_file,
+                config.rg_max_chars,
                 config.outline_lines
             ),
-            (100, 12, 260)
+            (100, 12, 90, 260)
         );
-        assert!(!config.rg_auto_block);
     }
 }

@@ -392,7 +392,7 @@ fn rg_single_matching_file_uses_total_budget_by_default() {
         let out = trm_command()
             .current_dir(&dir)
             .env("TRM_CONFIG", &config)
-            .args(["rg", "--no-stats", "--no-block"])
+            .args(["rg", "--no-stats"])
             .args(limits)
             .args(["needle", path])
             .output()
@@ -464,7 +464,7 @@ fn rg_limit_notices_name_the_limit_that_dropped_matches() {
     fs::write(dir.join("b.txt"), "needle line\n".repeat(30)).unwrap();
     let run = |args: &[&str]| {
         let out = trm_command()
-            .args(["rg", "--no-stats", "--no-block"])
+            .args(["rg", "--no-stats"])
             .args(args)
             .args(["needle", "."])
             .current_dir(&dir)
@@ -656,47 +656,15 @@ fn grep_matches_real_grep_and_caps_only_on_request() {
 }
 
 #[test]
-fn rg_expands_focused_matches_only_when_asked() {
-    let dir = temp_dir("rg_block");
-    let file = dir.join("Calc.swift");
+fn rg_shows_only_the_matched_lines() {
+    let dir = temp_dir("rg_matched_lines");
     fs::write(
-        &file,
-        "import Foundation\n\nstruct Calc {\n    func computeSpecial() -> Int {\n        let secret = 42\n        return secret * 2\n    }\n    func unrelated() -> Int {\n        return 0\n    }\n}\n",
+        dir.join("Calc.swift"),
+        "func computeSpecial() -> Int {\n    let secret = 42\n    return secret * 2\n}\n",
     )
     .unwrap();
-    let search = |config: &std::path::Path, flags: &[&str]| {
-        let out = trm_command()
-            .env("TRM_CONFIG", config)
-            .arg("rg")
-            .args(flags)
-            .args(["secret", dir.to_str().unwrap(), "--no-stats"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{flags:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-
-    // No config: the matched lines only
-    let none = dir.join("missing.toml");
-    let s = search(&none, &[]);
-    assert!(!s.contains("(match L"), "got: {s}");
-    assert!(s.contains("5:let secret = 42"), "got: {s}");
-    assert!(s.contains("6:return secret * 2"), "got: {s}");
-
-    // `auto_block = true` brings back the enclosing `computeSpecial` body for 1-3 hits
-    let on = dir.join("on.toml");
-    fs::write(&on, "[rg]\nauto_block = true\n").unwrap();
-    for (config, flags) in [(&on, &[][..]), (&none, &["--block"])] {
-        let s = search(config, flags);
-        assert!(s.contains("[L4-L7] (match L5)"), "{flags:?} got: {s}");
-        assert!(s.contains("func computeSpecial() -> Int"), "got: {s}");
-        assert!(
-            !s.contains("unrelated"),
-            "should not include sibling fn: {s}"
-        );
-    }
-    assert!(!search(&on, &["--no-block"]).contains("(match L"));
-
+    let (out, _) = rg_pair(&dir, &[], &["-n", "secret", "Calc.swift"]);
+    assert_eq!(out, "2:    let secret = 42\n3:    return secret * 2\n");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1027,17 +995,6 @@ fn rg_savings_are_measured_against_ripgreps_own_output() {
             assert!(event.contains(&size), "{args:?}: no {size} in {event}");
         }
     }
-    // A block shows more than was asked for, to save a read: that is no loss
-    let log = dir.join("block.jsonl");
-    let block = telemetry_command(&log)
-        .current_dir(&dir)
-        .args(["rg", "--block", "number 7$", "src/a.txt"])
-        .output()
-        .unwrap();
-    let event = fs::read_to_string(&log).unwrap();
-    let size = block.stdout.len();
-    let same = format!("\"raw_bytes\":{size},\"out_bytes\":{size},");
-    assert!(event.contains(&same), "no {same} in {event}");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1225,62 +1182,6 @@ fn rg_names_that_look_like_rows_stay_apart() {
 }
 
 #[test]
-fn rg_block_does_not_wait_for_a_pipe_that_was_read() {
-    let dir = temp_dir("rg_fifo");
-    let fifo = dir.join("fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut child = trm_command()
-        .current_dir(&dir)
-        .args(["rg", "--no-stats", "--block", "needle", "fifo"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Opening a pipe waits for its reader, which is not there if trm has failed
-    let start = std::time::Instant::now();
-    let writer = {
-        let fifo = fifo.clone();
-        std::thread::spawn(move || fs::write(fifo, "needle one\nother\n"))
-    };
-    while child.try_wait().unwrap().is_none() {
-        if start.elapsed().as_secs() > 20 {
-            child.kill().unwrap();
-            panic!("trm waits for the pipe");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        "1:needle one\n",
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    writer.join().unwrap().unwrap();
-    fs::remove_dir_all(dir).unwrap();
-}
-
-/// Runs `trm rg --block` and gives what it printed and what it said on stderr.
-fn rg_block(dir: &std::path::Path, args: &[&str]) -> (String, String) {
-    let out = trm_command()
-        .current_dir(dir)
-        .env_remove("RIPGREP_CONFIG_PATH")
-        .args(["rg", "--no-stats", "--block"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{args:?}");
-    let text = |bytes| String::from_utf8(bytes).unwrap();
-    (text(out.stdout), text(out.stderr))
-}
-
-#[test]
 fn rg_rows_keep_the_end_of_their_lines() {
     let dir = temp_dir("rg_line_ends");
     let line = |i| format!("\t\t        value {i} \t \n");
@@ -1300,129 +1201,6 @@ fn rg_rows_keep_the_end_of_their_lines() {
         out.starts_with("1:[+223 chars] …xx") && out.ends_with("x \t \n"),
         "{out:?}"
     );
-    fs::remove_dir_all(dir).unwrap();
-}
-
-/// A block is meant for a function: long lines around a short match are not shown.
-#[test]
-fn rg_blocks_have_a_limit_in_bytes() {
-    let dir = temp_dir("rg_block_bytes");
-    let wide = |c: &str| format!("{}\n", c.repeat(50_000)).repeat(8);
-    fs::write(
-        dir.join("min.js"),
-        format!("{}needle()\n{}", wide("a"), wide("b")),
-    )
-    .unwrap();
-    let (out, err) = rg_block(&dir, &["needle", "min.js"]);
-    assert_eq!(out, "9:needle()\n");
-    assert_eq!(
-        err,
-        "trm rg: --block not applied: min.js has a block of over 12 KB around the match\n"
-    );
-    // What fits is shown, and the rest is counted
-    fs::write(dir.join("a.js"), "function f() {\n  needle();\n}\n").unwrap();
-    let (out, err) = rg_block(&dir, &["needle", "min.js", "a.js"]);
-    let shown = "a.js [L1-L3] (match L2):\nfunction f() {\n  needle();\n}\n";
-    assert_eq!(
-        out,
-        format!("{shown}[trm: +1 more matches — pass --no-block for grouped list]\n")
-    );
-    assert_eq!(err, "");
-    // Automatic expansion never leaves a match out
-    let config = dir.join("on.toml");
-    fs::write(&config, "[rg]\nauto_block = true\n").unwrap();
-    for (files, want) in [
-        (&["min.js"][..], "9:needle()\n"),
-        (&["a.js"], shown),
-        (
-            &["a.js", "min.js"],
-            "a.js:2:  needle();\nmin.js:9:needle()\n",
-        ),
-    ] {
-        let out = trm_command()
-            .current_dir(&dir)
-            .env_remove("RIPGREP_CONFIG_PATH")
-            .env("TRM_CONFIG", &config)
-            .args(["rg", "--no-stats", "--sort", "path", "needle"])
-            .args(files)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{files:?}");
-        assert!(out.stderr.is_empty(), "{:?}", out.stderr);
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn rg_blocks_count_only_matches_that_are_not_shown() {
-    let dir = temp_dir("rg_block_count");
-    let calls = |n: usize| -> String { (0..n).map(|i| format!("    needle{i}();\n")).collect() };
-    let whole = format!("fn f() {{\n{}}}\n", calls(5));
-    fs::write(dir.join("blk.rs"), &whole).unwrap();
-    let (out, err) = rg_block(&dir, &["needle", "blk.rs"]);
-    assert_eq!(out, format!("blk.rs [L1-L7] (match L2):\n{whole}"));
-    assert_eq!(err, "");
-    // Three functions of 48 lines: two of them make the limit of 120
-    let function = |name: &str| {
-        let body = "    let x = 1;\n".repeat(45);
-        format!("fn {name}() {{\n    needle();\n{body}}}\n")
-    };
-    let (a, b, c) = (function("a"), function("b"), function("c"));
-    fs::write(dir.join("three.rs"), format!("{a}{b}{c}")).unwrap();
-    let (out, err) = rg_block(&dir, &["needle", "three.rs"]);
-    assert_eq!(
-        out,
-        format!(
-            "three.rs [L1-L48] (match L2):\n{a}\nthree.rs [L49-L96] (match L50):\n{b}\
-             [trm: +1 more matches — pass --no-block for grouped list]\n"
-        )
-    );
-    assert_eq!(err, "");
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn rg_blocks_that_overlap_are_one() {
-    let dir = temp_dir("rg_block_overlap");
-    let text = |lines: std::ops::RangeInclusive<usize>| -> String {
-        let line = |i| match i {
-            22 | 32 | 77 => format!("needle {i}\n"),
-            _ => format!("line {i}\n"),
-        };
-        lines.map(line).collect()
-    };
-    fs::write(dir.join("big.txt"), text(1..=100)).unwrap();
-    let (out, _) = rg_block(&dir, &["needle", "big.txt"]);
-    assert_eq!(
-        out,
-        format!(
-            "big.txt [L14-L40] (match L22, L32):\n{}\nbig.txt [L69-L85] (match L77):\n{}",
-            text(14..=40),
-            text(69..=85)
-        )
-    );
-    // A function next to such a window
-    let body = "    let x = 1;\n".repeat(10);
-    let file = format!("fn a() {{\n{body}}}\n// needle\n\nfn b() {{\n    needle();\n{body}}}\n");
-    fs::write(dir.join("f.rs"), &file).unwrap();
-    let (out, _) = rg_block(&dir, &["needle", "f.rs"]);
-    let shown: String = file.split_inclusive('\n').skip(4).collect();
-    assert_eq!(out, format!("f.rs [L5-L27] (match L13, L16):\n{shown}"));
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn rg_blocks_read_a_file_as_rg_does_or_say_why_not() {
-    let dir = temp_dir("rg_block_reasons");
-    let body = "fn needle() {\n    x();\n}\n";
-    fs::write(dir.join("bom.rs"), format!("\u{feff}{body}")).unwrap();
-    let (out, err) = rg_block(&dir, &["needle", "bom.rs"]);
-    assert_eq!(out, format!("bom.rs [L1-L3] (match L1):\n{body}"));
-    assert_eq!(err, "");
-    fs::write(dir.join("lat.rs"), b"// \xe9\nfn a() {\n    needle();\n}\n").unwrap();
-    let (out, err) = rg_block(&dir, &["needle", "lat.rs"]);
-    assert_eq!(out, "3:    needle();\n");
-    assert_eq!(err, "trm rg: --block not applied: lat.rs is not UTF-8\n");
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -78,7 +78,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         });
         let groups_json = groups_json(opts, &snap);
         outln!(
-            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"delta_stubs\":{},\"stub_tokens_avoided\":{},\"delta_raw_followups\":{},\"repeated_line_reads\":{},\"repeated_line_tokens\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}{groups_json}}}",
+            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}{groups_json}}}",
             snap.events_count,
             total_raw_bytes,
             total_out_bytes,
@@ -89,11 +89,6 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.misses_count,
             snap.wasted_tokens,
             snap.drilldowns,
-            snap.delta_stubs,
-            snap.stub_tokens_avoided,
-            snap.delta_raw_followups,
-            snap.repeated_line_reads,
-            snap.repeated_line_tokens,
             snap.net_saved,
             snap.net_pct
         );
@@ -139,18 +134,6 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.misses_count, snap.drilldowns
         ))
     );
-    if snap.repeated_line_reads > 0 {
-        let reads = snap.repeated_line_reads;
-        outln!(
-            "  {:<16} {:>9} tokens  {}",
-            theme.dim("Repeated lines:"),
-            fmt_num(snap.repeated_line_tokens),
-            theme.dim(&format!(
-                "({reads} range read{} printed unchanged lines again within 15m)",
-                if reads == 1 { "" } else { "s" }
-            ))
-        );
-    }
     outln!(
         "  {:<16} {:>9} tokens  {}  {}",
         theme.bold("Net reduction:"),
@@ -188,22 +171,6 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         if let Some(pct) = snap.net_pct_without_rg_all {
             outln!("  Net reduction excluding rg --all and matching retry adjustments: {pct:.1}%");
         }
-    }
-
-    if snap.block_expansions > 0 {
-        outln!(
-            "  rg block expansions with no follow-up trm read: {} of {}",
-            snap.turns_saved,
-            snap.block_expansions
-        );
-    }
-
-    if snap.delta_stubs > 0 {
-        outln!(
-            "  Delta stubs: {} ({} --raw follow-ups)",
-            snap.delta_stubs,
-            snap.delta_raw_followups
-        );
     }
 
     if snap.by_cmd.len() > 1 {

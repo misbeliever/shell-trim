@@ -131,7 +131,6 @@ pub struct ReadOptions {
     pub line_numbers: bool,
     pub lang_override: Option<String>,
     pub log_stats: bool,
-    pub delta: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -176,7 +175,6 @@ pub struct SearchOptions {
     pub rg_args: Vec<String>,
     pub all: bool,
     pub raw: bool,
-    pub block: Option<bool>, // Some(true)=force --block, Some(false)=--no-block, None=auto (1..=3 matches)
     pub max_total: Option<usize>,
     pub per_file: Option<usize>,
     pub max_chars: Option<usize>,
@@ -212,7 +210,6 @@ pub enum Command {
     Map(MapOptions),
     MapSetting(Option<bool>, String),
     ReadModeSetting(String, String, String),
-    Delta(Option<bool>),
     Search(SearchOptions),
     /// `head`, `tail` and `sed`: always the real tool
     Native(NativeOptions),
@@ -243,7 +240,6 @@ USAGE:
   trm read-mode outline|raw|auto|status <language> [dir]
   trm map on|off|status [dir]            manage the map setting for a Git checkout
   trm map [dir] [--budget N]              repo shape and declarations (default: 600 estimated tokens)
-  trm delta on|off|status                manage unchanged-read stubs in the active config
   trm rg [options] <rg-args...>            grouped ripgrep search
   trm grep [options] <grep-args...>        real grep, exact unless --max/--max-chars
   trm swift [options] <args...>            trim swift build/test output (also: trm swiftc)
@@ -278,17 +274,13 @@ READ OPTIONS:
   -c, --max-chars <N>    truncate output lines longer than N chars
   -L, --line-numbers     prefix every output line with its 1-based line number
   -l, --lang <ext>       override language detection (useful for stdin '-')
-      --delta            skip unchanged full reads and overlapping range lines in the same session
-                         (not in Claude Code, whose subagents share its session)
       --no-stats         do not record telemetry for this invocation
 
-SEARCH OPTIONS (trm rg / trm grep; grep ignores --block and --per-file, and
+SEARCH OPTIONS (trm rg / trm grep; grep ignores --per-file, and
 reads an option right after one of its own flags as that flag's value.
 The defaults below apply to rg. grep output is cut only when you set a limit
 and its flags are among -rRniwxEFHIsv, -A/-B/-C, --include=, --exclude[-dir]=):
       --all              disable match caps (show all matches, grouped)
-      --block            expand matches to enclosing function/context block
-      --no-block         skip the automatic expansion that rg_auto_block = true turns on
       --max <N>          cap total shown matches (rg default: 50); for grep, give it
                          before grep's own arguments
       --per-file <N>     rg only: cap matches per file (default: 6 for multiple files,
@@ -374,13 +366,6 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 expand_home_path(dir),
             )),
             _ => Err("usage: trm read-mode outline|raw|auto|status <language> [dir]".into()),
-        },
-        "delta" => match &args[1..] {
-            [flag, ..] if asks_for_help(flag) => Ok(Command::Help),
-            [action] if action == "on" => Ok(Command::Delta(Some(true))),
-            [action] if action == "off" => Ok(Command::Delta(Some(false))),
-            [action] if action == "status" => Ok(Command::Delta(None)),
-            _ => Err("usage: trm delta on|off|status".into()),
         },
         "cat" => parse_cat_alias(&args[1..]),
         "head" => parse_head_tail_alias(&args[1..], false),
@@ -1041,7 +1026,6 @@ pub fn exact_output(command: Command, args: &[String]) -> Command {
         }
         Command::Search(o)
             if !o.grep
-                && o.block != Some(true)
                 && o.max_total.is_none()
                 && o.per_file.is_none()
                 && o.max_chars.is_none() =>
@@ -1172,7 +1156,7 @@ mod tests {
 
     #[test]
     fn every_command_of_trm_itself_explains_its_options() {
-        for command in ["read-mode", "delta", "doctor", "map", "hook", "stats"] {
+        for command in ["read-mode", "doctor", "map", "hook", "stats"] {
             for flag in ["-h", "--help"] {
                 assert!(
                     matches!(parse(&s(&[command, flag])), Ok(Command::Help)),

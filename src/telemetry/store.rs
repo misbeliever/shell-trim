@@ -18,7 +18,7 @@ pub(super) use history::{
 };
 use identity::detect_provider_and_model;
 pub(super) use identity::infer_provider;
-pub(crate) use identity::{detect_agent, detect_session, session_is_shared};
+pub(crate) use identity::{detect_agent, detect_session};
 pub(crate) use location::command_location;
 use location::{grep_location, rg_location};
 use maintenance::{FILE_ON_WRITE_BYTES, MAX_NAMED_LOG_BYTES, MAX_UNFILED_BYTES};
@@ -487,7 +487,6 @@ pub struct ReadEvent<'a> {
     pub total_lines: usize,
     pub raw_bytes: usize,
     pub out_bytes: usize,
-    pub overlap_bytes: usize,
     pub config: Option<&'a ConfigSnapshot>,
 }
 
@@ -497,11 +496,6 @@ impl ReadEvent<'_> {
             return;
         }
         let (provider, model) = detect_provider_and_model();
-        let delta_key = if self.range.is_some() {
-            "delta-ranges"
-        } else {
-            "delta"
-        };
         let ev = Event {
             ts: now_secs(),
             cmd: "read".into(),
@@ -520,12 +514,9 @@ impl ReadEvent<'_> {
             out_bytes: self.out_bytes,
             raw_tokens: estimate_tokens_for_lang(self.raw_bytes, self.lang),
             out_tokens: estimate_tokens_for_lang(self.out_bytes, self.lang),
-            overlap_bytes: self.overlap_bytes,
             map_output_tokens: None,
             search_tuning: 0,
-            config_profiles: self
-                .config
-                .and_then(|cfg| cfg.trial_profiles(["outline", delta_key])),
+            config_profile: self.config.and_then(|cfg| cfg.trial_profile("outline")),
             location: None,
         };
 
@@ -607,7 +598,7 @@ impl SearchEvent<'_> {
         .log_with_tuning(
             search_tuning,
             self.config
-                .and_then(|cfg| cfg.trial_profiles(["search-limits", "auto-block"])),
+                .and_then(|cfg| cfg.trial_profile("search-limits")),
         );
     }
 }
@@ -630,7 +621,7 @@ impl CommandEvent<'_> {
         self.log_with_tuning(0, None);
     }
 
-    fn log_with_tuning(self, search_tuning: u8, config_profiles: Option<[String; 2]>) {
+    fn log_with_tuning(self, search_tuning: u8, config_profile: Option<String>) {
         if records_nothing() {
             return;
         }
@@ -662,10 +653,9 @@ impl CommandEvent<'_> {
             out_bytes,
             raw_tokens: estimate_tokens_for_lang(self.raw_bytes, self.lang),
             out_tokens: estimate_tokens_for_lang(out_bytes, self.lang),
-            overlap_bytes: 0,
             map_output_tokens,
             search_tuning,
-            config_profiles,
+            config_profile,
         };
 
         append_event(&ev);

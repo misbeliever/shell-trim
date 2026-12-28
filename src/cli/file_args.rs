@@ -33,7 +33,6 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
     let mut line_numbers = false;
     let mut lang_override: Option<String> = None;
     let mut log_stats = true;
-    let mut delta = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -46,7 +45,6 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
                 mode = ReadMode::parse(v)?;
             }
             "--raw" | "--all" => mode = ReadMode::Raw,
-            "--delta" => delta = true,
             "--minimal" => mode = ReadMode::Minimal,
             "--outline" | "--symbols" => mode = ReadMode::Outline,
             "--aggressive" => mode = ReadMode::parse("aggressive")?,
@@ -206,7 +204,6 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
         line_numbers,
         lang_override,
         log_stats,
-        delta,
     }))
 }
 

@@ -174,7 +174,7 @@ fn rg_matches_are_native_and_omissions_are_counted() {
         (&["--max", "5"], &["needle", "d"]),
         (&["--per-file", "2"], &["-i", "needle", "d"]),
         (&["--all"], &["-i", "needle", "d"]),
-        (&["--no-block"], &["-C1", "needle 7", "d"]),
+        (&[], &["-C1", "needle 7", "d"]),
     ] {
         let mut args = vec!["rg"];
         args.extend_from_slice(trm_args);
@@ -228,22 +228,6 @@ fn rg_reserves_space_for_matches_before_context() {
     );
     assert_eq!(omitted, 4, "{both}");
     fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn rg_expanded_blocks_are_the_files_own_lines() {
-    let dir = rg_fixture("rg_block");
-    let out = text(&trm(&dir, &["rg", "--block", "needle 17", "d"]).stdout);
-    let mut lines = out.lines();
-    let header = lines.next().unwrap();
-    assert!(header.starts_with("d/many.txt [L"), "{out}");
-    assert_eq!(number_after(header, "(match L"), Some(33), "{out}");
-    let start = number_after(header, "[L").unwrap();
-    let end = number_after(header, "-L").unwrap();
-    let file = fs::read_to_string(dir.join("d/many.txt")).unwrap();
-    let want: Vec<&str> = file.lines().skip(start - 1).take(end - start + 1).collect();
-    assert_eq!(lines.collect::<Vec<_>>(), want);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -302,7 +286,7 @@ fn rg_grouped_rows_keep_paths_that_look_like_separators() {
             })
             .collect();
 
-        let mut args = vec!["rg", "--all", "--no-block"];
+        let mut args = vec!["rg", "--all"];
         args.extend_from_slice(context);
         args.extend_from_slice(&["needle", SEPARATOR_DIR]);
         let output = text(&trm(&dir, &args).stdout);
@@ -337,54 +321,39 @@ fn rg_ungrouped_output_is_native_bytes() {
     write(&dir, "m/v-2:x", "needle\n");
     fs::write(dir.join("m/l"), b"needle \xe9\n").unwrap();
     write(&dir, "many/v-2:x.txt", "before\nneedle\nafter\n");
-    for (trm_flags, flags, target) in [
+    for (captured, flags, target) in [
         // Captured rows are returned with their separators restored
-        (&["--no-block"][..], &["-A1"][..], "c"),
-        (&["--no-block"], &[], "m"),
-        (&[], &["--column"], "m"),
+        (true, &["-A1"][..], "c"),
+        (true, &[], "m"),
+        (false, &["--column"], "m"),
         // Row forms trm does not parse are left to rg
-        (&[], &["-N", "-C1"], "many"),
-        (&[], &["-NC1"], "many"),
-        (&[], &["--heading", "-C1"], "many"),
-        (&[], &["-I"], "many"),
-        (&[], &["--null"], "many"),
-        (&[], &["-il"], "many"),
-        (&[], &["--field-match-separator", "|"], "many"),
+        (false, &["-N", "-C1"], "many"),
+        (false, &["-NC1"], "many"),
+        (false, &["--heading", "-C1"], "many"),
+        (false, &["-I"], "many"),
+        (false, &["--null"], "many"),
+        (false, &["-il"], "many"),
+        (false, &["--field-match-separator", "|"], "many"),
         // Color puts escape codes between the path and the line number
-        (&["--no-block"], &["--color=always", "-C1"], "many"),
-        (&["--no-block"], &["--color", "always", "-C1"], "many"),
-        (&["--no-block"], &["--color=ansi", "-C1"], "many"),
+        (false, &["--color=always", "-C1"], "many"),
+        (false, &["--color", "always", "-C1"], "many"),
+        (false, &["--color=ansi", "-C1"], "many"),
     ] {
         let mut native_args = vec!["--sort", "path"];
-        let colored = flags.first().is_some_and(|f| f.starts_with("--color"));
-        if !trm_flags.is_empty() && !colored {
+        if captured {
             native_args.extend_from_slice(&["--no-heading", "--with-filename", "-n"]);
         }
         native_args.extend_from_slice(flags);
         native_args.extend_from_slice(&["needle", target]);
         let real = run(&dir, "rg", &native_args);
 
-        let mut args = vec!["rg"];
-        args.extend_from_slice(trm_flags);
-        args.extend_from_slice(&["--sort", "path"]);
+        let mut args = vec!["rg", "--sort", "path"];
         args.extend_from_slice(flags);
         args.extend_from_slice(&["needle", target]);
         let ours = trm(&dir, &args);
         assert_eq!(ours.stdout, real.stdout, "{args:?}");
         assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
     }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rg_blocks_open_files_whose_names_look_like_separators() {
-    let dir = workspace("rg_block_names");
-    write(&dir, "d/a:7:b-2-x.txt", "one\nneedle\nthree\n");
-    let out = text(&trm(&dir, &["rg", "--block", "needle", "d"]).stdout);
-    assert!(
-        out.starts_with("d/a:7:b-2-x.txt [L1-L3] (match L2):\none\nneedle\nthree\n"),
-        "{out}"
-    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2294,7 +2263,7 @@ fn rg_prints_everything_it_captured_when_a_row_is_not_understood() {
     let dir = rg_fixture("rg_unread");
     fs::write(dir.join("d/zz.bin"), b"needle\n\0needle\n").unwrap();
     // A binary-file message is not a match row
-    for trm_flags in [&[][..], &["--no-block"], &["--block"]] {
+    for trm_flags in [&[][..], &["--max", "1"]] {
         let search = ["--sort", "path", "needle", "d/many.txt", "d/zz.bin"];
         let native_args = [
             &["--color=never", "--no-heading", "--with-filename", "-n"][..],
@@ -2319,48 +2288,29 @@ fn rg_prints_everything_it_captured_when_a_row_is_not_understood() {
 }
 
 #[test]
-fn rg_expands_blocks_only_for_plain_searches() {
-    let dir = rg_fixture("rg_expand");
-    // Automatic expansion is opt-in
-    write(
-        &dir,
-        ".trm-home/.config/trm/config.toml",
-        "[rg]\nauto_block = true\n",
-    );
-    let expanded = |flags: &[&str]| {
-        let args = [&["rg"][..], flags, &["needle 17", "d/many.txt"]].concat();
-        text(&trm(&dir, &args).stdout).contains("(match L")
-    };
+fn rg_limits_apply_to_every_form_trm_reads() {
+    let dir = rg_fixture("rg_forms");
     for flags in [
         &[][..],
         &["-i"],
         &["-n", "-F"],
         &["-g", "*.txt"],
         &["-tall"],
-    ] {
-        assert!(expanded(flags), "{flags:?}");
-    }
-    for flags in [
-        &["-C1"][..],
+        &["-C1"],
         &["-A", "1"],
         &["--before-context=1"],
         &["-m", "5"],
         &["-im5"],
         &["--max-count", "5"],
+        &["-v"],
+        &["--invert-match"],
     ] {
-        assert!(!expanded(flags), "{flags:?}");
+        let args = [&["rg", "--max", "1"][..], flags, &["needle", "d/many.txt"]].concat();
+        let out = trm(&dir, &args);
+        assert_eq!(text(&out.stderr), "", "{flags:?}");
+        let shown = text(&out.stdout);
+        assert!(shown.contains("(+"), "{flags:?}: {shown}");
     }
-    // `-v` would otherwise show the lines that matched the pattern as if they did not
-    let out = trm(
-        &dir,
-        &["rg", "--block", "-v", "filler|needle [0-9]$", "d/many.txt"],
-    );
-    assert!(!text(&out.stdout).contains("(match L"));
-    assert!(
-        text(&out.stderr).contains("--block not applied"),
-        "{}",
-        text(&out.stderr)
-    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2369,7 +2319,6 @@ fn rg_says_when_a_trm_option_cannot_apply() {
     let dir = rg_fixture("rg_ignored");
     for (args, named) in [
         (&["--max", "1", "-o", "needle"][..], "--max"),
-        (&["--block", "--stats", "needle"], "--block"),
         (
             &["--per-file=1", "--max-chars", "30", "-l", "needle"],
             "--per-file, --max-chars",
@@ -2388,7 +2337,7 @@ fn rg_says_when_a_trm_option_cannot_apply() {
     for args in [
         &["-o", "needle"][..],
         &["--all", "-o", "needle"],
-        &["--no-block", "-c", "needle"],
+        &["-c", "needle"],
     ] {
         let out = trm(&dir, &[&["rg"][..], args, &["d"]].concat());
         assert_eq!(text(&out.stderr), "", "{args:?}");
@@ -2433,16 +2382,11 @@ fn rg_never_reads_part_of_a_filename_as_a_separator() {
         "one\nneedle captured\nneedle again\n",
     );
     write(&dir, "actual.txt", "one\nunrelated\nthree\n");
-    for flags in [&[][..], &["-C1"], &["--no-block"], &["--block"]] {
+    for flags in [&[][..], &["-C1"]] {
         let search = ["-H", "needle", "--", "--\nactual.txt"];
         let native_args = [
             &["--color=never", "--no-heading", "--with-filename", "-n"][..],
-            flags
-                .iter()
-                .filter(|f| f.starts_with("-C"))
-                .copied()
-                .collect::<Vec<_>>()
-                .as_slice(),
+            flags,
             &search,
         ]
         .concat();
@@ -2466,11 +2410,7 @@ fn rg_never_reads_part_of_a_filename_as_a_separator() {
     for (flags, named) in [
         (&["--max", "1"][..], "--max"),
         (&["--per-file=1"], "--per-file"),
-        (&["--block"], "--block"),
-        (
-            &["--block", "--max", "1", "--max-chars", "20"],
-            "--block, --max, --max-chars",
-        ),
+        (&["--max", "1", "--max-chars", "20"], "--max, --max-chars"),
     ] {
         let search = ["-H", "needle", "--", "--\nactual.txt"];
         let ours = trm(&dir, &[&["rg"][..], flags, &search].concat());
@@ -2487,10 +2427,10 @@ fn rg_never_reads_part_of_a_filename_as_a_separator() {
     let all = ["rg", "--all", "-H", "needle", "--", "--\nactual.txt"];
     assert_eq!(text(&trm(&dir, &all).stderr), "");
     // Searched alone, the file is not named, so its rows are understood
-    let alone = ["rg", "--block", "needle", "--", "--\nactual.txt"];
+    let alone = ["rg", "--max", "1", "needle", "--", "--\nactual.txt"];
     let out = trm(&dir, &alone);
     assert_eq!(text(&out.stderr), "");
-    assert!(text(&out.stdout).contains("one\nneedle captured\nneedle again\n"));
+    assert!(text(&out.stdout).starts_with("2:needle captured\n… (+1 more"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2514,7 +2454,7 @@ fn rg_captured_context_keeps_its_group_separators() {
 }
 
 #[test]
-fn rg_limits_stop_automatic_expansion_and_an_explicit_block_says_it_wins() {
+fn rg_limits_cut_what_was_asked_and_nothing_else() {
     let dir = workspace("rg_limits");
     write(&dir, "sample.txt", "needle one\nfiller\nneedle two\n");
     let search = |flags: &[&str]| {
@@ -2526,7 +2466,6 @@ fn rg_limits_stop_automatic_expansion_and_an_explicit_block_says_it_wins() {
     };
     for flags in [&["--max", "1"][..], &["--per-file", "1"], &["--max=1"]] {
         let (out, err) = search(flags);
-        assert!(!out.contains("(match L"), "{flags:?}: {out}");
         assert!(!out.contains("needle two"), "{flags:?}: {out}");
         assert!(out.contains("+1 more"), "{flags:?}: {out}");
         assert_eq!(err, "", "{flags:?}");
@@ -2549,85 +2488,7 @@ fn rg_limits_stop_automatic_expansion_and_an_explicit_block_says_it_wins() {
         text(&trm(&dir, &args).stdout),
         "1:needle 12345678901234567890\n"
     );
-    for (flags, named) in [
-        (&["--block", "--max", "1"][..], "--max"),
-        (&["--per-file", "1", "--block"], "--per-file"),
-        (&["--block", "--max-chars", "20"], "--max-chars"),
-    ] {
-        let (out, err) = search(flags);
-        assert!(out.contains("(match L"), "{flags:?}: {out}");
-        assert_eq!(
-            err,
-            format!(
-                "trm rg: {named} not applied: --block takes precedence and shows whole blocks\n"
-            ),
-            "{flags:?}"
-        );
-    }
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rg_says_when_an_explicit_block_cannot_be_shown() {
-    use std::io::Write;
-    let dir = workspace("rg_block_stdin");
-    // ripgrep's stdin label can also be a real filename in the working directory.
-    write(&dir, "<stdin>", "needle\nunrelated local text\n");
-    let mut child = trm_command()
-        .args(["rg", "--block", "needle"])
-        .current_dir(&dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(b"needle\n").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    assert!(text(&out.stdout).contains("needle"));
-    assert!(!text(&out.stdout).contains("unrelated"));
-    assert_eq!(
-        text(&out.stderr),
-        "trm rg: --block not applied: standard input has no file to open\n"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn rg_block_falls_back_when_a_match_changes_at_the_same_line_number() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = workspace("rg_block_changed");
-    // Simulate rg capturing two hits before the second line is edited.
-    write(
-        &dir,
-        "tools/rg",
-        r"#!/bin/sh
-printf 'f.txt\0001:needle first\nf.txt\0002:needle original\n'
-printf 'needle first\nneedle edited\n' > f.txt
-",
-    );
-    fs::set_permissions(dir.join("tools/rg"), fs::Permissions::from_mode(0o755)).unwrap();
-    write(
-        &dir,
-        ".trm-home/.config/trm/config.toml",
-        "[rg]\nauto_block = true\n",
-    );
-    for flags in [&[][..], &["--block"]] {
-        let args = [&["rg"][..], flags, &["needle", "f.txt"]].concat();
-        let out = trm_with_path(&dir, &args, dir.join("tools").display().to_string());
-        assert!(out.status.success());
-        let shown = text(&out.stdout);
-        assert!(
-            shown.contains("needle first") && shown.contains("needle original"),
-            "{shown}"
-        );
-        assert!(
-            !shown.contains("edited") && !shown.contains("(match L"),
-            "{shown}"
-        );
-    }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]

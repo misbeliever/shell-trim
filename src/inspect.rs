@@ -144,18 +144,6 @@ fn render_report(raw: &str, theme: &Theme) -> Result<String, String> {
         ));
     }
 
-    if let Some(stats) = root.get("stats") {
-        let count = |key| stats.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
-        let stubs = count("delta_stubs");
-        if stubs > 0 {
-            out.push_str(&format!(
-                "  Delta reads: {stubs} stubs, {} estimated tokens avoided, {} raw follow-ups\n",
-                count("stub_tokens_avoided"),
-                count("delta_raw_followups")
-            ));
-        }
-    }
-
     if let Some(audit) = root.get("audit") {
         let files = audit
             .get("files_scanned")
@@ -380,7 +368,7 @@ fn render_bucket_section(out: &mut String, title: &str, val: Option<&JsonValue>,
             // `trm export` writes reads and output tokens; savings follow from them
             let ev = num("reads").or_else(|| num("events")).unwrap_or(0);
             let raw = num("raw_tokens_est").unwrap_or(0);
-            // Expanding modes such as `--block` cost tokens: the difference can be negative
+            // Output can be longer than the original, so the difference can be negative
             let saved = b
                 .get("saved_tokens_est")
                 .and_then(|v| v.as_i64())
@@ -519,11 +507,11 @@ mod tests {
         let report = r#"{"stats": {"events": 2, "raw_tokens_est": 200, "out_tokens_est": 500,
             "gross_saved_tokens_est": -300, "gross_saved_pct": -150.0,
             "net_saved_tokens_est": -300, "net_saved_pct": -150.0,
-            "by_mode": {"block": {"reads": 2, "raw_tokens_est": 200, "out_tokens_est": 500}}}}"#;
+            "by_mode": {"grouped": {"reads": 2, "raw_tokens_est": 200, "out_tokens_est": 500}}}}"#;
         let out = render_report(report, &Theme { color: false }).unwrap();
         assert!(out.contains("Gross saved: -300 (-150.0%)"), "{out}");
-        let block = out.lines().find(|l| l.contains("block ")).unwrap();
-        assert!(block.contains("-300 saved (-150.0%)"), "{block}");
+        let row = out.lines().find(|l| l.contains("grouped ")).unwrap();
+        assert!(row.contains("-300 saved (-150.0%)"), "{row}");
     }
 
     #[test]

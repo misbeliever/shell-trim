@@ -51,17 +51,10 @@ pub(in crate::telemetry) struct Counts {
     pub drilldowns: usize,
     pub outline_misses: usize,
     pub rg_all_retry_waste: usize,
-    pub delta_stubs: usize,
-    pub stub_tokens_avoided: usize,
-    pub delta_raw_followups: usize,
-    pub repeated_line_reads: usize,
-    pub repeated_line_tokens: usize,
-    pub block_expansions: usize,
-    pub turns_saved: usize,
 }
 
 impl Counts {
-    fn fields(&mut self) -> [(&'static str, &mut usize); 17] {
+    fn fields(&mut self) -> [(&'static str, &mut usize); 10] {
         [
             ("calls", &mut self.calls),
             ("raw_bytes", &mut self.raw_bytes),
@@ -73,13 +66,6 @@ impl Counts {
             ("drilldowns", &mut self.drilldowns),
             ("outline_misses", &mut self.outline_misses),
             ("rg_all_retry_waste", &mut self.rg_all_retry_waste),
-            ("delta_stubs", &mut self.delta_stubs),
-            ("stub_tokens_avoided", &mut self.stub_tokens_avoided),
-            ("delta_raw_followups", &mut self.delta_raw_followups),
-            ("repeated_line_reads", &mut self.repeated_line_reads),
-            ("repeated_line_tokens", &mut self.repeated_line_tokens),
-            ("block_expansions", &mut self.block_expansions),
-            ("turns_saved", &mut self.turns_saved),
         ]
     }
 

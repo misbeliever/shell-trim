@@ -44,7 +44,7 @@ pub struct TrimMiss {
     pub first_mode: String,
     pub first_requested_mode: String,
     pub first_search_tuning: u8,
-    pub first_config_profiles: Option<[String; 2]>,
+    pub first_config_profile: Option<String>,
     pub followup_mode: String,
     pub followup_range: Option<String>,
     pub total_lines: usize,
@@ -53,10 +53,6 @@ pub struct TrimMiss {
 }
 
 impl TrimMiss {
-    fn config_profile(&self, key: &str) -> Option<&str> {
-        super::store::config_profile(&self.cmd, key, self.first_config_profiles.as_ref())
-    }
-
     /// As `trm export` and `trm stats --misses --json` write it, with `path` for its own.
     pub fn json(&self, path: &str) -> String {
         let range = self.followup_range.as_deref();
@@ -130,18 +126,6 @@ pub struct StatsSnapshot {
     pub wasted_tokens: usize,
     pub misses_count: usize,
     pub drilldowns: usize,
-    pub delta_stubs: usize,
-    pub stub_tokens_avoided: usize,
-    pub delta_raw_followups: usize,
-    /// Range reads that printed lines again that the session was shown from the same
-    /// file content within 15 minutes, whether or not they reached the agent
-    pub repeated_line_reads: usize,
-    pub repeated_line_tokens: usize,
-    pub delta_retries: Vec<(u64, Option<String>)>,
-    /// Of `block_expansions`, those no `trm read` followed within the window
-    pub turns_saved: usize,
-    /// `rg` block expansions older than the window whose session is known
-    pub block_expansions: usize,
     pub daily_saved: Vec<usize>, // last 7 days net tokens saved (oldest -> newest)
     pub by_cmd: BTreeMap<String, Bucket>,
     pub by_mode: BTreeMap<String, Bucket>,
@@ -259,7 +243,7 @@ pub fn repeated_operations(events: &[Event]) -> Vec<RepeatedOperation<'_>> {
                 ("git", "git:diff") => {
                     Some("Use git diff --stat or limit the diff to relevant paths.")
                 }
-                ("rg", _) => Some("Limit the search path or use --block for focused matches."),
+                ("rg", _) => Some("Limit the search to the paths you need."),
                 ("read", path) if crate::read::is_agent_instruction(path) => {
                     Some("Use trm audit --context to review instruction size and overlap.")
                 }
@@ -453,16 +437,8 @@ fn tally(
         counts.out_bytes += e.out_bytes;
         counts.raw_tokens += e.raw_tokens;
         counts.out_tokens += e.out_tokens;
-        if e.overlap_bytes > 0 {
-            counts.repeated_line_reads += 1;
-            counts.repeated_line_tokens += estimate_tokens_for_lang(e.overlap_bytes, &e.lang);
-        }
-        if e.eff_mode == "delta" {
-            counts.delta_stubs += 1;
-            counts.stub_tokens_avoided += e.raw_tokens.saturating_sub(e.out_tokens);
-        }
         if e.raw_bytes > 0
-            && !matches!(e.eff_mode.as_str(), "delta" | "block" | "symbol" | "slice")
+            && !matches!(e.eff_mode.as_str(), "symbol" | "slice" | "delta" | "block")
             && !(e.cmd == "read" && e.range.is_some())
             && !(e.cmd == "git" && matches!(e.path.as_str(), "git:status" | "git:log"))
         {
@@ -516,16 +492,8 @@ fn tally(
         let Some((_, e)) = previous.filter(|(at, _)| *at < owned) else {
             continue;
         };
-        if e.eff_mode == "delta" {
-            if is_read && next.req_mode == "raw" && (next.range.is_none() || next.range == e.range)
-            {
-                rows.entry(group(e)).or_default().delta_raw_followups += 1;
-                snap.delta_retries
-                    .push((e.ts, e.config_profile("delta").map(str::to_owned)));
-            }
-            continue;
-        }
-        if matches!(e.eff_mode.as_str(), "raw" | "all" | "symbol")
+        // `delta`: older versions printed a note in place of a file read before
+        if matches!(e.eff_mode.as_str(), "raw" | "all" | "symbol" | "delta")
             || matches!(e.req_mode.as_str(), "raw" | "all")
         {
             continue;
@@ -549,9 +517,14 @@ fn tally(
             // Symbol events record the full-file baseline and bytes actually returned.
             Some(next.out_bytes as f64 / next.raw_bytes.max(1) as f64)
         } else {
-            // A shortened range that did not read to the end leaves the number to the next read
-            let unknown = is_read && e.total_lines == 0;
-            let lines = if unknown { next } else { e }.total_lines;
+            // A range is not read past its end. Then the next read may know the length of the
+            // file, which has at least the lines asked for first
+            let first_end = || LineRange::parse(e.range.as_deref()?).ok()?.end;
+            let lines = match (e.total_lines, next.total_lines) {
+                (0, 0) if is_read => first_end().unwrap_or(0),
+                (0, lines) if is_read => lines,
+                (lines, _) => lines,
+            };
             range_coverage(next.range.as_deref(), lines)
         };
         let Some(coverage) = coverage else {
@@ -588,7 +561,7 @@ fn tally(
             first_mode: e.eff_mode.clone(),
             first_requested_mode: e.req_mode.clone(),
             first_search_tuning: e.search_tuning,
-            first_config_profiles: e.config_profiles.clone(),
+            first_config_profile: e.config_profile.clone(),
             followup_mode: followup_mode.to_string(),
             followup_range: next.range.clone(),
             total_lines: e.total_lines,
@@ -602,24 +575,6 @@ fn tally(
             e.eff_mode,
             e.out_tokens
         ));
-    }
-
-    // Block expansions that no `trm read` followed. Other follow-ups are not recorded, and
-    // without a session id one agent's read could be taken for another's
-    for (i, e) in events[..owned].iter().enumerate() {
-        // A newer expansion may still get its read
-        let settled = now.saturating_sub(e.ts) > reread_window_secs;
-        if e.cmd == "rg" && e.eff_mode == "block" && e.session.is_some() && settled {
-            let counts = rows.entry(group(e)).or_default();
-            counts.block_expansions += 1;
-            let followed_by_read = events[i + 1..]
-                .iter()
-                .take_while(|n| n.ts.saturating_sub(e.ts) <= reread_window_secs)
-                .any(|n| n.cmd == "read" && n.agent == e.agent && n.session == e.session);
-            if !followed_by_read {
-                counts.turns_saved += 1;
-            }
-        }
     }
 
     snap.sized_calls = reductions.len();
@@ -681,13 +636,6 @@ fn add_up(rows: &Rows, snap: &mut StatsSnapshot) -> (usize, usize) {
     snap.misses_count = total.misses;
     snap.wasted_tokens = total.wasted_tokens;
     snap.drilldowns = total.drilldowns;
-    snap.delta_stubs = total.delta_stubs;
-    snap.stub_tokens_avoided = total.stub_tokens_avoided;
-    snap.delta_raw_followups = total.delta_raw_followups;
-    snap.repeated_line_reads = total.repeated_line_reads;
-    snap.repeated_line_tokens = total.repeated_line_tokens;
-    snap.block_expansions = total.block_expansions;
-    snap.turns_saved = total.turns_saved;
 
     snap.gross_saved = snap.raw_tokens as isize - snap.out_tokens as isize;
     snap.net_saved = snap.gross_saved - snap.wasted_tokens as isize;

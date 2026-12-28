@@ -402,11 +402,7 @@ fn figure_cards(
                 style::fmt_compact(stats.wasted_tokens)
             ))
         ),
-        &format!(
-            "{} events · {} rg1",
-            stats.events_count,
-            t.green(&stats.turns_saved.to_string())
-        ),
+        &format!("{} events", stats.events_count),
     )?;
 
     let (t0_top, t0_sub) = if let Some((agent, _, _, tot)) = ctx.by_agent.first() {
@@ -487,11 +483,6 @@ fn compact_figures(
             "{} {} tok",
             t.dim("Waste:"),
             style::fmt_compact(stats.wasted_tokens)
-        ),
-        format!(
-            "{} {}",
-            t.dim("1-call rg:"),
-            t.green(&stats.turns_saved.to_string())
         ),
         format!("{} {}", t.dim("Context:"), t.cyan(&context)),
     ];

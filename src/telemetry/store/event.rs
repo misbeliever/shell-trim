@@ -2,13 +2,13 @@
 
 // Independent facts needed by ripgrep tuning recommendations.
 pub(crate) const RG_DEFAULT_LIMITS: u8 = 1;
-// Bit 2 in older records said only that some default cap was hit.
+// Bit 2 in older records said only that some default cap was hit, and bit 4 that a search had
+// few enough matches to show whole functions, which trm no longer does.
 pub(crate) const RG_TOTAL_CAP_HIT: u8 = 8;
 pub(crate) const RG_PER_FILE_CAP_HIT: u8 = 16;
 pub(crate) const SEARCH_SINGLE_FILE: u8 = 32;
 // Older logs cannot distinguish intact rows from lines shortened by --max-chars.
 pub(crate) const RG_COMPLETE_ROWS: u8 = 64;
-pub(crate) const RG_AUTO_BLOCK_ELIGIBLE: u8 = 4;
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -30,30 +30,13 @@ pub struct Event {
     pub out_bytes: usize,
     pub raw_tokens: usize,
     pub out_tokens: usize,
-    pub overlap_bytes: usize,
     pub map_output_tokens: Option<usize>,
     pub search_tuning: u8,
-    pub config_profiles: Option<[String; 2]>,
-}
-
-pub(in crate::telemetry) fn config_profile<'a>(
-    cmd: &str,
-    key: &str,
-    profiles: Option<&'a [String; 2]>,
-) -> Option<&'a str> {
-    let index = match (cmd, key) {
-        ("read", "outline") | ("rg", "search-limits") => 0,
-        ("read", "delta" | "delta-ranges") | ("rg", "auto-block") => 1,
-        _ => return None,
-    };
-    Some(&profiles?[index])
+    /// Of the settings the call used: the outline limits, or those of a search
+    pub config_profile: Option<String>,
 }
 
 impl Event {
-    pub(in crate::telemetry) fn config_profile(&self, key: &str) -> Option<&str> {
-        config_profile(&self.cmd, key, self.config_profiles.as_ref())
-    }
-
     pub(in crate::telemetry) fn model_key(&self) -> String {
         if self.provider == "unknown" && self.model == "unknown" {
             match self.agent.trim() {
@@ -127,11 +110,6 @@ pub(in crate::telemetry) fn serialize_event(e: &Event) -> String {
         .location
         .as_deref()
         .map_or_else(String::new, |path| format!(",\"location\":{}", jstr(path)));
-    let overlap_json = if e.overlap_bytes > 0 {
-        format!(",\"overlap_bytes\":{}", e.overlap_bytes)
-    } else {
-        String::new()
-    };
     let map_cost_json = e.map_output_tokens.map_or_else(String::new, |tokens| {
         format!(",\"map_output_tokens\":{tokens}")
     });
@@ -140,14 +118,15 @@ pub(in crate::telemetry) fn serialize_event(e: &Event) -> String {
     } else {
         format!(",\"search_tuning\":{}", e.search_tuning)
     };
-    let config_profiles_json = e
-        .config_profiles
-        .as_ref()
-        .map_or_else(String::new, |[first, second]| {
-            format!(",\"config_profiles\":[{},{}]", jstr(first), jstr(second))
+    // A list, as in older records, which had a second one for a setting that is gone
+    let config_profile_json = e
+        .config_profile
+        .as_deref()
+        .map_or_else(String::new, |profile| {
+            format!(",\"config_profiles\":[{}]", jstr(profile))
         });
     format!(
-        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{overlap_json}{map_cost_json}{location_json}{search_tuning_json}{config_profiles_json}}}",
+        "{{\"ts\":{},\"cmd\":{},\"agent\":{},\"session\":{},\"provider\":{},\"model\":{},\"path\":{},\"fp\":{fp_json},\"lang\":{},\"req_mode\":{},\"eff_mode\":{},\"range\":{},\"total_lines\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{}{map_cost_json}{location_json}{search_tuning_json}{config_profile_json}}}",
         e.ts,
         jstr(&e.cmd),
         jstr(&e.agent),
@@ -219,22 +198,16 @@ pub(in crate::telemetry) fn parse_event(line: &str) -> Option<Event> {
         out_bytes: obj.get("out_bytes").and_then(JsonValue::as_u64)? as usize,
         raw_tokens: obj.get("raw_tokens").and_then(JsonValue::as_u64)? as usize,
         out_tokens: obj.get("out_tokens").and_then(JsonValue::as_u64)? as usize,
-        config_profiles: obj
+        config_profile: obj
             .get("config_profiles")
             .and_then(JsonValue::as_array)
-            .and_then(|values| {
-                let [first, second] = values else { return None };
-                Some([first.as_str()?.into(), second.as_str()?.into()])
-            }),
+            .and_then(|profiles| profiles.first()?.as_str())
+            .map(str::to_string),
         search_tuning: obj
             .get("search_tuning")
             .and_then(JsonValue::as_u64)
             .and_then(|flags| u8::try_from(flags).ok())
             .unwrap_or_default(),
-        overlap_bytes: obj
-            .get("overlap_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
         map_output_tokens: obj
             .get("map_output_tokens")
             .and_then(JsonValue::as_u64)

@@ -5,9 +5,7 @@ use crate::config::{
     ConfigChange, ConfigSnapshot, ConfigTrial, RECOMMENDED_RG_PER_FILE, RECOMMENDED_RG_TOTAL,
     TrialPhase,
 };
-use crate::telemetry::{
-    RG_AUTO_BLOCK_ELIGIBLE, RG_DEFAULT_LIMITS, RG_PER_FILE_CAP_HIT, RG_TOTAL_CAP_HIT,
-};
+use crate::telemetry::{RG_DEFAULT_LIMITS, RG_PER_FILE_CAP_HIT, RG_TOTAL_CAP_HIT};
 
 use crate::repo_preferences::PreferenceSnapshot;
 
@@ -25,7 +23,7 @@ pub(in crate::telemetry) fn collect_recommendations(
     let misses = &snap.misses;
     let config = &snapshot.settings;
     let action = |change| snapshot.action(change).map(RecommendationAction::Config);
-    let profiles: BTreeMap<_, _> = ["delta", "outline", "search-limits", "auto-block"]
+    let profiles: BTreeMap<_, _> = ["outline", "search-limits"]
         .into_iter()
         .filter_map(|key| Some((key, snapshot.trial_profile(key)?)))
         .collect();
@@ -38,49 +36,6 @@ pub(in crate::telemetry) fn collect_recommendations(
                 .is_none_or(|trial| trial.phase(ts, profile) == Some(TrialPhase::After))
     };
 
-    let delta_events = || {
-        events
-            .iter()
-            .filter(|event| applies("delta", event.ts, event.config_profile("delta")))
-    };
-    let delta_stubs = delta_events()
-        .filter(|event| event.eff_mode == "delta")
-        .count();
-    let delta_retries = snap
-        .delta_retries
-        .iter()
-        .filter(|(ts, profile)| applies("delta", *ts, profile.as_deref()))
-        .count();
-    if config.delta && delta_stubs >= 5 {
-        let rate = delta_retries as f64 / delta_stubs as f64;
-        if rate >= 0.30 {
-            report.actions.push(Recommendation {
-                title: "Review delta read usefulness".into(),
-                evidence: format!(
-                    "{delta_retries} of {delta_stubs} delta stubs were followed by --raw reprints ({:.0}%).",
-                    rate * 100.0
-                ),
-                action: action(ConfigChange::Delta(false)),
-                next_step: Some("Run: trm delta off".into()),
-            });
-        }
-    }
-    if config_trials.contains_key("delta")
-        && !report
-            .actions
-            .iter()
-            .any(|rec| matches!(rec.action.as_ref(), Some(RecommendationAction::Config(action)) if action.is_delta()))
-    {
-        let evidence = if config.delta {
-            format!("{delta_stubs} fresh stubs, {delta_retries} raw retries")
-        } else {
-            format!(
-                "{} fresh full reads eligible for comparison",
-                eligible_full_reads(delta_events())
-            )
-        };
-        report.collecting.push(format!("Delta · {evidence}"));
-    }
     let (bursts, eligible_sessions, repos) =
         discovery_bursts(events, &snap.earlier_maps, &snap.session_starts);
     if bursts >= 3 {
@@ -158,7 +113,7 @@ pub(in crate::telemetry) fn collect_recommendations(
         m.cmd == "read"
             && m.first_mode == "outline"
             && m.first_requested_mode == "auto"
-            && applies("outline", m.ts, m.config_profile("outline"))
+            && applies("outline", m.ts, m.first_config_profile.as_deref())
     }) {
         *outline_miss_counts
             .entry((
@@ -175,7 +130,7 @@ pub(in crate::telemetry) fn collect_recommendations(
         for event in events.iter().filter(|event| {
             event.cmd == "read"
                 && event.req_mode == "auto"
-                && applies("outline", event.ts, event.config_profile("outline"))
+                && applies("outline", event.ts, event.config_profile.as_deref())
                 && event.eff_mode == "outline"
                 && event.range.is_none()
                 && (candidate_min..=260).contains(&event.total_lines)
@@ -442,7 +397,7 @@ pub(in crate::telemetry) fn collect_recommendations(
             e.cmd == "rg"
                 && e.path == "rg"
                 && e.search_tuning & RG_DEFAULT_LIMITS != 0
-                && applies("search-limits", e.ts, e.config_profile("search-limits"))
+                && applies("search-limits", e.ts, e.config_profile.as_deref())
         })
         .count();
     let mut raisable = 0;
@@ -457,7 +412,7 @@ pub(in crate::telemetry) fn collect_recommendations(
     for miss in misses.iter().filter(|m| {
         m.cmd == "rg"
             && m.path == "rg"
-            && applies("search-limits", m.ts, m.config_profile("search-limits"))
+            && applies("search-limits", m.ts, m.first_config_profile.as_deref())
     }) {
         let binding = miss.first_search_tuning & (RG_TOTAL_CAP_HIT | RG_PER_FILE_CAP_HIT);
         if binding != 0 && binding & raisable == binding {
@@ -527,63 +482,9 @@ pub(in crate::telemetry) fn collect_recommendations(
         }
     }
 
-    // 8. `rg --block` effectiveness check
-    let rg_block_total = events
-        .iter()
-        .filter(|e| e.cmd == "rg" && e.eff_mode == "block")
-        .count();
-    let rg_block_misses = misses
-        .iter()
-        .filter(|m| m.cmd == "rg" && m.first_mode == "block")
-        .count();
-    let auto_blocks = events
-        .iter()
-        .filter(|e| {
-            e.cmd == "rg"
-                && e.eff_mode == "block"
-                && e.req_mode == "auto-block"
-                && applies("auto-block", e.ts, e.config_profile("auto-block"))
-        })
-        .count();
-    let auto_block_misses = misses
-        .iter()
-        .filter(|m| {
-            m.cmd == "rg"
-                && m.first_mode == "block"
-                && m.first_requested_mode == "auto-block"
-                && applies("auto-block", m.ts, m.config_profile("auto-block"))
-        })
-        .count();
-    if auto_blocks >= 5 && auto_block_misses * 4 >= auto_blocks && config.rg_auto_block {
-        let rate = auto_block_misses as f64 / auto_blocks as f64 * 100.0;
-        report.actions.push(Recommendation {
-            title: "Review automatic rg block expansion".into(),
-            evidence: format!(
-                "{auto_block_misses} of {auto_blocks} automatic block expansions were followed by raw retries ({rate:.0}%)."
-            ),
-            action: action(ConfigChange::DisableAutoBlock),
-            next_step: Some("Disable automatic block expansion. Explicit --block still works.".into()),
-        });
-    } else if rg_block_total >= 5 && rg_block_misses * 10 < rg_block_total {
-        let rate = rg_block_misses as f64 / rg_block_total as f64 * 100.0;
-        report.working_well.push(Recommendation {
-            title: "rg --block".into(),
-            evidence: format!(
-                "{rg_block_total} expansions, {rg_block_misses} follow-ups ({rate:.0}%)."
-            ),
-            action: None,
-            next_step: None,
-        });
-    }
-
     for (key, label, search_flag) in [
         ("outline", "Outline threshold", 0),
         ("search-limits", "Search limits", RG_DEFAULT_LIMITS),
-        (
-            "auto-block",
-            "Automatic block expansion",
-            RG_AUTO_BLOCK_ELIGIBLE,
-        ),
     ] {
         if let Some(trial) = config_trials.get(key) {
             let eligible = |event: &&Event| {
@@ -608,7 +509,6 @@ pub(in crate::telemetry) fn collect_recommendations(
             append_trial_result(
                 &mut report,
                 label,
-                key,
                 trial,
                 events.iter().filter(eligible),
                 misses,
@@ -641,7 +541,6 @@ impl TrialSample {
 fn append_trial_result<'a>(
     report: &mut RecommendationReport,
     label: &str,
-    key: &str,
     trial: &crate::config::ConfigTrial,
     events: impl Iterator<Item = &'a Event>,
     misses: &[super::TrimMiss],
@@ -665,7 +564,7 @@ fn append_trial_result<'a>(
     let mut before = TrialSample::default();
     let mut after = TrialSample::default();
     for event in events {
-        let sample = match trial.phase(event.ts, event.config_profile(key)) {
+        let sample = match trial.phase(event.ts, event.config_profile.as_deref()) {
             Some(TrialPhase::Before) => &mut before,
             Some(TrialPhase::After) => &mut after,
             None => continue,
@@ -807,22 +706,6 @@ fn repo_name(path: &Path) -> String {
 
 fn shell_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
-}
-
-/// Automatic whole-file reads printed in full, which an unchanged-read stub could replace.
-fn eligible_full_reads<'a>(events: impl Iterator<Item = &'a Event>) -> usize {
-    events
-        .filter(|e| {
-            e.session.as_deref().is_some_and(|s| !s.is_empty())
-                && e.cmd == "read"
-                && e.eff_mode == "raw"
-                && e.req_mode == "auto"
-                && e.range.is_none()
-                && !matches!(e.path.as_str(), "" | "-" | "<stdin>")
-                && !crate::read::is_agent_instruction(&e.path)
-                && e.raw_bytes == e.out_bytes
-        })
-        .count()
 }
 
 fn discovery_bursts(

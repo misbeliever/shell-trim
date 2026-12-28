@@ -479,40 +479,6 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Find the tightest enclosing declaration `(start, end)` (1-based inclusive) containing `line_1based`,
-/// bounded to `max_span` lines so it returns a function/method rather than a giant enclosing class.
-pub fn enclosing_block(
-    lines: &[&str],
-    lang: Language,
-    line_1based: usize,
-    max_span: usize,
-) -> Option<(usize, usize)> {
-    let entries = extract_outline(lines, lang);
-    let mut best: Option<(usize, usize)> = None;
-    let mut best_span = usize::MAX;
-
-    for entry in entries {
-        let Some((range_part, decl)) = entry.split_once('|') else {
-            continue;
-        };
-        let decl_trimmed = decl.trim();
-        if decl_trimmed.starts_with("//") {
-            continue;
-        }
-        let Some((start, end)) = parse_outline_range(range_part.trim()) else {
-            continue;
-        };
-        if start <= line_1based && line_1based <= end {
-            let span = end.saturating_sub(start) + 1;
-            if span <= max_span && span < best_span {
-                best = Some((start, end));
-                best_span = span;
-            }
-        }
-    }
-    best
-}
-
 fn parse_outline_range(s: &str) -> Option<(usize, usize)> {
     let rest = s.strip_prefix('L')?;
     if let Some((a, b)) = rest.split_once('-') {
@@ -1425,7 +1391,7 @@ export class DataService {
     }
 
     #[test]
-    fn symbol_lookup_prefers_exact_word_and_enclosing_block_picks_tightest() {
+    fn symbol_lookup_prefers_the_exact_word() {
         let lines = [
             "struct Store {",
             "    fn run(&self) {",
@@ -1440,7 +1406,6 @@ export class DataService {
             find_symbol_ranges(&lines, Language::Rust, "run"),
             vec![(2, 4)]
         );
-        assert_eq!(enclosing_block(&lines, Language::Rust, 3, 60), Some((2, 4)));
         let sugg = suggest_symbols(&lines, Language::Rust, "runAll", 2);
         assert!(sugg.iter().any(|s| s.contains("run_all")), "got: {sugg:?}");
     }

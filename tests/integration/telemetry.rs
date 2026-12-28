@@ -645,7 +645,7 @@ fn recommendations_with_config(log: &std::path::Path, config: &std::path::Path) 
 }
 
 #[test]
-fn stats_recommendations_pair_evidence_actions_and_working_well() {
+fn stats_recommendations_pair_evidence_and_actions() {
     let dir = temp_dir("recommend");
     let log = dir.join("events.jsonl");
     let config = dir.join("config.toml");
@@ -707,20 +707,6 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
             .unwrap();
     }
 
-    let block_file = dir.join("Blocks.swift");
-    let mut block_src = String::from("import Foundation\n\n");
-    for i in 0..5 {
-        block_src.push_str(&format!("func f{i}() {{ let token{i} = {i} }}\n"));
-    }
-    fs::write(&block_file, block_src).unwrap();
-    for i in 0..5 {
-        let query = format!("token{i}");
-        let _ = telemetry_command(&log)
-            .args(["rg", &query, block_file.to_str().unwrap(), "--block"])
-            .output()
-            .unwrap();
-    }
-
     let out = telemetry_command(&log)
         .env("TRM_CONFIG", &config)
         .args(["stats", "--recommend"])
@@ -738,8 +724,6 @@ fn stats_recommendations_pair_evidence_actions_and_working_well() {
         "got: {s}"
     );
     assert!(s.contains("Consider: outline_lines = 260"), "got: {s}");
-    assert!(s.contains("Working well:"), "got: {s}");
-    assert!(s.contains("5 expansions, 0 follow-ups (0%)"), "got: {s}");
 
     let other = dir.join("other.toml");
     fs::copy(&config, &other).unwrap();
@@ -1583,13 +1567,11 @@ fn map_trial_excludes_sessions_already_in_progress_at_the_report_cutoff() {
     let _ = fs::remove_dir_all(dir);
 }
 
-fn last_config_profiles(log: &std::path::Path) -> (String, String) {
+fn last_config_profile(log: &std::path::Path) -> String {
     let events = fs::read_to_string(log).unwrap();
     let line = events.lines().last().unwrap();
     let (_, values) = line.split_once("\"config_profiles\":[\"").unwrap();
-    let (first, rest) = values.split_once("\",\"").unwrap();
-    let (second, _) = rest.split_once("\"]").unwrap();
-    (first.into(), second.into())
+    values.split_once("\"]").unwrap().0.into()
 }
 
 #[test]
@@ -1713,31 +1695,24 @@ fn ripgrep_tuning_uses_only_searches_affected_by_its_settings() {
         }
 
         fs::write(dir.join("one.rs"), "fn demo() {\n    let needle = 1;\n}\n").unwrap();
-        fs::write(&config, "[rg]\nauto_block = true\n").unwrap();
+        fs::write(&config, "").unwrap();
         run("before-profile", &["rg", "needle", "one.rs"]);
-        let (search_before, block_before) = last_config_profiles(&log);
-        fs::write(&config, "[rg]\nauto_block = false\nmax_total = 100\n").unwrap();
+        let before = last_config_profile(&log);
+        fs::write(&config, "[rg]\nmax_total = 100\n").unwrap();
         run("after-profile", &["rg", "needle", "one.rs"]);
-        let (search_after, block_after) = last_config_profiles(&log);
+        let after = last_config_profile(&log);
         fs::remove_file(&log).unwrap();
-        let marker = format!(
-            "[rg]\nauto_block = false\nmax_total = 100\n# trm-trial search-limits 1 {search_before} {search_after}\n# trm-trial auto-block 1 {block_before} {block_after}\n"
-        );
+        let marker =
+            format!("[rg]\nmax_total = 100\n# trm-trial search-limits 1 {before} {after}\n");
         fs::write(&config, &marker).unwrap();
         run("grep", &["grep", "needle", "a.txt"]);
         run("files", &["rg", "--files"]);
         run("explicit-cap", &["rg", "--max", "2", "needle", "a.txt"]);
-        run("forced-block", &["rg", "--block", "needle", "one.rs"]);
-        run("no-block", &["rg", "--no-block", "needle", "one.rs"]);
         run("wide", &["rg", "needle", "a.txt"]);
         run("narrow", &["rg", "needle", "one.rs"]);
         let trials = report();
         assert!(
-            trials.contains("Search limits · 3 fresh eligible calls"),
-            "{trials}"
-        );
-        assert!(
-            trials.contains("Automatic block expansion · 1 fresh eligible calls"),
+            trials.contains("Search limits · 2 fresh eligible calls"),
             "{trials}"
         );
 
@@ -1747,49 +1722,25 @@ fn ripgrep_tuning_uses_only_searches_affected_by_its_settings() {
         let results = report();
         assert!(results.contains("Trial results:"), "{results}");
         assert!(
-            results.contains("Automatic block expansion · after: 10 calls"),
-            "{results}"
-        );
-        assert!(
-            results.contains("Search limits · after: 12 calls"),
+            results.contains("Search limits · after: 11 calls"),
             "{results}"
         );
         assert!(
             results.contains("Earlier sample too small for comparison"),
             "{results}"
         );
-        let after = fs::read_to_string(&log).unwrap();
+        let recorded = fs::read_to_string(&log).unwrap();
         let mut baseline = String::new();
-        for line in after.lines().rev().take(10) {
+        for line in recorded.lines().rev().take(10) {
             let (_, rest) = line.split_once(',').unwrap();
-            let rest = rest
-                .replace(&search_after, &search_before)
-                .replace(&block_after, &block_before);
+            let rest = rest.replace(&after, &before);
             baseline.push_str(&format!("{{\"ts\":0,{rest}\n"));
         }
-        fs::write(&log, format!("{baseline}{after}")).unwrap();
+        fs::write(&log, format!("{baseline}{recorded}")).unwrap();
         let comparison = report();
-        assert!(
-            comparison.contains("Automatic block expansion · before: 10 calls"),
-            "{comparison}"
-        );
         assert!(
             comparison.contains("Search limits · before: 10 calls"),
             "{comparison}"
-        );
-
-        let changed = fs::read_to_string(&config)
-            .unwrap()
-            .replace("auto_block = false", "auto_block = true");
-        fs::write(&config, changed).unwrap();
-        let reverted = report();
-        assert!(
-            !reverted.contains("Automatic block expansion ·"),
-            "{reverted}"
-        );
-        assert!(
-            reverted.contains("Search limits · before: 10 calls"),
-            "{reverted}"
         );
 
         let changed = fs::read_to_string(&config)
@@ -1806,68 +1757,6 @@ fn ripgrep_tuning_uses_only_searches_affected_by_its_settings() {
 }
 
 #[test]
-fn delta_setting_recommendation_uses_only_automatic_reads_in_the_active_config() {
-    let dir = temp_dir("recommend_delta_config_scope");
-    let log = dir.join("events.jsonl");
-    let active = dir.join("active.toml");
-    let other = dir.join("other.toml");
-    for config in [&active, &other] {
-        fs::write(config, "[read]\ndelta = true\n").unwrap();
-    }
-    fs::write(
-        dir.join("a.txt"),
-        "ordinary text with enough content for a Delta stub\n".repeat(30),
-    )
-    .unwrap();
-    let run = |config: &std::path::Path, session: &str, args: &[&str]| {
-        let output = telemetry_command(&log)
-            .current_dir(&dir)
-            .env("TRM_HOME", &dir)
-            .env("TRM_CONFIG", config)
-            .env("TRM_SESSION", session)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    };
-    for (config, prefix, args) in [
-        (&active, "explicit", &["read", "--delta", "a.txt"][..]),
-        (&other, "other-config", &["read", "a.txt"][..]),
-    ] {
-        for i in 0..5 {
-            let session = format!("{prefix}-{i}");
-            run(config, &session, args);
-            assert!(run(config, &session, args).contains("unchanged since full read"));
-            run(config, &session, &["read", "--raw", "a.txt"]);
-        }
-    }
-    let report = || {
-        run(
-            &active,
-            "report",
-            &["stats", "--recommend", "--since", "all"],
-        )
-    };
-    let unrelated = report();
-    assert!(!unrelated.contains("Run: trm delta off"), "{unrelated}");
-    for i in 0..5 {
-        let session = format!("active-{i}");
-        run(&active, &session, &["read", "a.txt"]);
-        assert!(run(&active, &session, &["read", "a.txt"]).contains("unchanged since full read"));
-        run(&active, &session, &["read", "--raw", "a.txt"]);
-    }
-    let related = report();
-    assert!(related.contains("Run: trm delta off"), "{related}");
-    assert!(related.contains("5 of 5 delta stubs"), "{related}");
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
 fn config_trials_ignore_searches_using_a_different_config() {
     if !Command::new("rg")
         .arg("--version")
@@ -1880,7 +1769,7 @@ fn config_trials_ignore_searches_using_a_different_config() {
     let log = dir.join("events.jsonl");
     let trial = dir.join("trial.toml");
     let other = dir.join("other.toml");
-    fs::write(&other, "[rg]\nauto_block = true\n").unwrap();
+    fs::write(&other, "[rg]\nmax_total = 60\n").unwrap();
     fs::write(dir.join("a.rs"), "fn demo() {\n    let needle = 1;\n}\n").unwrap();
     let run = |config: &std::path::Path, args: &[&str]| {
         let output = telemetry_command(&log)
@@ -1897,18 +1786,18 @@ fn config_trials_ignore_searches_using_a_different_config() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    fs::write(&trial, "[rg]\nauto_block = true\n").unwrap();
+    fs::write(&trial, "[rg]\nmax_total = 60\n").unwrap();
     run(&trial, &["rg", "needle", "a.rs"]);
-    let (_, before) = last_config_profiles(&log);
-    fs::write(&trial, "[rg]\nauto_block = false\n").unwrap();
+    let before = last_config_profile(&log);
+    fs::write(&trial, "[rg]\nmax_total = 100\n").unwrap();
     run(&trial, &["rg", "needle", "a.rs"]);
-    let (_, after) = last_config_profiles(&log);
+    let after = last_config_profile(&log);
     fs::remove_file(&log).unwrap();
-    let active = format!("[rg]\nauto_block = false\n# trm-trial auto-block 1 {before} {after}\n");
+    let active = format!("[rg]\nmax_total = 100\n# trm-trial search-limits 1 {before} {after}\n");
     fs::write(&trial, &active).unwrap();
 
     for _ in 0..10 {
-        assert!(run(&other, &["rg", "needle", "a.rs"]).contains("(match L"));
+        assert!(run(&other, &["rg", "needle", "a.rs"]).contains("needle"));
     }
     let other_baseline = fs::read_to_string(&log)
         .unwrap()
@@ -1919,15 +1808,11 @@ fn config_trials_ignore_searches_using_a_different_config() {
         })
         .collect::<String>();
     fs::write(&log, other_baseline).unwrap();
-    fs::write(&other, "[rg]\nauto_block = false\n").unwrap();
+    fs::write(&other, "[rg]\nmax_total = 100\n").unwrap();
     for _ in 0..10 {
         run(&other, &["rg", "needle", "a.rs"]);
     }
-    fs::write(
-        &trial,
-        active.replace("auto_block = false", "auto_block = true"),
-    )
-    .unwrap();
+    fs::write(&trial, active.replace("max_total = 100", "max_total = 60")).unwrap();
     for _ in 0..10 {
         run(&trial, &["rg", "needle", "a.rs"]);
     }
@@ -1935,7 +1820,7 @@ fn config_trials_ignore_searches_using_a_different_config() {
     let report = || run(&trial, &["stats", "--recommend", "--since", "all"]);
     let unscoped = report();
     assert!(
-        unscoped.contains("Automatic block expansion · 0 fresh eligible calls"),
+        unscoped.contains("Search limits · 0 fresh eligible calls"),
         "{unscoped}"
     );
     for _ in 0..10 {
@@ -1943,7 +1828,7 @@ fn config_trials_ignore_searches_using_a_different_config() {
     }
     let scoped = report();
     assert!(
-        scoped.contains("Automatic block expansion · after: 10 calls"),
+        scoped.contains("Search limits · after: 10 calls"),
         "{scoped}"
     );
     assert!(
@@ -1980,10 +1865,10 @@ fn outline_trial_counts_only_reads_using_the_applied_config() {
     };
     fs::write(&trial, "[read]\noutline_lines = 200\n").unwrap();
     run(&trial, &["read", "a.py"]);
-    let (before, _) = last_config_profiles(&log);
+    let before = last_config_profile(&log);
     fs::write(&trial, "[read]\noutline_lines = 260\n").unwrap();
     run(&trial, &["read", "a.py"]);
-    let (after, _) = last_config_profiles(&log);
+    let after = last_config_profile(&log);
     fs::remove_file(&log).unwrap();
     fs::write(
         &trial,
@@ -2048,7 +1933,7 @@ fn read_keeps_its_config_snapshot_when_a_symlink_is_retargeted() {
             .status
             .success()
     );
-    let first_profiles = last_config_profiles(&log);
+    let first_profile = last_config_profile(&log);
     assert!(
         command(&second)
             .args(["read", "big.py"])
@@ -2057,7 +1942,7 @@ fn read_keeps_its_config_snapshot_when_a_symlink_is_retargeted() {
             .status
             .success()
     );
-    assert_ne!(first_profiles, last_config_profiles(&log));
+    assert_ne!(first_profile, last_config_profile(&log));
     fs::remove_file(&log).unwrap();
 
     symlink(&first, &active).unwrap();
@@ -2090,9 +1975,8 @@ fn read_keeps_its_config_snapshot_when_a_symlink_is_retargeted() {
     let events = fs::read_to_string(&log).unwrap();
     assert_eq!(events.lines().count(), 2);
     for line in events.lines() {
-        let (first, second) = &first_profiles;
         assert!(
-            line.contains(&format!("\"config_profiles\":[\"{first}\",\"{second}\"]")),
+            line.contains(&format!("\"config_profiles\":[\"{first_profile}\"]")),
             "{line}"
         );
     }
@@ -2163,79 +2047,6 @@ fn read_preferences_in_linked_worktrees_do_not_launch_git() {
     let _ = fs::remove_dir_all(dir);
 }
 
-#[test]
-fn only_automatic_rg_block_retries_can_recommend_disabling_auto_block() {
-    if !Command::new("rg")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
-        return;
-    }
-    let dir = temp_dir("recommend_auto_block");
-    let log = dir.join("events.jsonl");
-    fs::write(
-        dir.join("a.rs"),
-        "fn demo() {\n    let audit_needle = 1;\n    println!(\"{}\", audit_needle);\n}\n",
-    )
-    .unwrap();
-    let config = dir.join(".config/trm/config.toml");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config, "[rg]\nauto_block = true\n").unwrap();
-    let run = |session: &str, args: &[&str]| {
-        let output = telemetry_command(&log)
-            .env("TRM_HOME", &dir)
-            .env_remove("TRM_CONFIG")
-            .env("TRM_SESSION", session)
-            .current_dir(&dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    };
-    for i in 0..5 {
-        let session = format!("explicit-{i}");
-        run(&session, &["rg", "--block", "let audit_needle", "a.rs"]);
-        run(&session, &["rg", "--raw", "let audit_needle", "a.rs"]);
-    }
-    let report = || run("report", &["stats", "--recommend", "--since", "all"]);
-    let explicit = report();
-    assert!(
-        !explicit.contains("Disable automatic block expansion"),
-        "{explicit}"
-    );
-    for i in 0..5 {
-        let session = format!("automatic-{i}");
-        run(&session, &["rg", "let audit_needle", "a.rs"]);
-        run(&session, &["rg", "--raw", "let audit_needle", "a.rs"]);
-    }
-    let automatic = report();
-    assert!(
-        automatic.contains("5 of 5 automatic block expansions"),
-        "{automatic}"
-    );
-    let other = dir.join("other.toml");
-    fs::write(&other, "").unwrap();
-    let unrelated = recommendations_with_config(&log, &other);
-    assert!(
-        !unrelated.contains("Disable automatic block expansion"),
-        "{unrelated}"
-    );
-    // The default already leaves automatic expansion off
-    fs::remove_file(&config).unwrap();
-    let default = report();
-    assert!(
-        !default.contains("Disable automatic block expansion"),
-        "{default}"
-    );
-    let _ = fs::remove_dir_all(dir);
-}
-
 #[cfg(unix)]
 struct Store {
     home: PathBuf,
@@ -2301,7 +2112,8 @@ fn days_ago(days: u64) -> u64 {
 }
 
 /// A busy day: an outline read again in full, a targeted read, `rg` retried with
-/// `--all`, a delta and a block, by two agents, and a retry that crosses midnight.
+/// `--all`, by two agents, and a retry that crosses midnight. Also what only older versions
+/// recorded: `delta` and `block` calls, and the size of lines shown before.
 #[cfg(unix)]
 fn busy_day(days: u64) -> String {
     let start = days_ago(days);
@@ -2484,8 +2296,6 @@ fn totals_give_the_same_figures_as_the_records_they_replace() {
         "\"events\":154,",
         "\"trim_misses\":42,",
         "\"outline_drilldowns\":14,",
-        "\"delta_raw_followups\":14,",
-        "\"repeated_line_reads\":14,",
     ] {
         assert!(json.contains(part), "{part} {json}");
     }
@@ -2811,51 +2621,6 @@ fn folders_trm_creates_for_a_named_log_are_private() {
 }
 
 #[test]
-fn stats_counts_settled_block_expansions_followed_within_their_session() {
-    let dir = temp_dir("block_follow_ups");
-    let log = dir.join("events.jsonl");
-    let event = |ts: u64, cmd: &str, mode: &str, session: &str| {
-        format!(
-            "{{\"ts\":{ts},\"cmd\":\"{cmd}\",\"path\":\"x\",\"lang\":\"text\",\"req_mode\":\"{mode}\",\"eff_mode\":\"{mode}\",\"raw_bytes\":10,\"out_bytes\":10,\"raw_tokens\":3,\"out_tokens\":3{session}}}\n"
-        )
-    };
-    let (a, b) = (",\"session\":\"a\"", ",\"session\":\"b\"");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    fs::write(
-        &log,
-        [
-            // Another session's read inside the window does not follow it
-            event(1000, "rg", "block", a),
-            event(1001, "read", "raw", b),
-            // Followed on the last second of the window
-            event(2000, "rg", "block", b),
-            event(2180, "read", "raw", b),
-            // Read one second too late
-            event(3000, "rg", "block", a),
-            event(3181, "read", "raw", a),
-            // Not counted: no session, and too new to tell
-            event(4000, "rg", "block", ""),
-            event(now, "rg", "block", a),
-        ]
-        .concat(),
-    )
-    .unwrap();
-    let out = telemetry_command(&log)
-        .args(["stats", "--since", "all"])
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("rg block expansions with no follow-up trm read: 2 of 3"),
-        "{text}"
-    );
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn stats_tables_keep_each_label_on_one_row_and_cut_it_where_it_matters_least() {
     let dir = temp_dir("stats_table_labels");
     let log = dir.join("events.jsonl");
@@ -2959,10 +2724,7 @@ fn missed_read(ago: u64, path: &str, extra: &str) -> String {
 fn a_flat_setting_below_a_table_of_trm_keeps_its_records() {
     let store = Store::new("telemetry_flat_setting");
     fs::write(store.logs.join("events.jsonl"), busy_day(100)).unwrap();
-    store.run(&["delta", "on"]);
-    let config = store.home.join(".config/trm/config.toml");
-    let text = fs::read_to_string(&config).unwrap();
-    fs::write(&config, text + "history_days = 0\nrg_max_total = 100\n").unwrap();
+    let config = store.config("[rg]\nper_file = 6\nhistory_days = 0\nrg_max_total = 100\n");
     store.run(&["stats"]);
     let records = |store: &Store| store.days().iter().any(|day| !day.ends_with(".totals"));
     assert!(records(&store), "{:?}", store.days());
@@ -3000,7 +2762,12 @@ fn doctor_names_what_a_config_does_not_do_and_the_log_in_use() {
             b"[rg]\nmax_\x1b[2J = 3",
             "'rg.max_\\u{1b}[2j' is not a setting",
         ),
-        (b"# caf\xe9\ndelta = true", "cannot be read"),
+        (b"# caf\xe9\nsmall_lines = 90", "cannot be read"),
+        // A setting of older versions
+        (
+            b"[read]\ndelta = false",
+            "line 2: 'read.delta' is not a setting of trm",
+        ),
         (b"\xff\xfed\0", "cannot be read"),
     ] {
         fs::write(&config, text).unwrap();
@@ -3010,9 +2777,10 @@ fn doctor_names_what_a_config_does_not_do_and_the_log_in_use() {
     }
     fs::write(&config, "x = 1\n".repeat(40)).unwrap();
     assert!(store.run(&["doctor"]).contains("and 30 more"));
-    fs::write(&config, "\u{feff}delta = true\n").unwrap();
-    assert!(store.run(&["doctor"]).contains("[ok ] config:"));
-    assert!(store.run(&["delta", "status"]).contains("Delta: on"));
+    fs::write(&config, "\u{feff}rg_max_total = 70\n").unwrap();
+    let doctor = store.run(&["doctor"]);
+    assert!(doctor.contains("[ok ] config:"), "{doctor}");
+    assert!(doctor.contains("rg max=70/6"), "{doctor}");
     fs::remove_file(&config).unwrap();
     fs::create_dir(&config).unwrap();
     assert!(store.run(&["doctor"]).contains("cannot be read"));

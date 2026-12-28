@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -9,16 +8,9 @@ use std::process::{Command, ExitCode, Stdio};
 
 use crate::cli::SearchOptions;
 use crate::config::{Config, ConfigSnapshot};
-use crate::lang::Language;
-use crate::outline;
 use crate::telemetry;
 
 const DEFAULT_MAX_FILES_LIST: usize = 80;
-const AUTO_BLOCK_MAX_MATCHES: usize = 3;
-const BLOCK_MAX_SPAN_LINES: usize = 60;
-const BLOCK_FALLBACK_RADIUS: usize = 8;
-const BLOCK_TOTAL_LINE_CAP: usize = 120;
-const BLOCK_TOTAL_KB_CAP: usize = 12;
 
 pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     if opts.grep {
@@ -34,12 +26,12 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         } else {
             "trm does not shorten this search form"
         };
-        warn_unapplied(opts, why, Unapplied::All);
+        warn_unapplied(opts, why);
         return run_native_rg(opts);
     };
     let files = form.files;
     if files {
-        warn_unapplied(opts, "a file list has no such limit", Unapplied::All);
+        warn_unapplied(opts, "a file list has no such limit");
         if !io::stdout().is_terminal() {
             return run_native_rg(opts);
         }
@@ -129,7 +121,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         (None, true) => (None, "raw"),
         (None, false) => {
             let why = "some text is not UTF-8, so every line is shown";
-            warn_unapplied(opts, why, Unapplied::All);
+            warn_unapplied(opts, why);
             (None, "raw")
         }
         (Some(text), true) => match file_list(text) {
@@ -145,61 +137,23 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         },
         (Some(_), false) if rows.is_none() => {
             let why = "some lines are not match rows, so all are shown";
-            warn_unapplied(opts, why, Unapplied::All);
+            warn_unapplied(opts, why);
             (None, "raw")
         }
         (Some(text), false) => {
-            let expand = form.expand;
             let snapshot = search_config.insert(ConfigSnapshot::load(opts.log_stats));
             let cfg = &snapshot.settings;
             let default_limits = !opts.all
                 && opts.max_total.is_none()
                 && opts.per_file.is_none()
                 && opts.max_chars.is_none();
-            let automatic_block = expand && opts.block.is_none() && default_limits;
-            if opts.log_stats
-                && automatic_block
-                && text.lines().take(AUTO_BLOCK_MAX_MATCHES + 1).count() <= AUTO_BLOCK_MAX_MATCHES
-                && rows.as_ref().is_some_and(|rows| {
-                    !rows.is_empty()
-                        && rows.iter().all(|row| {
-                            row.path != "<stdin>"
-                                && row.sep == ':'
-                                && row.num.parse::<usize>().is_ok_and(|n| n > 0)
-                        })
-                })
-            {
-                search_tuning |= telemetry::RG_AUTO_BLOCK_ELIGIBLE;
-            }
             drop(rows);
-            // Auto-expand to enclosing blocks when eligible, or when explicitly forced.
-            let try_block = expand && opts.block.unwrap_or(automatic_block && cfg.rg_auto_block);
-            let expanded = try_block
-                .then(|| try_expand_blocks(text, only, opts.block == Some(true), form.sorted));
-            match expanded {
-                Some(Ok(expanded)) => {
-                    // Only an explicit `--block` expands when a limit was given
-                    warn_unapplied(
-                        opts,
-                        "--block takes precedence and shows whole blocks",
-                        Unapplied::Limits,
-                    );
-                    (Some(expanded), "block")
-                }
-                rows_only => {
-                    let why = match &rows_only {
-                        Some(Err(why)) => why,
-                        _ => "-v, context and -m searches are not expanded; results are grouped",
-                    };
-                    warn_unapplied(opts, why, Unapplied::Block);
-                    let (rendered, mode, tuning) =
-                        format_grouped_or_raw(text, &form, raw_bytes, has_stdin_rows, opts, cfg);
-                    if default_limits {
-                        search_tuning |= telemetry::RG_DEFAULT_LIMITS | tuning;
-                    }
-                    (rendered, mode)
-                }
+            let (rendered, mode, tuning) =
+                format_grouped_or_raw(text, &form, raw_bytes, has_stdin_rows, opts, cfg);
+            if default_limits {
+                search_tuning |= telemetry::RG_DEFAULT_LIMITS | tuning;
             }
+            (rendered, mode)
         }
     };
 
@@ -208,21 +162,8 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     crate::output::write(bytes)?;
 
     if opts.log_stats {
-        let req_mode = if eff_mode == "block" && !opts.all {
-            if opts.block == Some(true) {
-                "block"
-            } else {
-                "auto-block"
-            }
-        } else {
-            requested_search_mode(opts)
-        };
         let total_lines = raw_str_line_count(&output.stdout);
-        // `rg:block` intentionally adds enclosing context to save a follow-up `read` turn;
-        // log neutral baseline (`out_bytes`) like `read:slice` so it neither inflates nor penalizes net%.
-        let logged_raw = if eff_mode == "block" {
-            out_bytes
-        } else if numbered {
+        let logged_raw = if numbered {
             raw_bytes
         } else {
             // Line numbers that were not asked for are trm's own cost
@@ -231,7 +172,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         telemetry::SearchEvent {
             engine: "rg",
             args: &opts.rg_args,
-            req_mode,
+            req_mode: requested_search_mode(opts),
             eff_mode,
             total_lines,
             raw_bytes: logged_raw,
@@ -252,8 +193,6 @@ const RG_MISSING: &str = "ripgrep ('rg') not found in PATH";
 struct RgForm<'a> {
     /// Print one path per record, not rows
     files: bool,
-    /// Blocks may stand in for the matches
-    expand: bool,
     /// Line numbers were asked for
     numbered: bool,
     /// On a terminal rg prints a file's name above its rows
@@ -405,8 +344,8 @@ pub(crate) fn shortens_rg(args: &[String]) -> bool {
 /// is and what it does to the output. `None` means ripgrep runs as typed.
 fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
     // Switches and value options that only choose what is searched and matched
-    const SHORT: &str = "niSswFxu.H";
-    const SHORT_VALUE: &str = "egtT";
+    const SHORT: &str = "niSswFxu.Hv";
+    const SHORT_VALUE: &str = "egtTmABC";
     const LONG: &[&str] = &[
         "line-number",
         "with-filename",
@@ -420,17 +359,23 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
         "unrestricted",
         "hidden",
         "no-ignore",
+        "invert-match",
     ];
     const LONG_VALUE: &[&str] = &[
-        "regexp", "glob", "iglob", "type", "type-not", "sort", "sortr", "color",
+        "regexp",
+        "glob",
+        "iglob",
+        "type",
+        "type-not",
+        "sort",
+        "sortr",
+        "color",
+        "max-count",
+        "after-context",
+        "before-context",
+        "context",
     ];
-    // These leave the rows readable, but a block would hide what they asked for
-    const GROUP_SHORT: &str = "v";
-    const GROUP_SHORT_VALUE: &str = "mABC";
-    const GROUP_LONG: &[&str] = &["invert-match"];
-    const GROUP_LONG_VALUE: &[&str] = &["max-count", "after-context", "before-context", "context"];
-
-    let (mut files, mut expand, mut numbered, mut heading) = (false, true, false, true);
+    let (mut files, mut numbered, mut heading) = (false, false, true);
     let mut sorted = false;
     // The first word is the pattern, unless an option gives one
     let (mut words, mut patterns, mut reading) = (Vec::new(), Vec::new(), Vec::new());
@@ -445,7 +390,7 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
-            if LONG_VALUE.contains(&name) || GROUP_LONG_VALUE.contains(&name) {
+            if LONG_VALUE.contains(&name) {
                 let value = match value {
                     Some(value) => value,
                     None => args.next()?,
@@ -454,7 +399,6 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
                 if name == "color" && value != "never" {
                     return None;
                 }
-                expand &= !GROUP_LONG_VALUE.contains(&name);
                 // The last one counts
                 if name.starts_with("sort") {
                     sorted = value != "none";
@@ -466,8 +410,6 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
                 return None;
             } else if matches!(name, "files" | "files-with-matches" | "files-without-match") {
                 files = true;
-            } else if GROUP_LONG.contains(&name) {
-                expand = false;
             } else if !LONG.contains(&name) {
                 return None;
             }
@@ -483,14 +425,13 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
             });
         } else if let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (at, letter) in cluster.char_indices() {
-                if SHORT_VALUE.contains(letter) || GROUP_SHORT_VALUE.contains(letter) {
+                if SHORT_VALUE.contains(letter) {
                     // The rest of the word is the value, or else the next argument
                     let value = match &cluster[at + letter.len_utf8()..] {
                         "" => args.next()?,
                         // rg takes `-e=x` as `x`
                         rest => rest.strip_prefix('=').unwrap_or(rest),
                     };
-                    expand &= !GROUP_SHORT_VALUE.contains(letter);
                     if letter == 'e' {
                         patterns.push(value);
                     }
@@ -502,8 +443,6 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
                 }
                 if letter == 'l' {
                     files = true;
-                } else if GROUP_SHORT.contains(letter) {
-                    expand = false;
                 } else if !SHORT.contains(letter) {
                     return None;
                 }
@@ -517,7 +456,6 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
     }
     Some(RgForm {
         files,
-        expand,
         numbered,
         heading,
         sorted,
@@ -527,23 +465,12 @@ fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
     })
 }
 
-/// Which of the trm options that were given a run does not honor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unapplied {
-    All,
-    Block,
-    Limits,
-}
-
-/// One line on stderr naming them, or nothing if none was given.
-fn warn_unapplied(opts: &SearchOptions, why: &str, which: Unapplied) {
-    let block = which != Unapplied::Limits && opts.block == Some(true);
-    let limit = |set: bool, name| (set && which != Unapplied::Block).then_some(name);
+/// One line on stderr naming the limits that a run does not honor, or nothing if none was given.
+fn warn_unapplied(opts: &SearchOptions, why: &str) {
     let named: Vec<&str> = [
-        block.then_some("--block"),
-        limit(opts.max_total.is_some(), "--max"),
-        limit(opts.per_file.is_some(), "--per-file"),
-        limit(opts.max_chars.is_some(), "--max-chars"),
+        opts.max_total.map(|_| "--max"),
+        opts.per_file.map(|_| "--per-file"),
+        opts.max_chars.map(|_| "--max-chars"),
     ]
     .into_iter()
     .flatten()
@@ -1158,162 +1085,6 @@ fn format_grouped_or_raw(
         }
         _ => (None, "raw", 0),
     }
-}
-
-/// Lines of a file that are shown whole, 1-based and inclusive.
-struct Block<'a> {
-    path: &'a str,
-    start: usize,
-    end: usize,
-    /// The lines of the matches it was opened for
-    matches: Vec<usize>,
-}
-
-/// When a search is laser-focused (1..=3 hits, or `--block` forced), expand each hit to its
-/// enclosing function/method block (or ±8 raw lines) so the agent can edit in 1 tool call.
-/// Like grouped output, the hits opened are the first by path unless `keep_order`.
-/// The error says why the rows are shown instead.
-fn try_expand_blocks(
-    raw: &str,
-    only: &str,
-    forced: bool,
-    keep_order: bool,
-) -> Result<String, String> {
-    const NO_BLOCK: &str = "these matches have no block to show";
-    let mut hits: Vec<(&str, usize, &str)> = Vec::new();
-    for row in parse_rows(raw, only).ok_or(NO_BLOCK)? {
-        // Never open ripgrep's stdin label as a local file.
-        if row.path == "<stdin>" {
-            return Err("standard input has no file to open".into());
-        }
-        if row.sep == ':' {
-            hits.push((row.path, row.num.parse().map_err(|_| NO_BLOCK)?, row.text));
-        }
-    }
-    if hits.is_empty() || !forced && hits.len() > AUTO_BLOCK_MAX_MATCHES {
-        return Err(NO_BLOCK.into());
-    }
-    if !keep_order {
-        // Stable: hits in one file stay in line order
-        hits.sort_by_key(|hit| hit.0);
-    }
-
-    // Read once, so that all blocks of a file are from the same moment
-    let mut files: BTreeMap<&str, String> = BTreeMap::new();
-    let mut blocks: Vec<Block<'_>> = Vec::new();
-    for &(path, line, captured) in hits.iter().take(AUTO_BLOCK_MAX_MATCHES) {
-        let refuse = |why: &str| format!("{} {why}", crate::style::escape_controls(path));
-        if !files.contains_key(path) {
-            files.insert(path, read_as_rg(path).map_err(refuse)?);
-        }
-        let lines = crate::read::split_lines_preserving_cr(&files[path]);
-        // A file can change after rg exits, even without changing its line count.
-        if line == 0 || lines.get(line - 1) != Some(&captured) {
-            return Err(refuse("no longer has the line that rg printed"));
-        }
-        let clean_lines: Vec<&str> = lines
-            .iter()
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect();
-        let lang = Language::detect(path, None);
-        let (start, end) = outline::enclosing_block(&clean_lines, lang, line, BLOCK_MAX_SPAN_LINES)
-            .unwrap_or_else(|| {
-                let s = line.saturating_sub(BLOCK_FALLBACK_RADIUS).max(1);
-                let e = (line + BLOCK_FALLBACK_RADIUS).min(lines.len());
-                (s, e)
-            });
-
-        if blocks
-            .iter()
-            .any(|b| b.path == path && b.start <= start && end <= b.end)
-        {
-            continue;
-        }
-        // Blocks that share lines become one, so that no line is printed twice
-        let shares = |b: &Block<'_>| b.path == path && b.start <= end && start <= b.end;
-        let place = blocks.iter().position(shares).unwrap_or(blocks.len());
-        let mut block = Block {
-            path,
-            start,
-            end,
-            matches: Vec::new(),
-        };
-        for shared in blocks.iter().filter(|b| shares(b)) {
-            block.start = block.start.min(shared.start);
-            block.end = block.end.max(shared.end);
-            block.matches.extend(&shared.matches);
-        }
-        block.matches.push(line);
-
-        let (mut total_lines, mut total_bytes) = (0, 0);
-        for b in blocks.iter().filter(|b| !shares(b)).chain([&block]) {
-            let shown = block_lines(b, &files);
-            total_lines += shown.len();
-            total_bytes += shown.iter().map(|l| l.len() + 1).sum::<usize>();
-        }
-        if total_lines > BLOCK_TOTAL_LINE_CAP || total_bytes > BLOCK_TOTAL_KB_CAP * 1024 {
-            if blocks.is_empty() {
-                let why = format!("has a block of over {BLOCK_TOTAL_KB_CAP} KB around the match");
-                return Err(refuse(&why));
-            }
-            break;
-        }
-        blocks.retain(|b| !shares(b));
-        blocks.insert(place, block);
-    }
-
-    let is_shown = |path: &str, line: usize| {
-        let mut blocks = blocks.iter();
-        blocks.any(|b| b.path == path && b.start <= line && line <= b.end)
-    };
-    let left_out = hits.iter().filter(|hit| !is_shown(hit.0, hit.1)).count();
-    if left_out > 0 && !forced {
-        return Err(NO_BLOCK.into());
-    }
-    let mut out = String::new();
-    for block in &blocks {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        let Block {
-            path, start, end, ..
-        } = block;
-        let matches: Vec<String> = block.matches.iter().map(|n| format!("L{n}")).collect();
-        let matches = matches.join(", ");
-        out.push_str(&format!("{path} [L{start}-L{end}] (match {matches}):\n"));
-        for l in block_lines(block, &files) {
-            out.push_str(l);
-            out.push('\n');
-        }
-    }
-    if left_out > 0 {
-        out.push_str(&format!(
-            "[trm: +{left_out} more matches — pass --no-block for grouped list]\n"
-        ));
-    }
-    Ok(out)
-}
-
-fn block_lines<'a>(block: &Block<'_>, files: &'a BTreeMap<&str, String>) -> Vec<&'a str> {
-    let content = files.get(block.path).map_or("", String::as_str);
-    let mut lines = crate::read::split_lines_preserving_cr(content);
-    lines.truncate(block.end);
-    lines.split_off(block.start - 1)
-}
-
-/// The text of a file with the lines rg counts, or why there is none.
-fn read_as_rg(path: &str) -> Result<String, &'static str> {
-    // A named pipe has nothing left to read, and would wait for it
-    if !fs::metadata(path).is_ok_and(|file| file.is_file()) {
-        return Err("is not a regular file");
-    }
-    let bytes = fs::read(path).map_err(|_| "cannot be read again")?;
-    let text = String::from_utf8(bytes).map_err(|_| "is not UTF-8")?;
-    // rg leaves out a byte-order mark
-    Ok(match text.strip_prefix('\u{feff}') {
-        Some(text) => text.to_string(),
-        None => text,
-    })
 }
 
 /// One row of rg's output.
@@ -2170,32 +1941,6 @@ mod tests {
     }
 
     #[test]
-    fn blocks_open_the_same_hits_on_every_run() {
-        let dir = std::env::temp_dir().join(format!("trm_block_order_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let mut rows = String::new();
-        for name in ["d", "b", "c", "a"] {
-            let path = dir.join(format!("{name}.rs"));
-            fs::write(&path, "fn f() {\n    needle();\n}\n").unwrap();
-            rows.push_str(&format!("{}\x002:    needle();\n", path.display()));
-        }
-        let file = |name: &str| dir.join(format!("{name}.rs")).display().to_string();
-        let heads = |out: &str| -> Vec<String> {
-            out.lines()
-                .filter_map(|l| l.split_once(" [L").map(|(path, _)| path.to_string()))
-                .collect()
-        };
-        // Parallel rg printed d, b, c, a: the first three by path are opened
-        let out = try_expand_blocks(&rows, "<stdin>", true, false).unwrap();
-        assert_eq!(heads(&out), [file("a"), file("b"), file("c")], "{out}");
-        assert!(out.contains("+1 more matches"), "{out}");
-        let kept = try_expand_blocks(&rows, "<stdin>", true, true).unwrap();
-        assert_eq!(heads(&kept), [file("d"), file("b"), file("c")], "{kept}");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn one_unexpected_row_among_matches_stops_grouping() {
         let rows = "a\x001:needle\na\x002-context\n\x00\nb\x009:needle\n";
         assert!(format_matches(rows, "<stdin>", limits(50), false, &from_start).is_some());
@@ -2210,10 +1955,6 @@ mod tests {
             let mixed = format!("{rows}{odd}\nc\x003:needle\n");
             assert!(
                 format_matches(&mixed, "<stdin>", limits(50), false, &from_start).is_none(),
-                "{odd:?}"
-            );
-            assert!(
-                try_expand_blocks(&mixed, "<stdin>", true, false).is_err(),
                 "{odd:?}"
             );
         }

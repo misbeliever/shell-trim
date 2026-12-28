@@ -45,10 +45,9 @@ fn unknown_slice_totals_serialize_as_null_and_skip_coverage() {
         out_bytes: 10,
         raw_tokens: 2,
         out_tokens: 2,
-        overlap_bytes: 0,
         map_output_tokens: None,
         search_tuning: 0,
-        config_profiles: None,
+        config_profile: None,
         location: None,
     };
     let json = serialize_event(&event);
@@ -56,6 +55,23 @@ fn unknown_slice_totals_serialize_as_null_and_skip_coverage() {
     assert_eq!(parse_event(&json).unwrap().total_lines, 0);
     assert_eq!(range_coverage(Some("1-5"), 0), None);
     assert_eq!(range_coverage(Some("tail:5"), 10_000), None);
+}
+
+#[test]
+fn records_of_older_versions_are_still_read() {
+    let line = r#"{"ts":1,"cmd":"read","agent":"codex","session":"s","provider":"p","model":"m","path":"/a.rs","fp":null,"lang":"rust","req_mode":"auto","eff_mode":"delta","range":null,"total_lines":9,"raw_bytes":900,"out_bytes":80,"raw_tokens":300,"out_tokens":27,"overlap_bytes":40,"config_profiles":["outline","delta"]}"#;
+    let event = parse_event(line).unwrap();
+    assert_eq!((event.raw_tokens, event.out_tokens), (300, 27));
+    assert_eq!(event.config_profile.as_deref(), Some("outline"));
+    let again = serialize_event(&event);
+    assert!(
+        again.ends_with(r#""config_profiles":["outline"]}"#),
+        "{again}"
+    );
+    assert_eq!(
+        parse_event(&again).unwrap().config_profile.as_deref(),
+        Some("outline")
+    );
 }
 
 #[test]
@@ -265,7 +281,7 @@ fn per_language_token_estimation_scales_as_expected() {
 }
 
 #[test]
-fn recommendations_flag_high_miss_rate_language_and_rg_block() {
+fn recommendations_flag_high_miss_rate_language() {
     let mut events = Vec::new();
     for i in 0..5 {
         events.push(Event {
@@ -286,34 +302,9 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
             out_bytes: 800,
             raw_tokens: 2000,
             out_tokens: 200,
-            overlap_bytes: 0,
             map_output_tokens: None,
             search_tuning: 0,
-            config_profiles: None,
-            location: None,
-        });
-        events.push(Event {
-            fp: None,
-            ts: 200 + i,
-            cmd: "rg".into(),
-            agent: "codex".into(),
-            session: None,
-            provider: "openai".into(),
-            model: "gpt-5".into(),
-            path: format!("q{i}"),
-            lang: "search".into(),
-            req_mode: "auto".into(),
-            eff_mode: "block".into(),
-            range: None,
-            total_lines: 20,
-            raw_bytes: 1000,
-            out_bytes: 300,
-            raw_tokens: 250,
-            out_tokens: 75,
-            overlap_bytes: 0,
-            map_output_tokens: None,
-            search_tuning: 0,
-            config_profiles: None,
+            config_profile: None,
             location: None,
         });
     }
@@ -326,7 +317,7 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
         model_key: "openai/gpt-5".into(),
         first_requested_mode: "auto".into(),
         first_search_tuning: 0,
-        first_config_profiles: None,
+        first_config_profile: None,
         first_mode: "outline".into(),
         followup_mode: "raw".into(),
         followup_range: None,
@@ -356,13 +347,6 @@ fn recommendations_flag_high_miss_rate_language_and_rg_block() {
         }),
         "got: {recommendations:?}"
     );
-    assert!(
-        recommendations
-            .working_well
-            .iter()
-            .any(|item| item.title == "rg --block" && item.evidence.contains("5 expansions")),
-        "got: {recommendations:?}"
-    );
 }
 
 #[test]
@@ -372,7 +356,7 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
         outline_bytes: 1_024,
         ..Config::default()
     });
-    let profiles = config.trial_profiles(["outline", "delta"]);
+    let profile = config.trial_profile("outline");
     let mut events = Vec::new();
     let mut misses = Vec::new();
     for (idx, total_lines) in [210, 230, 230, 230, 230].into_iter().enumerate() {
@@ -394,10 +378,9 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
             out_bytes: 500,
             raw_tokens: 250,
             out_tokens: 125,
-            overlap_bytes: 0,
             map_output_tokens: None,
             search_tuning: 0,
-            config_profiles: profiles.clone(),
+            config_profile: profile.clone(),
             location: None,
         };
         misses.push(TrimMiss {
@@ -409,7 +392,7 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
             model_key: event.model_key(),
             first_requested_mode: "auto".into(),
             first_search_tuning: 0,
-            first_config_profiles: profiles.clone(),
+            first_config_profile: profile.clone(),
             first_mode: "outline".into(),
             followup_mode: "raw".into(),
             followup_range: None,
@@ -470,85 +453,4 @@ fn outline_recommendation_uses_matched_reads_and_effective_threshold() {
             .iter()
             .any(|item| item.title.contains("outline threshold"))
     );
-}
-
-fn delta_fixture_event() -> Event {
-    Event {
-        ts: 100,
-        cmd: "read".into(),
-        agent: "codex".into(),
-        session: Some("first".into()),
-        provider: "unknown".into(),
-        model: "unknown".into(),
-        path: "src/main.rs".into(),
-        fp: None,
-        lang: "rust".into(),
-        req_mode: "auto".into(),
-        eff_mode: "raw".into(),
-        range: None,
-        total_lines: 20,
-        raw_bytes: 1200,
-        out_bytes: 1200,
-        raw_tokens: 300,
-        out_tokens: 300,
-        overlap_bytes: 0,
-        map_output_tokens: None,
-        search_tuning: 0,
-        config_profiles: None,
-        location: None,
-    }
-}
-
-#[test]
-fn delta_recommendation_requires_enough_stubs_and_raw_followups() {
-    let config = ConfigSnapshot::fixture(Config {
-        delta: true,
-        ..Config::default()
-    });
-    let profiles = config.trial_profiles(["outline", "delta"]);
-    for (delta_stubs, delta_raw_followups, expected) in [
-        (4, 4, None),
-        (5, 1, None),
-        (5, 2, Some("2 of 5 delta stubs")),
-        (10, 3, Some("3 of 10 delta stubs")),
-    ] {
-        let event = Event {
-            eff_mode: "delta".into(),
-            config_profiles: profiles.clone(),
-            ..delta_fixture_event()
-        };
-        let events = vec![event; delta_stubs];
-        let snap = StatsSnapshot {
-            delta_retries: vec![(100, config.trial_profile("delta")); delta_raw_followups],
-            ..StatsSnapshot::default()
-        };
-        let report = collect_recommendations(&events, &snap, &config, &Default::default());
-        let hint = report
-            .actions
-            .iter()
-            .find(|hint| hint.next_step.as_deref() == Some("Run: trm delta off"));
-        assert_eq!(hint.is_some(), expected.is_some());
-        if let Some(expected) = expected {
-            assert!(hint.unwrap().evidence.contains(expected));
-        }
-    }
-}
-
-/// trm cannot see whether an agent got the file it would call unchanged.
-#[test]
-fn never_recommends_turning_delta_on() {
-    let config = ConfigSnapshot::fixture(Config::default());
-    let read = Event {
-        config_profiles: config.trial_profiles(["outline", "delta"]),
-        ..delta_fixture_event()
-    };
-    let snap = StatsSnapshot::default();
-    let report = collect_recommendations(&vec![read; 50], &snap, &config, &Default::default());
-    assert!(report.actions.iter().all(|hint| {
-        !hint.title.to_lowercase().contains("delta")
-            && hint
-                .next_step
-                .as_deref()
-                .is_none_or(|s| !s.contains("delta"))
-    }));
 }

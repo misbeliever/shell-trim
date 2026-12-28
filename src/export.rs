@@ -76,7 +76,6 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
         cfg.reread_window_secs
     ));
     out.push_str(&format!("    \"outline_bytes\": {},\n", cfg.outline_bytes));
-    out.push_str(&format!("    \"delta\": {},\n", cfg.delta));
     out.push_str(&format!("    \"rg_max_total\": {},\n", cfg.rg_max_total));
     out.push_str(&format!("    \"rg_per_file\": {},\n", cfg.rg_per_file));
     out.push_str(&format!("    \"rg_max_chars\": {}\n", cfg.rg_max_chars));
@@ -120,15 +119,6 @@ pub fn run(opts: &ExportOptions) -> Result<(), String> {
     out.push_str(&format!(
         "    \"large_passthroughs_count\": {},\n",
         stats.large_passthroughs.len()
-    ));
-    out.push_str(&format!("    \"delta_stubs\": {},\n", stats.delta_stubs));
-    out.push_str(&format!(
-        "    \"stub_tokens_avoided\": {},\n",
-        stats.stub_tokens_avoided
-    ));
-    out.push_str(&format!(
-        "    \"delta_raw_followups\": {},\n",
-        stats.delta_raw_followups
     ));
     out.push_str("    \"by_mode\": ");
     push_buckets_json(&mut out, &stats.by_mode, 4);

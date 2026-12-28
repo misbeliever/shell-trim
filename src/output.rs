@@ -164,24 +164,6 @@ pub(crate) fn stdout_is_saved() -> bool {
     is_saved(io::stdout().as_fd())
 }
 
-/// Whether stdout is `/dev/null` or a device like it: nobody sees what is printed.
-#[cfg(unix)]
-pub(crate) fn stdout_is_discarded() -> bool {
-    use std::io::IsTerminal;
-    use std::os::unix::fs::FileTypeExt;
-
-    let stdout = io::stdout();
-    !stdout.is_terminal()
-        && open_file(stdout.as_fd())
-            .and_then(|file| file.metadata().ok())
-            .is_some_and(|meta| meta.file_type().is_char_device())
-}
-
-#[cfg(not(unix))]
-pub(crate) fn stdout_is_discarded() -> bool {
-    false
-}
-
 /// Whether stdout is a pipe that the agent is not known to read itself: `trm … | grep`,
 /// `x=$(trm …)`.
 #[cfg(unix)]

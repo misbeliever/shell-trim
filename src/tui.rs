@@ -882,8 +882,8 @@ mod tests {
                 next_step: Some("Run: trm stats --by-lang --misses".into()),
             }],
             working_well: vec![telemetry::Recommendation {
-                title: "rg --block".into(),
-                evidence: "68 expansions, 0 follow-ups (0%).".into(),
+                title: "A setting".into(),
+                evidence: "68 calls, 0 follow-ups (0%).".into(),
                 action: None,
                 next_step: None,
             }],
@@ -939,7 +939,7 @@ mod tests {
             wide.contains("Run: trm stats --by-lang --misses"),
             "got: {wide}"
         );
-        assert!(wide.contains("68 expansions, 0 follow-ups"), "got: {wide}");
+        assert!(wide.contains("68 calls, 0 follow-ups"), "got: {wide}");
     }
 
     #[test]
@@ -1171,7 +1171,6 @@ mod tests {
         stats.events_count = 506;
         stats.misses_count = 73;
         stats.wasted_tokens = 1_300_000;
-        stats.turns_saved = 15;
         stats.daily_saved = vec![1, 2, 3, 4, 5, 6, 7];
         let mut aud = AuditSummary {
             files_scanned: 1,
@@ -1229,7 +1228,7 @@ mod tests {
                 "73",
             ]
             .iter()
-            .chain(&["1.3M", "15", "claude: 3.0K tok", "▂▃▄▅▆▇█"])
+            .chain(&["1.3M", "claude: 3.0K tok", "▂▃▄▅▆▇█"])
             {
                 let other_form = if cards {
                     figure.contains("97.2%)")

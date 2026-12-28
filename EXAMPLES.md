@@ -102,8 +102,6 @@ src/swift.rs (3)
 171:pub fn trim_swift_test(raw: &str, success: bool) -> String {
 ```
 
-> **Focused searches (`--block`):** `trm rg --block` expands up to three matches into their enclosing function bodies (`src/Calc.swift [L4-L7] (match L5): ...`) so the agent can edit in **1 tool call** instead of running `rg` followed by `read`. This is off by default; `rg_auto_block = true` turns it on for searches with 1–3 hits.
-
 ---
 
 ## 5. File Listing on a Terminal &nbsp; ![trm rg --files](https://img.shields.io/badge/cmd-trm%20rg%20--files-F97316?style=flat-square)

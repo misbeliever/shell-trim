@@ -150,22 +150,6 @@ fn a_release_needs_the_tag_of_its_version_and_notes() {
 
 #[cfg(unix)]
 #[test]
-fn line_memory_self_test_passes_inside_claude_code() {
-    let out = in_project(
-        "python3",
-        &[
-            "-B",
-            "scripts/check-line-memory.py",
-            "--self-test",
-            trm_bin(),
-        ],
-    );
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{error}");
-}
-
-#[cfg(unix)]
-#[test]
 fn make_keeps_a_home_with_a_space_in_one_piece() {
     if Command::new("make").arg("--version").output().is_err() {
         return;

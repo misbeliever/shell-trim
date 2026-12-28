@@ -7,7 +7,6 @@ pub(super) fn parse_search(args: &[String], grep: bool) -> Result<Command, Strin
     let mut rg_args = Vec::with_capacity(args.len());
     let mut all = false;
     let mut raw = false;
-    let mut block: Option<bool> = None;
     let mut max_total = None;
     let mut per_file = None;
     let mut max_chars = None;
@@ -62,8 +61,6 @@ pub(super) fn parse_search(args: &[String], grep: bool) -> Result<Command, Strin
             }
             "--all" => all = true,
             "--raw" => raw = true,
-            "--block" => block = Some(true),
-            "--no-block" => block = Some(false),
             "--no-stats" => log_stats = false,
             "--max" => {
                 i += 1;
@@ -121,7 +118,6 @@ pub(super) fn parse_search(args: &[String], grep: bool) -> Result<Command, Strin
         rg_args,
         all,
         raw,
-        block,
         max_total,
         per_file,
         max_chars,

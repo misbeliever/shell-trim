@@ -109,7 +109,7 @@ fn crlf_slice_and_symbol_preserve_exact_crlf_bytes() {
         "expected exact CRLF body in symbol output: {sym_str:?}"
     );
 
-    // A repeat must still return exact bytes even when the developer uses range deltas.
+    // A range read again is printed again
     for _ in 0..2 {
         let range_out = run_trm(&["read", p, "-r", "3-6", "--no-stats"]);
         assert_eq!(

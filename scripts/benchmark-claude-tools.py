@@ -62,7 +62,7 @@ def benchmark(root, trm):
         for label, command in (
             ("grep", ("grep",)),
             ("trm grep", (trm, "grep")),
-            ("trm rg --all", (trm, "rg", "--all", "--no-block")),
+            ("trm rg --all", (trm, "rg", "--all")),
         ):
             result = run(*command, *args)
             if result.returncode or hits(result.stdout) != expected:

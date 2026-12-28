@@ -1314,8 +1314,6 @@ mod tests {
             "rg --max-chars 40 foo",
             "rg --per-file 2 foo",
             "rg --per-file=2 foo",
-            "rg --block foo",
-            "rg foo --no-block",
             "rg --all foo",
             "find",
             "find . -ls",
