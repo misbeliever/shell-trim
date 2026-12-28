@@ -1137,6 +1137,8 @@ mod tests {
                     assert!(top.contains("[24h]"), "{at}");
                     assert_eq!(top.contains("30d…"), pending.is_some(), "{at}");
                     assert_eq!(top.contains("[P"), paused, "{at}");
+                    let keys = screen.lines().last().unwrap_or_default();
+                    assert!(keys.contains("[q] quit"), "{at}");
                     // At the usual size no figure is cut
                     let mut parts = screen.split('\u{1b}');
                     let mut screen = parts.next().unwrap_or_default().to_string();
@@ -1157,6 +1159,97 @@ mod tests {
                             "{at}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cards_are_shown_only_where_every_figure_fits() {
+        let mut stats = StatsSnapshot::default();
+        stats.net_saved = 3_400_000;
+        stats.net_pct = 61.5;
+        stats.events_count = 506;
+        stats.misses_count = 73;
+        stats.wasted_tokens = 1_300_000;
+        stats.turns_saved = 15;
+        stats.daily_saved = vec![1, 2, 3, 4, 5, 6, 7];
+        let mut aud = AuditSummary {
+            files_scanned: 1,
+            adopted: 1200,
+            bypasses: 34,
+            adoption_pct: 97.2,
+            ..AuditSummary::default()
+        };
+        for _ in 0..30 {
+            aud.piped.add("native", "cargo");
+        }
+        let ctx = ContextSnapshot {
+            by_agent: vec![("claude".into(), 160, 2800, 2960)],
+            enabled_skills: 32,
+            ..ContextSnapshot::default()
+        };
+        for cols in 80..=170 {
+            let screen = render_frame(
+                &Theme { color: true },
+                0,
+                "24h",
+                None,
+                0,
+                0,
+                false,
+                false,
+                cols,
+                24,
+                &stats,
+                &aud,
+                &ctx,
+            )
+            .text;
+            let plain: Vec<String> = screen
+                .lines()
+                .map(|line| {
+                    let mut parts = line.split('\u{1b}');
+                    let first = parts.next().unwrap_or_default().to_string();
+                    first
+                        + &parts
+                            .map(|part| part.split_once('m').map_or("", |(_, text)| text))
+                            .collect::<String>()
+                })
+                .collect();
+            let at = format!("{cols}:\n{}", plain[..8].join("\n"));
+            let cards = plain[2].starts_with('╭');
+            assert_eq!(cards, cols >= 116, "{at}");
+            let head = plain[2..6].join("\n");
+            for figure in [
+                "(61.5%)",
+                "(1200/1234)",
+                "1200/1234 (97.2%)",
+                "30 piped",
+                "506",
+                "73",
+            ]
+            .iter()
+            .chain(&["1.3M", "15", "claude: 3.0K tok", "▂▃▄▅▆▇█"])
+            {
+                let other_form = if cards {
+                    figure.contains("97.2%)")
+                } else {
+                    figure.ends_with("1234)")
+                };
+                assert!(other_form || head.contains(figure), "{figure}, {at}");
+            }
+            if cards {
+                let borders = |line: &str| -> Vec<usize> {
+                    line.chars()
+                        .enumerate()
+                        .filter(|(_, c)| "╭╮│╰╯".contains(*c))
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                assert_eq!(borders(&plain[2]).len(), 8, "{at}");
+                for line in &plain[3..6] {
+                    assert_eq!(borders(line), borders(&plain[2]), "{at}");
                 }
             }
         }

@@ -1509,11 +1509,29 @@ fn doctor_tells_damaged_stale_and_current_rules_apart() {
     let _ = fs::remove_dir_all(&home);
 }
 
-/// Runs trm in this home, with more variables, and gives the exit, stdout and stderr.
+/// The `PATH` with this trm on it, as where it is installed.
+fn path_with_trm() -> std::ffi::OsString {
+    let bin = std::path::Path::new(trm_bin()).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)))
+        .unwrap()
+}
+
+/// Runs trm in this home and gives the exit, stdout and stderr.
 fn at_home(home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    run_at_home(home, &[], args)
+}
+
+fn run_at_home(
+    home: &std::path::Path,
+    vars: &[(&str, &std::path::Path)],
+    args: &[&str],
+) -> (bool, String, String) {
     let out = trm_command()
         .env("TRM_HOME", home)
         .env("HOME", home)
+        .env("PATH", path_with_trm())
+        .envs(vars.iter().copied())
         .args(args)
         .output()
         .unwrap();
@@ -1577,7 +1595,7 @@ fn a_claude_hook_written_by_hand_is_recognized() {
         "\"$HOME\"/.claude/hooks/trm-rewrite.sh".into(),
         "sh \"${HOME}/.claude/hooks/trm-rewrite.sh\"".into(),
         "trm hook claude".into(),
-        "/opt/bin/trm hook claude".into(),
+        format!("'{}' hook claude", trm_bin()),
     ];
     let matchers = [
         "",
@@ -1626,6 +1644,61 @@ fn a_claude_hook_written_by_hand_is_recognized() {
         let after = fs::read_to_string(&settings).unwrap();
         assert_eq!(after.matches("trm-rewrite.sh").count(), 1, "{after}");
         assert!(after.contains(r#""matcher": "Bash""#), "{after}");
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+/// A trm that moved, as from Cargo's folder to Homebrew, leaves an entry that always fails.
+#[test]
+fn a_claude_hook_whose_program_is_gone_is_replaced() {
+    let home = temp_dir("claude_hook_gone");
+    let folder = home.join("cc");
+    let settings = folder.join("settings.json");
+    let script = folder.join("hooks/trm-rewrite.sh");
+    let vars = [("CLAUDE_CONFIG_DIR", folder.as_path())];
+    fs::create_dir_all(&folder).unwrap();
+    // The script of the usual folder is not kept up to date while another folder is in use
+    for command in [
+        "/old/bin/trm hook claude",
+        "~/.cargo/bin/trm hook claude",
+        "target/trm hook claude",
+        "~/.claude/hooks/trm-rewrite.sh",
+    ] {
+        for own_too in [false, true] {
+            let own = if own_too {
+                format!(
+                    r#"{{"type":"command","command":"'{}'"}},"#,
+                    script.display()
+                )
+            } else {
+                String::new()
+            };
+            fs::write(
+                &settings,
+                format!(
+                    r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{own}{{"type":"command","command":"{command}"}}]}}]}}}}"#
+                ),
+            )
+            .unwrap();
+            let doctor = run_at_home(&home, &vars, &["doctor"]).1;
+            assert!(
+                doctor.contains(
+                    "[fix] claude hook settings   settings.json names trm by a path that is gone"
+                ),
+                "{command}: {doctor}"
+            );
+            assert!(!doctor.contains("claude hook modes"), "{doctor}");
+
+            let install = ["install", "--hook", "--only", "claude"];
+            let (ok, out, err) = run_at_home(&home, &vars, &install);
+            assert!(ok && !out.contains("unchanged  "), "{out}{err}");
+            let after = fs::read_to_string(&settings).unwrap();
+            assert!(!after.contains(command), "{after}");
+            assert_eq!(after.matches(r#""command": "#).count(), 1, "{after}");
+            assert!(after.contains(&format!("'{}'", script.display())));
+            let doctor = run_at_home(&home, &vars, &["doctor"]).1;
+            assert!(doctor.contains("claude hook modes"), "{doctor}");
+        }
     }
     fs::remove_dir_all(home).unwrap();
 }
@@ -1749,6 +1822,51 @@ fn a_file_that_cannot_be_written_is_told_before_anything_changes() {
             }
         }
     }
+    fs::remove_dir_all(home).unwrap();
+}
+
+/// Every file is written beside the old one first, so the folder must allow it too.
+#[cfg(unix)]
+#[test]
+fn a_dry_run_tells_what_the_real_run_cannot_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_dir("read_only_folder");
+    let claude = home.join(".claude");
+    let install = ["install", "--hook", "--only", "claude"];
+    let uninstall = ["uninstall", "--only", "claude"];
+    let fails = |args: &[&str], file: &str| {
+        for extra in [&["--dry-run"][..], &[]] {
+            let (ok, out, err) = at_home(&home, &[args, extra].concat());
+            let named = err.contains(&claude.join(file).display().to_string());
+            assert!(!ok && named, "{args:?} {extra:?}: {out}{err}");
+        }
+    };
+    fs::create_dir_all(&claude).unwrap();
+    // Not a folder, and then a link to nowhere
+    fs::write(claude.join("hooks"), "").unwrap();
+    fails(&install, "hooks/trm-rewrite.sh");
+    fs::remove_file(claude.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(home.join("nowhere"), claude.join("hooks")).unwrap();
+    fails(&install, "hooks/trm-rewrite.sh");
+    fs::remove_file(claude.join("hooks")).unwrap();
+    assert_eq!(fs::read_dir(&claude).unwrap().count(), 0);
+
+    let mode = |mode| fs::set_permissions(&claude, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    // As root every folder can be written
+    if fs::write(claude.join("x"), "").is_err() {
+        fails(&install, "");
+        mode(0o755);
+        fs::write(claude.join("CLAUDE.md"), "me\n").unwrap();
+        fs::write(claude.join("settings.json"), "{\"model\":\"x\"}\n").unwrap();
+        mode(0o555);
+        fails(&install, "");
+        mode(0o755);
+        assert!(at_home(&home, &install).0);
+        mode(0o555);
+        fails(&uninstall, "CLAUDE.md");
+    }
+    mode(0o755);
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -1914,6 +2032,31 @@ fn doctor_calls_a_hook_active_only_when_it_can_run() {
     install();
     assert!(doctor().contains("claude hook modes"));
 
+    // The script and Antigravity's entry run the `trm` on PATH
+    let bare = fs::read_to_string(&settings).unwrap();
+    let empty = home.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let pathless = || run_at_home(&home, &[("PATH", &empty)], &["doctor"]).1;
+    assert!(at_home(&home, &["install", "--hook", "--only", "agy"]).0);
+    let quoted = format!("\"'{}'\"", script.display());
+    for command in [quoted.as_str(), "\"trm hook claude\""] {
+        fs::write(&settings, bare.replace(&quoted, command)).unwrap();
+        let doctor = pathless();
+        for line in [
+            "[fix] claude hook settings   configured, but it runs 'trm', which is not on PATH",
+            "[fix] agy hook     installed, but it runs 'trm', which is not on PATH",
+        ] {
+            assert!(doctor.contains(line), "{doctor}");
+        }
+        assert!(!doctor.contains("claude hook modes"), "{doctor}");
+        assert!(!doctor.contains("active"), "{doctor}");
+    }
+    // A full path does without
+    let program = format!("\"{} hook claude\"", trm_bin());
+    fs::write(&settings, bare.replace(&quoted, &program)).unwrap();
+    assert!(pathless().contains("claude hook modes"));
+    fs::write(&settings, bare).unwrap();
+
     fs::remove_file(&script).unwrap();
     let missing = doctor();
     assert!(
@@ -1985,6 +2128,7 @@ fn setup_follows_the_folders_codex_and_claude_are_told_to_use() {
             .env("TRM_HOME", &home)
             .env("CODEX_HOME", &codex)
             .env("CLAUDE_CONFIG_DIR", &claude)
+            .env("PATH", path_with_trm())
             .args(args)
             .output()
             .unwrap();
@@ -2011,6 +2155,80 @@ fn setup_follows_the_folders_codex_and_claude_are_told_to_use() {
     assert!(!at_home(&home, &["doctor"]).1.contains("installed cleanly"));
     run(&["uninstall"]);
     assert!(!codex.join("AGENTS.md").exists() && !script.exists());
+    fs::remove_dir_all(home).unwrap();
+}
+
+/// Up to 0.3.42 trm wrote to the usual folders whatever the variables said.
+#[test]
+fn uninstall_also_cleans_the_usual_folders_when_others_are_in_use() {
+    let home = temp_dir("moved_after_install");
+    let (codex, claude) = (home.join("cx"), home.join("cc"));
+    let vars = [
+        ("CODEX_HOME", codex.as_path()),
+        ("CLAUDE_CONFIG_DIR", claude.as_path()),
+    ];
+    let usual = home.join(".claude");
+    for folder in [&codex, &claude, &home.join(".codex"), &usual] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let holds_trm =
+        |file: &std::path::Path| fs::read_to_string(file).is_ok_and(|text| text.contains("trm"));
+    let files = [
+        home.join(".codex/AGENTS.md"),
+        usual.join("CLAUDE.md"),
+        usual.join("settings.json"),
+        usual.join("hooks/trm-rewrite.sh"),
+        codex.join("AGENTS.md"),
+        claude.join("CLAUDE.md"),
+        claude.join("settings.json"),
+        claude.join("hooks/trm-rewrite.sh"),
+    ];
+    let mine = "mine\n";
+    fs::write(&files[0], mine).unwrap();
+    let install = |both: bool| {
+        assert!(at_home(&home, &["install", "--hook"]).0);
+        if both {
+            assert!(run_at_home(&home, &vars, &["install", "--hook"]).0);
+        }
+    };
+    for both in [false, true] {
+        install(both);
+        let left = files.iter().filter(|file| holds_trm(file)).count();
+        assert_eq!(left, if both { 8 } else { 4 });
+        let (ok, out, err) = run_at_home(&home, &vars, &["uninstall"]);
+        assert!(ok && out.contains("trm rules removed."), "{out}{err}");
+        for file in &files {
+            assert!(!holds_trm(file), "{}: {out}", file.display());
+        }
+        assert_eq!(fs::read_to_string(&files[0]).unwrap(), mine);
+    }
+
+    // Copied settings still run the script of the usual folder
+    install(false);
+    fs::copy(&files[2], &files[6]).unwrap();
+    assert!(run_at_home(&home, &vars, &["uninstall"]).0);
+    assert!(!holds_trm(&files[6]) && !files[3].exists());
+
+    // While one of the settings may still name a script, both stay
+    install(true);
+    fs::write(&files[6], "{ // trm-rewrite.sh\n}").unwrap();
+    let (ok, out, err) = run_at_home(&home, &vars, &["uninstall"]);
+    assert!(!ok && err.contains("cannot parse"), "{err}");
+    assert!(!out.contains("trm rules removed."), "{out}");
+    assert!(files[3].exists() && files[7].exists() && !holds_trm(&files[2]));
+    fs::remove_file(&files[6]).unwrap();
+
+    // One folder under two names is handled once
+    fs::remove_dir_all(&claude).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&usual, &claude).unwrap();
+        install(false);
+        let (ok, out, err) = run_at_home(&home, &vars, &["uninstall", "--only", "claude"]);
+        assert!(ok, "{err}");
+        assert_eq!(out.matches("[claude]").count(), 1, "{out}");
+        assert!(files[1..4].iter().all(|file| !holds_trm(file)), "{out}");
+    }
     fs::remove_dir_all(home).unwrap();
 }
 

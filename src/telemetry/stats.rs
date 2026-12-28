@@ -2,6 +2,7 @@
 
 use super::store::*;
 use crate::cli::LineRange;
+use crate::context_audit::Homes;
 use crate::json::json_string;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
@@ -1043,8 +1044,7 @@ impl ModelTimelineCache {
 }
 
 fn enrich_models_from_sessions(events: &mut [Event], cache: &mut ModelTimelineCache) {
-    let home = crate::config::Config::home_dir();
-    enrich_models_with(&home, &model_cache_path(), events, cache);
+    enrich_models_with(&Homes::find(), &model_cache_path(), events, cache);
 }
 
 /// Where the timelines are saved between runs. They name sessions and transcripts.
@@ -1053,7 +1053,7 @@ pub(super) fn model_cache_path() -> PathBuf {
 }
 
 fn enrich_models_with(
-    home_path: &std::path::Path,
+    homes: &Homes,
     saved: &std::path::Path,
     events: &mut [Event],
     cache: &mut ModelTimelineCache,
@@ -1074,7 +1074,7 @@ fn enrich_models_with(
         let key = (e.agent.clone(), sid.clone());
         let entry = cache.entries.entry(key.clone()).or_default();
         if refreshed.insert(key) {
-            changed |= refresh_model_timeline(home_path, &e.agent, sid, entry, &mut cache.buf);
+            changed |= refresh_model_timeline(homes, &e.agent, sid, entry, &mut cache.buf);
         }
         if let Some((prov, model)) = pick_model_at_ts(&entry.timeline, e.ts) {
             e.provider = prov.clone();
@@ -1104,7 +1104,7 @@ fn pick_model_at_ts(timeline: &[(u64, String, String)], ts: u64) -> Option<(&Str
 }
 
 fn resolve_session_transcript_path(
-    home: &std::path::Path,
+    homes: &Homes,
     agent: &str,
     session_id: &str,
 ) -> Option<PathBuf> {
@@ -1112,7 +1112,9 @@ fn resolve_session_transcript_path(
         "agy" | "antigravity" => ["antigravity-cli", "antigravity"]
             .into_iter()
             .map(|client| {
-                home.join(".gemini")
+                homes
+                    .user
+                    .join(".gemini")
                     .join(client)
                     .join("brain")
                     .join(session_id)
@@ -1120,22 +1122,26 @@ fn resolve_session_transcript_path(
             })
             .find(|path| path.is_file()),
         "copilot" => {
-            let p = home
+            let p = homes
+                .user
                 .join(".copilot")
                 .join("session-state")
                 .join(session_id)
                 .join("events.jsonl");
             p.exists().then_some(p)
         }
-        "codex" => find_file_containing(&home.join(".codex").join("sessions"), session_id),
-        "claude" => find_file_containing(&home.join(".claude").join("projects"), session_id),
-        "pi" => find_file_containing(&home.join(".pi").join("agent").join("sessions"), session_id),
+        "codex" => find_file_containing(&homes.codex.join("sessions"), session_id),
+        "claude" => find_file_containing(&homes.claude.join("projects"), session_id),
+        "pi" => find_file_containing(
+            &homes.user.join(".pi").join("agent").join("sessions"),
+            session_id,
+        ),
         _ => None,
     }
 }
 
 fn refresh_model_timeline(
-    home: &std::path::Path,
+    homes: &Homes,
     agent: &str,
     session_id: &str,
     entry: &mut CachedModelTimeline,
@@ -1149,7 +1155,7 @@ fn refresh_model_timeline(
             return false;
         }
         let had_path = entry.path.is_some();
-        entry.path = resolve_session_transcript_path(home, agent, session_id);
+        entry.path = resolve_session_transcript_path(homes, agent, session_id);
         entry.missing_since = entry.path.is_none().then(Instant::now);
         // A transcript that went away leaves nothing worth saving
         if had_path && entry.path.is_none() {
@@ -1474,6 +1480,7 @@ mod cache_tests {
     #[test]
     fn model_timelines_survive_between_runs() {
         let dir = env::temp_dir().join(format!("trm_model_saved_{}", std::process::id()));
+        let homes = Homes::usual(dir.clone());
         let _ = fs::remove_dir_all(&dir);
         let sessions = dir.join(".codex/sessions");
         fs::create_dir_all(&sessions).unwrap();
@@ -1488,7 +1495,12 @@ mod cache_tests {
             parse_event(r#"{"ts":1797552100,"agent":"codex","session":"saved-sid","cmd":"read","path":"a","lang":"rust","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}"#).unwrap()
         };
         let mut first = vec![event()];
-        enrich_models_with(&dir, &saved, &mut first, &mut ModelTimelineCache::default());
+        enrich_models_with(
+            &homes,
+            &saved,
+            &mut first,
+            &mut ModelTimelineCache::default(),
+        );
         assert_eq!(
             (first[0].provider.as_str(), first[0].model.as_str()),
             ("openrouter", "gpt-5")
@@ -1501,7 +1513,7 @@ mod cache_tests {
         assert_eq!(entry.offset, fs::metadata(&file).unwrap().len());
         assert_eq!(entry.timeline.len(), 1);
         let mut events = vec![event()];
-        enrich_models_with(&dir, &saved, &mut events, &mut later);
+        enrich_models_with(&homes, &saved, &mut events, &mut later);
         assert_eq!(events[0].model, "gpt-5");
 
         // A long-running process such as `trm ui` saves at most once a minute
@@ -1514,17 +1526,17 @@ mod cache_tests {
             .unwrap();
         };
         append("gpt-6");
-        enrich_models_with(&dir, &saved, &mut [event()], &mut later);
+        enrich_models_with(&homes, &saved, &mut [event()], &mut later);
         let before = fs::read_to_string(&saved).unwrap();
         assert!(before.contains("gpt-6"));
         append("gpt-7");
-        enrich_models_with(&dir, &saved, &mut [event()], &mut later);
+        enrich_models_with(&homes, &saved, &mut [event()], &mut later);
         assert_eq!(fs::read_to_string(&saved).unwrap(), before);
 
         // A transcript that is gone is not kept
         fs::remove_file(&file).unwrap();
         let mut gone = ModelTimelineCache::default();
-        enrich_models_with(&dir, &saved, &mut [event()], &mut gone);
+        enrich_models_with(&homes, &saved, &mut [event()], &mut gone);
         let mut reloaded = ModelTimelineCache::default();
         reloaded.load_saved(&saved);
         assert!(reloaded.entries.is_empty());
@@ -1552,6 +1564,7 @@ mod cache_tests {
     #[test]
     fn half_written_lines_add_nothing_to_the_model_timeline() {
         let dir = env::temp_dir().join(format!("trm_model_partial_{}", std::process::id()));
+        let homes = Homes::usual(dir.clone());
         let sessions = dir.join(".codex/sessions");
         fs::create_dir_all(&sessions).unwrap();
         let file = sessions.join("rollout-part-sid.jsonl");
@@ -1562,12 +1575,12 @@ mod cache_tests {
         .unwrap();
         let mut cache = ModelTimelineCache::default();
         let mut entry = CachedModelTimeline::default();
-        refresh_model_timeline(&dir, "codex", "part-sid", &mut entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "part-sid", &mut entry, &mut cache.buf);
         assert!(entry.timeline.is_empty(), "{:?}", entry.timeline);
         let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
         writeln!(f, r#","model_provider_id":"openrouter"}}"#).unwrap();
         drop(f);
-        refresh_model_timeline(&dir, "codex", "part-sid", &mut entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "part-sid", &mut entry, &mut cache.buf);
         assert_eq!(entry.timeline.len(), 1, "{:?}", entry.timeline);
         assert_eq!(entry.timeline[0].1, "openrouter");
         let _ = fs::remove_dir_all(&dir);
@@ -1576,11 +1589,12 @@ mod cache_tests {
     #[test]
     fn missing_session_transcripts_are_not_searched_on_every_refresh() {
         let dir = env::temp_dir().join(format!("trm_model_missing_{}", std::process::id()));
+        let homes = Homes::usual(dir.clone());
         let sessions = dir.join(".codex/sessions");
         fs::create_dir_all(&sessions).unwrap();
         let mut cache = ModelTimelineCache::default();
         let mut entry = CachedModelTimeline::default();
-        refresh_model_timeline(&dir, "codex", "late-sid", &mut entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "late-sid", &mut entry, &mut cache.buf);
         assert!(entry.path.is_none());
         // Appearing right after the miss, it is found once the miss has aged
         fs::write(
@@ -1588,10 +1602,10 @@ mod cache_tests {
             "{\"timestamp\":\"2026-12-18T00:00:00Z\",\"model\":\"gpt-5\"}\n",
         )
         .unwrap();
-        refresh_model_timeline(&dir, "codex", "late-sid", &mut entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "late-sid", &mut entry, &mut cache.buf);
         assert!(entry.path.is_none());
         entry.missing_since = entry.missing_since.map(|t| t - MISSING_SESSION_RETRY);
-        refresh_model_timeline(&dir, "codex", "late-sid", &mut entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "late-sid", &mut entry, &mut cache.buf);
         assert_eq!(entry.timeline.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1599,6 +1613,7 @@ mod cache_tests {
     #[test]
     fn model_timeline_cache_handles_append_partial_line_and_truncation() {
         let dir = env::temp_dir().join(format!("trm_model_cache_test_{}", std::process::id()));
+        let homes = Homes::usual(dir.clone());
         let sessions = dir.join(".codex/sessions/2026/12/18");
         fs::create_dir_all(&sessions).unwrap();
         let file = sessions.join("rollout-test-sid.jsonl");
@@ -1613,7 +1628,7 @@ mod cache_tests {
             .entries
             .entry(("codex".into(), "test-sid".into()))
             .or_default();
-        refresh_model_timeline(&dir, "codex", "test-sid", entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "test-sid", entry, &mut cache.buf);
         assert_eq!(entry.timeline.len(), 1);
         assert_eq!(entry.timeline[0].2, "gpt-5");
         assert_eq!(entry.offset, (line1.len() + 1) as u64);
@@ -1628,7 +1643,7 @@ mod cache_tests {
         .unwrap();
         drop(f);
 
-        refresh_model_timeline(&dir, "codex", "test-sid", entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "test-sid", entry, &mut cache.buf);
         assert_eq!(entry.timeline.len(), 2);
         assert_eq!(entry.timeline[0].2, "gpt-5");
         assert_eq!(entry.timeline[1].2, "gpt-5-mini");
@@ -1639,7 +1654,7 @@ mod cache_tests {
             "{\"timestamp\":\"2026-12-18T00:03:00Z\",\"model\":\"o3\"}\n",
         )
         .unwrap();
-        refresh_model_timeline(&dir, "codex", "test-sid", entry, &mut cache.buf);
+        refresh_model_timeline(&homes, "codex", "test-sid", entry, &mut cache.buf);
         assert_eq!(entry.timeline.len(), 1);
         assert_eq!(entry.timeline[0].2, "o3");
 

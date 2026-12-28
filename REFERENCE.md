@@ -28,11 +28,11 @@ trm uninstall                    # cleanly remove only the trm block & hooks
 | Pi | `~/.pi/agent/AGENTS.md` |
 | Cursor | `~/.cursor/rules/trm.mdc` |
 
-`trm install`, `trm uninstall` and `trm doctor` use the folder `CODEX_HOME` names for Codex and the one `CLAUDE_CONFIG_DIR` names for Claude Code, if set. Set them the same way for each of the three. A file that cannot be edited is reported, the other agents are still handled, and the exit code is 1.
+`trm install`, `trm uninstall` and `trm doctor` use the folder `CODEX_HOME` names for Codex and the one `CLAUDE_CONFIG_DIR` names for Claude Code, if set. Set them the same way for each of the three. `trm uninstall` also cleans `~/.codex` and `~/.claude`, where versions up to 0.3.42 always wrote. A file that cannot be edited is reported, also by `--dry-run`, the other agents are still handled, and the exit code is 1.
 
 ### Hook behavior
 
-`trm install --hook` registers the Antigravity hook in `~/.gemini/config/hooks.json` and the Claude Code Bash `PreToolUse` helper at `~/.claude/hooks/trm-rewrite.sh` in `~/.claude/settings.json`. Review Claude Code hooks with `/hooks`. An entry you wrote yourself that runs the helper or `trm hook claude` is kept if its matcher is `Bash`, a list with `Bash` in it, `*`, or empty; under any other matcher it is moved to a `Bash` entry. `trm doctor` says when the hook is set up but cannot run.
+`trm install --hook` registers the Antigravity hook in `~/.gemini/config/hooks.json` and the Claude Code Bash `PreToolUse` helper at `~/.claude/hooks/trm-rewrite.sh` in `~/.claude/settings.json`. Review Claude Code hooks with `/hooks`. An entry you wrote yourself that runs the helper or `trm hook claude` is kept if its matcher is `Bash`, a list with `Bash` in it, `*`, or empty; under any other matcher, or if the `trm` it names by its path is not there, it is replaced by a `Bash` entry. `trm doctor` says when a hook is set up but cannot run, as when no `trm` is on `PATH`.
 
 **Claude Code Auto mode.** The hook rewrites eligible Cargo and Swift builds and tests, plus supported forms of `git diff`, `git show`, and `git log`. A supported chain can also rewrite other eligible segments when it contains one of these commands. Claude Code still reviews the command. In testing, rewriting one call could cause other calls in the same response to be refused and retried. Use `trm` explicitly when you want trimming on a standalone command the Auto hook leaves unchanged. `trm doctor` explains hook coverage and reports outdated managed rules.
 
@@ -216,7 +216,7 @@ trm find . -name "*.swift"
 
 ### Terminal dashboard
 
-Run `trm ui` or `trm top` for a dashboard that refreshes every two seconds. Without a terminal it prints one frame and exits. It needs a screen of at least 20x6, and shows its figures without cards on narrow or low ones and with `NO_COLOR`.
+Run `trm ui` or `trm top` for a dashboard that refreshes every two seconds. Without a terminal it prints one frame and exits. It needs a screen of at least 20x6, and shows its figures without cards where they would not fit and with `NO_COLOR`.
 
 - **KPI Header Cards**: Net saved + net savings of the last seven days, whatever the window, Adoption %, Health (misses/waste/1-call `rg`), and Turn-0 Tax
 - **`[1] Overview`**: 2-column wide layout with Command breakdown & Agent/Model adoption

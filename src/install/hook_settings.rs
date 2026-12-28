@@ -7,8 +7,8 @@ use crate::config::Config;
 use crate::json::{JsonParser, JsonValue, canonical_json_number};
 
 use super::{
-    CLAUDE_HOOK_FILE, back_up, check_unchanged, check_writable, has_backup, resolve_write_path,
-    write_unless_changed,
+    CLAUDE_HOOK_FILE, back_up, check_unchanged, check_writable, claude_hook_paths_in, has_backup,
+    resolve_write_path, usual_claude_home, write_unless_changed,
 };
 
 /// A JSON settings file as preflight read it.
@@ -247,9 +247,16 @@ fn claude_hook_entry(command: String) -> JsonValue {
 /// How a command in Claude Code's settings runs trm's hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookRun {
+    /// The script, which runs the `trm` on `PATH`
     Script,
     /// `trm hook claude`, without the script
     Direct,
+    /// `/some/bin/trm hook claude`, whatever is on `PATH`
+    Program,
+    /// A program that is not there, as after a move to another folder, or whose path depends
+    /// on where Claude Code runs. Also the script in the usual folder while
+    /// `CLAUDE_CONFIG_DIR` names another one. `trm install` replaces it
+    Gone,
 }
 
 /// Whether this handler is trm's: its script, however the path is written, or `trm` itself.
@@ -280,13 +287,26 @@ fn trm_hook_run(handler: &JsonValue, script: &Path) -> Option<HookRun> {
             .file_name()
             .is_some_and(|name| names.iter().any(|known| name == *known))
     };
-    match &words[..] {
-        [file] if path(file) == script => Some(HookRun::Script),
-        [shell, file] if named(shell, &["bash", "sh", "zsh"]) && path(file) == script => {
-            Some(HookRun::Script)
+    let runs = |file: &str| {
+        let (_, usual) = claude_hook_paths_in(&usual_claude_home());
+        match path(file) {
+            file if file == script => Some(HookRun::Script),
+            file if file == usual => Some(HookRun::Gone),
+            _ => None,
         }
+    };
+    match &words[..] {
+        [file] => runs(file),
+        [shell, file] if named(shell, &["bash", "sh", "zsh"]) => runs(file),
         [trm, hook, target] if named(trm, &["trm"]) && hook == "hook" && target == "claude" => {
-            Some(HookRun::Direct)
+            let program = path(trm);
+            Some(if trm == "trm" {
+                HookRun::Direct
+            } else if program.is_absolute() && crate::sys::is_executable_file(&program) {
+                HookRun::Program
+            } else {
+                HookRun::Gone
+            })
         }
         _ => None,
     }
@@ -334,9 +354,10 @@ fn prune_trm_handlers(root: &mut JsonValue, script: &Path, keep_one: bool) -> (b
                     return true;
                 };
                 let handlers_before = handlers.len();
-                handlers.retain(|handler| {
-                    trm_hook_run(handler, script).is_none()
-                        || keep_one && covers && !std::mem::replace(&mut kept, true)
+                handlers.retain(|handler| match trm_hook_run(handler, script) {
+                    None => true,
+                    Some(HookRun::Gone) => false,
+                    Some(_) => keep_one && covers && !std::mem::replace(&mut kept, true),
                 });
                 let removed = handlers.len() < handlers_before;
                 changed |= removed;
@@ -493,6 +514,8 @@ pub(super) fn prepare_claude_hook_removal(
 pub(crate) struct ClaudeHook {
     /// How it runs for the Bash tool, if it is sure to
     pub(crate) run: Option<HookRun>,
+    /// One of trm's handlers is `HookRun::Gone`
+    pub(crate) gone: bool,
     /// trm's handler stands in a group with another matcher
     pub(crate) elsewhere: bool,
     /// The settings name the hook anywhere
@@ -512,6 +535,7 @@ pub(crate) fn claude_hook_state(
     let script = absolute(script_path)?;
     let mut state = ClaudeHook {
         run: None,
+        gone: false,
         elsewhere: false,
         named: names(settings.text.as_deref(), CLAUDE_HOOK_NAMES),
         disabled: root.get("disableAllHooks").and_then(JsonValue::as_bool) == Some(true),
@@ -527,7 +551,9 @@ pub(crate) fn claude_hook_state(
             .iter()
             .filter_map(|handler| trm_hook_run(handler, &script))
         {
-            if covers_bash(group) {
+            if run == HookRun::Gone {
+                state.gone = true;
+            } else if covers_bash(group) {
                 state.run.get_or_insert(run);
             } else {
                 state.elsewhere = true;

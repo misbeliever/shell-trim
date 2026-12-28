@@ -134,7 +134,8 @@ fn shortens_a_lot(command: &str) -> bool {
         return false;
     }
     match tool.as_str() {
-        "cargo" => crate::cargo_cmd::filters_here(args),
+        // Without `fmt --check`, which prints little
+        "cargo" => crate::cargo_cmd::streams(args) && crate::cargo_cmd::filters_here(args),
         "swift" | "swiftc" => crate::swift::filters(tool, args),
         "git" => matches!(
             args.get(crate::git_cmd::chdir_prefix_len(args))
@@ -461,7 +462,7 @@ fn should_wrap(seg: &str, surely: bool) -> bool {
     }
     match program.as_str() {
         "git" => crate::git_cmd::shortens(args),
-        "cargo" => crate::cargo_cmd::streams(args) && crate::cargo_cmd::filters(args),
+        "cargo" => crate::cargo_cmd::filters(args),
         "swift" => crate::swift::filters(program, args),
         "rg" => crate::search::shortens_rg(args),
         // A native `--max` is grep's own `--max-count`, which is not on this list either
@@ -1155,6 +1156,8 @@ mod tests {
             ("cat a.rs", None),
             ("git status", None),
             ("ls -la", None),
+            // Neither a build nor a test
+            ("cargo fmt --check", None),
             // Only `ls` would change here
             ("trm cargo test && ls -l", None),
             // `trm` would take `--raw` for itself
@@ -1206,7 +1209,13 @@ mod tests {
             );
         }
         // Each of these is rewritten outside auto mode, so auto mode is what leaves them
-        for cmd in ["git status", "ls -la", "ls", "rg foo src"] {
+        for cmd in [
+            "git status",
+            "ls -la",
+            "ls",
+            "rg foo src",
+            "cargo fmt --check",
+        ] {
             assert!(!claude("plan", cmd).is_empty(), "{cmd}");
         }
     }
@@ -1313,7 +1322,7 @@ mod tests {
             "find . -exec rm x ';'",
             "cargo test -- --nocapture",
             "cargo testfoo",
-            "cargo fmt --check",
+            "cargo fmt",
             "cargo",
             "swiftc a.swift",
             "swift build --show-bin-path",
@@ -1334,6 +1343,8 @@ mod tests {
             "rg -e --max src",
             "rg -- --help",
             "cargo test foo",
+            "cargo fmt --check",
+            "cargo fmt -- --check",
             "swift test",
         ] {
             assert_eq!(

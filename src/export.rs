@@ -395,10 +395,14 @@ fn redact_prefixed_token(s: &str, prefix: &str, min_tail: usize) -> String {
     out
 }
 
+/// Masks the values of assignments to secret names, each up to the end of its shell word:
+/// the shell joins the parts of `'it'\''s'` and `ab"c d"`.
 fn redact_env_assignments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let len = bytes.len();
+    // The quote that is open here
+    let mut quote = None;
     let mut i = 0;
 
     while i < len {
@@ -408,62 +412,69 @@ fn redact_env_assignments(s: &str) -> String {
                 i += 1;
             }
             let ident = &s[start..i];
-            if i < len && bytes[i] == b'=' && is_secret_env_name(ident) {
-                out.push_str(ident);
-                out.push('=');
-                i += 1; // skip '='
-                // Consume optional quote + value
-                let quote = if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
-                    let q = bytes[i];
-                    out.push(q as char);
-                    i += 1;
-                    Some(q)
-                } else {
-                    None
-                };
-                let val_start = i;
-                while i < len {
-                    // An escaped quote or space does not end the value
-                    if bytes[i] == b'\\' && quote != Some(b'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    if let Some(q) = quote {
-                        if bytes[i] == q {
-                            break;
-                        }
-                    } else if bytes[i].is_ascii_whitespace()
-                        || matches!(bytes[i], b';' | b'&' | b'|')
-                    {
-                        break;
-                    }
-                    i += 1;
-                }
-                // Past the end after a last backslash, or within a character it escaped
-                i = i.min(len);
-                while !s.is_char_boundary(i) {
-                    i += 1;
-                }
-                if i > val_start {
-                    out.push_str("[REDACTED]");
-                }
-                if let Some(q) = quote
-                    && i < len
-                    && bytes[i] == q
-                {
-                    out.push(q as char);
-                    i += 1;
-                }
+            out.push_str(ident);
+            if bytes.get(i) != Some(&b'=') || !is_secret_env_name(ident) {
                 continue;
             }
-            out.push_str(ident);
+            out.push('=');
+            i += 1;
+            let around = quote;
+            let ends_word = |b: u8| b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|');
+            // A quote at the start of a value belongs to it, unless the word ends there
+            if matches!(bytes.get(i), Some(b'\'' | b'"'))
+                && !bytes.get(i + 1).is_none_or(|&b| ends_word(b))
+            {
+                quote = None;
+            }
+            let value_start = i;
+            while i < len && !(quote.is_none() && ends_word(bytes[i])) {
+                i += quoted_step(&bytes[i..], &mut quote);
+            }
+            // The step over an escaped character can end within it, or past the end
+            i = i.min(len);
+            while !s.is_char_boundary(i) {
+                i += 1;
+            }
+            // The quotes around the value stay, or the one that closes the whole assignment
+            let value = &s[value_start..i];
+            let enclosed =
+                |q: &char| value.len() > 1 && value.starts_with(*q) && value.ends_with(*q);
+            if let Some(q) = ['"', '\''].into_iter().find(enclosed) {
+                let mask = if value.len() > 2 { "[REDACTED]" } else { "" };
+                out.push_str(&format!("{q}{mask}{q}"));
+            } else if let Some(q) = around.map(char::from).filter(|q| value.ends_with(*q)) {
+                let mask = if value.len() > 1 { "[REDACTED]" } else { "" };
+                out.push_str(&format!("{mask}{q}"));
+            } else if !value.is_empty() {
+                out.push_str("[REDACTED]");
+            }
         } else {
+            let step = quoted_step(&bytes[i..], &mut quote);
             let ch = s[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
+            // An escaped quote opens or closes nothing. A name may follow another backslash
+            if step == 2
+                && let Some(&next @ (b'\'' | b'"' | b'\\')) = bytes.get(i)
+            {
+                out.push(next as char);
+                i += 1;
+            }
         }
     }
     out
+}
+
+/// Follows the quotes of the shell over the next byte, or two if the first one escapes the
+/// second. Says how many.
+fn quoted_step(rest: &[u8], quote: &mut Option<u8>) -> usize {
+    match (*quote, rest[0]) {
+        (open, b'\\') if open != Some(b'\'') => return 2,
+        (None, b @ (b'\'' | b'"')) => *quote = Some(b),
+        (Some(open), b) if open == b => *quote = None,
+        _ => {}
+    }
+    1
 }
 
 /// Names such as `PGPASSWORD`, `MYSQL_PWD`, `apiKey` or plain `TOKEN`. One too many does less
@@ -749,6 +760,11 @@ mod tests {
                 (r"a\ hunter2", "[REDACTED]"),
                 (r"hunter2\", "[REDACTED]"),
                 (r"\éhunter2", "[REDACTED]"),
+                // The shell joins these parts to one word
+                (r"'it'\''s-hunter2 x'", "'[REDACTED]'"),
+                (r#"ab"hunter2 x""#, "[REDACTED]"),
+                (r#""a"'hunter2 x'b"#, "[REDACTED]"),
+                ("''", "''"),
             ] {
                 assert_eq!(
                     redact_text(&format!("{name}={value}"), ""),
@@ -757,6 +773,25 @@ mod tests {
             }
             let rest = redact_text(&format!("{name}=hunter2 rg foo src; ls"), "");
             assert_eq!(rest, format!("{name}=[REDACTED] rg foo src; ls"));
+            // The assignment itself is in quotes
+            for (command, shown) in [
+                ("rg \"NAME=hunter2\" src", "rg \"NAME=[REDACTED]\" src"),
+                ("rg \"NAME=\" src", "rg \"NAME=\" src"),
+                ("rg 'NAME=hunter2 x' src", "rg 'NAME=[REDACTED]' src"),
+                ("x \"NAME=hunter2\"3 y", "x \"NAME=[REDACTED] y"),
+                (r"x 'NAME=it'\''s hunter2' y", "x 'NAME=[REDACTED]' y"),
+                (
+                    r#"x "$(NAME="hunter2 x" y)" z"#,
+                    r#"x "$(NAME="[REDACTED]" y)" z"#,
+                ),
+                (
+                    r#"x "it's \"" NAME=hunter2 y"#,
+                    r#"x "it's \"" NAME=[REDACTED] y"#,
+                ),
+            ] {
+                let (command, shown) = (command.replace("NAME", name), shown.replace("NAME", name));
+                assert_eq!(redact_text(&command, ""), shown);
+            }
         }
         for plain in [
             "PWD=/tmp",

@@ -20,16 +20,16 @@ const LARGE_SKILL_BODY_TOKENS: usize = 2_000;
 const MIN_SHARED_BLOCK_BYTES: usize = 160;
 
 /// Your home folder, and the ones of the agents that a variable can move.
-struct Homes {
-    user: PathBuf,
-    codex: PathBuf,
-    claude: PathBuf,
+pub(crate) struct Homes {
+    pub(crate) user: PathBuf,
+    pub(crate) codex: PathBuf,
+    pub(crate) claude: PathBuf,
     /// Claude Code's `.claude.json`, which is next to its usual folder, but inside another one
     claude_json: PathBuf,
 }
 
 impl Homes {
-    fn find() -> Homes {
+    pub(crate) fn find() -> Homes {
         let usual = Homes::usual(crate::config::Config::home_dir());
         let claude = crate::config::claude_home();
         let moved = env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|dir| !dir.is_empty());
@@ -45,7 +45,7 @@ impl Homes {
         }
     }
 
-    fn usual(user: PathBuf) -> Homes {
+    pub(crate) fn usual(user: PathBuf) -> Homes {
         Homes {
             codex: user.join(".codex"),
             claude: user.join(".claude"),

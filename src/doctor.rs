@@ -78,7 +78,7 @@ fn report_claude_hook(t: &Theme) -> Result<(), String> {
     } else if run == Some(HookRun::Script) {
         let text = "settings.json runs a script that is missing — run 'trm install --hook'";
         (t.amber("fix"), text)
-    } else if run == Some(HookRun::Direct) {
+    } else if matches!(run, Some(HookRun::Direct | HookRun::Program)) {
         let text = "no script: settings.json runs 'trm hook claude' itself";
         (t.dim("---"), text)
     } else {
@@ -88,16 +88,20 @@ fn report_claude_hook(t: &Theme) -> Result<(), String> {
     line(badge, "claude hook", text)?;
 
     let label = "claude hook settings";
+    let fix = |text: &str| line(t.amber("fix"), label, text);
     let state = match state {
         Ok(state) => state,
         Err(error) => {
-            let text = format!("cannot verify settings: {error}");
-            return line(t.amber("fix"), label, &text);
+            return fix(&format!("cannot verify settings: {error}"));
         }
     };
     if state.disabled && state.named {
-        let text = "\"disableAllHooks\" in settings.json turns every hook off";
-        return line(t.amber("fix"), label, text);
+        return fix("\"disableAllHooks\" in settings.json turns every hook off");
+    }
+    if state.gone {
+        return fix(
+            "settings.json names trm by a path that is gone, relative or in a folder not in use — run 'trm install --hook'",
+        );
     }
     let Some(run) = run else {
         let (badge, text) = if state.elsewhere {
@@ -112,6 +116,10 @@ fn report_claude_hook(t: &Theme) -> Result<(), String> {
         };
         return line(badge, label, text);
     };
+    // Only an entry with the full path of `trm` does without it
+    if run != HookRun::Program && !crate::install::on_path("trm") {
+        return fix("configured, but it runs 'trm', which is not on PATH");
+    }
     let text = "configured for PreToolUse/Bash in settings.json";
     line(t.green("ok "), label, text)?;
     if run == HookRun::Script && !script_ok {
@@ -129,6 +137,10 @@ fn report_claude_hook(t: &Theme) -> Result<(), String> {
 fn report_agy_hook(t: &Theme) -> Result<(), String> {
     let path = crate::install::agy_hooks_path();
     let (badge, text) = match crate::install::agy_hook_current(&path) {
+        Ok(Some(true)) if !crate::install::on_path("trm") => {
+            let text = "installed, but it runs 'trm', which is not on PATH".to_string();
+            (t.amber("fix"), text)
+        }
         Ok(Some(true)) => {
             let text = "active in ~/.gemini/config/hooks.json".to_string();
             (t.green("ok "), text)

@@ -159,6 +159,7 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     // One heading, then the newest first
     let live = ui.frame_with("1-16/61");
     assert!(live.contains("file-59") && live.contains("[24h]"), "{live}");
+    assert!(live.contains("[q] quit"), "{live}");
     ui.press(b"jj\x1b[B\x1b[B\x1b[B");
     ui.frame_with("6-21/61");
     ui.press("\u{1b}[6~".repeat(30).as_bytes());
@@ -191,5 +192,29 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     assert!(!printed.contains("\u{1b}[1;") && !printed.contains("\u{1b}[0m"));
     plain.press(b"\x1b");
     assert!(plain.child.wait().unwrap().success());
+
+    // A pasted Enter must not edit files; one pressed on its own does
+    let repo = home.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let discovery: String = (0..12)
+        .map(|id| {
+            format!(
+                "{{\"ts\":{now},\"agent\":\"codex\",\"session\":\"s{}\",\"cmd\":\"read\",\"path\":\"{}/f{}.rs\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"raw\",\"raw_bytes\":4,\"out_bytes\":4,\"raw_tokens\":1,\"out_tokens\":1,\"total_lines\":3}}\n",
+                id / 4,
+                repo.display(),
+                id % 4
+            )
+        })
+        .collect();
+    fs::write(logs.join("events.jsonl"), discovery).unwrap();
+    let mut ui = Ui::start(&home, 120, 30, false);
+    ui.frame_with("NET REDUCTION");
+    ui.press(b"6\r");
+    ui.frame_with("Press the key again to apply.");
+    let notes = ["CLAUDE.md", "AGENTS.md"].map(|name| repo.join(name));
+    assert!(notes.iter().all(|note| !note.exists()));
+    ui.press(b"\r");
+    ui.frame_with("Applied.");
+    assert!(notes.iter().all(|note| note.exists()));
     let _ = fs::remove_dir_all(&home);
 }

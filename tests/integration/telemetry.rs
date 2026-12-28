@@ -850,6 +850,60 @@ fn stats_tracks_mid_session_model_switch_by_timestamp() {
     let _ = fs::remove_dir_all(&fake_home);
 }
 
+/// The transcripts are where `trm audit` reads them.
+#[test]
+fn reports_find_sessions_in_the_folders_codex_and_claude_are_told_to_use() {
+    let home = temp_dir("moved_sessions");
+    let (codex, claude) = (home.join("cx"), home.join("cc"));
+    fs::create_dir_all(codex.join("sessions")).unwrap();
+    fs::create_dir_all(claude.join("projects/p")).unwrap();
+    // 2026-11-26T12:00:00Z = 1795694400
+    fs::write(
+        codex.join("sessions/rollout-codex-1.jsonl"),
+        concat!(
+            r#"{"timestamp":"2026-11-26T12:00:00Z","type":"session_meta","payload":{"id":"codex-1","model":"gpt-9-test"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-26T12:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-26T12:20:00Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        claude.join("projects/p/claude-1.jsonl"),
+        "{\"timestamp\":\"2026-11-26T12:00:00Z\",\"message\":{\"model\":\"claude-9-test\"}}\n",
+    )
+    .unwrap();
+    let log = home.join("events.jsonl");
+    let events: String = ["codex", "claude"]
+        .map(|agent| {
+            format!(
+                "{{\"ts\":1795695000,\"cmd\":\"read\",\"agent\":\"{agent}\",\"session\":\"{agent}-1\",\"path\":\"/a.rs\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"outline\",\"total_lines\":300,\"raw_bytes\":4000,\"out_bytes\":400,\"raw_tokens\":1000,\"out_tokens\":100}}\n"
+            )
+        })
+        .concat();
+    fs::write(&log, events).unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &home)
+            .env("CODEX_HOME", &codex)
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let stats = run(&["stats", "--by-model"]);
+    for model in ["gpt-9-test", "claude-9-test"] {
+        assert!(stats.contains(model), "{stats}");
+    }
+    let report = run(&["export", "-s", "all"]);
+    assert!(report.contains("\"matched_events\":1,"), "{report}");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn reports_outline_drilldown_rate_for_targeted_headings_and_full_retries() {
     let dir = temp_dir("outline_drilldown_rate");

@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use crate::audit::{collect_jsonl_files, parse_iso8601_utc};
-use crate::config::Config;
+use crate::config::codex_home;
 use crate::json::JsonParser;
 use crate::telemetry::{Event, TrimMiss};
 
@@ -155,11 +155,7 @@ impl TurnSavings {
                         collect_jsonl_files(Path::new(dir), None, &mut files);
                     }
                 }
-                Err(_) => collect_jsonl_files(
-                    &Config::home_dir().join(".codex/sessions"),
-                    None,
-                    &mut files,
-                ),
+                Err(_) => collect_jsonl_files(&codex_home().join("sessions"), None, &mut files),
             }
             let mut buf = Vec::new();
             for path in files {

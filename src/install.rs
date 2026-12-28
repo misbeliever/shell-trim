@@ -182,6 +182,15 @@ pub(crate) struct Agent {
 
 /// The one list of agents that `trm install`, `trm uninstall` and `trm doctor` share.
 pub(crate) fn agents() -> [Agent; 6] {
+    agents_in(codex_home(), claude_home())
+}
+
+/// The folder Claude Code uses when no variable names another one.
+fn usual_claude_home() -> PathBuf {
+    Config::home_dir().join(".claude")
+}
+
+fn agents_in(codex: PathBuf, claude: PathBuf) -> [Agent; 6] {
     let home = Config::home_dir();
     let agent = |name, folder: PathBuf, rules| Agent {
         name,
@@ -189,9 +198,9 @@ pub(crate) fn agents() -> [Agent; 6] {
         folder,
     };
     [
-        agent("codex", codex_home(), "AGENTS.md"),
+        agent("codex", codex, "AGENTS.md"),
         agent("agy", home.join(".gemini"), "config/GEMINI.md"),
-        agent("claude", claude_home(), "CLAUDE.md"),
+        agent("claude", claude, "CLAUDE.md"),
         agent("copilot", home.join(".copilot"), "copilot-instructions.md"),
         agent("pi", home.join(".pi"), "agent/AGENTS.md"),
         agent("cursor", home.join(".cursor"), "rules/trm.mdc"),
@@ -200,7 +209,10 @@ pub(crate) fn agents() -> [Agent; 6] {
 
 /// Claude Code's settings and the hook script they name.
 pub(crate) fn claude_hook_paths() -> (PathBuf, PathBuf) {
-    let folder = claude_home();
+    claude_hook_paths_in(&claude_home())
+}
+
+fn claude_hook_paths_in(folder: &Path) -> (PathBuf, PathBuf) {
     (
         folder.join("settings.json"),
         folder.join("hooks").join(CLAUDE_HOOK_FILE),
@@ -280,6 +292,11 @@ fn install_agent(
     let claude_hook = (opts.hook && agent.name == "claude")
         .then(|| prepare_claude_hook_install(&settings, &script))
         .transpose()?;
+    if claude_hook.is_some() {
+        resolve_write_path(&script, 0)
+            .and_then(|script| check_writable(&script))
+            .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
+    }
     let agy_hook = (opts.hook && agent.name == "agy")
         .then(|| prepare_agy_hook_install(&agy_hooks_path()))
         .transpose()?;
@@ -383,19 +400,27 @@ pub fn run_uninstall(opts: &InstallOptions) -> Result<(), String> {
     let mut progress = Progress::new();
     // What cannot be taken out of one file does not keep the rest installed
     let mut problems = Vec::new();
-    for agent in agents() {
+    let usual = agents_in(Config::home_dir().join(".codex"), usual_claude_home());
+    for (agent, usual) in agents().into_iter().zip(usual) {
         if !want(&opts.only, agent.name) {
             continue;
         }
-        if agent.rules.exists() {
+        let mut places = vec![agent];
+        // Up to 0.3.42 trm always wrote to the usual folder, also with `CODEX_HOME` set
+        if let Ok(folder) = fs::canonicalize(&usual.folder)
+            && fs::canonicalize(&places[0].folder).ok() != Some(folder)
+        {
+            places.push(usual);
+        }
+        for agent in places.iter().filter(|agent| agent.rules.exists()) {
             let header = (agent.name == "cursor").then_some(CURSOR_FRONT_MATTER);
             match remove_rule_block(&agent.rules, opts.dry_run, header) {
                 Ok(status) => report(&mut progress, agent.name, status, &agent.rules),
                 Err(e) => problems.push(e),
             }
         }
-        let hook = match agent.name {
-            "claude" => uninstall_claude_hook(opts.dry_run, &mut progress),
+        let hook = match places[0].name {
+            "claude" => uninstall_claude_hook(&places, opts.dry_run, &mut progress),
             "agy" => prepare_agy_hook_removal(&agy_hooks_path()).and_then(|update| {
                 remove_hook(
                     &update,
@@ -434,25 +459,46 @@ fn remove_hook(
     Ok(())
 }
 
-/// The settings first: while they name the script, Claude Code runs it.
-fn uninstall_claude_hook(dry_run: bool, progress: &mut Progress) -> Result<(), String> {
-    let (settings, script) = claude_hook_paths();
-    let update = prepare_claude_hook_removal(&settings, &script)?;
-    remove_hook(&update, "claude-settings", &settings, dry_run, progress)?;
-    if update.still_names_claude_hook() {
-        return Err(format!(
-            "{} still names trm's hook in a place trm does not know; take that out, then retry. \
-             Until then the hook script stays",
-            settings.display()
-        ));
+/// All settings first: while one of them names a script, Claude Code runs it.
+fn uninstall_claude_hook(
+    places: &[Agent],
+    dry_run: bool,
+    progress: &mut Progress,
+) -> Result<(), String> {
+    let paths = || {
+        places
+            .iter()
+            .map(|agent| claude_hook_paths_in(&agent.folder))
+    };
+    let mut problems = Vec::new();
+    for (settings, script) in paths() {
+        let removed = prepare_claude_hook_removal(&settings, &script).and_then(|update| {
+            remove_hook(&update, "claude-settings", &settings, dry_run, progress)?;
+            if update.still_names_claude_hook() {
+                return Err(format!(
+                    "{} still names trm's hook in a place trm does not know; take that out, then retry. \
+                     Until then the hook script stays",
+                    settings.display()
+                ));
+            }
+            Ok(())
+        });
+        problems.extend(removed.err());
     }
-    if !script.exists() {
-        return Ok(());
+    if !problems.is_empty() {
+        return all_done(problems);
     }
-    if !dry_run {
-        fs::remove_file(&script).map_err(|e| format!("cannot remove {}: {e}", script.display()))?;
+    for (_, script) in paths().filter(|(_, script)| script.exists()) {
+        check_folder_writable(&script)
+            .and_then(|()| {
+                if dry_run {
+                    return Ok(());
+                }
+                fs::remove_file(&script)
+            })
+            .map_err(|e| format!("cannot remove {}: {e}", script.display()))?;
+        report(progress, "claude-hook", "removed", &script);
     }
-    report(progress, "claude-hook", "removed", &script);
     Ok(())
 }
 
@@ -639,13 +685,33 @@ fn expand_tabs(line: &str) -> String {
     expanded
 }
 
-/// Whether an existing file can be written, asked before anything is changed and for
+/// Whether a file can be written or made, asked before anything is changed and for
 /// `--dry-run`.
 fn check_writable(target: &Path) -> io::Result<()> {
     match OpenOptions::new().write(true).open(target) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        _ => check_folder_writable(target),
     }
+}
+
+/// Whether files can be made in and removed from the folder of `target`, or in the nearest
+/// one above it that exists. A new text is always written beside the old one first.
+fn check_folder_writable(target: &Path) -> io::Result<()> {
+    for folder in target.ancestors().skip(1) {
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        match fs::metadata(folder) {
+            Ok(meta) if !meta.is_dir() => return Err(io::ErrorKind::NotADirectory.into()),
+            Ok(_) => return crate::sys::check_folder_access(folder),
+            // No folder can be made where a link leads nowhere
+            Err(e) if e.kind() != io::ErrorKind::NotFound || folder.is_symlink() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
 }
 
 /// Whether a file `back_up` made stands beside `target`.
@@ -860,9 +926,12 @@ fn remove_block(
     let cleaned = cleaned.unwrap_or_default();
 
     let failed = |e: io::Error| format!("cannot write {}: {e}", path.display());
-    if !delete {
-        check_writable(&target).map_err(failed)?;
+    if delete {
+        check_folder_writable(&target)
+    } else {
+        check_writable(&target)
     }
+    .map_err(failed)?;
     if dry_run {
         return Ok("removed");
     }

@@ -12,6 +12,25 @@ pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
     })
 }
 
+/// Whether files may be made in and removed from this folder. Nothing is written.
+pub(crate) fn check_folder_access(folder: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const W_OK_AND_X_OK: i32 = 2 | 1;
+        unsafe extern "C" {
+            fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+        }
+        let path = std::ffi::CString::new(folder.as_os_str().as_bytes())?;
+        // SAFETY: the path ends with a zero byte and outlives the call.
+        if unsafe { access(path.as_ptr(), W_OK_AND_X_OK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let _ = folder;
+    Ok(())
+}
+
 /// Open flags passed as raw numbers, since the crate has no libc dependency.
 /// The BSDs share Apple's values; Linux on Arm uses its own `O_NOFOLLOW`.
 #[cfg(unix)]

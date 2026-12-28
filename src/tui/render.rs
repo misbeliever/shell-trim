@@ -153,8 +153,19 @@ pub(super) fn render_loading_frame(
         lines.push(String::new());
     }
     lines.push(t.dim(&"─".repeat(w)));
-    lines.push(t.dim("  [1-6/←→] view  [w] time  [q] quit"));
+    lines.push(t.dim(&key_help(&["[1-6/←→] view", "[w] time"], w)));
     finish_frame(lines, w, rows)
+}
+
+/// The keys, without the last of them where there is no room, but always with the one that
+/// quits.
+fn key_help(keys: &[&str], w: usize) -> String {
+    let help = |shown: usize| format!("  {}", [&keys[..shown], &["[q] quit"]].concat().join("  "));
+    (1..=keys.len())
+        .rev()
+        .map(help)
+        .find(|help| plain_width(help) <= w)
+        .unwrap_or_else(|| help(0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,18 +259,45 @@ pub(super) fn render_frame(
     }
     lines.push(t.dim(&"─".repeat(w)));
 
-    let footer_left = if tab == 5 && !is_wide(cols) {
+    let keys: &[&str] = if tab == 5 && !is_wide(cols) {
         if recommendation_detail {
-            "  [1-6/←→] view  [b] list  [↑↓/PgUp/Dn] scroll  [w] time  [q] quit"
+            &[
+                "[1-6/←→] view",
+                "[b] list",
+                "[↑↓/PgUp/Dn] scroll",
+                "[w] time",
+            ]
         } else {
-            "  [1-6/←→] view  [↑↓] select  [Enter] details  [w] time  [q] quit"
+            &[
+                "[1-6/←→] view",
+                "[↑↓] select",
+                "[Enter] details",
+                "[w] time",
+            ]
         }
     } else if tab == 5 {
-        "  [1-6/←→] view  [↑↓] select  [PgUp/Dn] scroll  [w] time  [r] refresh  [q] quit"
+        &[
+            "[1-6/←→] view",
+            "[↑↓] select",
+            "[PgUp/Dn] scroll",
+            "[w] time",
+            "[r] refresh",
+        ]
     } else if tab == 3 {
-        "  [1-6/←→] view  [w] time  [p] pause  [↑↓/PgUp/Dn] scroll  [r] refresh  [q] quit"
+        &[
+            "[1-6/←→] view",
+            "[w] time",
+            "[p] pause",
+            "[↑↓/PgUp/Dn] scroll",
+            "[r] refresh",
+        ]
     } else {
-        "  [1-6/←→] view  [w] time  [↑↓/PgUp/Dn] scroll  [r] refresh  [q] quit"
+        &[
+            "[1-6/←→] view",
+            "[w] time",
+            "[↑↓/PgUp/Dn] scroll",
+            "[r] refresh",
+        ]
     };
     let footer_right = if total_body > body_budget {
         let start = offset + 1;
@@ -269,7 +307,7 @@ pub(super) fn render_frame(
         String::new()
     };
     let left_w = w.saturating_sub(plain_width(&footer_right) + 1);
-    let footer_left = pad_right(&truncate_ansi(footer_left, left_w), left_w);
+    let footer_left = pad_right(&key_help(keys, left_w), left_w);
     lines.push(t.dim(&format!("{footer_left} {footer_right}")));
 
     Frame {
@@ -287,14 +325,26 @@ fn render_kpi_header(
     aud: &AuditSummary,
     ctx: &ContextSnapshot,
 ) -> Vec<String> {
-    if w < 92 || room < 4 || !t.color {
-        let mut lines = compact_figures(t, w, stats, aud, ctx);
-        lines.truncate(room);
-        return lines;
+    if room >= 4
+        && t.color
+        && let Some(cards) = figure_cards(t, w, stats, aud, ctx)
+    {
+        return cards;
     }
+    let mut lines = compact_figures(t, w, stats, aud, ctx);
+    lines.truncate(room);
+    lines
+}
 
-    let card_w = ((w.saturating_sub(3)) / 4).max(20);
-    let inner = card_w.saturating_sub(2);
+/// The figures as four cards side by side, or `None` if one of them would not fit its card.
+fn figure_cards(
+    t: &Theme,
+    w: usize,
+    stats: &StatsSnapshot,
+    aud: &AuditSummary,
+    ctx: &ContextSnapshot,
+) -> Option<Vec<String>> {
+    let card_w = w.saturating_sub(3) / 4;
 
     let net_val = format!(
         "{} ({:.1}%)",
@@ -305,14 +355,14 @@ fn render_kpi_header(
         t,
         card_w,
         "EST. NET REDUCTION",
-        &t.pct_color(stats.net_pct, &truncate_ansi(&net_val, inner)),
+        &t.pct_color(stats.net_pct, &net_val),
         &format!(
             "{} {} {}",
             t.bar(stats.net_pct, 8),
             t.dim("7d"),
             t.green(&sparkline(&stats.daily_saved))
         ),
-    );
+    )?;
 
     let adopt_val = format!(
         "{:.1}% ({}/{})",
@@ -324,7 +374,7 @@ fn render_kpi_header(
         t,
         card_w,
         "NON-PIPED ADOPTION",
-        &t.pct_color(aud.adoption_pct, &truncate_ansi(&adopt_val, inner)),
+        &t.pct_color(aud.adoption_pct, &adopt_val),
         &format!(
             "{} {}",
             t.bar(aud.adoption_pct, 8),
@@ -334,7 +384,7 @@ fn render_kpi_header(
                 aud.piped.total()
             ))
         ),
-    );
+    )?;
 
     let miss_colored = if stats.misses_count > 0 {
         t.red(&format!("{} miss", stats.misses_count))
@@ -357,7 +407,7 @@ fn render_kpi_header(
             stats.events_count,
             t.green(&stats.turns_saved.to_string())
         ),
-    );
+    )?;
 
     let (t0_top, t0_sub) = if let Some((agent, _, _, tot)) = ctx.by_agent.first() {
         (
@@ -371,11 +421,12 @@ fn render_kpi_header(
     } else {
         (t.dim("none"), t.dim("0 skills · 0 mcp"))
     };
-    let card4 = make_card(t, card_w, "INITIAL CONTEXT", &t0_top, &t0_sub);
+    let card4 = make_card(t, card_w, "INITIAL CONTEXT", &t0_top, &t0_sub)?;
 
-    (0..card1.len())
+    let rows = (0..card1.len())
         .map(|i| format!("{} {} {} {}", card1[i], card2[i], card3[i], card4[i]))
-        .collect()
+        .collect();
+    Some(rows)
 }
 
 /// The figures of the cards one after another, the most important first. None is cut where
@@ -457,26 +508,25 @@ fn compact_figures(
     lines
 }
 
-fn make_card(t: &Theme, width: usize, title: &str, line1: &str, line2: &str) -> Vec<String> {
-    let inner = width.saturating_sub(2);
-    let title_pad = inner.saturating_sub(title.chars().count() + 1);
-    let top = format!("╭─{}{}╮", title, "─".repeat(title_pad));
+/// `None` if the title or a line is wider than the card.
+fn make_card(
+    t: &Theme,
+    width: usize,
+    title: &str,
+    line1: &str,
+    line2: &str,
+) -> Option<Vec<String>> {
+    let inner = width.checked_sub(2)?;
+    let left = |text: &str| inner.checked_sub(1 + style::visible_width(text));
+    let top = format!("╭─{title}{}╮", "─".repeat(left(title)?));
     let bot = format!("╰{}╯", "─".repeat(inner));
     let v = t.dim("│");
-    vec![
+    Some(vec![
         t.dim(&top),
-        format!("{v}{}{v}", pad_ansi(line1, inner)),
-        format!("{v}{}{v}", pad_ansi(line2, inner)),
+        format!("{v} {line1}{}{v}", " ".repeat(left(line1)?)),
+        format!("{v} {line2}{}{v}", " ".repeat(left(line2)?)),
         t.dim(&bot),
-    ]
-}
-
-fn pad_ansi(s: &str, inner: usize) -> String {
-    let vis = style::visible_width(s);
-    if vis + 1 >= inner {
-        return format!(" {s}");
-    }
-    format!(" {s}{}", " ".repeat(inner - vis - 1))
+    ])
 }
 
 pub(super) fn join_columns(
