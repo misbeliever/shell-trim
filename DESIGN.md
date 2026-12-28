@@ -33,7 +33,7 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 
 - **Finding:** Benchmarking `trm read` on 74 real Swift files showed that default per-line number padding (` 42|`) added ~10% byte overhead—causing clean files in `minimal` and `raw` mode to **expand by -10.1%** compared to raw `cat`.
 - **Decision:**
-  - Make `-L` / `--line-numbers` opt-in for `raw`/`minimal`/`aggressive` (while `outline` always prints `Lstart-end|` ranges and `minimal` gap markers print `Lstart-Lend`).
+  - Make `-L` / `--line-numbers` opt-in for `raw`/`minimal` (while `outline` always prints `Lstart-end|` ranges).
   - Enforce a **never-expand guard** across every trimmer (`read`, `rg`, `git`, `swift`, `cargo`, `ls`, `find`): if trimmed output is `>= raw_bytes`, emit raw output transparently. Streamed Cargo and Swift runs are the exception: lines print as they arrive, so they are only ever left out, apart from the totals and the notice after a silence.
 - **Result:** Real Swift codebase savings jumped from **18.6% → 49.8%** (`90.6%` on files > 200 lines) with zero negative-savings reads.
 
@@ -43,7 +43,7 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 - **Decision:**
   - `trm cat`, `trm head`, `trm tail` and `trm sed` are the native tools: their output is always exact. Shortening happens only when `trm read` is asked.
   - Explicit slices (`-r`, `--head`, `--tail`, `-s <symbol>`) always output **exact unmodified `raw` lines**.
-  - In `trm read`, small files (`≤ 80` lines) pass through `raw` untouched.
+  - In `trm read`, small files (`≤ 80` lines) pass through `raw` untouched. Medium files are shown whole too: until 0.3.43 their comments were left out, which made up under 0.1% of all savings in daily use, needed a reader for the strings of every language, and could hide real lines.
   - Large files (`> 260` lines, configurable via `~/.config/trm/config.toml`) default to `outline` with `[Lstart-Lend]` ranges so agents drill into the exact slice they need.
 
 ## 5. Sandbox-Safe Telemetry Bridge (`/tmp` → `~/.local/share/trm`)

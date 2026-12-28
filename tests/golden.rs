@@ -89,12 +89,6 @@ fn golden_snapshots_across_languages() {
         let outline = run_trm(&["read", p, "--outline", "--no-stats"]);
         assert_golden(&format!("{file}.outline"), &outline);
 
-        let minimal = run_trm(&["read", p, "--minimal", "--no-stats"]);
-        assert_golden(&format!("{file}.minimal"), &minimal);
-
-        let aggressive = run_trm(&["read", p, "--aggressive", "--no-stats"]);
-        assert_golden(&format!("{file}.aggressive"), &aggressive);
-
         let sym_out = run_trm(&["read", p, "-s", symbol, "--no-stats"]);
         assert_golden(&format!("{file}.symbol_{symbol}"), &sym_out);
     }

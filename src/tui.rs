@@ -397,14 +397,13 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 place.scroll = 0;
                 needs_redraw = true;
             }
-            b"\r" | b"\n" | b"R" if tab == 5 => {
+            b"\r" | b"\n" if tab == 5 => {
                 if (wide || recommendation_detail)
                     && let Some(action) = stats
                         .recommendations
                         .actions
                         .get(place.selected)
                         .and_then(|rec| rec.action.as_ref())
-                    && (slice != b"R" || action.can_choose_raw())
                 {
                     if matches!(action, telemetry::RecommendationAction::InspectMisses) {
                         tab = 2;
@@ -418,7 +417,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                         needs_redraw = true;
                         continue;
                     }
-                    let result = action.apply(slice == b"R");
+                    let result = action.apply();
                     let refresh = result.is_ok()
                         || matches!(
                             action,
@@ -444,7 +443,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                         place.scroll = 0;
                     }
                     needs_redraw = true;
-                } else if slice != b"R" && !wide && !stats.recommendations.actions.is_empty() {
+                } else if !wide && !stats.recommendations.actions.is_empty() {
                     recommendation_detail = !recommendation_detail;
                     place.scroll = 0;
                     needs_redraw = true;

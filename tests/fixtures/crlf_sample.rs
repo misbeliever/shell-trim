@@ -1,5 +1,5 @@
-// CRLF comment to strip
-/// Doc comment kept in minimal
+// CRLF comment
+/// Doc comment
 pub fn compute(a: i32, b: i32) -> i32 {
     // inner comment
     a + b

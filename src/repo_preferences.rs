@@ -154,19 +154,11 @@ impl PreferenceAction {
             .then_some(crate::install::MAP_NEW_SESSION)
     }
 
-    pub(crate) fn can_choose_raw(&self) -> bool {
-        self.value == "outline"
-    }
-
-    pub(crate) fn apply(&self, raw: bool) -> Result<(), String> {
+    pub(crate) fn apply(&self) -> Result<(), String> {
         if !self.expected.is_current() {
             return Err(STALE_PREFERENCE.into());
         }
-        let value = if raw && self.can_choose_raw() {
-            "raw"
-        } else {
-            self.value
-        };
+        let value = self.value;
         if self.expected.key == "map" {
             crate::install::set_map_note(&self.expected.root, value == "on")?;
         }
@@ -287,7 +279,7 @@ mod tests {
         PreferenceSnapshot::load(&dir, "map")
             .unwrap()
             .action("on")
-            .apply(false)
+            .apply()
             .unwrap();
         assert!(
             fs::read_to_string(dir.join("AGENTS.md"))
@@ -297,20 +289,20 @@ mod tests {
         let map = PreferenceSnapshot::load(&dir, "map").unwrap().action("on");
 
         set(&dir, "map", "off").unwrap();
-        assert_eq!(map.apply(false).unwrap_err(), STALE_PREFERENCE);
+        assert_eq!(map.apply().unwrap_err(), STALE_PREFERENCE);
         assert_eq!(get(&dir, "map").unwrap().0, "off");
 
         // A change to Map does not invalidate the independent language preference.
-        python.apply(true).unwrap();
-        assert_eq!(get(&dir, "read-python").unwrap().0, "raw");
-        assert_eq!(python.apply(false).unwrap_err(), STALE_PREFERENCE);
-        assert_eq!(get(&dir, "read-python").unwrap().0, "raw");
+        python.apply().unwrap();
+        assert_eq!(get(&dir, "read-python").unwrap().0, "outline");
+        assert_eq!(python.apply().unwrap_err(), STALE_PREFERENCE);
+        assert_eq!(get(&dir, "read-python").unwrap().0, "outline");
 
         let replace_mode = PreferenceSnapshot::load(&dir, "read-python")
             .unwrap()
-            .action("outline");
+            .action("raw");
         set(&dir, "read-python", "auto").unwrap();
-        assert_eq!(replace_mode.apply(false).unwrap_err(), STALE_PREFERENCE);
+        assert_eq!(replace_mode.apply().unwrap_err(), STALE_PREFERENCE);
         assert_eq!(get(&dir, "read-python").unwrap().0, "auto");
 
         let fresh = PreferenceSnapshot::load(&dir, "map").unwrap().action("on");
@@ -318,7 +310,7 @@ mod tests {
         fs::rename(dir.join(".git"), dir.join("old-git")).unwrap();
         fs::create_dir(dir.join(".git")).unwrap();
         fs::write(dir.join(".git/trm-map"), &saved).unwrap();
-        assert_eq!(fresh.apply(false).unwrap_err(), STALE_PREFERENCE);
+        assert_eq!(fresh.apply().unwrap_err(), STALE_PREFERENCE);
         assert_eq!(fs::read(dir.join(".git/trm-map")).unwrap(), saved);
         fs::remove_dir_all(dir).unwrap();
     }

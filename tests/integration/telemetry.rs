@@ -147,9 +147,9 @@ fn telemetry_tracks_gross_net_drilldowns_and_misses() {
         .unwrap();
     assert!(r2.status.success());
 
-    // 3. Minimal read followed immediately by full raw read -> trim miss!
+    // 3. Outline read followed immediately by full raw read -> trim miss!
     let r3 = telemetry_command(&log)
-        .args(["read", file.to_str().unwrap(), "--minimal"])
+        .args(["read", file.to_str().unwrap(), "--outline"])
         .output()
         .unwrap();
     assert!(r3.status.success());
@@ -197,7 +197,7 @@ fn stats_never_prints_control_characters_from_the_log() {
         String::from_utf8(out.stdout).unwrap()
     };
     let path = file.to_str().unwrap();
-    run(&["read", path, "--minimal"]);
+    run(&["read", path, "--outline"]);
     run(&["read", path, "--raw"]);
     // A mode that trm itself never writes
     let mode = r"M\u001b]0;P\u0007\n\u009b2J";
@@ -221,7 +221,7 @@ fn stats_never_prints_control_characters_from_the_log() {
         assert_eq!(bad, None, "{args:?}: {text:?}");
         if args.contains(&"--misses") {
             assert!(
-                text.contains(r"evil\u{1b}]0;PWNED\u{7}\n\u{9b}2Jname.rs [minimal -> raw"),
+                text.contains(r"evil\u{1b}]0;PWNED\u{7}\n\u{9b}2Jname.rs [outline -> raw"),
                 "{text}"
             );
             assert!(
@@ -324,11 +324,11 @@ fn telemetry_scopes_misses_per_agent_and_model() {
     }
     fs::write(&file, &src).unwrap();
 
-    // Codex reads minimal
+    // Codex reads an outline
     let _ = telemetry_command(&log)
         .env("TRM_AGENT", "codex")
         .env("TRM_MODEL", "openai/gpt-5.4")
-        .args(["read", file.to_str().unwrap(), "--minimal"])
+        .args(["read", file.to_str().unwrap(), "--outline"])
         .output()
         .unwrap();
 
@@ -379,17 +379,15 @@ fn telemetry_scopes_misses_per_agent_and_model() {
 /// Such a read stops at the end of its range, so only the next one tells the file's length.
 #[cfg(unix)]
 #[test]
-fn a_file_read_again_after_a_filtered_range_is_a_miss() {
+fn a_file_read_again_after_a_shortened_range_is_a_miss() {
     for (again, misses) in [
         (&["--raw"][..], 1),
         (&["-r", "1-190"], 1),
         (&["-r", "1-20"], 0),
     ] {
-        let store = Store::new("filtered_range_retry");
-        let code: String = (0..100)
-            .map(|i| format!("// note {i}\nfn f{i}() {{}}\n"))
-            .collect();
-        fs::write(store.home.join("a.rs"), code).unwrap();
+        let store = Store::new("shortened_range_retry");
+        let log = "the same line again\n".repeat(200);
+        fs::write(store.home.join("a.log"), log).unwrap();
         // An agent's session, as only its ranges are compared with earlier ones
         let read = |args: &[&str]| {
             let out = trm_command()
@@ -398,7 +396,7 @@ fn a_file_read_again_after_a_filtered_range_is_a_miss() {
                 .env("TRM_SESSION", "one")
                 .env_remove("TRM_NO_TELEMETRY")
                 .current_dir(&store.home)
-                .args([&["read", "a.rs"], args].concat())
+                .args([&["read", "a.log"], args].concat())
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{args:?}: {out:?}");
@@ -1395,11 +1393,9 @@ fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
     fs::create_dir(dir.join("src")).unwrap();
     let log = dir.join("events.jsonl");
     let file = dir.join("src/example.py");
-    // A minimal read must leave something out to be one
-    let text = (0..35)
+    let text: String = (0..35)
         .map(|i| format!("def example_{i}():\n    return {i}\n\n"))
-        .collect::<String>()
-        + &"# about the examples\n".repeat(4);
+        .collect();
     fs::write(&file, &text).unwrap();
     let run = |args: &[&str]| {
         let result = telemetry_command(&log)
@@ -1419,13 +1415,8 @@ fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
         run(&["read", "example.py"]);
     }
     let report = || run(&["stats", "--since", "all", "--recommend"]);
-    assert!(report().contains("Try outline or raw for python"));
     run(&["read-mode", "outline", "python"]);
     let pending = report();
-    assert!(
-        !pending.contains("Try outline or raw for python"),
-        "{pending}"
-    );
     assert!(
         pending.contains("python outline · 0 fresh reads"),
         "{pending}"
@@ -1448,7 +1439,7 @@ fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
     }
     let collecting = report();
     assert!(
-        collecting.contains("9 attempts · 1 outlined · 8 fell back to Minimal"),
+        collecting.contains("9 attempts · 1 outlined · 8 shown whole"),
         "{collecting}"
     );
     assert!(!collecting.contains("Try raw for python"), "{collecting}");
@@ -1475,7 +1466,7 @@ fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
         "{complete}"
     );
     run(&["read-mode", "auto", "python"]);
-    assert!(report().contains("Try outline or raw for python"));
+    assert!(!report().contains("python raw"));
     let _ = fs::remove_dir_all(dir);
 }
 

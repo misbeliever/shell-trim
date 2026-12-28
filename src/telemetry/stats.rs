@@ -204,10 +204,6 @@ pub enum RecommendationAction {
 }
 
 impl RecommendationAction {
-    pub fn can_choose_raw(&self) -> bool {
-        matches!(self, Self::Preference(action) if action.can_choose_raw())
-    }
-
     pub fn follow_up(&self) -> Option<&'static str> {
         match self {
             Self::Preference(action) => action.follow_up(),
@@ -215,9 +211,9 @@ impl RecommendationAction {
         }
     }
 
-    pub fn apply(&self, raw: bool) -> Result<(), String> {
+    pub fn apply(&self) -> Result<(), String> {
         match self {
-            Self::Preference(action) => action.apply(raw),
+            Self::Preference(action) => action.apply(),
             Self::InspectMisses => Ok(()),
             Self::Config(action) => action.apply(),
         }
@@ -553,7 +549,7 @@ fn tally(
             // Symbol events record the full-file baseline and bytes actually returned.
             Some(next.out_bytes as f64 / next.raw_bytes.max(1) as f64)
         } else {
-            // A filtered range that did not read to the end leaves the number to the next read
+            // A shortened range that did not read to the end leaves the number to the next read
             let unknown = is_read && e.total_lines == 0;
             let lines = if unknown { next } else { e }.total_lines;
             range_coverage(next.range.as_deref(), lines)

@@ -21,8 +21,11 @@ pub enum ReadMode {
     Raw,
     Minimal,
     Outline,
-    Aggressive,
 }
+
+/// A mode of versions before 0.3.44, which some rule file may still name.
+const NO_AGGRESSIVE: &str = "'aggressive' is gone: trm read no longer leaves out comments. \
+     Use --outline for a short form, or no mode at all";
 
 impl ReadMode {
     pub fn as_str(&self) -> &'static str {
@@ -31,7 +34,6 @@ impl ReadMode {
             ReadMode::Raw => "raw",
             ReadMode::Minimal => "minimal",
             ReadMode::Outline => "outline",
-            ReadMode::Aggressive => "aggressive",
         }
     }
 
@@ -41,9 +43,9 @@ impl ReadMode {
             "raw" | "none" => Ok(ReadMode::Raw),
             "minimal" | "min" => Ok(ReadMode::Minimal),
             "outline" | "symbols" | "map" => Ok(ReadMode::Outline),
-            "aggressive" | "agg" => Ok(ReadMode::Aggressive),
+            "aggressive" | "agg" => Err(NO_AGGRESSIVE.into()),
             other => Err(format!(
-                "invalid mode '{other}' (expected: auto, raw, minimal, outline, aggressive)"
+                "invalid mode '{other}' (expected: auto, raw, minimal, outline)"
             )),
         }
     }
@@ -263,11 +265,11 @@ USAGE:
   trm uninstall [options]                  cleanly remove trm rules
 
 READ OPTIONS:
-  -m, --mode <mode>      auto (default) | raw | minimal | outline | aggressive
+  -m, --mode <mode>      auto (default) | raw | minimal | outline
       --raw, --all       shorthand for --mode raw
-      --minimal          shorthand for --mode minimal
+      --minimal          shorthand for --mode minimal (the whole file, but equal lines of
+                         a log are merged and lines of over 500 bytes cut)
       --outline          shorthand for --mode outline
-      --aggressive       shorthand for --mode aggressive
   -r, --range <A-B>      1-based line range (e.g. 40-120, 40:120, 100-, -50); repeatable
   -s, --symbol <name>    extract exact raw declaration/body for a symbol name; repeatable
   -H, --head <N>         read first N lines (raw)
@@ -343,7 +345,7 @@ AUTO MODE HEURISTICS:
   - Markdown, JSON, YAML (>=10240 bytes) -> outline when at least three entries are present
   - Agent instruction Markdown -> raw
   - Small files (<=80 L)   -> raw
-  - Medium files (81-260)  -> minimal (strips lines of non-doc comments & blank runs)
+  - Medium files (81-260)  -> minimal (merges equal log lines & cuts very long ones)
   - Large files (>260 L)   -> outline (declarations + [Lstart-Lend] ranges)
 ";
 

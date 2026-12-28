@@ -49,7 +49,7 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
             "--delta" => delta = true,
             "--minimal" => mode = ReadMode::Minimal,
             "--outline" | "--symbols" => mode = ReadMode::Outline,
-            "--aggressive" => mode = ReadMode::Aggressive,
+            "--aggressive" => mode = ReadMode::parse("aggressive")?,
             "-r" | "--range" | "--lines" => {
                 i += 1;
                 let v = args.get(i).ok_or("missing value for --range")?;

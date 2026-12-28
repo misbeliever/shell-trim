@@ -212,17 +212,16 @@ pub(in crate::telemetry) fn collect_recommendations(
         });
     }
 
-    // Compare automatic full reads within the same checkout and language.
+    // Automatic full reads since a read mode was chosen for their checkout and language.
     #[derive(Default)]
     struct ReadSample {
-        baseline_reads: usize,
         raw: usize,
         output: usize,
         fresh: usize,
         retries: usize,
         fallbacks: usize,
     }
-    let mut minimal = BTreeMap::<_, ReadSample>::new();
+    let mut samples = BTreeMap::<_, ReadSample>::new();
     let mut trial_misses = BTreeMap::new();
     for miss in misses.iter().filter(|miss| {
         miss.cmd == "read"
@@ -269,11 +268,11 @@ pub(in crate::telemetry) fn collect_recommendations(
             .value()
             .filter(|(mode, _)| matches!(*mode, "outline" | "raw"))
         {
-            let sample = minimal.entry(key).or_default();
+            let sample = samples.entry(key).or_default();
             if event.ts <= since || event.req_mode.strip_prefix("trial-") != Some(mode) {
                 continue;
             }
-            // Too few outline entries: Minimal, or the file itself where Minimal saved nothing
+            // Too few outline entries, so the whole file was shown
             if mode == "outline" && matches!(event.eff_mode.as_str(), "minimal" | "raw") {
                 sample.fallbacks += 1;
             } else if event.eff_mode == mode {
@@ -294,21 +293,10 @@ pub(in crate::telemetry) fn collect_recommendations(
                     sample.retries += 1;
                 }
             }
-        } else if event.req_mode == "auto"
-            && event.eff_mode == "minimal"
-            && event.total_lines > config.small_lines
-            && (!crate::repo_preferences::supports_trial_outline(event.lang.as_str())
-                || event.total_lines <= config.outline_lines)
-        {
-            let sample = minimal.entry(key).or_default();
-            sample.baseline_reads += 1;
-            sample.raw += event.raw_tokens;
-            sample.output += event.out_tokens;
         }
     }
-    for ((root, lang), sample) in minimal {
+    for ((root, lang), sample) in samples {
         let ReadSample {
-            baseline_reads: count,
             raw,
             output,
             fresh,
@@ -337,7 +325,7 @@ pub(in crate::telemetry) fn collect_recommendations(
             if mode == "outline" && (mostly_fallbacks || (fresh >= 10 && retries * 4 >= fresh)) {
                 let evidence = if mostly_fallbacks {
                     format!(
-                        "{fallbacks} of {attempts} Outline attempts for {lang} in {} fell back to Minimal because the files had too few outline entries.",
+                        "{fallbacks} of {attempts} Outline attempts for {lang} in {} showed the whole file, which had too few outline entries.",
                         display_path(root)
                     )
                 } else {
@@ -363,46 +351,13 @@ pub(in crate::telemetry) fn collect_recommendations(
                 });
             } else {
                 let progress = if mode == "outline" && fallbacks > 0 {
-                    format!(
-                        "{attempts} attempts · {fresh} outlined · {fallbacks} fell back to Minimal"
-                    )
+                    format!("{attempts} attempts · {fresh} outlined · {fallbacks} shown whole")
                 } else {
                     format!("{fresh} fresh reads")
                 };
                 report
                     .collecting
                     .push(format!("{name} · {lang} {mode} · {progress}"));
-            }
-        } else if count >= 5 && raw > 0 {
-            let saved = (raw as f64 - output as f64) / raw as f64 * 100.0;
-            if saved < 5.0 {
-                let name = repo_name(root);
-                let target = shell_quote(&display_path(root));
-                let outline = crate::repo_preferences::supports_trial_outline(lang);
-                let (title, next_step, action) = if outline {
-                    (
-                        format!("Try outline or raw for {lang} in {name}"),
-                        format!(
-                            "Try: trm read-mode outline {lang} {target} · or trm read-mode raw {lang} {target}"
-                        ),
-                        RecommendationAction::Preference(preference.action("outline")),
-                    )
-                } else {
-                    (
-                        format!("Try raw for {lang} in {name}"),
-                        format!("Run: trm read-mode raw {lang} {target}"),
-                        RecommendationAction::Preference(preference.action("raw")),
-                    )
-                };
-                report.actions.push(Recommendation {
-                    title,
-                    evidence: format!(
-                        "Minimal mode saved {saved:.1}% across {count} automatic full reads in {}.",
-                        display_path(root)
-                    ),
-                    next_step: Some(next_step),
-                    action: Some(action),
-                });
             }
         }
     }

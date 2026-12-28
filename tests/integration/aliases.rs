@@ -312,12 +312,13 @@ fn plain_cat_is_the_real_cat_for_every_file_and_flag() {
             .contains("\"req_mode\":\"raw\"")
     );
     // `read` still shortens
+    fs::copy(dir.join("rows.csv"), dir.join("rows.log")).unwrap();
     let read = trm_command()
-        .args(["read", "large.rs"])
+        .args(["read", "rows.log"])
         .current_dir(&dir)
         .output()
         .unwrap();
-    assert!(read.stdout.len() < code.len());
+    assert_eq!(read.stdout, b"name,n\nann,5  [\xc3\x97150]\n");
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -22,7 +22,7 @@ func NewServer(addr string) *Server {
 
 // Handle formats a greeting response for the caller.
 func (s *Server) Handle(name string) string {
-	// inline comment to remove in minimal mode
+	// inline comment
 	msg := "http://example.com/{id} /* literal */"
 	return fmt.Sprintf("%s -> %s (%s)", s.Addr, name, msg)
 }

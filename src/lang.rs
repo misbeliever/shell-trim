@@ -19,24 +19,10 @@ pub enum Language {
     Markdown,
     Toml,
     Sql,
-    /// Code or config trm has no lexer for: shown as written, blank lines aside
+    /// Any other type of file: may be code or data, where each of some equal lines counts
     Code,
+    /// Logs and plain text
     Generic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommentStyle {
-    /// `//` and `/* ... */`
-    Slash,
-    /// `#` line comments, each language with strings of its own
-    Python,
-    Shell,
-    Yaml,
-    Toml,
-    /// `--` and `/* ... */`
-    Sql,
-    /// No comment stripping (JSON, Markdown, Generic)
-    None,
 }
 
 impl Language {
@@ -49,8 +35,6 @@ impl Language {
             let lower = name.to_lowercase();
             match lower.as_str() {
                 "makefile" | "dockerfile" => return Language::Shell,
-                // Ruby, whose `#` can be inside `%w[]`, a regex or a heredoc, which the
-                // shell lexer does not know, so its comments are left alone
                 "podfile" | "gemfile" | "vagrantfile" => return Language::Code,
                 "package.swift" => return Language::Swift,
                 "cargo.toml" => return Language::Toml,
@@ -77,16 +61,15 @@ impl Language {
             "cs" => Language::CSharp,
             "kt" | "kts" | "kotlin" => Language::Kotlin,
             "sh" | "bash" | "zsh" | "shell" => Language::Shell,
-            // Ruby, Perl and config files are not shell: a `#` can be inside `qw()`,
-            // `%w[]`, a regex, POD or a value. Nor is fish, where `'it\'s'` is one string.
-            // With no lexer for them, nothing is cut.
-            "rb" | "pl" | "pm" | "conf" | "env" | "fish" => Language::Code,
             "yml" | "yaml" => Language::Yaml,
             "json" | "jsonc" => Language::Json,
             "md" | "mdx" | "markdown" => Language::Markdown,
             "toml" => Language::Toml,
             "sql" => Language::Sql,
-            _ => Language::Generic,
+            "log" | "txt" | "text" | "out" => Language::Generic,
+            // A log that was rotated: `app.log.1`
+            ext if ext.bytes().all(|b| b.is_ascii_digit()) => Language::Generic,
+            _ => Language::Code,
         }
     }
 
@@ -108,27 +91,6 @@ impl Language {
             Language::Sql => "sql",
             Language::Code => "code",
             Language::Generic => "text",
-        }
-    }
-
-    pub fn comment_style(&self) -> CommentStyle {
-        match self {
-            Language::Swift
-            | Language::Rust
-            | Language::TypeScript
-            | Language::JavaScript
-            | Language::Go
-            | Language::CLike
-            | Language::CSharp
-            | Language::Kotlin => CommentStyle::Slash,
-            Language::Python => CommentStyle::Python,
-            Language::Shell => CommentStyle::Shell,
-            Language::Yaml => CommentStyle::Yaml,
-            Language::Toml => CommentStyle::Toml,
-            Language::Sql => CommentStyle::Sql,
-            Language::Json | Language::Markdown | Language::Code | Language::Generic => {
-                CommentStyle::None
-            }
         }
     }
 

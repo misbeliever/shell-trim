@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **`trm read` no longer leaves out comments or blank lines.** Files of 81-260 lines, and longer ones without an outline, are now shown whole. This makes them about 7% longer on average, but no line can be hidden any more because it was taken for a comment. Merging equal lines of a log and cutting very long lines work as before, and so do outlines, `-s` and `-r`.
+- **`--aggressive` is gone.** It now prints an error that names `--outline` as the short form. `--minimal` still works and follows the rule above.
+- **Merge equal lines only in logs and plain text.** `trm read` also did so in files of a type it does not know, such as PHP, CSS, HTML and CSV: four lines `$out[] = 0;` became one with `[×4]`. Only `.log`, `.txt` and `.out` files, files without an extension and standard input are merged now.
+- **`trm stats --recommend` no longer suggests a read mode for medium files.** It compared modes by the comments they left out. `trm read-mode` still sets one, and its trial is still measured. The `Shift+R` key in `trm ui`, which only this suggestion used, is gone.
+
 ## v0.3.43 — Exact Reads, Complete Outlines and Safer Exports
 
 ### Fixes

@@ -1,7 +1,4 @@
-//! Tells code, text and comments apart in languages with `//` comments. The comment
-//! filter and the outlines both read files through it, so they cannot disagree.
-
-pub(crate) mod shell;
+//! Tells code, text and comments apart in languages with `//` comments, for the outlines.
 
 use crate::lang::Language;
 use std::ops::Range;
@@ -12,10 +9,7 @@ pub(crate) enum Kind {
     /// Strings, characters and regexes with their delimiters, and the delimiters of code
     /// inside a string, such as `${` and `}`.
     Text,
-    LineComment,
-    BlockComment {
-        doc: bool,
-    },
+    Comment,
 }
 
 /// What closes the open string, and how it is read until then.
@@ -63,9 +57,7 @@ enum Start {
     Regex(usize),
     InterpolationEnd,
     LineComment,
-    BlockComment {
-        doc: bool,
-    },
+    BlockComment,
 }
 
 /// Regexes without an end on one line after which no more are looked for: each search
@@ -75,9 +67,8 @@ const MAX_UNCLOSED_REGEXES: usize = 100;
 /// Reads a file line by line and remembers what goes on over a line end.
 pub(crate) struct Scanner {
     lang: Language,
-    /// Depth of `/*`, which only Swift and Rust nest, and whether it is a doc comment.
+    /// Depth of `/*`, which only Swift and Rust nest.
     comment: usize,
-    doc: bool,
     quote: Option<Quote>,
     /// Innermost last.
     interpolations: Vec<Interpolation>,
@@ -94,7 +85,6 @@ impl Scanner {
         Self {
             lang,
             comment: 0,
-            doc: false,
             quote: None,
             interpolations: Vec::new(),
             unclosed_regexes: 0,
@@ -191,10 +181,7 @@ impl Scanner {
     fn next(&mut self, line: &str, from: usize) -> (Kind, usize) {
         let b = line.as_bytes();
         if self.comment > 0 {
-            return (
-                Kind::BlockComment { doc: self.doc },
-                self.comment_end(b, from),
-            );
+            return (Kind::Comment, self.comment_end(b, from));
         }
         if let Some(quote) = self.quote {
             return (Kind::Text, self.text_end(b, from, quote));
@@ -234,11 +221,10 @@ impl Scanner {
                     self.quote = self.interpolations.pop().map(|inside| inside.quote);
                     (Kind::Text, i + 1)
                 }
-                Start::LineComment => (Kind::LineComment, b.len()),
-                Start::BlockComment { doc } => {
+                Start::LineComment => (Kind::Comment, b.len()),
+                Start::BlockComment => {
                     self.comment = 1;
-                    self.doc = doc;
-                    (Kind::BlockComment { doc }, i + 2)
+                    (Kind::Comment, i + 2)
                 }
             };
         }
@@ -388,9 +374,7 @@ impl Scanner {
             b'/' if js && rest.get(1) == Some(&b'*') && self.is_glob(b, i) => None,
             b'/' => match rest.get(1) {
                 Some(b'/') => Some(Start::LineComment),
-                Some(b'*') => Some(Start::BlockComment {
-                    doc: matches!(rest.get(2), Some(b'*' | b'!')) && !rest.starts_with(b"/**/"),
-                }),
+                Some(b'*') => Some(Start::BlockComment),
                 _ if js
                     && self.unclosed_regexes < MAX_UNCLOSED_REGEXES
                     && starts_js_regex(line, i) =>
@@ -440,7 +424,7 @@ impl Scanner {
             return false;
         }
         let rest = &b[at + 2..];
-        // `**/` in a path: an empty comment is no loss
+        // `**/` in a path, which is seldom an empty comment
         if glued && rest.starts_with(b"*/") {
             return true;
         }
@@ -753,7 +737,7 @@ mod tests {
                     let kind = match kind {
                         Kind::Code => 'c',
                         Kind::Text => 't',
-                        Kind::LineComment | Kind::BlockComment { .. } => '/',
+                        Kind::Comment => '/',
                     };
                     if last != Some(kind) {
                         out.push_str(close(last));

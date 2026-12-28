@@ -35,7 +35,6 @@ pub(super) fn recommendation_detail_lines(
     }
     if let Some(action) = &rec.action {
         let keys = match action {
-            _ if action.can_choose_raw() => "Enter: try outline · R: try raw",
             telemetry::RecommendationAction::InspectMisses => "Enter: open Misses",
             _ => "Enter: apply",
         };

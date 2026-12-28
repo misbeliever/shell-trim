@@ -10,8 +10,8 @@ use std::process::{Command, ExitCode, Stdio};
 use crate::child::Running;
 use crate::cli::{LineRange, NativeOptions, ReadMode, ReadOptions};
 use crate::config::ConfigSnapshot;
-use crate::filter::{self, FilterStrength, FilteredItem};
-use crate::lang::{CommentStyle, Language};
+use crate::filter;
+use crate::lang::Language;
 use crate::outline;
 use crate::read_delta::{DeltaRead, Fingerprint};
 use crate::telemetry;
@@ -225,8 +225,6 @@ fn run_single(
                 } else {
                     RangeScan::Count
                 }
-            } else if let Some((lang, strength)) = comment_filter(path, opts) {
-                RangeScan::Comments(lang, strength)
             } else {
                 RangeScan::Selected
             };
@@ -373,13 +371,9 @@ fn run_single(
 
     let slice_start_1based = range.map_or(1, |r| r.start);
     // An outline of a range is read from the whole file, so its symbols keep their own
-    // line numbers and extents, and so are its comments, which a string that begins before
-    // the range can look like; every other range read holds only its own lines
+    // line numbers and extents; every other range read holds only its own lines
     let whole_file_range = range
-        .filter(|_| {
-            mode == ReadMode::Outline && lang.supports_outline()
-                || comment_filter(path, opts).is_some()
-        })
+        .filter(|_| mode == ReadMode::Outline && lang.supports_outline())
         .map(|r| {
             (
                 r.start,
@@ -475,25 +469,16 @@ fn run_single(
         }
     }
 
-    // Filtered lines, or the file's own when filtering would not make the output smaller
-    let filtered = |strength, eff_mode: &mut ReadMode| {
-        let clean_lines = strip_cr_lines(&all_lines);
-        let first = match whole_file_range {
-            Some(_) => 1,
-            None => slice_start_1based,
-        };
-        let shown = slice_start_1based..slice_start_1based + slice_lines.len();
-        let mut items = filter::filter_lines(&clean_lines, first, shown.clone(), lang, strength);
-        restore_cr(&mut items, &all_lines, first);
-        let formatted = format_filtered(items, shown, opts.line_numbers);
-        let est_bytes = printed_bytes(&formatted);
-        if !opts.line_numbers && est_bytes >= baseline_bytes {
+    // Shortened lines, or the file's own when that would not make the output smaller
+    let shortened = |eff_mode: &mut ReadMode| {
+        let rows = format_shortened(slice_lines, slice_start_1based, lang, opts.line_numbers);
+        if !opts.line_numbers && printed_bytes(&rows) >= baseline_bytes {
             *eff_mode = ReadMode::Raw;
             // Free the unused copy before making another
-            drop((formatted, clean_lines));
+            drop(rows);
             format_raw(slice_lines, slice_start_1based, false)
         } else {
-            formatted
+            rows
         }
     };
 
@@ -519,8 +504,7 @@ fn run_single(
     } else {
         match eff_mode {
             ReadMode::Raw => format_raw(slice_lines, slice_start_1based, opts.line_numbers),
-            ReadMode::Minimal => filtered(FilterStrength::Minimal, &mut eff_mode),
-            ReadMode::Aggressive => filtered(FilterStrength::Aggressive, &mut eff_mode),
+            ReadMode::Minimal => shortened(&mut eff_mode),
             ReadMode::Outline => {
                 let outlined = match whole_file_range {
                     Some((start, end)) => {
@@ -536,7 +520,7 @@ fn run_single(
                 };
                 if outlined.len() < 3 && mode == ReadMode::Auto {
                     eff_mode = ReadMode::Minimal;
-                    filtered(FilterStrength::Minimal, &mut eff_mode)
+                    shortened(&mut eff_mode)
                 } else if outlined.is_empty() {
                     let place = match range {
                         Some(r) => {
@@ -550,9 +534,7 @@ fn run_single(
                     } else {
                         format!("no outline for this kind of file: {place} ({total_lines} lines)")
                     };
-                    vec![Row::footer(format!(
-                        "[trm: {reason} — use --minimal or --raw]"
-                    ))]
+                    vec![Row::footer(format!("[trm: {reason} — use --raw]"))]
                 } else {
                     let mut v: Vec<Row> = outlined.into_iter().map(Row::unnumbered).collect();
                     let (target, result) = match lang {
@@ -723,9 +705,6 @@ enum RangeScan {
     Selected,
     /// Keep every line: an outline needs the symbols around the range
     Whole,
-    /// Keep every line to the end of the range, or as far as a comment there goes on: its
-    /// end tells whether it is one
-    Comments(Language, FilterStrength),
     /// Keep the range's lines, and count the file's
     Count,
     /// Keep the range's lines, and fingerprint the whole file
@@ -745,9 +724,7 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
     let mut bytes = Vec::new();
     let (mut file_bytes, mut newlines) = (0usize, 0usize);
     let (mut binary, mut mid_line) = (false, false);
-    // How many lines to keep before asking whether a comment goes on
-    let mut enough = end;
-    let total_lines = 'read: loop {
+    let total_lines = loop {
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -764,24 +741,13 @@ fn scan_range(mut reader: impl BufRead, range: LineRange, scan: RangeScan) -> io
         if binary {
             break None;
         }
-        let whole = matches!(scan, RangeScan::Whole | RangeScan::Comments(..));
+        let whole = matches!(scan, RangeScan::Whole);
         for piece in chunk.split_inclusive(|&b| b == b'\n') {
             if whole || (range.start..=end).contains(&(newlines + 1)) {
                 bytes.extend_from_slice(piece);
             }
             mid_line = !piece.ends_with(b"\n");
             newlines += usize::from(!mid_line);
-            if newlines >= enough
-                && let RangeScan::Comments(lang, strength) = scan
-            {
-                let text = String::from_utf8_lossy(&bytes);
-                let lines = split_lines_preserving_cr(&text);
-                if !filter::comment_goes_on(&strip_cr_lines(&lines), end, lang, strength) {
-                    break 'read None;
-                }
-                // Twice as many each time, so all of them are read about twice at most
-                enough = enough.saturating_mul(2);
-            }
         }
         let used = chunk.len();
         file_bytes += used;
@@ -1437,9 +1403,9 @@ fn run_symbol_read(
         let s_idx = start.saturating_sub(1).min(total_lines);
         let e_idx = end.min(total_lines);
         if idx > 0 {
-            rows.push(Row::note(String::new(), None));
+            rows.push(Row::note(String::new()));
         }
-        rows.push(Row::note(format!("[L{start}-L{end}]"), None));
+        rows.push(Row::note(format!("[L{start}-L{end}]")));
         let slice = &all_lines[s_idx..e_idx];
         rows.extend(format_raw(slice, start, opts.line_numbers));
     }
@@ -1482,24 +1448,11 @@ fn path_argument(path: &str) -> String {
     crate::git_cmd::quote_argument(path)
 }
 
-/// What tells the comments of a range apart, which takes the file from its start.
-fn comment_filter(path: &str, opts: &ReadOptions) -> Option<(Language, FilterStrength)> {
-    let strength = match opts.mode {
-        ReadMode::Minimal => FilterStrength::Minimal,
-        ReadMode::Aggressive => FilterStrength::Aggressive,
-        _ => return None,
-    };
-    let lang = Language::detect(path, opts.lang_override.as_deref());
-    (lang.comment_style() != CommentStyle::None).then_some((lang, strength))
-}
-
 /// A line of output before the limits asked for.
 struct Row {
     text: String,
     /// The lines of the file it stands for, if they are known
     lines: Option<(usize, usize)>,
-    /// How many of those were left out without a line of their own to say so
-    gaps: usize,
     /// Characters already left out at the end of the text
     cut: usize,
     /// How many equal lines in a row it stands for
@@ -1529,16 +1482,14 @@ impl Row {
         Self {
             text,
             lines: None,
-            gaps: 0,
             cut: 0,
             times: 1,
             kind: RowKind::Text,
         }
     }
 
-    fn note(text: String, lines: Option<(usize, usize)>) -> Self {
+    fn note(text: String) -> Self {
         Self {
-            lines,
             kind: RowKind::Note,
             ..Self::unnumbered(text)
         }
@@ -1574,11 +1525,6 @@ impl Row {
     }
 }
 
-fn gaps_notice(rows: &[Row]) -> Option<String> {
-    let gaps: usize = rows.iter().map(|row| row.gaps).sum();
-    (gaps > 0).then(|| format!("[trm: short-gap omissions: {gaps}]"))
-}
-
 /// The size of the output if no limit applies.
 fn printed_bytes(rows: &[Row]) -> usize {
     let marks = |row: &Row| match (row.cut, row.times) {
@@ -1592,8 +1538,7 @@ fn printed_bytes(rows: &[Row]) -> usize {
             bare.print(None).len()
         }
     };
-    let text: usize = rows.iter().map(|row| row.text.len() + marks(row) + 1).sum();
-    text + gaps_notice(rows).map_or(0, |notice| notice.len() + 1)
+    rows.iter().map(|row| row.text.len() + marks(row) + 1).sum()
 }
 
 /// The output within `--max-chars` and `--max-lines`, which say what they leave out.
@@ -1611,10 +1556,8 @@ fn limited(mut rows: Vec<Row>, opts: &ReadOptions, limit_chars: bool) -> Vec<Str
         _ => None,
     };
     let max_chars = opts.max_chars.filter(|_| limit_chars);
-    let gaps = gaps_notice(&rows);
     let mut out: Vec<String> = rows.into_iter().map(|row| row.print(max_chars)).collect();
     out.extend(cut);
-    out.extend(gaps);
     out.extend(footers.into_iter().map(|row| row.text));
     out
 }
@@ -1782,23 +1725,6 @@ fn strip_cr_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// Gives whole lines their CR back, which the filter reads them without. `lines` are the
-/// file's from line `first` on.
-fn restore_cr(items: &mut [FilteredItem], lines: &[&str], first: usize) {
-    for item in items {
-        if let FilteredItem::Line {
-            num,
-            text,
-            cut: 0,
-            times: 1,
-        } = item
-            && lines[*num - first].ends_with('\r')
-        {
-            text.push('\r');
-        }
-    }
-}
-
 fn read_input(path: &str) -> Result<Vec<u8>, String> {
     if path == "-" {
         let mut buf = Vec::new();
@@ -1829,87 +1755,31 @@ fn format_raw(lines: &[&str], start_line: usize, line_numbers: bool) -> Vec<Row>
         .collect()
 }
 
-/// `shown` holds the lines that `items` were read from.
-fn format_filtered(
-    items: Vec<FilteredItem>,
-    shown: std::ops::Range<usize>,
+fn format_shortened(
+    lines: &[&str],
+    start_line: usize,
+    lang: Language,
     line_numbers: bool,
 ) -> Vec<Row> {
-    let max_num = items
-        .iter()
-        .map(|it| match it {
-            FilteredItem::Line { num, .. } => *num,
-            FilteredItem::Omitted { end, .. } => *end,
-        })
-        .max()
-        .unwrap_or(1);
-    let width = digit_width(max_num).max(2);
-    let pad = " ".repeat(width);
-
-    let mut rows: Vec<Row> = Vec::with_capacity(items.len());
-    // Lines left out before the first row
-    let mut leading = 0;
-    for item in items {
-        rows.push(match item {
-            FilteredItem::Line {
-                num,
-                text,
-                cut,
-                times,
-            } => {
-                let text = match (line_numbers, text.is_empty()) {
-                    (true, true) => format!("{num:>width$}|"),
-                    (true, false) => format!("{num:>width$}| {text}"),
-                    (false, _) => text,
-                };
-                Row {
-                    cut,
-                    times,
-                    ..Row::of_line(text, num)
-                }
-            }
-            FilteredItem::Omitted { start, end } => {
-                let count = end - start + 1;
-                if count < 3 {
-                    match rows.last_mut() {
-                        Some(row) => row.gaps += count,
-                        None => leading += count,
-                    }
-                    continue;
-                }
-                let notice = format!("… ({count} lines omitted: L{start}-L{end})");
-                let text = if line_numbers {
-                    format!("{pad}| {notice}")
-                } else {
-                    notice
-                };
-                Row::note(text, Some((start, end)))
-            }
-        });
-    }
-    match rows.first_mut() {
-        Some(row) => row.gaps += leading,
-        None if leading > 0 => {
-            let count = Row {
-                gaps: leading,
-                ..Row::footer(String::new())
+    let width = digit_width(start_line + lines.len().saturating_sub(1)).max(2);
+    filter::shorten_lines(lines, start_line, lang)
+        .into_iter()
+        .map(|line| {
+            let num = line.num;
+            let text = if line_numbers {
+                format!("{num:>width$}| {}", line.text)
+            } else {
+                line.text
             };
-            return gaps_notice(&[count]).map(Row::footer).into_iter().collect();
-        }
-        None => {}
-    }
-    // Each row stands for the lines up to the next one, so that a cut names them all
-    let mut next = shown.end;
-    for row in rows.iter_mut().rev() {
-        if let Some((first, last)) = &mut row.lines {
-            *last = next - 1;
-            next = *first;
-        }
-    }
-    if let Some((first, _)) = rows.first_mut().and_then(|row| row.lines.as_mut()) {
-        *first = shown.start;
-    }
-    rows
+            Row {
+                text,
+                lines: Some((num, num + line.times - 1)),
+                cut: line.cut,
+                times: line.times,
+                kind: RowKind::Text,
+            }
+        })
+        .collect()
 }
 
 fn digit_width(n: usize) -> usize {
@@ -1950,105 +1820,6 @@ mod tests {
         let input = scan_range(Cursor::new(data), range, RangeScan::Whole).unwrap();
         assert_eq!(input.total_lines, Some(3));
         assert_eq!(input.bytes, data);
-    }
-
-    /// A range is filtered as in the whole file, though reading stops as soon as it can.
-    #[test]
-    fn a_filtered_range_reads_on_only_while_a_comment_does() {
-        use FilterStrength::{Aggressive, Minimal};
-
-        struct Unread;
-        impl Read for Unread {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("read on"))
-            }
-        }
-        let scan = |reader: &mut dyn BufRead, end, lang, strength| {
-            let range = LineRange {
-                start: 1,
-                end: Some(end),
-            };
-            scan_range(reader, range, RangeScan::Comments(lang, strength))
-        };
-        // Nothing after the range is asked for
-        for (lang, strength, text) in [
-            (Language::Rust, Minimal, "a(); // x\n/* y */\n// z\n"),
-            (Language::Python, Minimal, "x = \"\"\"\n# text\n# text\n"),
-            (Language::Shell, Aggressive, "cat <<E\n# text\n# text\n"),
-            (Language::JavaScript, Minimal, "a();\n// z\nb();\n"),
-            // Read as a comment by one kind of SQL only: nothing is left out from there on
-            (Language::Sql, Minimal, "/* a\n/* b */\nselect 1;\n"),
-        ] {
-            let mut reader = BufReader::new(Cursor::new(text).chain(Unread));
-            let input = scan(&mut reader, 3, lang, strength).expect(text);
-            assert_eq!(input.bytes, text.as_bytes());
-            assert_eq!(input.total_lines, None);
-        }
-        // Read on to line 6 for the first comment, and no further for the one there
-        for (lang, strength, text) in [
-            (
-                Language::Rust,
-                Minimal,
-                "a();\nb();\n/* c\n*/\nd();\n/* e\n",
-            ),
-            (
-                Language::JavaScript,
-                Minimal,
-                "a();\nb();\n// c\nd();\ne();\n// f\n",
-            ),
-            (
-                Language::Python,
-                Aggressive,
-                "a()\nb()\n\"\"\"c\n\"\"\"\nd()\n'''e\n",
-            ),
-        ] {
-            let mut reader = BufReader::new(Cursor::new(text).chain(Unread));
-            let input = scan(&mut reader, 3, lang, strength).expect(text);
-            assert_eq!(input.bytes, text.as_bytes());
-        }
-        for (lang, text) in [
-            (
-                Language::Rust,
-                "/* a\n b\n*/ x();\ny(); /* c\n\n d */\n/*\n e\n*/\n// f\nz();\n/* g\n h\n i",
-            ),
-            (
-                Language::TypeScript,
-                "<p>\n// a\n</p>\n  x();\n// b\n\n// c\n</p>\n// d\ny();\n/* e\n// f\n*/\n</b>\n// g",
-            ),
-            (
-                Language::TypeScript,
-                "const a = <p>\n  1 // a\n  {b.map((c) => (\n    <i>c</i>\n  ))}\n  // d\n  e,\n  /* f */\n  <b/>\n</p>;\n// g",
-            ),
-            (
-                Language::Go,
-                "a()\n// b\n\n/*\n c\n\n d\n*/\nimport \"C\"\n// e\n// f\n\"C\"\n// g",
-            ),
-            (
-                Language::Python,
-                "x = f\"\"\"{g(\"\"\"#a\n# b\n\"\"\")}\n# c\n\"\"\"\n# d\ny = f(\n\"\"\"e\"\"\"\n# f\ndef h():\n  \"\"\"i\"\"\"",
-            ),
-            (
-                Language::Python,
-                "def f():\n    \"\"\"a\n    # b\n\n    c\"\"\"\n    x = 1 # d\n    '''e\n    f''' + g\n# h\n'''i\nj",
-            ),
-            (
-                Language::Sql,
-                "-- a\nselect 1; /* b\n c\n*/\n/* d\n*/ select '\n-- e\n';\n/* f\n g",
-            ),
-        ] {
-            let all: Vec<&str> = text.lines().collect();
-            for strength in [Minimal, Aggressive] {
-                for end in 1..=all.len() {
-                    let mut reader = BufReader::with_capacity(5, Cursor::new(text));
-                    let input = scan(&mut reader, end, lang, strength).unwrap();
-                    let read = String::from_utf8(input.bytes).unwrap();
-                    let some: Vec<&str> = read.lines().collect();
-                    let shown =
-                        |lines: &[&str]| filter::filter_lines(lines, 1, 1..end + 1, lang, strength);
-                    assert_eq!(shown(&some), shown(&all), "{lang:?} {strength:?} 1-{end}");
-                }
-            }
-        }
     }
 
     #[test]

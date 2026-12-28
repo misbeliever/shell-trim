@@ -14,7 +14,7 @@ pub enum Status {
     Paused(String),
 }
 
-// Non-doc comment that minimal mode removes.
+// Plain comment.
 pub struct Registry<'a> {
     items: HashMap<&'a str, String>,
 }

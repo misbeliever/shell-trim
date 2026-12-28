@@ -1,58 +1,6 @@
 use super::*;
 
 #[test]
-fn swift_nested_comments_and_strings_preserved() {
-    let dir = temp_dir("swift_comments");
-    let file = dir.join("Sample.swift");
-    let src = r#"import Foundation
-
-/// Doc comment that must stay in minimal mode.
-// Regular comment to strip
-/* Outer comment
-   /* Nested comment */
-   still inside outer comment
-*/
-// MARK: - Networking
-struct Client {
-    let url = "https://example.com/api/*not-a-comment*/"
-    // inline comment
-    func fetch() -> String {
-        return "ok // not a comment"
-    }
-}
-"#;
-    fs::write(&file, src).unwrap();
-
-    let out = trm_command()
-        .args(["read", file.to_str().unwrap(), "--minimal", "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-
-    assert!(stdout.contains("/// Doc comment that must stay in minimal mode."));
-    assert!(stdout.contains("// MARK: - Networking"));
-    assert!(stdout.contains("https://example.com/api/*not-a-comment*/"));
-    assert!(stdout.contains("return \"ok // not a comment\""));
-    assert!(!stdout.contains("Regular comment to strip"));
-    assert!(!stdout.contains("Nested comment"));
-    assert!(!stdout.contains("inline comment"));
-
-    // Aggressive strips doc comments and MARK too
-    let agg = trm_command()
-        .args(["read", file.to_str().unwrap(), "--aggressive", "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(agg.status.success());
-    let agg_out = String::from_utf8(agg.stdout).unwrap();
-    assert!(!agg_out.contains("/// Doc comment"));
-    assert!(!agg_out.contains("MARK:"));
-    assert!(agg_out.contains("https://example.com/api/*not-a-comment*/"));
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn swift_outline_extracts_types_marks_and_line_ranges() {
     let dir = temp_dir("swift_outline");
     let file = dir.join("BigView.swift");
@@ -270,143 +218,21 @@ fn outline_of_a_range_uses_file_line_numbers_and_whole_symbols() {
 }
 
 #[test]
-fn sql_reads_keep_strings_and_quoted_names_whole() {
-    let dir = temp_dir("sql_strings");
-    let file = dir.join("mid.sql");
-    let keep = [
-        r#"INSERT INTO "audit--log" (msg) VALUES (1);"#,
-        "SELECT $$ -- inside dollar quote $$;",
-        "INSERT INTO docs VALUES ('Release notes",
-        "-- breaking: drop v1 API",
-        "-- fixed: login bug",
-        "');",
-        "COMMENT ON TABLE imports IS 'Loads files",
-        "matching data/*.csv from the bucket';",
-    ];
-    let mut src = String::from("-- DROP: a header long enough to be worth a notice\n");
-    for line in keep {
-        src.push_str(line);
-        src.push('\n');
-    }
-    for i in 0..100 {
-        src.push_str(&format!("SELECT {i}; -- note {i}\n"));
-    }
-    fs::write(&file, &src).unwrap();
-
-    let out = trm_command()
-        .args(["read", file.to_str().unwrap(), "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let expected: String = keep.iter().map(|line| format!("{line}\n")).collect();
-    assert!(stdout.starts_with(&expected), "{stdout}");
-    assert!(stdout.contains("SELECT 99; -- note 99\n"), "{stdout}");
-    assert!(!stdout.contains("DROP"), "{stdout}");
-    assert!(!stdout.contains("lines omitted"), "{stdout}");
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn sql_dumps_keep_every_statement() {
-    let dir = temp_dir("sql_dumps");
-    let read = |name: &str, src: &str| {
-        let file = dir.join(name);
-        fs::write(&file, src).unwrap();
-        let out = trm_command()
-            .args(["read", file.to_str().unwrap(), "--no-stats"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let statements: String = (0..90)
-        .map(|i| format!("-- index {i}\nCREATE INDEX i{i} ON t (c{i});\n"))
-        .collect();
-    // A quote in pg_dump row data, then a `/*` inside a string
-    let pg = format!(
-        "COPY public.people (id, name) FROM stdin;\n1\tSean O'Brien\n\\.\n\
-         ALTER TABLE routes ADD CONSTRAINT c CHECK ((path <> '/admin/*'::text));\n\
-         {statements}GRANT SELECT ON t TO r;\n"
-    );
-    // An apostrophe in a MySQL `#` comment
-    let mysql = format!(
-        "# Don't run this on production\nINSERT INTO imports VALUES (1, 'data/*.csv');\n\
-         {statements}GRANT SELECT ON t TO r;\n"
-    );
-    // A PostgreSQL array, then a `/*` inside a string
-    let arrays = format!(
-        "INSERT INTO grids VALUES (ARRAY[[1,2],[3,4]]);\n\
-         UPDATE u SET s = regexp_replace(n, '[^a-z0-9]+', '-', 'g');\n\
-         INSERT INTO imports VALUES ('data/*.csv');\n{statements}GRANT SELECT ON t TO r;\n"
-    );
-    for (name, src) in [
-        ("pg.sql", &pg),
-        ("mysql.sql", &mysql),
-        ("arrays.sql", &arrays),
-    ] {
-        let out = read(name, src);
-        for i in 0..90 {
-            assert!(
-                out.contains(&format!("CREATE INDEX i{i} ON t (c{i});\n")),
-                "{name} {i}:\n{out}"
-            );
-        }
-        assert!(out.contains("GRANT SELECT ON t TO r;"), "{name}:\n{out}");
-        assert!(!out.contains("lines omitted"), "{name}:\n{out}");
-    }
-    assert!(read("pg.sql", &pg).contains("1\tSean O'Brien\n"));
-    // Comments are still cut where both readings agree
-    assert!(!read("arrays.sql", &arrays).contains("-- index"));
-
-    let mut q = String::from("SELECT q'«déjà vu»' FROM dual;\n");
-    q.push_str(&statements);
-    assert!(read("q.sql", &q).starts_with("SELECT q'«déjà vu»' FROM dual;\n"));
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn python_comments_docstrings_and_outline() {
+fn python_outline_counts_imports() {
     let dir = temp_dir("py_test");
     let file = dir.join("worker.py");
     let src = r#"#!/usr/bin/env python3
 import os
 from pathlib import Path
 
-# strip me
 class Runner:
-    """Keeps docstring in minimal, strips in aggressive."""
+    """Runs."""
 
     def run(self, url: str = "http://x/#frag"):
         # inner comment
         return url
 "#;
     fs::write(&file, src).unwrap();
-
-    let min = trm_command()
-        .args(["read", file.to_str().unwrap(), "--minimal", "--no-stats"])
-        .output()
-        .unwrap();
-    let min_s = String::from_utf8(min.stdout).unwrap();
-    assert!(min_s.contains("#!/usr/bin/env python3"));
-    assert!(min_s.contains("Keeps docstring in minimal"));
-    assert!(min_s.contains("http://x/#frag"));
-    assert!(!min_s.contains("# strip me"));
-    assert!(!min_s.contains("# inner comment"));
-
-    let agg = trm_command()
-        .args(["read", file.to_str().unwrap(), "--aggressive", "--no-stats"])
-        .output()
-        .unwrap();
-    let agg_s = String::from_utf8(agg.stdout).unwrap();
-    assert!(!agg_s.contains("Keeps docstring"));
-    assert!(agg_s.contains("http://x/#frag"));
 
     let outline = trm_command()
         .args(["read", file.to_str().unwrap(), "--outline", "--no-stats"])
@@ -576,27 +402,6 @@ fn quoted_home_path_expands_in_read_command() {
 }
 
 #[test]
-fn filtered_read_announces_a_single_removed_comment() {
-    let dir = temp_dir("short_filter_gap");
-    let comment = format!("// {}\n", "explanatory text ".repeat(20));
-    fs::write(
-        dir.join("f.rs"),
-        format!("fn first() {{}}\n{comment}fn second() {{}}\n"),
-    )
-    .unwrap();
-    let out = trm_command()
-        .args(["read", "--minimal", "f.rs"])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("short-gap omissions: 1"), "{text}");
-    assert!(!text.contains("explanatory text"), "{text}");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn symbol_jump_and_multi_file_read_work() {
     let dir = temp_dir("sym_multi");
     let f1 = dir.join("Alpha.swift");
@@ -637,64 +442,6 @@ fn symbol_jump_and_multi_file_read_work() {
     assert!(ms.contains("Beta.swift <=="), "got: {ms}");
     assert!(ms.contains("import Foundation"));
     assert!(ms.contains("let beta = 99"));
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn raw_strings_and_js_regex_literals_survive_comment_stripping() {
-    let dir = temp_dir("lexer_edges");
-
-    // Swift raw string #"..."# containing // and /*
-    let swift_file = dir.join("Raw.swift");
-    fs::write(
-        &swift_file,
-        "// strip me: this ordinary comment makes filtering worthwhile even with the omission notice\nlet a = #\"keep // and /* inside raw */\"#\nlet b = 2 // trailing\n",
-    )
-    .unwrap();
-    let sw = trm_command()
-        .args([
-            "read",
-            swift_file.to_str().unwrap(),
-            "--minimal",
-            "--no-stats",
-        ])
-        .output()
-        .unwrap();
-    let sw_s = String::from_utf8(sw.stdout).unwrap();
-    assert!(sw_s.contains("keep // and /* inside raw */"), "got: {sw_s}");
-    assert!(!sw_s.contains("strip me"));
-    assert!(sw_s.contains("let b = 2 // trailing\n"));
-
-    // Rust raw string r#"..."# containing // and /*
-    let rs_file = dir.join("raw.rs");
-    fs::write(
-        &rs_file,
-        "// drop this ordinary comment to leave space for the omission notice\nconst S: &str = r#\"http://x /* keep */\"#;\n",
-    )
-    .unwrap();
-    let rs = trm_command()
-        .args(["read", rs_file.to_str().unwrap(), "--minimal", "--no-stats"])
-        .output()
-        .unwrap();
-    let rs_s = String::from_utf8(rs.stdout).unwrap();
-    assert!(rs_s.contains("http://x /* keep */"), "got: {rs_s}");
-    assert!(!rs_s.contains("// drop"));
-
-    // JS regex literal containing // and /* inside character class
-    let js_file = dir.join("re.js");
-    fs::write(
-        &js_file,
-        "// comment long enough for filtering to save space even with the omission notice\nconst re = /https?:\\/\\/[a-z/*]+/gi; // inline\n",
-    )
-    .unwrap();
-    let js = trm_command()
-        .args(["read", js_file.to_str().unwrap(), "--minimal", "--no-stats"])
-        .output()
-        .unwrap();
-    let js_s = String::from_utf8(js.stdout).unwrap();
-    assert!(js_s.contains("/https?:\\/\\/[a-z/*]+/gi;"), "got: {js_s}");
-    assert!(js_s.contains("gi; // inline\n"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1480,16 +1227,14 @@ fn auto_yaml_with_too_few_outline_entries_does_not_count_as_outline() {
         String::from_utf8_lossy(&read.stderr)
     );
     let events = fs::read_to_string(log).unwrap();
-    // Minimal keeps every line of the scalar, so the file is printed as it is
+    // Nothing in it can be shortened, so the file is printed as it is
     assert!(events.contains("\"eff_mode\":\"raw\""), "{events}");
     assert!(!events.contains("\"eff_mode\":\"outline\""), "{events}");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn auto_read_prints_the_file_when_minimal_would_not_be_smaller() {
-    // Too long for raw and without symbols to outline, so auto mode tries minimal, whose
-    // note for one dropped blank line is longer than the line
+fn auto_read_prints_a_long_file_without_symbols_as_it_is() {
     let dir = temp_dir("minimal_fallback_never_expands");
     let file = dir.join("consts.py");
     let mut lines: Vec<String> = (0..300).map(|i| format!("value_{i} = {i}")).collect();
@@ -2338,39 +2083,6 @@ fn lines_already_shown_are_never_left_out_of_a_pipe() {
 }
 
 #[test]
-fn ruby_perl_and_env_lines_are_never_cut_at_a_hash() {
-    // trm has no lexer for these: `#` can be inside `qw()`, `%w[]`, a regex or a value
-    let dir = temp_dir("hash_without_lexer");
-    let cases = [
-        ("big.pl", "my @tags = qw(alpha #beta gamma);"),
-        ("big.rb", "WORDS = %w[alpha #beta gamma]"),
-        ("re.rb", "tag = s =~ / #(\\w+)/ ? $1 : nil"),
-        ("Gemfile", "gem 'rails', git: 'https://x/#main' # pin"),
-        ("app.env", "PASSWORD=pa ss #word"),
-        ("site.conf", "match ^/a #b;"),
-        ("loop.rb", "  puts\n  puts\n  puts"),
-    ];
-    for (name, line) in cases {
-        let file = dir.join(name);
-        let body = format!("{line}\nkeep = 1 # c\n");
-        fs::write(&file, &body).unwrap();
-        for mode in ["--minimal", "--aggressive"] {
-            let out = trm_command()
-                .arg("read")
-                .arg(&file)
-                .arg(mode)
-                .output()
-                .unwrap();
-            let text = String::from_utf8(out.stdout).unwrap();
-            // Three same lines stay three lines: this is code, not a log
-            assert!(text.contains(&format!("{line}\n")), "{name} {mode}: {text}");
-            assert!(text.contains("keep = 1"), "{name} {mode}: {text}");
-        }
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn kotlin_string_templates_hold_code_not_comments() {
     let dir = temp_dir("kotlin_templates");
     let file = dir.join("T.kt");
@@ -2397,22 +2109,6 @@ fn kotlin_string_templates_hold_code_not_comments() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    let minimal = read(&["--minimal"]);
-    assert!(
-        minimal.contains("    val s = \"${a + \"/*\"}\" // why\n"),
-        "{minimal}"
-    );
-    assert!(
-        minimal.contains("    val raw = \"\"\"C:\\path\\\"\"\" // raw\n"),
-        "{minimal}"
-    );
-    for n in 1..=31 {
-        assert!(
-            minimal.contains(&format!("fun g{n}(): Int {{")),
-            "g{n}: {minimal}"
-        );
-    }
-    assert!(!minimal.contains("helper 7"), "{minimal}");
     let outline = read(&["--outline"]);
     assert!(outline.contains("L1-4| fun f(a: String)"), "{outline}");
     assert!(outline.contains("L26-28| fun g6(): Int"), "{outline}");
@@ -2622,101 +2318,93 @@ fn an_unchanged_note_stands_only_for_a_file_the_agent_was_shown() {
 }
 
 #[test]
-fn default_reads_keep_a_comment_beside_code() {
-    let dir = temp_dir("trailing_comments");
-    for (name, line, alone) in [
-        ("a.rs", "let limit = 5; // seconds", "// alone"),
-        (
-            "b.ts",
-            "const wait = 120; /* 2 min */ // not 3",
-            "/* alone */",
-        ),
+fn a_medium_file_of_code_is_shown_whole() {
+    let dir = temp_dir("medium_files");
+    // Whole lines of comments, blank and equal lines, trailing white space
+    let around = |line: &str, comment: &str| {
+        let comments = format!("{comment}\n").repeat(4);
+        format!("{line}\n{comments}\n\n\n{line}  \n").repeat(20)
+    };
+    for (name, line, comment) in [
+        ("a.rs", "let limit = 5; // seconds", "/// alone"),
+        ("b.tsx", "const a = <p>See a // b</p>;", "/* alone */"),
         ("c.py", "x = 1  # must stay 1", "# alone"),
         ("d.sh", "sleep 5 # let it settle", "# alone"),
-        (
-            "e.yml",
-            "- uses: actions/checkout@08c6903 # v5.0.0",
-            "# alone",
-        ),
+        ("e.yml", "- uses: a/b@08c6903 # v5.0.0", "# alone"),
         ("f.toml", "retries = 3 # see the runbook", "# alone"),
-        ("g.sql", "select 1; -- one row", "-- alone"),
+        ("g.sql", "select '/*'; -- one row", "-- alone"),
         ("h.kt", "val a = 1 // unit: ms", "// alone"),
+        ("i.swift", "let a = #/https?://b/#", "/* a /* b */ */"),
+        ("j.go", "var f string", "//go:embed a.txt"),
+        ("k.md", "a line  ", "<!-- alone -->"),
+        ("l.rb", "a = %w[b #c]", "# alone"),
+        ("m.env", "PASSWORD=pa ss #word", "# alone"),
+        ("o.php", "$out[] = 0;", "$out[] = 0;"),
+        ("p.css", "  border: 1px;", "  border: 1px;"),
+        ("q.csv", "ann,5", "ann,5"),
     ] {
-        // Whole lines of comments are what makes this mode worth it, and they are counted
-        let block = format!("{}\n", alone.replace("alone", "a line of its own")).repeat(4);
-        let source = format!("{line}\n{}{block}{line}\n", format!("{line}\n").repeat(99));
-        fs::write(dir.join(name), &source).unwrap();
-        for args in [&["read", name][..], &["read", "--minimal", name]] {
-            let out = trm_command().current_dir(&dir).args(args).output().unwrap();
-            let out = String::from_utf8(out.stdout).unwrap();
-            let expected = source.replace(&block, "… (4 lines omitted: L101-L104)\n");
-            assert_eq!(out, expected, "{name} {args:?}");
+        let source = around(line, comment);
+        for source in [source.replace('\n', "\r\n"), source] {
+            fs::write(dir.join(name), &source).unwrap();
+            for args in [&[][..], &["--minimal"]] {
+                let out = read_output(&dir.join(name), args);
+                assert_eq!(String::from_utf8(out).unwrap(), source, "{name} {args:?}");
+            }
         }
+    }
+    // A line keeps its number in a range
+    let log: String = (1..=100)
+        .map(|i| {
+            if (45..=50).contains(&i) {
+                "same\n".into()
+            } else {
+                format!("n{i}\n")
+            }
+        })
+        .collect();
+    fs::write(dir.join("r.log"), log).unwrap();
+    let out = read_output(&dir.join("r.log"), &["--minimal", "-L", "-r", "43-52"]);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "43| n43\n44| n44\n45| same  [×6]\n51| n51\n52| n52\n"
+    );
+    // In a log, equal lines are merged, and the mark for them ends the line
+    let log = "a\r\n".repeat(50) + &"\r\n".repeat(40) + "b\r\n";
+    fs::write(dir.join("n.log"), log).unwrap();
+    let shown = format!("a  [×50]\n{}b\r\n", "\r\n".repeat(40));
+    for args in [&[][..], &["--minimal"]] {
+        let out = read_output(&dir.join("n.log"), args);
+        assert_eq!(String::from_utf8(out).unwrap(), shown, "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn a_block_comment_beside_code_keeps_both_ends() {
-    let dir = temp_dir("comment_ends");
-    let tail: String = (0..90).map(|i| format!("int v{i};\n")).collect();
-    let block = "/* a comment\n   of its own\n   that is\n   long enough */\n";
-    let run = |name: &str, source: &str, args: &[&str]| {
-        fs::write(dir.join(name), source).unwrap();
-        let mut command = trm_command();
-        command.current_dir(&dir).args(["read", name]).args(args);
-        String::from_utf8(command.output().unwrap().stdout).unwrap()
-    };
-    let omitted = |first: usize| format!("… (4 lines omitted: L{first}-L{})\n", first + 3);
-    for beside in [
-        "int a; /* old value, kept\n          for callers */\n",
-        "/* old value, kept\n\n   for callers */ int a;\n",
-        "int a; /* one\n two\n three */ int b; /* four\n five */\n",
+fn aggressive_reads_say_what_to_use_now() {
+    for args in [
+        &["read", "--aggressive", "a.rs"][..],
+        &["read", "-m", "aggressive", "a.rs"],
+        &["read", "--mode", "agg", "a.rs"],
     ] {
-        for (name, more) in [("u.c", ""), ("u.sql", "select 1;\n")] {
-            let source = format!("{more}{beside}{block}{tail}");
-            let first = more.lines().count() + beside.lines().count() + 1;
-            let expected = source.replace(block, &omitted(first));
-            assert_eq!(run(name, &source, &[]), expected, "{name}");
-        }
+        let out = trm_command().args(args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("no longer leaves out comments"), "{error}");
+        assert!(error.contains("--outline"), "{error}");
     }
-    // What looks like a comment that never ends may be text, and hides nothing
-    for source in [
-        format!("return (\n  <p>\n    Matches src/*.ts files\n  </p>);\n{tail}"),
-        format!("/* never closed\n{tail}"),
-    ] {
-        for args in [&[][..], &["--aggressive"]] {
-            assert!(run("h.tsx", &source, args).ends_with(&tail), "{source:.80}");
-        }
-    }
-    // A cut read still says that lines before the cut are missing
-    let source = format!("// the first line of a comment\n// and the second\n{tail}");
-    let cut = run("n.c", &source, &["--minimal", "-n", "3"]);
-    let lines: Vec<&str> = cut.lines().collect();
-    assert_eq!(lines[..3], ["int v0;", "int v1;", "int v2;"]);
-    assert!(
-        lines[3].starts_with("[trm: truncated 87 more lines (--max-lines 3): L6-L92 "),
-        "{cut}"
-    );
-    assert_eq!(lines[4..], ["[trm: short-gap omissions: 2]"], "{cut}");
-    let all = run("n.c", &source, &["--minimal", "-n", "90"]);
-    assert_eq!(all, format!("{tail}[trm: short-gap omissions: 2]\n"));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_cut_read_names_the_lines_it_leaves_out() {
     let dir = temp_dir("cut_names_lines");
-    let comments = "// one of many\n".repeat(50);
-    let commented = format!(
-        "let a = 1;\n// a comment\nlet b = 2;\n{comments}let c = 3;\n// a comment\nlet d = 4;\n"
-    );
+    let repeated = format!("a = 1\nb = 2\n{}c = 3\nd = 4\n", "one of many\n".repeat(50));
     let functions: String = (0..90)
         .map(|i| format!("function f{i}() {{\n  return {i};\n}}\n"))
         .collect();
     let numbers: String = (1..=90).map(|i| format!("let v{i} = {i};\n")).collect();
     for (name, text) in [
-        ("c.ts", &commented),
+        ("r.log", &repeated),
         ("f.ts", &functions),
         ("n.ts", &numbers),
     ] {
@@ -2727,22 +2415,18 @@ fn a_cut_read_names_the_lines_it_leaves_out() {
         command.current_dir(&dir).arg("read").args(args.split(' '));
         String::from_utf8(command.output().unwrap().stdout).unwrap()
     };
-    let gaps = |n: usize| format!("[trm: short-gap omissions: {n}]\n");
-    let a_b = "let a = 1;\nlet b = 2;\n";
+    let a_b = "a = 1\nb = 2\n";
     let left = |n: usize, cap: usize, first: usize, last: usize| {
         format!(
             "[trm: truncated {n} more lines (--max-lines {cap}): L{first}-L{last} — use -r {first}-{last}]\n"
         )
     };
-    let omitted = "… (50 lines omitted: L4-L53)\n";
     for (args, expected) in [
-        // One row of the output can stand for many lines, and only shown gaps are counted
-        ("c.ts --minimal -n 2", format!("{a_b}{}{}", left(53, 2, 4, 56), gaps(1))),
-        ("c.ts --minimal -n 3", format!("{a_b}{omitted}{}{}", left(3, 3, 54, 56), gaps(1))),
-        ("c.ts --minimal -n 0", left(56, 0, 1, 56)),
-        ("c.ts --minimal -n 5", format!("{a_b}{omitted}let c = 3;\nlet d = 4;\n{}", gaps(2))),
-        // A notice is not text to shorten
-        ("c.ts --minimal -c 10", format!("{a_b}{omitted}let c = 3;\nlet d = 4;\n{}", gaps(2))),
+        // One row of the output can stand for many lines
+        ("r.log --minimal -n 2", format!("{a_b}{}", left(52, 2, 3, 54))),
+        ("r.log --minimal -n 3", format!("{a_b}one of many  [×50]\n{}", left(2, 3, 53, 54))),
+        ("r.log --minimal -n 0", left(54, 0, 1, 54)),
+        ("r.log --minimal -n 5", format!("{a_b}one of many  [×50]\nc = 3\nd = 4\n")),
         ("n.ts -n 2", format!("let v1 = 1;\nlet v2 = 2;\n{}", left(88, 2, 3, 90))),
         ("n.ts -r 10-40 -n 1", format!("let v10 = 10;\n{}", left(30, 1, 11, 40))),
         ("n.ts --head 30 -n 1", format!("let v1 = 1;\n{}", left(29, 1, 2, 30))),
@@ -2835,68 +2519,6 @@ fn a_cut_read_names_the_lines_it_leaves_out() {
         "{outline}"
     );
     assert_eq!(lines.len(), 5);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_filtered_range_shows_what_the_whole_read_shows() {
-    let dir = temp_dir("filtered_range");
-    let files = [
-        (
-            "a.sh",
-            "cat > a.c <<EOF\n#include <a.h>\n#include <b.h>\n#include <c.h>\n#define A\nint a;\nEOF\n# a comment\necho\n",
-        ),
-        (
-            "a.py",
-            "\"\"\"Usage\n# not\n# a\n# comment\n\"\"\"\n# a comment\nx = 1\n\n\n\ny = 2\n",
-        ),
-        (
-            "a.toml",
-            "a = \"\"\"\n# not\n# a\n# comment\n\"\"\"\n# a comment\nb = 1\n",
-        ),
-        (
-            "a.c",
-            "/* a\nlong\nand\nlonger\ncomment */\nint a;\n// a comment\nint b;\n",
-        ),
-        (
-            "a.sql",
-            "select '\n-- not\n-- a\n-- comment\n';\n-- a comment\nselect 1;\n",
-        ),
-    ];
-    for (name, text) in files {
-        fs::write(dir.join(name), text).unwrap();
-        let count = text.lines().count();
-        let numbered = |args: &[&str]| -> Vec<String> {
-            let mut command = trm_command();
-            command
-                .current_dir(&dir)
-                .args(["read", name, "--minimal", "-L"])
-                .args(args);
-            let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
-            out.lines()
-                .filter(|line| line.contains("| ") && !line.contains("| …"))
-                .map(|line| line.trim_start().to_string())
-                .collect()
-        };
-        let whole = numbered(&[]);
-        for first in 1..=count {
-            for last in first..=count {
-                let expected: Vec<&String> = whole
-                    .iter()
-                    .filter(|line| {
-                        let at: usize = line.split_once('|').unwrap().0.parse().unwrap();
-                        (first..=last).contains(&at)
-                    })
-                    .collect();
-                let range = format!("{first}-{last}");
-                assert_eq!(
-                    numbered(&["-r", &range]).iter().collect::<Vec<_>>(),
-                    expected,
-                    "{name} {range}"
-                );
-            }
-        }
-    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3018,116 +2640,6 @@ fn read_takes_all_as_the_whole_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The lines a filtered read shows of a file, with their numbers.
-fn shown_lines(dir: &std::path::Path, name: &str, args: &[&str]) -> Vec<(usize, String)> {
-    let mut command = trm_command();
-    command.current_dir(dir).args(["read", name, "-L"]);
-    let out = command.args(args).output().unwrap();
-    let out = String::from_utf8(out.stdout).unwrap();
-    out.split('\n')
-        .filter_map(|row| {
-            let (num, text) = row.split_once('|')?;
-            let text = text.strip_prefix(' ').unwrap_or(text);
-            Some((num.trim().parse().ok()?, text.to_string()))
-        })
-        .collect()
-}
-
-/// Only comments are cut: `DROP` stands in every line or end of a line that is one, and the
-/// rest is shown as the file has it.
-fn assert_only_drops_are_cut(cases: &[(&str, &str)]) {
-    let dir = temp_dir("only_comments_are_cut");
-    for (name, text) in cases {
-        fs::write(dir.join(name), text).unwrap();
-        for mode in ["--minimal", "--aggressive"] {
-            let expected: Vec<(usize, String)> = (1..)
-                .zip(text.lines())
-                .filter_map(|(num, line)| {
-                    let Some((code, _)) = line.split_once("DROP") else {
-                        // An aggressive read also leaves out blank lines, of which there
-                        // are none here
-                        return Some((num, line.to_string()));
-                    };
-                    let code = code.trim_end().trim_end_matches(['#', '/']);
-                    let shown = if mode == "--minimal" { line } else { code };
-                    (!code.trim().is_empty()).then(|| (num, shown.trim_end().to_string()))
-                })
-                .collect();
-            assert_eq!(shown_lines(&dir, name, &[mode]), expected, "{name} {mode}");
-        }
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn shell_strings_in_commands_in_strings_are_read_as_the_shell_does() {
-    assert_only_drops_are_cut(&[
-        (
-            "a.sh",
-            "msg=\"$(echo \"it's here\")\" # DROP\necho a\nprintf '\n#include <a.h>\n#include <b.h>\n#include <c.h>\n' > a.c\n# DROP\n",
-        ),
-        (
-            "b.sh",
-            "v=\"$(node -e \"\n# text\n# text\n# text\n\")\"\n# DROP\nx=\"$(echo \"a # b\")\" # DROP\ny=\"`echo \"q # r\"`\" # DROP\n",
-        ),
-        // In `${…}` nothing is a comment, and a quote may be text or not
-        (
-            "c.sh",
-            "line=${line%% #*} # DROP\nw=${s/ # /x}\ne=\"${e%$'\\n'}\" # DROP\nd=\"${d:-'a b'}\" # DROP\nn=\"$(f \"$(g \"${h:-\"i # j\"}\")\")\" # DROP\n",
-        ),
-        ("d.sh", "# DROP\nx=\"${x:-'}'}\"\n# kept: shells differ\n"),
-        ("e.sh", "# DROP\nx=`echo a # b`\n# kept: a comment or not\n"),
-        (
-            "f.sh",
-            "# DROP\nx=\"$(case a in a) echo \"#\";; esac)\"\n# kept\n",
-        ),
-        // Patterns in zsh, and a comment that opens nothing in bash
-        (
-            "g.zsh",
-            "if [[ -n $a/.zcompdump(#qN.mh+24) ]]; then # kept\n  compinit # DROP\nfi\n[[ $a = (b|c)#d ]]\n# DROP\n",
-        ),
-        ("h.sh", "f() {(# it's kept\n  g\n)}\n# kept\n"),
-        ("i.fish", "echo 'it\\'s # x'\n# kept\n"),
-        // How the file is read, but only at its top
-        (
-            "Dockerfile",
-            "# syntax=docker/dockerfile:1\n# escape=`\n# DROP\nFROM a\n# DROP escape=x\n",
-        ),
-    ]);
-}
-
-#[test]
-fn hash_signs_in_toml_and_python_strings_are_no_comments() {
-    assert_only_drops_are_cut(&[
-        (
-            "a.toml",
-            "a = ['C:\\', '#x'] # DROP\nb = 'C:\\' # DROP\nc = \"\\\"#\" # DROP\n",
-        ),
-        (
-            "a.py",
-            "x = f\"{\n  a # kept\n} # items\"\ny = 1  # DROP\nz = f\"\"\"{g(\"\"\"#a\n# b\n\"\"\")}\n# c\n\"\"\"\n# DROP\n",
-        ),
-    ]);
-}
-
-#[test]
-fn slashes_in_regexes_and_jsx_text_are_no_comments() {
-    assert_only_drops_are_cut(&[
-        (
-            "a.swift",
-            "let a = #/https?://\\S+/#.firstMatch(in: s) // DROP\nlet b = #/\n  a // b\n  \"\n/#\n// DROP\nlet c = !/\\/*\"/ // DROP\nlet d = a / b / c // DROP\nlet e = f(/A.b) + g(/B.c) // DROP\n",
-        ),
-        (
-            "a.js",
-            "if (a) b();\nelse /`/.test(s) && c(); // DROP\nconst t = `\n// 1\n// 2\n`;\nd = x > /`/.exec(y); // DROP\nexport default /`/; // DROP\n",
-        ),
-        (
-            "b.jsx",
-            "const a = <p>See a // b and c</p>;\nconst u = <p>path /* not a comment */ here</p>;\nconst v = <p>\n  1 // 2 items\n  {items.map((i) => (\n    <b>{i}</b>\n  ))}\n  /* text */\n  <i>a</i>\n  // text\n</p>;\nconst w = 1; // DROP\nf();\n// DROP\nconst x = a < b; // DROP\n",
-        ),
-    ]);
-}
-
 #[test]
 fn swift_and_js_regexes_hide_no_declarations() {
     let dir = temp_dir("regex_outline");
@@ -3157,30 +2669,9 @@ fn swift_and_js_regexes_hide_no_declarations() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// What a minimal read shows can be searched for in the file, and what it does not show is
-/// counted.
 #[test]
-fn shown_lines_keep_their_white_space_and_all_others_are_counted() {
-    let dir = temp_dir("white_space");
-    let markdown: String = (0..40).map(|i| format!("Line {i}  \nnext\n\n")).collect();
-    let comments = "// a comment of its own\r\n".repeat(3);
-    let crlf = format!("fn a() {{}}\r\n{comments}let x = 1;  \r\n\r\n");
-    let run = |name: &str, args: &[&str]| {
-        let mut command = trm_command();
-        command.current_dir(&dir).args(["read", name]).args(args);
-        String::from_utf8(command.output().unwrap().stdout).unwrap()
-    };
-    fs::write(dir.join("a.md"), &markdown).unwrap();
-    assert_eq!(run("a.md", &[]), markdown);
-    fs::write(dir.join("a.rs"), crlf.repeat(20)).unwrap();
-    let notice = |i: usize| format!("… (3 lines omitted: L{}-L{})\n", 6 * i + 2, 6 * i + 4);
-    let expected: String = (0..20)
-        .map(|i| crlf.replace(&comments, &notice(i)))
-        .collect();
-    assert_eq!(run("a.rs", &[]), expected);
-    // The mark for equal lines ends its line
-    fs::write(dir.join("b.log"), "a\r\n".repeat(50) + "b\r\n").unwrap();
-    assert_eq!(run("b.log", &["--minimal"]), "a  [×50]\nb\r\n");
+fn an_outline_names_a_path_that_can_be_copied() {
+    let dir = temp_dir("dash_path");
     // A command to copy must not take the name for an option
     fs::write(dir.join("-a.rs"), "fn a() {}\n").unwrap();
     let outline = trm_command()
@@ -3190,100 +2681,6 @@ fn shown_lines_keep_their_white_space_and_all_others_are_counted() {
         .unwrap();
     let outline = String::from_utf8(outline.stdout).unwrap();
     assert!(outline.contains("`trm read ./-a.rs -r "), "{outline}");
-
-    for (name, text) in [
-        ("a.py", "\n\n\nimport a \n# c1\n# c2\n# c3\n  \nx=1\t\n\n\n"),
-        ("b.ts", "\n\nf();  \n\n\n\n// c\ng();\n \n\n"),
-        ("c.yml", " \n\na: 1  \n# c\n\n"),
-        ("d.sql", "\nselect 1;  \n-- c\n\n"),
-        ("e.log", "\n\na  \na \na\n\n\n"),
-    ] {
-        fs::write(dir.join(name), text).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        for mode in ["--minimal", "--aggressive"] {
-            for first in 1..=lines.len() {
-                let range = format!("{first}-{}", lines.len());
-                let args = [mode, "-r", &range];
-                let shown = shown_lines(&dir, name, &args);
-                for (num, line) in &shown {
-                    assert_eq!(line, lines[num - 1], "{name} {args:?} line {num}");
-                }
-                let out = run(name, &[&args[..], &["-L"]].concat());
-                let counted: usize = out
-                    .lines()
-                    .filter_map(|line| {
-                        line.strip_prefix("[trm: short-gap omissions: ")
-                            .and_then(|rest| rest.strip_suffix(']'))
-                            .or_else(|| {
-                                line.trim_start()
-                                    .strip_prefix("| … (")
-                                    .and_then(|rest| rest.split(' ').next())
-                            })
-                    })
-                    .map(|count| count.parse::<usize>().unwrap())
-                    .sum();
-                let total = lines.len() - first + 1;
-                assert_eq!(shown.len() + counted, total, "{name} {args:?}: {out}");
-            }
-        }
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_removed_block_comment_still_parts_two_words() {
-    let dir = temp_dir("comment_as_space");
-    for (name, source, expected) in [
-        (
-            "a.c",
-            "int/**/x = a;\nreturn/* x */0;\nint y = a-/* n */-b;\nf(a /* b */, c);\n",
-            "int x = a;\nreturn 0;\nint y = a- -b;\nf(a , c);",
-        ),
-        (
-            "a.sql",
-            "select/* a */1;\n/* b */select 2/* c */;\n",
-            "select 1;\nselect 2 ;",
-        ),
-    ] {
-        fs::write(dir.join(name), source).unwrap();
-        let shown = shown_lines(&dir, name, &["--aggressive"]);
-        let shown: Vec<String> = shown.into_iter().map(|(_, text)| text).collect();
-        assert_eq!(shown.join("\n"), expected, "{name}");
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn comments_that_a_compiler_acts_on_are_shown() {
-    let dir = temp_dir("directives");
-    for (name, source, dropped) in [
-        (
-            "a.go",
-            "//go:build linux\n// +build linux\n// note\npackage a\n// #include <a.h>\n\n/*\n#include <b.h>\n\n\nint add();\n*/\nimport \"C\"\nimport (\n// #include <c.h>\n\"C\"\n)\n//go:embed a.txt\n// note: go\nvar f string\n// note\nvar g = []string{\n// note\n\"C\",\n}\n//export G\n// note\n//line a.y:1\n//extern h",
-            &[3, 5, 6, 19, 21, 23, 27][..],
-        ),
-        (
-            "Package.swift",
-            "// swift-tools-version: 6.0\n// note\nimport A",
-            &[2],
-        ),
-        ("b.go", "package a\n// #include <a.h>\nimport \"C\";", &[]),
-        ("a.ts", "// @ts-ignore\n// note\nf();", &[2]),
-    ] {
-        fs::write(dir.join(name), source).unwrap();
-        for mode in ["--minimal", "--aggressive"] {
-            let expected: Vec<(usize, String)> = (1..)
-                .zip(source.lines().map(str::to_string))
-                .filter(|(num, _)| !dropped.contains(num))
-                .collect();
-            assert_eq!(shown_lines(&dir, name, &[mode]), expected, "{name} {mode}");
-            // A range knows that the comment at its end is C code
-            if name == "a.go" {
-                let range = shown_lines(&dir, name, &[mode, "-r", "7-9"]);
-                assert_eq!(range, expected[3..6], "{mode}");
-            }
-        }
-    }
     let _ = fs::remove_dir_all(&dir);
 }
 

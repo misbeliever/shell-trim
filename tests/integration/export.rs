@@ -7,7 +7,7 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
     let audit_dir = dir.join("audit");
     fs::create_dir_all(&audit_dir).unwrap();
 
-    // Generate a real trim miss (minimal -> raw)
+    // Generate a real trim miss (outline -> raw)
     let src_file = dir.join("big.swift");
     let mut src = String::from("import Foundation\n\n");
     for i in 0..30 {
@@ -19,7 +19,7 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
 
     let _ = telemetry_command(&log)
         .env("TRM_AGENT", "codex")
-        .args(["read", src_file.to_str().unwrap(), "--minimal"])
+        .args(["read", src_file.to_str().unwrap(), "--outline"])
         .output()
         .unwrap();
     let _ = telemetry_command(&log)
@@ -69,7 +69,7 @@ fn export_bundles_untruncated_misses_bypasses_and_redacts_secrets() {
     assert!(json.contains("\"large_passthroughs\": ["), "got: {json}");
     assert!(json.contains("\"by_mode\": {"), "got: {json}");
     assert!(
-        json.contains("\"first_mode\": \"minimal\""),
+        json.contains("\"first_mode\": \"outline\""),
         "missing miss details: {json}"
     );
     assert!(
@@ -292,7 +292,7 @@ fn export_then_inspect_round_trips_report_file() {
     let sample = dir.join("demo.rs");
 
     let mut code = String::new();
-    for i in 0..110 {
+    for i in 0..140 {
         code.push_str(&format!(
             "// comment line {i}\npub fn f_{i}() -> usize {{ {i} }}\n"
         ));

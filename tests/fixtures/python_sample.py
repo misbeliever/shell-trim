@@ -13,7 +13,7 @@ def retry(
     return wrapper
 
 
-# Plain comment that should be stripped in minimal mode.
+# Plain comment.
 @dataclass
 class JobConfig:
     """Configuration for a background worker job."""

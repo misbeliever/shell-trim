@@ -10,7 +10,7 @@ export interface UserRecord {
 
 export type Role = "admin" | "member";
 
-// Regular line comment to strip in minimal mode.
+// Regular line comment.
 function Injectable() {
   return function (_target: unknown) {};
 }

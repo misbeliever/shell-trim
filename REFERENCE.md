@@ -53,7 +53,7 @@ The hooks rewrite each command of a line that `trm` shortens. What `trm` would o
 Use `trm read` to select a range, symbol, or outline. **`trm cat`, `trm head`, `trm tail` and `trm sed` run the real tools and print exact output**; the modes below apply to `trm read` only. They take a quoted `~` as a name, as the real tools do.
 
 ```bash
-# Auto mode: raw (<=80L), minimal (81-260L), outline (>260L)
+# Auto mode: whole file (<=260L), outline (>260L)
 trm read Sources/App/DictationController.swift
 
 # Jump directly to a function or type body (exact raw lines, 1 call)
@@ -76,12 +76,10 @@ trm read src/a.rs src/b.rs
 trm read src/big.ts --outline
 # Outline only the symbols that overlap lines 400-600, with the file's line numbers
 trm read src/big.ts --outline -r 400-600
-# Or use --minimal, --aggressive, or --raw (also --all)
+# Or use --minimal or --raw (also --all)
 # After --, every argument is a path
 trm read --outline -- -odd-name.rs
 ```
-
-**What counts as a comment.** `--minimal` and `--aggressive` keep comments that a tool acts on: Go directives such as `//go:embed`, the C code above `import "C"`, `// swift-tools-version`, `// @ts-ignore` and the like, and `# syntax=` or `# escape=` at the top of a Dockerfile. Where text and comment cannot be told apart, as with `//` beside JSX tags or a shell quote that shells read differently, the text is shown, in shell up to the end of the file. Ruby, Perl, fish and `.conf`/`.env` files keep all their comments.
 
 **Exact bytes.** `--raw`, `-r`, `--head` and `--tail` print the selected bytes unchanged, including CRLF line endings, invalid UTF-8 and a missing final newline. Adding `-L`, `-c` or `--max-lines`, choosing a text mode, or using `auto` or `-s` produces text: if invalid bytes show up in it as `�`, a notice says so. `trm read` skips binary files (a NUL byte near the start); `trm cat` copies any file exactly.
 
@@ -95,10 +93,10 @@ trm read --outline -- -odd-name.rs
 | `-r`, `--head`, `--tail`, `-s` | `raw` / `symbol` | Exact unmodified lines—never breaks exact-match edits (`-s` returns the declarations that define the name, with their attributes and doc comments, e.g. Go `-s T` returns `type T` and its receiver methods; if none does, those that mention it). In shell, SQL, TOML and other files without an outline, `-s` says that it cannot look |
 | `≤ 80` lines | `raw` | Zero overhead on small files |
 | `≤ 80` lines & `≥ 12 KB` | `minified` | Truncates wide minified blobs safely in `auto` mode (`--raw` for full) |
-| `81–260` lines | `minimal` | Leaves out lines that hold only non-doc comments, and all but the first line of a blank run, and counts them in a notice. The lines it shows are the file's own, with their trailing white space. A comment beside code stays whole (`--aggressive` strips it); **never-expand guard** falls back to `raw` if trimming wouldn't shrink output |
+| `81–260` lines, or more without an outline | `minimal` | The whole file, comments included. Only two things are shortened, and marked: in logs and plain text (`.log`, `.txt`, `.out`, no extension, stdin), three or more equal lines in a row that are not blank become one with `[×N]`; and lines of over 500 bytes are cut after 240 with `[+N chars]`. If neither applies, `auto` prints the file's exact bytes |
 | `> 260` lines | `outline` | Collapses imports & bodies into declarations + `[Lstart-Lend]` ranges |
 
-> First-class support for **Swift** (nested `/* /* */ */` comments, `///` docs, `// MARK:`, protocols, actors, extensions), **Rust**, **TypeScript/JS**, **Python**, **Go**, **C/C++/Obj-C**, **Shell**, **SQL**, **Markdown**, **JSON**, and **YAML**.
+> Outlines for **Swift** (nested `/* /* */ */` comments, `///` docs, `// MARK:`, protocols, actors, extensions), **Rust**, **TypeScript/JS**, **Python**, **Go**, **C/C++/Obj-C**, **C#**, **Kotlin**, **Markdown**, **JSON**, and **YAML**. Other files have no outline.
 
 ---
 
@@ -236,7 +234,7 @@ trm ui --once       # single snapshot frame
 
 #### Apply recommendations
 
-In the Recommend tab, press Enter to apply the selected change. Diagnostic cards open Misses. For an automatic read-mode recommendation, press Enter for outline or **Shift+R** for raw. On narrow terminals, open the detail first. Check **Collecting data** to see how much fresh evidence has arrived.
+In the Recommend tab, press Enter to apply the selected change. Diagnostic cards open Misses. On narrow terminals, open the detail first. Check **Collecting data** to see how much fresh evidence has arrived.
 
 Use `trm map on|off|status [dir]` to manage a checkout's map setting. `on` (also applied from the Recommend tab) starts a trial and adds a short marked note to the checkout's `CLAUDE.md` and `AGENTS.md`, asking agents to run `trm map` at the start of a session; `off` removes it. Only new agent sessions that read those files count, and running `trm map` yourself in a terminal does not. Use `trm read-mode auto <language> [dir]` to undo a language trial. Read-mode preferences affect automatic full reads that would otherwise use Minimal in the checkout and preserve explicit modes and ranges.
 
