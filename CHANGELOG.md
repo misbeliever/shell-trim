@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.44 — Comments Kept, Real Output When Unsure and Fewer Options
 
 ### Changes
 
@@ -18,7 +18,7 @@
 `trm` guessed in many places what a line meant, and could hide it when the guess was wrong. It now leaves out only what it knows exactly, says so, and prints the rest as the tool did.
 
 - **Outlines name every part of a file.** `trm read` left out top-level lines it did not know as a declaration, without a word: constants, `app.get(…)`, `describe(…)`, `if __name__ == "__main__"`, `#define`, text above the first heading. Each run of such lines now has one row with its line numbers and its first line, such as `L280-291| if __name__ == "__main__":`. This costs about 1% of what outlines save.
-- **`trm read -s NAME` no longer returns other code.** If nothing declared the name, it printed a function that only mentioned it in its parameters or had it inside a longer word: `-s run` returned `fn prune()`. It now says that it has no entry for the name and lists the closest names with their lines. For YAML, `-s` needs the exact key or path.
+- **`trm read -s NAME` no longer returns other code.** If nothing declared the name, it printed a function that only mentioned it in its parameters or had it inside a longer word: `-s run` returned `fn prune()`. It now says that it has no entry for the name and lists the closest names with their lines. C and C++ functions with parentheses before the name, such as `__attribute__((noinline)) void work()`, are no longer found by name. For YAML, `-s` needs the exact key or path.
 - **List every child key in YAML outlines.** Only the first eight below a key were listed, so a workflow with 40 jobs seemed to have eight.
 - **An automatic outline is never longer than the file.** For a long file of very short functions it could be twice as long. `trm read` now prints the file then.
 - **`trm cargo test` prints Cargo's own results.** It added all test programs up into one total. That total left out programs `trm` did not fully understand, did not say how many tests a name filter had skipped, and never came when the run was stopped. Each `running N tests` and `test result:` line is now shown as soon as Cargo prints it. Passing tests are left out only when a result counts them, so after a crash they are listed. This costs about 8 tokens per run, and about 30 for each test program in a large passing suite. With `RUST_TEST_NOCAPTURE` set, or with `-- --fail-fast`, passing tests are now left out as well; `-- --nocapture` still prints everything.
