@@ -383,7 +383,7 @@ Stats and exported reports show stub counts, estimated tokens avoided, and raw f
 
 ### Listing benchmark
 
-Measured stdout bytes with the version after `trm 0.3.42` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
+Measured stdout bytes with `trm 0.3.43` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
 
 | Command | Native stdout | TRM stdout | Byte reduction |
 |---|---:|---:|---:|

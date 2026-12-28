@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.43 — Exact Reads, Complete Outlines and Safer Exports
 
 ### Fixes
 
