@@ -19,6 +19,8 @@ pub(crate) enum Mode {
     /// A summary of output never produced in full: nothing is printed on failure,
     /// and no savings are claimed
     Summary,
+    /// As [`Mode::Summary`], but without a summary nothing is printed: the tool runs again
+    Attempt,
 }
 
 pub(crate) struct Tool<'a> {
@@ -116,6 +118,12 @@ impl Tool<'_> {
             let flag = crate::cli::rejected_flag(args, &stderr).map(|at| args[at].as_str());
             crate::cli::hint_after_failure(program, flag, code);
         };
+        let errors = || {
+            if !output.stderr.is_empty() {
+                let _ = io::stderr().write_all(&output.stderr);
+            }
+            hint();
+        };
 
         let merged = if mode == Mode::Merged {
             combine_streams(&output.stdout, &output.stderr)
@@ -131,19 +139,20 @@ impl Tool<'_> {
         let raw: &[u8] = if mode == Mode::Merged {
             merged.as_bytes()
         } else {
-            if !output.stderr.is_empty() {
-                let _ = io::stderr().write_all(&output.stderr);
+            // The tool runs again where there is no summary, and then prints it itself
+            if mode != Mode::Attempt || code != 0 {
+                errors();
             }
-            hint();
             if mode == Mode::Records {
                 &lines_again
             } else {
                 &output.stdout
             }
         };
+        let summary = matches!(mode, Mode::Summary | Mode::Attempt);
         // An empty summary input is still a result: a clean tree has a line to show
         let nothing = match mode {
-            Mode::Summary => code != 0,
+            Mode::Summary | Mode::Attempt => code != 0,
             Mode::Stdout | Mode::Records | Mode::Merged => raw.is_empty(),
         };
         if nothing {
@@ -153,10 +162,15 @@ impl Tool<'_> {
             return Ok(exit);
         }
 
-        let trimmed = trim(&output, &merged)
-            .filter(|trimmed| mode == Mode::Summary || trimmed.len() < raw.len());
+        let trimmed = trim(&output, &merged).filter(|trimmed| summary || trimmed.len() < raw.len());
+        if mode == Mode::Attempt {
+            if trimmed.is_none() {
+                return Ok(exit);
+            }
+            errors();
+        }
         let bytes = trimmed.as_ref().map_or(raw, |t| t.as_bytes());
-        if mode == Mode::Summary && bytes.is_empty() {
+        if summary && bytes.is_empty() {
             return Ok(exit);
         }
         crate::output::write(bytes)?;
@@ -165,7 +179,7 @@ impl Tool<'_> {
         }
 
         let (req_mode, eff_mode) = match mode {
-            Mode::Summary => ("auto", "trimmed"),
+            Mode::Summary | Mode::Attempt => ("auto", "trimmed"),
             Mode::Merged => ("auto", if trimmed.is_some() { "trimmed" } else { "raw" }),
             Mode::Stdout | Mode::Records => {
                 let req = if self.opts.raw {
@@ -183,7 +197,7 @@ impl Tool<'_> {
                 (req, eff)
             }
         };
-        let (counted, raw_len) = if mode == Mode::Summary {
+        let (counted, raw_len) = if summary {
             (bytes, bytes.len())
         } else {
             (raw, raw.len())

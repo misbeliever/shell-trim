@@ -135,11 +135,11 @@ fn summarize(
     summary: impl FnOnce(&str) -> Option<String>,
 ) -> Result<ExitCode, String> {
     let mut native = false;
-    let done = git_tool(command, opts, Some(event.clone())).run(Mode::Summary, |output, _| {
+    let done = git_tool(command, opts, Some(event.clone())).run(Mode::Attempt, |output, _| {
         // Decoding would change a name or a message that is not UTF-8
         let text = std::str::from_utf8(&output.stdout).ok().and_then(summary);
         native = text.is_none();
-        Some(text.unwrap_or_default())
+        text
     })?;
     if !native {
         return Ok(done);
@@ -734,6 +734,8 @@ struct Skipped {
     added: usize,
     removed: usize,
     binary: bool,
+    /// Whether a line was left out that says more than the stand-in
+    hidden: bool,
 }
 
 impl Skipped {
@@ -743,10 +745,17 @@ impl Skipped {
             added: 0,
             removed: 0,
             binary: false,
+            hidden: false,
         }
     }
 
-    fn finish(self, out: &mut [String], file: &str) {
+    fn finish(self, out: &mut [String], cut: &mut Vec<(String, bool)>, file: &str) {
+        if !self.hidden {
+            // Only its mode or its name changed, and that is shown
+            out[self.at] = format!("=== {file} ===");
+            cut.pop();
+            return;
+        }
         let size = if self.binary {
             "binary changed".to_string()
         } else {
@@ -835,7 +844,7 @@ fn only_diffs_look_like_diffs(args: &[String]) -> bool {
     let first = chdir_prefix_len(args) + 1;
     // Git takes no option after a path
     let is_path = |a: &String| !a.starts_with('-') && names_a_file(args, a);
-    let options = options(&args[first..]).take_while(|a| !is_path(a));
+    let options = options(&args[first..]).take_while(|a| !is_path(a) && *a != "--end-of-options");
     let (before, after) = args.split_at(first + options.count());
     let looks_like_a_diff = |line: &[u8]| {
         let starts = |prefixes: &[&str]| prefixes.iter().any(|p| line.starts_with(p.as_bytes()));
@@ -1059,7 +1068,7 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
             }
         } else if (in_file || headers.is_some()) && !is_file_line(line, headers.as_deref()) {
             if let Some(skipped) = skipping.take() {
-                skipped.finish(&mut out, &cur_file);
+                skipped.finish(&mut out, &mut cut, &cur_file);
             }
             flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
             in_file = false;
@@ -1068,7 +1077,7 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(skipped) = skipping.take() {
-                skipped.finish(&mut out, &cur_file);
+                skipped.finish(&mut out, &mut cut, &cur_file);
             }
             flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
             in_submodule = submodules
@@ -1154,12 +1163,16 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
 
         if let Some(skipped) = &mut skipping {
             // A skipped file still shows what happened to the file itself
-            if !in_body && MODE_LINES.iter().any(|p| line.starts_with(p)) {
+            let is = |prefixes: &[&str]| prefixes.iter().any(|p| line.starts_with(p));
+            let binary = !in_body && line.starts_with("Binary files ");
+            if !in_body && is(&MODE_LINES) {
                 out.push(line.to_string());
+            } else {
+                skipped.hidden |= in_body || binary || !is(&HEADER_LINES);
             }
             skipped.added += usize::from(added);
             skipped.removed += usize::from(removed);
-            skipped.binary |= !in_body && line.starts_with("Binary files ");
+            skipped.binary |= binary;
             continue;
         }
 
@@ -1185,7 +1198,7 @@ pub fn trim_git_diff(raw: &str, args: Option<&[String]>) -> String {
     }
 
     if let Some(skipped) = skipping {
-        skipped.finish(&mut out, &cur_file);
+        skipped.finish(&mut out, &mut cut, &cur_file);
     }
     flush_omitted(&mut out, &cur_file, &mut file_lines_omitted);
 
@@ -1319,6 +1332,73 @@ diff --git a/ui.snap b/ui.snap\n@@ -1 +1 @@\n+shown\n";
     }
 
     #[test]
+    fn a_submodule_path_can_hold_the_dots_of_a_range() {
+        for (rest, path) in [
+            ("lib 1a2b..3c4d:", "lib"),
+            ("a..b c 1a2b..3c4d (rewind):", "a..b c"),
+            ("a..b contains modified content", "a..b"),
+        ] {
+            assert_eq!(submodule_path(rest), path);
+        }
+    }
+
+    /// Each header line of a file is known as such, so what follows it is not taken for text
+    /// around the diffs.
+    #[test]
+    fn a_deleted_file_and_a_merged_mode_are_part_of_their_diff() {
+        let args = ["show".to_string()];
+        let long: String = (0..200).map(|i| format!("-old {i}\n")).collect();
+        let raw = format!(
+            "diff --git a/f b/f\ndeleted file mode 100644\nindex 1..0\n--- a/f\n+++ /dev/null\n\
+             @@ -1,200 +0,0 @@\n{long}"
+        );
+        let trimmed = trim_git_diff(&raw, Some(&args));
+        assert!(
+            trimmed.starts_with("=== f ===\ndeleted file mode 100644\n+++ /dev/null\n@@"),
+            "{trimmed}"
+        );
+        assert!(trimmed.contains("more diff lines in f)"), "{trimmed}");
+        let merge = "diff --cc f\nindex 1,2..3\nmode 100644,100644..100755\n--- a/f\n+++ b/f\n\
+                     @@@ -1,1 -1,1 +1,1 @@@\n- a\n -b\n++c\n";
+        let trimmed = trim_git_diff(merge, Some(&args));
+        assert!(
+            !trimmed.contains("--- a/f") && trimmed.ends_with("++c\n"),
+            "{trimmed}"
+        );
+    }
+
+    /// The command for a cut diff would show nothing more.
+    #[test]
+    fn a_lockfile_with_a_new_mode_or_name_only_is_whole() {
+        let args = ["diff".to_string()];
+        let mode = "old mode 100644\nnew mode 100755\n";
+        let name = "similarity index 100%\nrename from a/Cargo.lock\nrename to b/Cargo.lock\n";
+        for (names, lines, shown, file) in [
+            ("a/Cargo.lock b/Cargo.lock", mode, mode, "Cargo.lock"),
+            (
+                "a/Cargo.lock b/Cargo.lock",
+                name,
+                "rename from a/Cargo.lock\nrename to b/Cargo.lock\n",
+                "b/Cargo.lock",
+            ),
+        ] {
+            let trimmed = trim_git_diff(&format!("diff --git {names}\n{lines}"), Some(&args));
+            assert_eq!(
+                trimmed.trim_end(),
+                format!("=== {file} ===\n{shown}").trim_end()
+            );
+            // A changed one after it is still left out, and the only one named
+            let raw = format!(
+                "diff --git {names}\n{lines}diff --git a/yarn.lock b/yarn.lock\n\
+                 index 1..2 100644\n--- a/yarn.lock\n+++ b/yarn.lock\n@@ -1 +1 @@\n-a\n+b\n"
+            );
+            let trimmed = trim_git_diff(&raw, Some(&args));
+            assert!(trimmed.contains("yarn.lock (skipped, +1/-1 "), "{trimmed}");
+            assert!(trimmed.contains("':(top,literal)yarn.lock'"), "{trimmed}");
+        }
+    }
+
+    #[test]
     fn decides_what_it_shortens_from_the_options_only() {
         let args =
             |text: &str| -> Vec<String> { text.split_whitespace().map(String::from).collect() };
@@ -1437,6 +1517,7 @@ index 333..444 100644
         assert!(is_already_compact_show(&s(&["--stat", "HEAD"])));
         assert!(is_already_compact_show(&s(&["--format=%H", "HEAD"])));
         assert!(is_already_compact_show(&s(&["-s", "HEAD"])));
+        assert!(is_already_compact_show(&s(&["--stdin"])));
         assert!(!is_already_compact_show(&s(&["HEAD"])));
         assert!(!is_already_compact_show(&s(&["abc123"])));
     }

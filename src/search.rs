@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
@@ -697,6 +698,10 @@ struct GrepRows<'a> {
     whole_words: bool,
     /// Empty where the pattern is not plain text
     texts: Vec<&'a str>,
+    /// The file of the row before
+    last: RefCell<String>,
+    /// How many places in rows were looked up on disk
+    looked_up: Cell<usize>,
 }
 
 impl<'a> GrepRows<'a> {
@@ -736,33 +741,56 @@ impl<'a> GrepRows<'a> {
             any_case: has('i'),
             whole_words: has('w'),
             texts,
+            ..Self::default()
         }
     }
 
     /// The bytes of `src/a.rs:12:`, or `None` if they cannot be told from the text.
     fn prefix(&self, row: &str) -> Option<usize> {
-        // A path is hardly ever longer, and each place is looked up on disk
-        const PATH_MAX: usize = 1024;
-        let mut end = 0;
-        if self.named {
-            let is_name = |name: &str| name == "(standard input)" || Path::new(name).exists();
-            end = row
-                .match_indices([':', '-'])
-                .map(|(at, _)| at)
-                .take_while(|&at| at <= PATH_MAX)
-                .filter(|&at| is_name(&row[..at]))
-                .last()?
-                + 1;
+        if !self.named {
+            return self.after_number(row, 0);
         }
-        if self.numbered {
-            let digits = row[end..].bytes().take_while(u8::is_ascii_digit).count();
-            end += digits;
-            if digits == 0 || !row[end..].starts_with([':', '-']) {
-                return None;
+        // Mostly the same file as in the row before. After a `-` that is less sure without a
+        // number: `a-b` can be another file
+        let last = self.last.borrow().len();
+        if last > 0 && row.starts_with(self.last.borrow().as_str()) {
+            let sure = row[last..].starts_with(':');
+            if (sure || self.numbered && row[last..].starts_with('-'))
+                && let Some(end) = self.after_number(row, last + 1)
+            {
+                return Some(end);
             }
-            end += 1;
         }
-        Some(end)
+        let name = self.name(row)?;
+        self.last.replace(row[..name].to_string());
+        self.after_number(row, name + 1)
+    }
+
+    /// The bytes of the file a row begins with. Only the disk tells where that ends.
+    fn name(&self, row: &str) -> Option<usize> {
+        // A path is hardly ever longer
+        const PATH_MAX: usize = 1024;
+        // A tenth of a second or so. Rows after that are cut from their start
+        const LOOK_UPS: usize = 10_000;
+        let is_name = |name: &str| {
+            self.looked_up.set(self.looked_up.get() + 1);
+            name == "(standard input)"
+                || self.looked_up.get() <= LOOK_UPS && Path::new(name).exists()
+        };
+        row.match_indices([':', '-'])
+            .map(|(at, _)| at)
+            .take_while(|&at| at <= PATH_MAX)
+            .filter(|&at| is_name(&row[..at]))
+            .last()
+    }
+
+    /// Where the text begins: at `end`, or after the line number that stands there.
+    fn after_number(&self, row: &str, end: usize) -> Option<usize> {
+        if !self.numbered {
+            return Some(end);
+        }
+        let digits = row[end..].bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0 && row[end + digits..].starts_with([':', '-'])).then_some(end + digits + 1)
     }
 
     /// Where the plain text that was searched for first stands.
@@ -1766,6 +1794,36 @@ mod tests {
             assert_eq!(rows(args)(&row, 40).as_deref(), Some(want), "{args}");
         }
         assert_eq!(rows("-rn needle .")("Cargo.toml:7:needle", 40), None);
+        let stdin = format!("(standard input):7:{x}needle");
+        let want = "(standard input):7:[+85 chars] …xxxxxxxxxxxxxxxneedle";
+        assert_eq!(rows("-Hn needle")(&stdin, 40).as_deref(), Some(want));
+    }
+
+    /// Each `:` and `-` of a row could end the name of its file, and only the disk tells.
+    #[test]
+    fn long_rows_of_one_file_are_looked_up_once() {
+        let text = "10:00:00.123-05:00 a-b-c: d-e:f ".repeat(20);
+        for (args, mark) in [("-rn needle .", ":"), ("-rn -C 3 needle .", "-")] {
+            let args: Vec<&str> = args.split(' ').collect();
+            let rows = GrepRows::read(args);
+            for i in 1..5000 {
+                let row = format!("Cargo.toml{mark}{i}{mark}{text}needle");
+                let cut = rows.cut(&row, 60).unwrap();
+                assert!(
+                    cut.starts_with(&format!("Cargo.toml{mark}{i}{mark}")),
+                    "{cut}"
+                );
+                assert!(cut.ends_with("needle"), "{cut}");
+            }
+            assert!(rows.looked_up.get() < 1000, "{}", rows.looked_up.get());
+        }
+        // Without a number, `-` may belong to the name, and nothing is looked up for ever
+        let rows = GrepRows::read(["-r", "needle", "."]);
+        for _ in 0..200 {
+            rows.cut(&format!("Cargo.toml-{text}"), 60).unwrap();
+        }
+        let row = format!("src/search.rs:{text}");
+        assert!(!rows.cut(&row, 60).unwrap().starts_with("src/search.rs:["));
     }
 
     #[test]

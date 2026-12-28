@@ -1258,6 +1258,11 @@ fn a_plain_git_log_says_when_messages_are_left_out() {
     repo.git(&["notes", "remove"]);
     repo.commit("second\n\nthe reason");
     assert_eq!(repo.trm(&["log"]), oneline() + notice);
+    // A format can hold neither, and a command with only `--notes` would print none
+    repo.git(&["config", "format.pretty", "format:%h"]);
+    repo.git(&["notes", "add", "-m", "a note"]);
+    assert!(repo.named(&repo.trm(&["log"]))[0].contains("a note"));
+    repo.git(&["notes", "remove"]);
     // Whatever format is set, the command prints the message
     for format in ["fuller", "oneline", "short", "format:%h"] {
         repo.git(&["config", "format.pretty", format]);
@@ -1534,4 +1539,36 @@ fn lockfiles_are_left_out_whatever_way_git_writes_their_name() {
     assert!(diff.contains("rename from notes\n"), "{diff}");
     assert!(!diff.contains("\n+new"), "{diff}");
     assert!(repo.named(&diff)[0].contains("\n+new 59\n"));
+}
+
+/// Without a summary git runs again, and prints its warnings itself.
+#[test]
+fn git_status_prints_a_warning_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new("git_status_warning");
+    repo.write("f", "x");
+    repo.commit("first");
+    let folder = repo.0.join("closed");
+    fs::create_dir(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+    let native = repo.run("git", &["status"]).stderr;
+    for setting in ["false", "true"] {
+        repo.git(&["config", "status.submoduleSummary", setting]);
+        let out = repo.run(trm_bin(), &["git", "status"]);
+        assert_eq!(out.stderr, native, "{setting}: {out:?}");
+    }
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn git_show_is_shortened_after_end_of_options() {
+    let repo = Repo::new("git_show_end_of_options");
+    repo.write("a.txt", &Repo::long("old"));
+    repo.commit("first");
+    repo.write("a.txt", &Repo::long("new"));
+    repo.commit("second");
+    let plain = repo.trm(&["show", "HEAD"]);
+    assert!(plain.len() < repo.git(&["show", "HEAD"]).len());
+    let ended = repo.trm(&["show", "--end-of-options", "HEAD"]);
+    assert_eq!(ended.lines().count(), plain.lines().count());
 }
