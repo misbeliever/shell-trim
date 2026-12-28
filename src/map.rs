@@ -216,13 +216,24 @@ fn declarations(root: &Path, path: &str) -> Option<Vec<(usize, String)>> {
             .filter_map(|entry| {
                 let (range, declaration) = entry.split_once('|')?;
                 let declaration = declaration.strip_prefix(' ')?;
-                if declaration.starts_with(char::is_whitespace)
+                // Only the types of a `type (` group are indented in Go
+                let grouped = lang == Language::Go && declaration.starts_with(' ');
+                let group = lang == Language::Go
+                    && (declaration.strip_prefix("type"))
+                        .is_some_and(|rest| rest.trim_start().starts_with('('));
+                if declaration.starts_with(char::is_whitespace) && !grouped
                     || declaration.starts_with("//")
-                    || declaration.starts_with('#')
+                    || declaration.starts_with("# ")
+                    || group
                     || (lang == Language::Rust && is_bare_module(declaration))
                 {
                     return None;
                 }
+                let declaration = if grouped {
+                    format!("type {}", declaration.trim_start())
+                } else {
+                    declaration.to_string()
+                };
                 let start = range
                     .trim()
                     .strip_prefix('L')?

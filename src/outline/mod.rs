@@ -1,5 +1,6 @@
 mod brace;
 mod data;
+mod ends;
 pub(crate) mod python;
 
 use crate::lang::Language;
@@ -253,10 +254,7 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
             continue;
         };
         let key = match lang {
-            Language::Json => decl_trimmed
-                .strip_prefix('"')
-                .and_then(|s| s.split_once("\":"))
-                .map(|(key, _)| key),
+            Language::Json => data::json_key(decl_trimmed).map(|(key, _)| key),
             Language::Yaml => decl_trimmed.split_once(':').map(|(key, _)| key.trim()),
             _ => None,
         };
@@ -264,7 +262,7 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
             exact.push((start, end));
             if lang == Language::Markdown
                 || key.is_some()
-                || has_word_match(before_params(decl_trimmed), symbol)
+                || has_word_match(before_params(decl_trimmed, lang), symbol)
             {
                 defines.push((start, end));
             }
@@ -285,9 +283,14 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
 
 /// The part of a declaration that names it, before its parameters and return type. A Go
 /// receiver stays: its methods belong to that type.
-fn before_params(decl: &str) -> &str {
+fn before_params(decl: &str, lang: Language) -> &str {
+    let decl = brace::skip_attributes(decl, lang);
+    let decl = brace::objc_type(decl).unwrap_or(decl);
+    if lang == Language::CLike && brace::starts_with_kw(decl, "typedef") {
+        return pointer_name(decl).unwrap_or(decl);
+    }
     // Parentheses that come before the name
-    let from = if ["pub(", "private(", "func (", "- (", "+ ("]
+    let from = if ["pub(", "private(", "func (", "- (", "+ (", "-(", "+("]
         .iter()
         .any(|prefix| decl.starts_with(prefix))
     {
@@ -297,6 +300,13 @@ fn before_params(decl: &str) -> &str {
     };
     let end = decl[from..].find('(').map_or(decl.len(), |at| from + at);
     &decl[..end]
+}
+
+/// The `(*name)` of a C `typedef void (*name)(int a)`, whose parameters come after it.
+fn pointer_name(decl: &str) -> Option<&str> {
+    let at = decl.find("(*").or_else(|| decl.find("(^"))?;
+    let end = decl[at..].find(')')?;
+    Some(&decl[at..=at + end])
 }
 
 /// Find exact YAML paths without fuzzy matching or comma splitting.
@@ -536,11 +546,14 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// The bytes of a declaration that its entry shows.
+const SIGNATURE_WIDTH: usize = 110;
+
 pub(super) fn compact_signature(line: &str) -> String {
     let trimmed = line.trim();
     let clean = trimmed.trim_end_matches('{').trim_end();
-    if clean.len() > 110 {
-        let mut end = 107;
+    if clean.len() > SIGNATURE_WIDTH {
+        let mut end = SIGNATURE_WIDTH - 3;
         while end > 0 && !clean.is_char_boundary(end) {
             end -= 1;
         }
@@ -3339,5 +3352,670 @@ export class DataService {
             "}",
         ];
         assert_eq!(find_symbol_ranges(&go, Language::Go, "Sum"), vec![(3, 7)]);
+    }
+
+    fn assert_text(text: &str, lang: Language, expected: &[(&str, (usize, usize))]) {
+        assert_symbols(&text.lines().collect::<Vec<_>>(), lang, expected);
+    }
+
+    fn labels(text: &str, lang: Language) -> Vec<String> {
+        extract_outline(&text.lines().collect::<Vec<_>>(), lang)
+            .iter()
+            .map(|entry| entry.trim_start().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn type_aliases_and_statics_go_on_to_their_end() {
+        let ts = "\
+export type Foo = {
+  a: string;
+  b: number;
+};
+type Union =
+  | A
+  | B
+type Last<T> = T extends string
+  ? A
+  : B
+const x = 1
+";
+        assert_text(
+            ts,
+            Language::TypeScript,
+            &[("Foo", (1, 4)), ("Union", (5, 7)), ("Last", (8, 10))],
+        );
+        let rs = "\
+#[rustfmt::skip]
+static TABLE: &[u8] = &[
+    1, // ;
+];
+type Alias =
+    u8;
+static TEXT: &str = \"
+;
+\";
+fn after() {}
+";
+        assert_text(
+            rs,
+            Language::Rust,
+            &[
+                ("TABLE", (1, 4)),
+                ("Alias", (5, 6)),
+                ("TEXT", (7, 9)),
+                ("after", (10, 10)),
+            ],
+        );
+        let swift = "\
+typealias Handler = (
+    Int
+) -> Void
+typealias Short = Int
+struct A {}
+";
+        assert_text(
+            swift,
+            Language::Swift,
+            &[("Handler", (1, 3)), ("Short", (4, 4)), ("A", (5, 5))],
+        );
+        let go = "type F func(\n\ta int,\n) error\n\ntype ID int\n";
+        assert_text(go, Language::Go, &[("F", (1, 3)), ("ID", (5, 5))]);
+    }
+
+    #[test]
+    fn objective_c_types_end_at_their_end_word() {
+        let source = "\
+@class Early;
+API_AVAILABLE(macos(10.0)) @interface View : Base <P>
+@property int x;
+- (void)foo;
+-(void)bare;
+- untyped:(int)a;
+@end
+@implementation View
+- (void)foo {
+}
+- (int)addTo:(int)a
+        with:(int)b {
+  return a
+      -(b);
+}
+@end
+@protocol One, Two;
+@protocol Three <One>
+- (void)last;
+@end
+";
+        assert_text(
+            source,
+            Language::CLike,
+            &[
+                ("bare", (5, 5)),
+                ("untyped", (6, 6)),
+                ("addTo", (11, 15)),
+                ("Two", (17, 17)),
+                ("Three", (18, 20)),
+            ],
+        );
+        let lines: Vec<&str> = source.lines().collect();
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::CLike, "View"),
+            [(2, 7), (8, 16)]
+        );
+        let java = "public @interface Mark {\n    String value();\n}\nclass After {\n}\n";
+        assert_text(
+            java,
+            Language::CLike,
+            &[("Mark", (1, 3)), ("After", (4, 5))],
+        );
+    }
+
+    #[test]
+    fn c_like_signatures_go_on_before_the_body() {
+        let java = "\
+public class A {
+    public String load(String path)
+            throws IOException {
+        return \"\";
+    }
+    int get() { return a; }
+    abstract void none(int a)
+            throws IOException;
+    void after() {
+    }
+}
+";
+        assert_text(
+            java,
+            Language::CLike,
+            &[("load", (2, 5)), ("get", (6, 6)), ("after", (9, 10))],
+        );
+        let cs = "\
+class A
+{
+    public T Get<T>(int a)
+        where T : new()
+    {
+    }
+    public int Next(int a) => a + 1;
+    public int Long(int a) =>
+        a + 1;
+    public void After()
+    {
+    }
+}
+public record struct P(int X);
+";
+        assert_text(
+            cs,
+            Language::CSharp,
+            &[
+                ("Get", (3, 6)),
+                ("Next", (7, 7)),
+                ("Long", (8, 9)),
+                ("After", (10, 12)),
+                ("P", (14, 14)),
+            ],
+        );
+        let cpp = "\
+class A {
+  int get() const { return a_; }
+  A(int a,
+    int b)
+      : a_{a},
+        b_(b) {
+  }
+  std::map<int, int> three(int a,
+                           int b) {
+    return {};
+  }
+  bool operator()(int a) const {
+    return a;
+  }
+};
+auto free(int a)
+    -> int {
+}
+int declared(int a);
+int last() {
+}
+";
+        assert_text(
+            cpp,
+            Language::CLike,
+            &[
+                ("get", (2, 2)),
+                ("three", (8, 11)),
+                ("operator", (12, 14)),
+                ("free", (16, 18)),
+                ("last", (20, 21)),
+            ],
+        );
+    }
+
+    #[test]
+    fn statements_are_no_c_like_functions() {
+        let source = "\
+class A {
+  void run() {
+  }
+  int x = call(1) + size(2);
+  Foo foo(1, 2);
+  int y{size(3)};
+};
+MACRO(name)
+int total = sum(1,
+                2);
+struct tail f(struct stat *buf);
+";
+        assert_eq!(
+            labels(source, Language::CLike),
+            [
+                "L1-7| class A",
+                "L2-3|   void run()",
+                "L11| struct tail f(struct stat *buf);"
+            ]
+        );
+    }
+
+    #[test]
+    fn c_typedefs_and_unions_are_listed() {
+        let source = "\
+typedef struct {
+  int a;
+} Foo;
+int use(Foo *f) {
+  return f->a;
+}
+typedef unsigned int u32;
+typedef enum
+{
+  A
+} Kind, *KindRef;
+union U {
+  int x;
+};
+typedef void (*callback)(int size);
+typedef NS_ENUM(NSInteger, Mode) {
+  ModeA,
+};
+typedef OLD(\"a very long note on what to use instead of it\", macos(10.0, 10.8)) unsigned long int
+(*reader)(int size, unsigned long long offset, char *into);
+";
+        assert_text(
+            source,
+            Language::CLike,
+            &[
+                ("Foo", (1, 3)),
+                ("use", (4, 6)),
+                ("u32", (7, 7)),
+                ("Kind", (8, 11)),
+                ("KindRef", (8, 11)),
+                ("U", (12, 14)),
+                ("callback", (15, 15)),
+                ("Mode", (16, 18)),
+                ("reader", (19, 20)),
+            ],
+        );
+        assert!(labels(source, Language::CLike).contains(&"L1-3| typedef struct { … } Foo".into()));
+    }
+
+    #[test]
+    fn kotlin_declarations_without_a_body_end_with_their_line() {
+        let source = "\
+data class P(
+    val x: Int,
+)
+class Q {
+    fun a() {
+    }
+}
+fun one(a: Int) = a + 1
+fun two(a: Int) =
+    when (a) {
+        1 -> 2
+        else -> 3
+    }
+object O : Base() {
+    fun q() {
+    }
+}
+fun <T> bound(a: T)
+    where T : Any {
+}
+fun String.shout(): String = uppercase()
+interface I {
+    fun declared(a: Int): Int
+    companion object {
+    }
+}
+";
+        assert_text(
+            source,
+            Language::Kotlin,
+            &[
+                ("P", (1, 3)),
+                ("Q", (4, 7)),
+                ("one", (8, 8)),
+                ("two", (9, 13)),
+                ("O", (14, 17)),
+                ("bound", (18, 20)),
+                ("shout", (21, 21)),
+                ("declared", (23, 23)),
+                ("companion", (24, 25)),
+            ],
+        );
+    }
+
+    #[test]
+    fn go_type_groups_list_each_type() {
+        let source = "\
+package a
+
+type (
+\t// Reader reads.
+\tReader struct {
+\t\tx int
+\t}
+\tWriter interface{ W() }
+
+\tPair[K comparable, V any] struct {
+\t\tkey K
+\t}
+)
+
+func after() {
+}
+";
+        assert_text(
+            source,
+            Language::Go,
+            &[
+                ("Reader", (4, 7)),
+                ("Writer", (8, 8)),
+                ("Pair", (10, 12)),
+                ("after", (15, 16)),
+            ],
+        );
+        assert!(labels(source, Language::Go).contains(&"L3-13| type (".into()));
+    }
+
+    #[test]
+    fn branches_of_a_condition_that_open_the_same_brace_hide_nothing() {
+        let mut source = String::new();
+        for i in 0..4 {
+            source += &format!(
+                "#ifdef X{i}\nint m{i}(int a) {{\n#else\nint m{i}(void) {{\n#endif\n  return 1;\n}}\n"
+            );
+        }
+        source += "#define BEGIN {\nint last(int a) {\n#if 0\n  {\n#endif\n  return 2;\n}\n";
+        assert_text(&source, Language::CLike, &[("last", (30, 35))]);
+        let lines: Vec<&str> = source.lines().collect();
+        assert_eq!(
+            find_symbol_ranges(&lines, Language::CLike, "m2"),
+            [(16, 21), (18, 21)]
+        );
+    }
+
+    #[test]
+    fn code_above_a_c_like_name_belongs_to_it() {
+        let cpp = "\
+int before;
+template <typename T>
+T most(T a) {
+  return a;
+}
+static int
+add(int a)
+{
+  return a;
+}
+struct
+Point {
+  int x;
+};
+";
+        assert_text(
+            cpp,
+            Language::CLike,
+            &[("most", (2, 5)), ("add", (6, 10)), ("Point", (11, 14))],
+        );
+        let cs = "\
+[assembly: A]
+class C
+{
+    [HttpGet(\"x\")]
+    [Authorize]
+    public int Z()
+    {
+    }
+}
+";
+        assert_text(cs, Language::CSharp, &[("C", (2, 9)), ("Z", (4, 8))]);
+    }
+
+    #[test]
+    fn common_forms_of_js_functions_are_listed() {
+        let source = "\
+const run = async function () {
+  return 1;
+};
+class A {
+  async* gen() {
+    yield 1;
+  }
+  return(v) {
+    return v;
+  }
+  handler = async () => {
+    x();
+  };
+  #secret<T>(
+    a: T,
+  ): { b: T } {
+    return { b: a };
+  }
+  field = 1;
+  declared(a: string): Größe
+  last() {
+  }
+}
+var old = function () {
+}
+const values = [1, 2].map(double)
+";
+        assert_text(
+            source,
+            Language::TypeScript,
+            &[
+                ("run", (1, 3)),
+                ("gen", (5, 7)),
+                ("return", (8, 10)),
+                ("handler", (11, 13)),
+                ("secret", (14, 18)),
+                ("declared", (20, 20)),
+                ("last", (21, 22)),
+                ("old", (24, 25)),
+            ],
+        );
+        let labels = labels(source, Language::TypeScript).join("\n");
+        assert!(!labels.contains("field") && !labels.contains("values"));
+    }
+
+    #[test]
+    fn the_functions_in_a_wrapped_js_module_stay_listed() {
+        let source = "\
+var Subject = (function (_super) {
+  function Subject() {
+  }
+  return Subject;
+}(Base));
+";
+        assert_eq!(
+            labels(source, Language::JavaScript),
+            ["L2-3|   function Subject()"]
+        );
+    }
+
+    #[test]
+    fn js_imports_over_lines_are_one_entry_with_module_names() {
+        let source = "\
+import {
+  a,
+  b,
+} from \"x\";
+import c from \"c\"
+import \"side\";
+import type {
+  T,
+} from 't'
+function f() {}
+";
+        assert_eq!(
+            labels(source, Language::TypeScript),
+            ["L1-9| // 4 imports (x, c, side, t)", "L10| function f() {}"]
+        );
+    }
+
+    #[test]
+    fn rust_unions_and_items_behind_an_attribute_are_listed() {
+        let source = "\
+#[test] fn one() {
+    a();
+}
+pub union Bits {
+    a: u8,
+}
+#[cfg(test)] mod tests {
+    #[inline(always)] pub fn two() {
+    }
+}
+extern \"C\" {
+    pub safe fn three();
+}
+";
+        assert_text(
+            source,
+            Language::Rust,
+            &[
+                ("one", (1, 3)),
+                ("Bits", (4, 6)),
+                ("tests", (7, 10)),
+                ("two", (8, 9)),
+                ("three", (12, 12)),
+            ],
+        );
+        // The attribute names nothing
+        let text = "#[cfg(test)] fn one() {\n}\nfn test() {\n}\n";
+        assert_text(text, Language::Rust, &[("test", (3, 4))]);
+    }
+
+    #[test]
+    fn indented_code_holds_no_markdown_heading() {
+        let source = "\
+# Title
+
+## Install
+
+    # install it
+    make install
+
+\t# tab
+1. Step
+
+   ### In the item
+
+       # code in the item
+
+- - nested
+
+    ### Nested
+text
+
+   ## Use
+";
+        assert_eq!(
+            labels(source, Language::Markdown),
+            [
+                "L1-20| # Title",
+                "L3-19| ## Install",
+                "L11-16| ### In the item",
+                "L17-19| ### Nested",
+                "L20-20| ## Use"
+            ]
+        );
+        // A component of MDX indents text that is no code
+        let mdx = "<Tabs>\n  <Tab>\n    ### Logs\n  </Tab>\n</Tabs>\n";
+        assert_eq!(labels(mdx, Language::Markdown), ["L3-5| ### Logs"]);
+    }
+
+    #[test]
+    fn underlined_markdown_headings_are_listed() {
+        let source = "\
+Install
+-------
+
+### Linux
+
+apt
+
+Usage of
+the tool
+===
+
+##### Deep
+- item
+---
+a | b
+--|--
+1 | 2
+
+> quote
+---
+text
+
+---
+";
+        assert_eq!(
+            labels(source, Language::Markdown),
+            [
+                "L1-7| Install",
+                "L4-7| ### Linux",
+                "L8-23| Usage of the tool",
+                "L12-23| ##### Deep"
+            ]
+        );
+    }
+
+    #[test]
+    fn front_matter_and_html_comments_hold_no_markdown_heading() {
+        let source = "\
+---
+# yaml comment
+title: x
+tags:
+  - a
+---
+# A
+<!--
+# hidden
+```
+-->
+<PRE>
+
+# raw
+</PRE>
+```
+<!--
+```
+## B
+";
+        assert_eq!(
+            labels(source, Language::Markdown),
+            ["L7-19| # A", "L19-19| ## B"]
+        );
+        // Text between two rules, and a comment without an end
+        let text = "---\n# A\nsome text\n\n---\n<!-- open\n# B\n";
+        assert_eq!(labels(text, Language::Markdown), ["L2-6| # A", "L7-7| # B"]);
+    }
+
+    #[test]
+    fn json_levels_come_from_the_brackets() {
+        for indent in ["\t", " ", "  ", "    ", "        "] {
+            let text = [
+                "{",
+                "_\"a\": {",
+                "__\"b\" : {",
+                "___\"c\": {",
+                "____\"d\": 1",
+                "___}",
+                "__}",
+                "_}, // }",
+                "",
+                "_\"list\": [",
+                "__\"Error: \\\"x\\\": y\"",
+                "_],",
+                "_\"q\\\": z\": 1",
+                "}",
+            ]
+            .join("\n")
+            .replace('_', indent);
+            assert_eq!(
+                labels(&text, Language::Json),
+                [
+                    "L2-8| \"a\": {",
+                    "L3-7| \"b\": {",
+                    "L10-12| \"list\": [",
+                    "L13| \"q\\\": z\": 1"
+                ],
+                "{text}"
+            );
+            assert_text(
+                &text,
+                Language::Json,
+                &[("b", (3, 7)), ("q\\\": z", (13, 13))],
+            );
+        }
     }
 }

@@ -149,7 +149,7 @@ fn example_end(
     None
 }
 
-/// The level and text of a heading the outline lists.
+/// The level and text of what looks like a heading, wherever it stands.
 fn heading(line: &str) -> Option<(usize, &str)> {
     let text = line.trim();
     let level = text.bytes().take_while(|&b| b == b'#').count();
@@ -157,22 +157,255 @@ fn heading(line: &str) -> Option<(usize, &str)> {
         .then_some((level, text))
 }
 
-pub(super) fn outline_markdown(lines: &[&str]) -> Vec<String> {
-    let mut headings: Vec<(usize, usize, &str)> = Vec::new();
-    let code = code_lines(lines);
-    for (i, raw) in lines.iter().enumerate().filter(|&(i, _)| !code[i]) {
-        if let Some((level, text)) = heading(raw) {
-            headings.push((i, level, text));
+/// The lines, with those that hold no Markdown left empty: front matter and closed HTML
+/// blocks whose text is not read as Markdown, such as a comment. A `#` in them is no
+/// heading and a fence in them opens no code block.
+fn markdown_only<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out = lines.to_vec();
+    let start = front_matter_end(lines).map_or(0, |end| end + 1);
+    out[..start].fill("");
+    let mut open: Option<Fence> = None;
+    // How the blocks end that were looked for and are not there any more
+    let mut unclosed: Vec<&str> = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
+        if let Some(found) = fence(i, line) {
+            open = match open {
+                Some(open)
+                    if open.mark != found.mark
+                        || open.length > found.length
+                        || !found.info.is_empty() =>
+                {
+                    Some(open)
+                }
+                Some(_) => None,
+                None => Some(found),
+            };
+        } else if open.is_none()
+            && let Some(close) = html_block(line.trim_start())
+            && !unclosed.contains(&close)
+        {
+            let closes = |line: &&str| line.to_ascii_lowercase().contains(close);
+            match lines[i - 1..].iter().position(closes) {
+                Some(length) => {
+                    out[i - 1..i + length].fill("");
+                    i += length;
+                }
+                None => unclosed.push(close),
+            }
         }
     }
+    out
+}
 
+/// What ends the HTML block that starts here, for those that can hold empty lines.
+fn html_block(text: &str) -> Option<&'static str> {
+    if text.starts_with("<!--") {
+        return Some("-->");
+    }
+    let tag = text.strip_prefix('<')?;
+    let end = tag.find(|c: char| !c.is_ascii_alphanumeric());
+    match tag[..end.unwrap_or(tag.len())]
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pre" => Some("</pre>"),
+        "script" => Some("</script>"),
+        "style" => Some("</style>"),
+        "textarea" => Some("</textarea>"),
+        _ => None,
+    }
+}
+
+/// The last line of the front matter: YAML between two `---`, or TOML between two `+++`.
+/// Text between two rules looks the same, but is no list of keys.
+fn front_matter_end(lines: &[&str]) -> Option<usize> {
+    let mark = lines.first()?.trim_end();
+    if mark != "---" && mark != "+++" {
+        return None;
+    }
+    let closes = |line: &&str| line.trim_end() == mark || mark == "---" && line.trim_end() == "...";
+    let end = lines[1..].iter().position(closes)? + 1;
+    let mut keys = 0;
+    for line in &lines[1..end] {
+        if line.is_empty() || line.starts_with([' ', '\t', '#', '-', '[', ']', '}']) {
+            continue;
+        }
+        let key = match mark {
+            "---" => yaml_mapping_colon(line),
+            _ => line.find('='),
+        };
+        key?;
+        keys += 1;
+    }
+    (keys > 0).then_some(end)
+}
+
+/// How far a line is indented in columns, where a tab goes to the next multiple of 4, and
+/// its text. The line starts at `column`.
+fn columns(line: &str, column: usize) -> (usize, &str) {
+    let text = line.trim_start_matches([' ', '\t']);
+    let indent = line[..line.len() - text.len()].bytes();
+    let next = |at: usize, b| if b == b'\t' { at / 4 * 4 + 4 } else { at + 1 };
+    (indent.fold(column, next), text)
+}
+
+/// The length of the bullet or number that starts a list item, and whether it can stand
+/// directly below text.
+fn list_marker(text: &str) -> Option<(usize, bool)> {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let length = match text.as_bytes().get(digits)? {
+        b'-' | b'*' | b'+' if digits == 0 => 1,
+        b'.' | b')' if (1..=9).contains(&digits) => digits + 1,
+        _ => return None,
+    };
+    let rest = &text[length..];
+    let item = rest.is_empty() || rest.starts_with([' ', '\t']);
+    item.then_some((
+        length,
+        !rest.trim().is_empty() && (digits == 0 || &text[..digits] == "1"),
+    ))
+}
+
+fn is_rule(text: &str) -> bool {
+    let marks = || text.chars().filter(|c| !c.is_whitespace());
+    marks().count() >= 3
+        && ['-', '*', '_']
+            .iter()
+            .any(|&mark| marks().all(|c| c == mark))
+}
+
+/// Whether a line that no paragraph goes on into starts no paragraph: a quote, a link
+/// definition or HTML on lines of its own.
+fn starts_no_paragraph(text: &str) -> bool {
+    const BLOCKS: [&str; 17] = [
+        "blockquote",
+        "center",
+        "details",
+        "div",
+        "dl",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "li",
+        "ol",
+        "p",
+        "section",
+        "summary",
+        "table",
+        "tr",
+        "ul",
+    ];
+    if text.starts_with('[') && text.contains("]:") || text.starts_with('>') {
+        return true;
+    }
+    let Some(tag) = text.strip_prefix('<') else {
+        return false;
+    };
+    let tag = tag.trim_start_matches('/');
+    let end = tag.find(|c: char| !c.is_ascii_alphanumeric());
+    let name = tag[..end.unwrap_or(tag.len())].to_ascii_lowercase();
+    BLOCKS.contains(&name.as_str()) || text.find('>') == Some(text.trim_end().len() - 1)
+}
+
+/// A heading: its first line, its level and its text.
+type Heading = (usize, usize, String);
+
+/// The headings, as in CommonMark: `# Title`, or a paragraph above a line of `=` or `-`.
+/// Text that is indented by four columns more than what it stands in is code.
+fn headings(lines: &[&str]) -> Vec<Heading> {
+    let lines = markdown_only(lines);
+    let code = code_lines(&lines);
+    // In MDX, which has components such as `<Tab>`, indented text is no code
+    let component = |line: &str| {
+        let tag = line.trim_start().strip_prefix('<').map(str::as_bytes);
+        matches!(tag, Some([first, next, ..]) if first.is_ascii_uppercase() && next.is_ascii_lowercase())
+    };
+    let mdx = (lines.iter().zip(&code)).any(|(line, code)| !code && component(line));
+    let mut out: Vec<Heading> = Vec::new();
+    // Where the text of each list item around the line starts
+    let mut items: Vec<usize> = Vec::new();
+    // The first line of the paragraph so far, and whether a `---` makes it a heading
+    let mut paragraph: Option<(usize, bool)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if code[i] || line.trim().is_empty() {
+            paragraph = None;
+            continue;
+        }
+        let (mut column, mut text) = columns(line, 0);
+        let level = text.bytes().take_while(|&b| b == b'#').count();
+        let is_heading = (1..=6).contains(&level)
+            && matches!(
+                text.as_bytes().get(level),
+                None | Some(b' ' | b'\t' | b'\r')
+            );
+        let starts_block = is_heading
+            || is_rule(text)
+            || list_marker(text).is_some_and(|(_, below)| below || paragraph.is_none());
+        // Text directly below an item belongs to it wherever it starts
+        if starts_block || paragraph.is_none() {
+            while items.last().is_some_and(|&item| item > column) {
+                items.pop();
+            }
+        }
+        let item = items.last().copied().unwrap_or(0);
+        if column >= item + 4 && !mdx {
+            // Code, or more text of the paragraph above
+            continue;
+        }
+        if is_heading {
+            out.push((i, level, text.trim_end().to_string()));
+            paragraph = None;
+            continue;
+        }
+        let underline = text.trim_end();
+        let mark = ['=', '-']
+            .iter()
+            .position(|&mark| underline.chars().all(|c| c == mark));
+        if let (Some((start, true)), Some(mark)) = (paragraph, mark) {
+            let title: Vec<&str> = lines[start..i].iter().map(|line| line.trim()).collect();
+            out.push((start, mark + 1, preview(&title.join(" "), 110)));
+            paragraph = None;
+            continue;
+        }
+        if is_rule(text) {
+            paragraph = None;
+            continue;
+        }
+        while let Some((length, below)) = list_marker(text)
+            && (below || paragraph.is_none())
+        {
+            let (start, rest) = columns(&text[length..], column + length);
+            // An item can start with code, which is no part of the marker
+            let own = if rest.is_empty() || start > column + length + 4 {
+                column + length + 1
+            } else {
+                start
+            };
+            items.push(own);
+            paragraph = None;
+            if own < start || rest.is_empty() {
+                break;
+            }
+            (column, text) = (start, rest);
+        }
+        paragraph = paragraph.or(Some((i, items.is_empty() && !starts_no_paragraph(text))));
+    }
+    out
+}
+
+pub(super) fn outline_markdown(lines: &[&str]) -> Vec<String> {
+    let headings = headings(lines);
     let mut out = Vec::with_capacity(headings.len());
-    for (idx, &(line_idx, level, text)) in headings.iter().enumerate() {
+    for (idx, (line_idx, level, text)) in headings.iter().enumerate() {
         let end_idx = headings
             .iter()
             .skip(idx + 1)
-            .find(|&&(_, l, _)| l <= level)
-            .map(|&(next_i, _, _)| next_i.saturating_sub(1))
+            .find(|(_, l, _)| l <= level)
+            .map(|(next_i, _, _)| next_i.saturating_sub(1))
             .unwrap_or_else(|| lines.len().saturating_sub(1));
         let range = format!("L{}-{}", line_idx + 1, end_idx + 1);
         out.push(format!("{range:>11}| {text}"));
@@ -180,50 +413,97 @@ pub(super) fn outline_markdown(lines: &[&str]) -> Vec<String> {
     out
 }
 
+/// The length of the string that starts here, with its quotes.
+fn json_string(text: &str) -> Option<usize> {
+    let mut escaped = true;
+    text.bytes()
+        .position(|b| {
+            let ends = b == b'"' && !escaped;
+            escaped = b == b'\\' && !escaped;
+            ends
+        })
+        .map(|end| end + 1)
+}
+
+/// The key that starts here, without its quotes, and what follows its colon.
+pub(super) fn json_key(text: &str) -> Option<(&str, &str)> {
+    let text = text.strip_prefix('"').map(|_| text)?;
+    let end = json_string(text)?;
+    let value = text[end..].trim_start().strip_prefix(':')?;
+    Some((&text[1..end - 1], value.trim()))
+}
+
+/// The keys of the two outer levels that start a line, each with the lines of its value.
+/// The brackets tell the level: files are indented by tabs or any number of blanks.
 pub(super) fn outline_json(lines: &[&str]) -> Vec<String> {
-    // Emit top-level keys (indentation 1-4 spaces) with approximate ranges
     let mut keys: Vec<(usize, usize, String)> = Vec::new();
+    // The keys whose value goes on, each with the brackets around it
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut in_comment = false;
+    // The last line with something other than a comment
+    let mut last = 0;
     for (i, raw) in lines.iter().enumerate() {
-        let indent = raw.len() - raw.trim_start().len();
-        let trimmed = raw.trim();
-        if (indent == 2 || indent == 4 || indent == 1)
-            && trimmed.starts_with('"')
-            && let Some(colon) = trimmed.find("\":")
+        let mut rest = raw.trim();
+        if !in_comment
+            && (1..=2).contains(&depth)
+            && let Some((key, value)) = json_key(rest)
         {
-            let key = &trimmed[..colon + 1];
-            let val_hint = trimmed[colon + 2..].trim();
-            let preview = if val_hint.len() > 40 {
-                preview_prefix(val_hint, 37)
-            } else {
-                val_hint.to_string()
+            open.push((keys.len(), depth));
+            keys.push((i, i, format!("\"{key}\": {}", preview(value, 40))));
+        }
+        while let Some(c) = rest.chars().next() {
+            if in_comment {
+                in_comment = !rest.contains("*/");
+                rest = rest.split_once("*/").map_or("", |(_, rest)| rest);
+                continue;
+            }
+            if let Some(comment) = rest.strip_prefix("/*") {
+                in_comment = true;
+                rest = comment;
+                continue;
+            }
+            if rest.starts_with("//") {
+                break;
+            }
+            // A value ends at the comma or bracket after it
+            let level = depth;
+            match c {
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if c == ',' || depth < level {
+                while let Some(&(key, _)) = open.last().filter(|(_, around)| *around >= level) {
+                    keys[key].1 = last;
+                    open.pop();
+                }
+            }
+            if !c.is_whitespace() {
+                last = i;
+            }
+            let length = match c {
+                '"' => json_string(rest).unwrap_or(rest.len()),
+                _ => c.len_utf8(),
             };
-            keys.push((i, indent, format!("{key}: {preview}")));
+            rest = &rest[length..];
         }
     }
-    let mut out = Vec::with_capacity(keys.len());
-    for (idx, (line_idx, indent, label)) in keys.iter().enumerate() {
-        // A key's value runs until the next key at its own level or above, not its children
-        let end_idx = keys[idx + 1..]
-            .iter()
-            .find(|(_, next_indent, _)| next_indent <= indent)
-            .map(|(next_i, _, _)| next_i.saturating_sub(1))
-            .unwrap_or_else(|| lines.len().saturating_sub(1));
-        // Closing brackets indented less than the key close an outer object
-        let mut end_idx = end_idx;
-        while end_idx > *line_idx && {
-            let line = lines[end_idx];
-            line.trim().is_empty() || line.len() - line.trim_start().len() < *indent
-        } {
-            end_idx -= 1;
-        }
-        let range = if end_idx > *line_idx {
-            format!("L{}-{}", line_idx + 1, end_idx + 1)
-        } else {
-            format!("L{}", line_idx + 1)
-        };
-        out.push(format!("{range:>11}| {label}"));
+    for (key, _) in open {
+        keys[key].1 = last;
     }
-    out
+    keys.into_iter()
+        .map(|(start, end, label)| format!("{:>11}| {label}", yaml_range(start + 1, end + 1)))
+        .collect()
+}
+
+/// The value, cut to `width` bytes with an ellipsis when it is longer.
+fn preview(value: &str, width: usize) -> String {
+    if value.len() > width {
+        preview_prefix(value, width - 3)
+    } else {
+        value.to_string()
+    }
 }
 
 const YAML_CHILD_SECTION_MIN_LINES: usize = 20;
@@ -353,11 +633,7 @@ pub(super) fn outline_yaml_children(lines: &[&str], child_limit: usize) -> Vec<S
             idx += 1;
             continue;
         }
-        let preview = if entry.value.len() > 50 {
-            preview_prefix(&entry.value, 47)
-        } else {
-            entry.value.clone()
-        };
+        let preview = preview(&entry.value, 50);
         let label = if preview.is_empty() {
             format!("{}:", entry.raw_key)
         } else {

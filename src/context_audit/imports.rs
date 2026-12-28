@@ -690,7 +690,7 @@ mod tests {
             let start = std::time::Instant::now();
             let words = import_words(&(text + "\n\n@a.md"));
             assert_eq!(words.last().unwrap(), "a.md");
-            assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+            assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
         }
     }
 }

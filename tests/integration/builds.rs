@@ -583,7 +583,8 @@ fn a_build_ends_with_the_tool_and_not_with_what_it_left_running() {
     for left in ["sleep 30", "while :; do echo more; sleep 0.05; done", "yes"] {
         let (dir, path) = fake_build_tools(
             "build_left_running",
-            &format!("({left}) &\ncat own\necho 'error: last' >&2\nexit 3\n"),
+            // The one left running comes second: two writers can split each other's lines
+            &format!("cat own\n({left}) &\necho 'error: last' >&2\nexit 3\n"),
         );
         fs::write(dir.join("own"), &own).unwrap();
         for (tool, redirect) in [("cargo", ""), ("swift", ""), ("cargo", " 2>&1")] {

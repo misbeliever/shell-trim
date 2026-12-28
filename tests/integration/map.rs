@@ -219,3 +219,31 @@ fn map_on_asks_the_checkouts_agents_to_run_map_and_off_takes_it_back() {
     fs::remove_dir_all(outside.parent().unwrap()).unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn repo_map_lists_the_types_of_a_go_group_and_c_typedefs() {
+    let dir = temp_dir("repo_map_types");
+    fs::write(
+        dir.join("a.go"),
+        "package a\n\ntype (\n\tReader struct {\n\t\tx int\n\t}\n\tinner int\n)\n\nfunc Run() {\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.h"),
+        "typedef struct {\n  int a;\n} Point;\nunion Value {\n  int a;\n};\n",
+    )
+    .unwrap();
+    let output = trm_command().current_dir(&dir).arg("map").output().unwrap();
+    let map = String::from_utf8(output.stdout).unwrap();
+    for row in [
+        "a.go:4 type Reader struct\n",
+        "a.go:7 type inner int\n",
+        "a.go:10 func Run()\n",
+        "b.h:1 typedef struct { … } Point\n",
+        "b.h:4 union Value\n",
+    ] {
+        assert!(map.contains(row), "{row}{map}");
+    }
+    assert!(!map.contains("type (") && !map.contains("Omitted"), "{map}");
+    fs::remove_dir_all(dir).unwrap();
+}
