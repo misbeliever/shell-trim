@@ -193,11 +193,19 @@ struct CargoFilter {
     /// `--- stdout` and `--- stderr`
     in_build_output: bool,
     saw_result: bool,
+    counts: Counts,
+    /// How many tests were ignored for each reason given
+    reasons: BTreeMap<String, usize>,
+}
+
+/// What a libtest summary counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counts {
     passed: usize,
     failed: usize,
     ignored: usize,
-    /// How many tests were ignored for each reason given
-    reasons: BTreeMap<String, usize>,
+    measured: usize,
+    filtered: usize,
 }
 
 /// The part of libtest's output that starts with `failures:`: what each failing test
@@ -212,7 +220,7 @@ struct Failures {
     /// The first test is among them
     complete: bool,
     /// The counts of the last result line that did not end this part
-    result: Option<(usize, usize, usize)>,
+    result: Option<Counts>,
 }
 
 impl Failures {
@@ -240,11 +248,13 @@ impl Failures {
 }
 
 impl CargoFilter {
-    fn count(&mut self, (passed, failed, ignored): (usize, usize, usize)) {
+    fn count(&mut self, counts: Counts) {
         self.saw_result = true;
-        self.passed += passed;
-        self.failed += failed;
-        self.ignored += ignored;
+        self.counts.passed += counts.passed;
+        self.counts.failed += counts.failed;
+        self.counts.ignored += counts.ignored;
+        self.counts.measured += counts.measured;
+        self.counts.filtered += counts.filtered;
     }
 
     fn new(test: bool) -> Self {
@@ -338,17 +348,26 @@ impl Filter for CargoFilter {
         }
         let mut summary = String::new();
         if self.saw_result {
-            let status = if self.failed == 0 && success {
+            let Counts {
+                passed,
+                failed,
+                ignored,
+                measured,
+                filtered,
+            } = self.counts;
+            let status = if failed == 0 && success {
                 "ok"
             } else {
                 "FAILED"
             };
-            summary = format!(
-                "test result: {status}. {} passed; {} failed",
-                self.passed, self.failed
-            );
-            if self.ignored > 0 {
-                summary.push_str(&format!("; {} ignored", self.ignored));
+            summary = format!("test result: {status}. {passed} passed; {failed} failed");
+            if ignored > 0 {
+                summary.push_str(&format!("; {ignored} ignored"));
+            }
+            // The name given matched no test, which `0 passed` alone does not say. After a
+            // failure it may have: a test that ends its whole binary leaves no count
+            if success && passed + failed + ignored + measured == 0 && filtered > 0 {
+                summary.push_str(&format!("; {filtered} filtered out"));
             }
             summary.push('\n');
         }
@@ -369,7 +388,7 @@ fn ignore_reason(line: &str) -> Option<&str> {
 /// The counts of a libtest summary: `test result: ok.` or `FAILED.`, then `N passed;
 /// N failed`, then any of `N ignored`, `N measured`, `N filtered out` and
 /// `finished in …s`, in that order. Any other line is not one.
-fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
+fn parse_test_result_counts(line: &str) -> Option<Counts> {
     let rest = line.strip_prefix("test result: ")?;
     let rest = rest
         .strip_prefix("ok. ")
@@ -380,10 +399,13 @@ fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
         fields.next();
         Some(n)
     };
-    let (passed, failed) = (count(" passed")?, count(" failed")?);
-    let ignored = count(" ignored").unwrap_or(0);
-    count(" measured");
-    count(" filtered out");
+    let counts = Counts {
+        passed: count(" passed")?,
+        failed: count(" failed")?,
+        ignored: count(" ignored").unwrap_or(0),
+        measured: count(" measured").unwrap_or(0),
+        filtered: count(" filtered out").unwrap_or(0),
+    };
     let timed = |field: &str| {
         field
             .strip_prefix("finished in ")
@@ -391,8 +413,8 @@ fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
             .is_some_and(|time| time.parse::<f64>().is_ok())
     };
     match (fields.next(), fields.next()) {
-        (None, _) => Some((passed, failed, ignored)),
-        (Some(field), None) if timed(field) => Some((passed, failed, ignored)),
+        (None, _) => Some(counts),
+        (Some(field), None) if timed(field) => Some(counts),
         _ => None,
     }
 }
@@ -616,20 +638,25 @@ Checking permissions... denied
     fn only_libtest_summaries_end_a_failure_and_are_counted() {
         for (line, counts) in [
             (
-                "test result: ok. 15 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.01s",
-                Some((15, 0, 2)),
+                "test result: ok. 15 passed; 0 failed; 2 ignored; 3 measured; 4 filtered out; finished in 0.01s",
+                Some([15, 0, 2, 3, 4]),
             ),
-            ("test result: FAILED. 1 passed; 1 failed", Some((1, 1, 0))),
+            (
+                "test result: FAILED. 1 passed; 1 failed",
+                Some([1, 1, 0, 0, 0]),
+            ),
             (
                 "test result: ok. 1 passed; 0 failed; 0 ignored",
-                Some((1, 0, 0)),
+                Some([1, 0, 0, 0, 0]),
             ),
             ("test result: bogus", None),
             ("test result: ok. many passed; 0 failed", None),
             ("test result: ok. 1 passed; 0 failed; and more", None),
             ("test result: ok. 1 passed", None),
         ] {
-            assert_eq!(parse_test_result_counts(line), counts, "{line}");
+            let read = parse_test_result_counts(line)
+                .map(|c| [c.passed, c.failed, c.ignored, c.measured, c.filtered]);
+            assert_eq!(read, counts, "{line}");
         }
         // Inside a failure, a test's own lines stay, Cargo-shaped or not
         for merged in [false, true] {
@@ -705,6 +732,55 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         assert!(out.contains("test b ... FAILED"));
         assert!(out.contains("panicked at 'boom'"));
         assert!(out.contains("test result: FAILED. 1 passed; 1 failed\n"));
+    }
+
+    #[test]
+    fn a_name_that_matches_no_test_is_told() {
+        let run = |results: &[&str]| {
+            let raw: String = results
+                .iter()
+                .map(|counts| format!("running 0 tests\ntest result: ok. {counts}\n"))
+                .collect();
+            filtered(&mut CargoFilter::new(true), &[(false, &raw)], true)
+        };
+        let none = "0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out";
+        assert_eq!(
+            run(&[none, none]),
+            "test result: ok. 0 passed; 0 failed; 14 filtered out\n"
+        );
+        // A test that aborts leaves only the counts of the other binaries
+        let raw = format!("running 1 test\ntest result: ok. {none}\n");
+        assert_eq!(
+            filtered(&mut CargoFilter::new(true), &[(false, &raw)], false),
+            "test result: FAILED. 0 passed; 0 failed\n"
+        );
+        // Not when a test matched, or there are none to filter
+        for (results, want) in [
+            (
+                &[
+                    none,
+                    "1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out",
+                ][..],
+                "1 passed; 0 failed",
+            ),
+            (
+                &[
+                    none,
+                    "0 passed; 0 failed; 1 ignored; 0 measured; 9 filtered out",
+                ],
+                "0 passed; 0 failed; 1 ignored",
+            ),
+            (
+                &["0 passed; 0 failed; 0 ignored; 2 measured; 9 filtered out"],
+                "0 passed; 0 failed",
+            ),
+            (
+                &["0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"],
+                "0 passed; 0 failed",
+            ),
+        ] {
+            assert_eq!(run(results), format!("test result: ok. {want}\n"));
+        }
     }
 
     #[test]

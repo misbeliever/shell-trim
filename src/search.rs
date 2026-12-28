@@ -33,7 +33,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         warn_unapplied(opts, why, Unapplied::All);
         return run_native_rg(opts);
     };
-    let files = form == RgForm::Files;
+    let files = form.files;
     if files {
         warn_unapplied(opts, "a file list has no such limit", Unapplied::All);
         if !io::stdout().is_terminal() {
@@ -47,7 +47,8 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     // A NUL after each path: paths may contain `:12:` or `-2-` themselves
     cmd.arg("--null");
     if !files {
-        cmd.args(["--no-heading", "--with-filename", "--line-number"]);
+        // rg names files only where it would for these arguments
+        cmd.args(["--no-heading", "--line-number"]);
         // A lone NUL between context groups: part of a filename can read as `--`,
         // never as this
         cmd.arg("--context-separator=\\x00");
@@ -72,9 +73,9 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     }
 
     // What rg printed, without the NULs trm asked for
-    let native = if files {
+    let (native, number_bytes) = if files {
         let newline = |&b: &u8| if b == 0 { b'\n' } else { b };
-        output.stdout.iter().map(newline).collect()
+        (output.stdout.iter().map(newline).collect(), 0)
     } else {
         restore_separators(&output.stdout)
     };
@@ -83,23 +84,26 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     let text = std::str::from_utf8(&output.stdout).ok();
 
     // rg reads stdin directly. Compare its complete rows, including any we hid.
-    let rows = text.filter(|_| !files).and_then(parse_rows);
+    let only = form.only_path();
+    let rows = text
+        .filter(|_| !files)
+        .and_then(|text| parse_rows(text, only));
     let has_stdin_rows = rows
         .as_ref()
-        .is_some_and(|rows| rows.iter().any(|row| row.0 == "<stdin>"));
+        .is_some_and(|rows| rows.iter().any(|row| row.path == "<stdin>"));
     let stdin_rows = (opts.log_stats && has_stdin_rows).then_some(output.stdout.as_slice());
 
     // `None` returns every captured row
     let mut search_tuning = 0;
     let mut search_config = None;
-    let (rendered, eff_mode) = match (text, form) {
-        (None, RgForm::Files) => (None, "raw"),
-        (None, RgForm::Search { .. }) => {
+    let (rendered, eff_mode) = match (text, files) {
+        (None, true) => (None, "raw"),
+        (None, false) => {
             let why = "some text is not UTF-8, so every line is shown";
             warn_unapplied(opts, why, Unapplied::All);
             (None, "raw")
         }
-        (Some(text), RgForm::Files) => match file_list(text) {
+        (Some(text), true) => match file_list(text) {
             Some(list) => {
                 let formatted = format_files_list(&list, opts.all);
                 if formatted.len() >= raw_bytes {
@@ -110,12 +114,13 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
             }
             None => (None, "raw"),
         },
-        (Some(_), RgForm::Search { .. }) if rows.is_none() => {
+        (Some(_), false) if rows.is_none() => {
             let why = "some lines are not match rows, so all are shown";
             warn_unapplied(opts, why, Unapplied::All);
             (None, "raw")
         }
-        (Some(text), RgForm::Search { expand }) => {
+        (Some(text), false) => {
+            let expand = form.expand;
             let snapshot = search_config.insert(ConfigSnapshot::load(opts.log_stats));
             let cfg = &snapshot.settings;
             let default_limits = !opts.all
@@ -128,10 +133,10 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
                 && text.lines().take(AUTO_BLOCK_MAX_MATCHES + 1).count() <= AUTO_BLOCK_MAX_MATCHES
                 && rows.as_ref().is_some_and(|rows| {
                     !rows.is_empty()
-                        && rows.iter().all(|(path, line, sep, _)| {
-                            *path != "<stdin>"
-                                && *sep == ':'
-                                && line.parse::<usize>().is_ok_and(|n| n > 0)
+                        && rows.iter().all(|row| {
+                            row.path != "<stdin>"
+                                && row.sep == ':'
+                                && row.num.parse::<usize>().is_ok_and(|n| n > 0)
                         })
                 })
             {
@@ -144,6 +149,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
                 .then(|| {
                     try_expand_blocks(
                         text,
+                        only,
                         opts.block == Some(true),
                         asks_for_order(&opts.rg_args),
                     )
@@ -167,7 +173,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
                     };
                     warn_unapplied(opts, why, Unapplied::Block);
                     let (rendered, mode, tuning) =
-                        format_grouped_or_raw(text, raw_bytes, has_stdin_rows, opts, cfg);
+                        format_grouped_or_raw(text, &form, raw_bytes, has_stdin_rows, opts, cfg);
                     if default_limits {
                         search_tuning |= telemetry::RG_DEFAULT_LIMITS | tuning;
                     }
@@ -196,8 +202,11 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
         // log neutral baseline (`out_bytes`) like `read:slice` so it neither inflates nor penalizes net%.
         let logged_raw = if eff_mode == "block" {
             out_bytes
-        } else {
+        } else if form.numbered || io::stdout().is_terminal() {
             raw_bytes
+        } else {
+            // Line numbers that were not asked for are trm's own cost
+            raw_bytes - number_bytes
         };
         telemetry::SearchEvent {
             engine: "rg",
@@ -219,17 +228,112 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
 
 const RG_MISSING: &str = "ripgrep ('rg') not found in PATH";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RgForm {
-    /// Rows of `path:line:text`; `expand` when blocks may stand in for the matches
-    Search { expand: bool },
-    /// One path per record
-    Files,
+/// What the arguments of a search trm understands ask for.
+struct RgForm<'a> {
+    /// Print one path per record, not rows
+    files: bool,
+    /// Blocks may stand in for the matches
+    expand: bool,
+    /// Line numbers were asked for
+    numbered: bool,
+    paths: Vec<&'a str>,
+    patterns: Vec<&'a str>,
+    /// How the patterns are read: `-i`, `-S`, `-s`, `-w` and `-F`, as short options in order
+    reading: Vec<char>,
+}
+
+impl<'a> RgForm<'a> {
+    /// What rows without a file name came from: rg prints none for one file or stdin.
+    fn only_path(&self) -> &'a str {
+        match self.paths[..] {
+            [path] if path != "-" => path,
+            _ => "<stdin>",
+        }
+    }
+
+    /// The byte where the first match in each line begins, if that can be told.
+    ///
+    /// The search itself cannot ask rg for this: rg then looks for every match in a line,
+    /// which takes `x.*y|z` minutes in a minified file. Here a match goes on to the end of
+    /// its line, so there is one. Where that cannot be asked, as inside `-w`, lines are left
+    /// out once the time they may take, the square of their length, is used up.
+    fn first_matches(&self, lines: &[&str]) -> Vec<Option<usize>> {
+        // One line of 11 KB, or 50 of 1.6 KB: about 60 ms at worst
+        let mut budget: usize = 128 * 1024 * 1024;
+        let mut found = vec![None; lines.len()];
+        let reads = |option| self.reading.contains(&option);
+        let whole = !reads('F') && !reads('w') && self.patterns.iter().all(|p| closes_only_own(p));
+        let repeats = |pattern: &&str| pattern.contains(['*', '+', '{']);
+        let slow = !whole && !reads('F') && self.patterns.iter().any(repeats);
+
+        let mut command = Command::new("rg");
+        command.args(["--color=never", "--no-heading", "--no-filename"]);
+        // Only the position is read, so leave the text out
+        command.args(["--line-number", "--column", "--text", "--max-columns=1"]);
+        command.args(self.reading.iter().map(|option| format!("-{option}")));
+        for pattern in &self.patterns {
+            command.arg(if whole {
+                format!("--regexp=(?:{pattern}).*")
+            } else {
+                format!("--regexp={pattern}")
+            });
+        }
+        command.arg("-").stdin(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        // An empty first line: rg would take a byte-order mark at the very start as its own
+        let mut input = String::from("\n");
+        for line in lines {
+            let cost = if slow {
+                line.len().saturating_mul(line.len())
+            } else {
+                0
+            };
+            if let Some(left) = budget.checked_sub(cost) {
+                budget = left;
+                input.push_str(line);
+            }
+            input.push('\n');
+        }
+        let Ok(mut child) = command.spawn() else {
+            return found;
+        };
+        let stdin = child.stdin.take();
+        let output = std::thread::scope(|scope| {
+            scope.spawn(|| stdin.map(|mut stdin| stdin.write_all(input.as_bytes())));
+            child.wait_with_output()
+        });
+        let stdout = output.map(|output| output.stdout).unwrap_or_default();
+        for row in String::from_utf8_lossy(&stdout).lines() {
+            let mut numbers = row.split(':').map(|n| n.parse::<usize>().ok());
+            if let (Some(Some(line)), Some(Some(column))) = (numbers.next(), numbers.next())
+                && let Some(at) = line.checked_sub(2).and_then(|line| found.get_mut(line))
+            {
+                *at = column.checked_sub(1);
+            }
+        }
+        found
+    }
+}
+
+/// Whether a pattern can stand inside `(?:…)`. rg puts it in a group too, so it also takes
+/// `a)|(b`, which closes that one. `[)]` counts as such, which only limits the time.
+fn closes_only_own(pattern: &str) -> bool {
+    let (mut depth, mut chars) = (0, pattern.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => _ = chars.next(),
+            '(' => depth += 1,
+            ')' if depth == 0 => return false,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The searches trm can shorten: every option is known, together with what its value
 /// is and what it does to the output. `None` means ripgrep runs as typed.
-fn rg_form(args: &[String]) -> Option<RgForm> {
+fn rg_form(args: &[String]) -> Option<RgForm<'_>> {
     // Switches and value options that only choose what is searched and matched
     const SHORT: &str = "niSswFxu.H";
     const SHORT_VALUE: &str = "egtT";
@@ -256,10 +360,13 @@ fn rg_form(args: &[String]) -> Option<RgForm> {
     const GROUP_LONG: &[&str] = &["invert-match"];
     const GROUP_LONG_VALUE: &[&str] = &["max-count", "after-context", "before-context", "context"];
 
-    let (mut files, mut expand) = (false, true);
+    let (mut files, mut expand, mut numbered) = (false, true, false);
+    // The first word is the pattern, unless an option gives one
+    let (mut words, mut patterns, mut reading) = (Vec::new(), Vec::new(), Vec::new());
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
+            words.extend(args.map(String::as_str));
             break;
         }
         if let Some(long) = arg.strip_prefix("--") {
@@ -277,6 +384,9 @@ fn rg_form(args: &[String]) -> Option<RgForm> {
                     return None;
                 }
                 expand &= !GROUP_LONG_VALUE.contains(&name);
+                if name == "regexp" {
+                    patterns.push(value);
+                }
             } else if value.is_some() {
                 return None;
             } else if matches!(name, "files" | "files-with-matches" | "files-without-match") {
@@ -286,15 +396,33 @@ fn rg_form(args: &[String]) -> Option<RgForm> {
             } else if !LONG.contains(&name) {
                 return None;
             }
+            numbered |= name == "line-number";
+            reading.extend(match name {
+                "ignore-case" => Some('i'),
+                "smart-case" => Some('S'),
+                "case-sensitive" => Some('s'),
+                "word-regexp" => Some('w'),
+                "fixed-strings" => Some('F'),
+                _ => None,
+            });
         } else if let Some(cluster) = arg.strip_prefix('-').filter(|c| !c.is_empty()) {
             for (at, letter) in cluster.char_indices() {
                 if SHORT_VALUE.contains(letter) || GROUP_SHORT_VALUE.contains(letter) {
                     // The rest of the word is the value, or else the next argument
-                    if at + letter.len_utf8() == cluster.len() {
-                        args.next()?;
-                    }
+                    let value = match &cluster[at + letter.len_utf8()..] {
+                        "" => args.next()?,
+                        // rg takes `-e=x` as `x`
+                        rest => rest.strip_prefix('=').unwrap_or(rest),
+                    };
                     expand &= !GROUP_SHORT_VALUE.contains(letter);
+                    if letter == 'e' {
+                        patterns.push(value);
+                    }
                     break;
+                }
+                numbered |= letter == 'n';
+                if "iSswF".contains(letter) {
+                    reading.push(letter);
                 }
                 if letter == 'l' {
                     files = true;
@@ -304,12 +432,20 @@ fn rg_form(args: &[String]) -> Option<RgForm> {
                     return None;
                 }
             }
+        } else {
+            words.push(arg);
         }
     }
-    Some(if files {
-        RgForm::Files
-    } else {
-        RgForm::Search { expand }
+    if patterns.is_empty() && !words.is_empty() {
+        patterns.push(words.remove(0));
+    }
+    Some(RgForm {
+        files,
+        expand,
+        numbered,
+        paths: words,
+        patterns,
+        reading,
     })
 }
 
@@ -549,50 +685,63 @@ fn raw_str_line_count(bytes: &[u8]) -> usize {
 /// `rg` output into grouped layout instead of passing raw rows through.
 const MIN_INTACT_GROUP_SAVINGS: usize = 32;
 
+/// How much of a search to show. A limit that was asked for is kept to the letter.
+#[derive(Clone, Copy)]
+struct Limits {
+    total: usize,
+    per_file: usize,
+    per_file_asked: bool,
+    chars: usize,
+    chars_asked: bool,
+}
+
+impl Limits {
+    const NONE: Self = Self {
+        total: usize::MAX,
+        per_file: usize::MAX,
+        per_file_asked: false,
+        chars: usize::MAX,
+        chars_asked: false,
+    };
+}
+
 fn format_grouped_or_raw(
     raw_str: &str,
+    form: &RgForm<'_>,
     raw_bytes: usize,
     has_stdin_rows: bool,
     opts: &SearchOptions,
     cfg: &Config,
 ) -> (Option<String>, &'static str, u8) {
-    let max_total = if opts.all {
-        usize::MAX
-    } else {
-        opts.max_total.unwrap_or(cfg.rg_max_total)
-    };
     // The default limit per file must not hide matches that `--max N` asked for
     let lifted = opts.max_total.is_some() && cfg.rg_per_file == Config::default().rg_per_file;
-    let per_file = if opts.all || (opts.per_file.is_none() && lifted) {
-        usize::MAX
-    } else {
-        opts.per_file.unwrap_or(cfg.rg_per_file)
+    let limits = Limits {
+        total: if opts.all {
+            usize::MAX
+        } else {
+            opts.max_total.unwrap_or(cfg.rg_max_total)
+        },
+        per_file: if opts.all || (opts.per_file.is_none() && lifted) {
+            usize::MAX
+        } else {
+            opts.per_file.unwrap_or(cfg.rg_per_file)
+        },
+        per_file_asked: opts.per_file.is_some(),
+        chars: opts.max_chars.unwrap_or(cfg.rg_max_chars),
+        chars_asked: opts.max_chars.is_some(),
     };
-    let max_chars = opts.max_chars.unwrap_or(cfg.rg_max_chars);
     let keep_order = asks_for_order(&opts.rg_args);
-    let formatted = format_matches(
-        raw_str,
-        max_total,
-        per_file,
-        max_chars,
-        opts.per_file.is_some(),
-        keep_order,
-    );
+    let find = |lines: &[&str]| form.first_matches(lines);
+    let only = form.only_path();
+    let formatted = format_matches(raw_str, only, limits, keep_order, &find);
     // A limit that was asked for holds even where cutting makes the output longer
     let asked = opts.max_total.is_some() || opts.per_file.is_some() || opts.max_chars.is_some();
     let cuts = asked
         && !opts.all
         && formatted.as_ref().map(|(text, _)| text)
-            != format_matches(
-                raw_str,
-                usize::MAX,
-                usize::MAX,
-                usize::MAX,
-                false,
-                keep_order,
-            )
-            .as_ref()
-            .map(|(text, _)| text);
+            != format_matches(raw_str, only, Limits::NONE, keep_order, &find)
+                .as_ref()
+                .map(|(text, _)| text);
     match formatted {
         Some((formatted, tuning))
             if cuts
@@ -615,15 +764,15 @@ fn format_grouped_or_raw(
 /// When a search is laser-focused (1..=3 hits, or `--block` forced), expand each hit to its
 /// enclosing function/method block (or ±8 raw lines) so the agent can edit in 1 tool call.
 /// Like grouped output, the hits opened are the first by path unless `keep_order`.
-fn try_expand_blocks(raw: &str, forced: bool, keep_order: bool) -> Option<String> {
+fn try_expand_blocks(raw: &str, only: &str, forced: bool, keep_order: bool) -> Option<String> {
     let mut hits: Vec<(&str, usize, &str)> = Vec::new();
-    for (path, num, separator, text) in parse_rows(raw)? {
+    for row in parse_rows(raw, only)? {
         // Never open ripgrep's stdin label as a local file.
-        if path == "<stdin>" {
+        if row.path == "<stdin>" {
             return None;
         }
-        if separator == ':' {
-            hits.push((path, num.parse().ok()?, text));
+        if row.sep == ':' {
+            hits.push((row.path, row.num.parse().ok()?, row.text));
         }
     }
     if hits.is_empty() {
@@ -642,6 +791,10 @@ fn try_expand_blocks(raw: &str, forced: bool, keep_order: bool) -> Option<String
     let mut total_lines_emitted = 0usize;
 
     for (path, line_num, captured) in hits.iter().take(AUTO_BLOCK_MAX_MATCHES) {
+        // A named pipe has nothing left to read, and would wait for it
+        if !fs::metadata(path).is_ok_and(|file| file.is_file()) {
+            return None;
+        }
         let Ok(content) = fs::read_to_string(path) else {
             return None;
         };
@@ -701,16 +854,29 @@ fn try_expand_blocks(raw: &str, forced: bool, keep_order: bool) -> Option<String
     }
 }
 
-struct MatchLine<'a> {
-    line_num: &'a str,
-    sep: char, // ':' for match, '-' for context
+/// One row of rg's output.
+struct Row<'a> {
+    path: &'a str,
+    /// rg printed the path with it
+    named: bool,
+    num: &'a str,
+    /// ':' for a match, '-' for context
+    sep: char,
     text: &'a str,
 }
 
+/// `1-2/b.bin: binary file matches (found "\0" byte around offset 7)`: about a file, not a
+/// row of one, though its name can start like a row.
+fn is_binary_notice(line: &[u8]) -> bool {
+    const FOUND: &[u8] = b"(found \"\\0\" byte around offset ";
+    line.trim_ascii_end().ends_with(b")") && line.windows(FOUND.len()).any(|at| at == FOUND)
+}
+
 /// Turn `path NUL 12:text` back into `path:12:text`, context rows into `path-12-text`,
-/// and a lone NUL into `--`.
-fn restore_separators(output: &[u8]) -> Vec<u8> {
+/// and a lone NUL into `--`. Also counts the bytes that are line numbers.
+fn restore_separators(output: &[u8]) -> (Vec<u8>, usize) {
     let mut native = Vec::with_capacity(output.len());
+    let mut number_bytes = 0;
     for line in output.split_inclusive(|&b| b == b'\n') {
         let start = native.len();
         native.extend_from_slice(line);
@@ -720,47 +886,71 @@ fn restore_separators(output: &[u8]) -> Vec<u8> {
             native.extend_from_slice(b"--\n");
             continue;
         }
-        if let Some(nul) = line.iter().position(|&b| b == 0) {
-            let after = &line[nul + 1..];
-            let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
-            // Without a line number and its separator, keep the NUL rather than guess
-            if let Some(&separator @ (b':' | b'-')) = after.get(digits)
-                && digits > 0
-            {
+        // Without a NUL, rg named no file
+        let nul = line.iter().position(|&b| b == 0);
+        let after = &line[nul.map_or(0, |nul| nul + 1)..];
+        let digits = after.iter().take_while(|b| b.is_ascii_digit()).count();
+        // Without a line number and its separator, keep the NUL rather than guess
+        if let Some(&separator @ (b':' | b'-')) = after.get(digits)
+            && digits > 0
+            && (nul.is_some() || !is_binary_notice(line))
+        {
+            number_bytes += digits + 1;
+            if let Some(nul) = nul {
                 native[start + nul] = separator;
             }
         }
     }
-    native
+    (native, number_bytes)
 }
 
-/// A `--null` row: path, line number, `:` for a match or `-` for context, text.
-fn parse_rg_line(line: &str) -> Option<(&str, &str, char, &str)> {
-    let (path, rest) = line.split_once('\0')?;
+/// `path NUL 12:text`, or `12:text` from `only` where rg names no file: `:` for a match,
+/// `-` for context.
+fn parse_rg_line<'a>(line: &'a str, only: &'a str) -> Option<Row<'a>> {
+    let named = line.split_once('\0');
+    if named.is_none() && is_binary_notice(line.as_bytes()) {
+        return None;
+    }
+    let (path, rest) = named.unwrap_or((only, line));
     let end = rest.find(|c: char| !c.is_ascii_digit())?;
-    let separator = rest[end..].chars().next()?;
-    (end > 0 && matches!(separator, ':' | '-'))
-        .then(|| (path, &rest[..end], separator, &rest[end + 1..]))
+    let sep = rest[end..].chars().next()?;
+    (end > 0 && matches!(sep, ':' | '-') && !path.is_empty()).then(|| Row {
+        path,
+        named: named.is_some(),
+        num: &rest[..end],
+        sep,
+        text: &rest[end + 1..],
+    })
 }
 
-type Row<'a> = (&'a str, &'a str, char, &'a str);
-
-/// Every match and context row, or `None` if any line is something else.
-fn parse_rows(raw: &str) -> Option<Vec<Row<'_>>> {
+/// Every match and context row, or `None` if any line is something else. rg names the file
+/// in every row or in none, so one row unlike the others is part of a name with a newline.
+fn parse_rows<'a>(raw: &'a str, only: &'a str) -> Option<Vec<Row<'a>>> {
     // Only `\n` ends a row: a carriage return belongs to the text
-    raw.split_terminator('\n')
+    let rows: Vec<Row<'_>> = raw
+        .split_terminator('\n')
         .filter(|line| *line != "\0")
-        .map(|line| parse_rg_line(line).filter(|row| !row.0.is_empty()))
-        .collect()
+        .map(|line| parse_rg_line(line, only))
+        .collect::<Option<_>>()?;
+    let named = rows.first().is_some_and(|row| row.named);
+    rows.iter().all(|row| row.named == named).then_some(rows)
+}
+
+/// A group heading or one-match row must not read as a row of the group above it, as a
+/// file named `12-notes.md` or `12` would: `./` keeps it the same file.
+fn heading_path(path: &str) -> String {
+    let rest = path.trim_start_matches(|c: char| c.is_ascii_digit());
+    let as_row = rest.len() < path.len() && (rest.is_empty() || rest.starts_with([':', '-']));
+    format!("{}{path}", if as_row { "./" } else { "" })
 }
 
 /// Keep the closest context lines, breaking ties in source order. Only needed
 /// when at least one, but not all, context lines fit alongside the matches.
-fn trim_context(items: &mut Vec<MatchLine<'_>>, limit: usize) -> Option<()> {
+fn trim_context(items: &mut Vec<Row<'_>>, limit: usize) -> Option<()> {
     let mut ranks = Vec::with_capacity(items.len());
     let mut previous = None;
     for (i, row) in items.iter().enumerate() {
-        let line = row.line_num.parse::<usize>().ok()?;
+        let line = row.num.parse::<usize>().ok()?;
         if row.sep == ':' {
             previous = Some(line);
         }
@@ -768,7 +958,7 @@ fn trim_context(items: &mut Vec<MatchLine<'_>>, limit: usize) -> Option<()> {
     }
     let mut next = None;
     for (row, (distance, _)) in items.iter().zip(&mut ranks).rev() {
-        let line = row.line_num.parse::<usize>().ok()?;
+        let line = row.num.parse::<usize>().ok()?;
         if row.sep == ':' {
             next = Some(line);
         }
@@ -807,28 +997,28 @@ fn asks_for_order(args: &[String]) -> bool {
 /// `None` unless every row is understood and at least one is a row. Files are listed by
 /// path, so a repeated search shows, and cuts, the same files; parallel rg prints them in
 /// the order they finish. `keep_order` keeps rg's order when it was asked for one.
+/// `first_matches` tells where to cut lines over the limit, to keep the match in view.
 fn format_matches(
     raw: &str,
-    max_total: usize,
-    per_file: usize,
-    max_chars: usize,
-    explicit_per_file: bool,
+    only: &str,
+    limits: Limits,
     keep_order: bool,
+    first_matches: &dyn Fn(&[&str]) -> Vec<Option<usize>>,
 ) -> Option<(String, u8)> {
+    let (max_total, per_file) = (limits.total, limits.per_file);
     let mut order: Vec<&str> = Vec::new();
-    let mut groups: BTreeMap<&str, (usize, Vec<MatchLine<'_>>)> = BTreeMap::new();
+    let mut groups: BTreeMap<&str, (usize, Vec<Row<'_>>)> = BTreeMap::new();
 
-    for (path, num, sep, text) in parse_rows(raw)? {
-        let (matches, items) = groups.entry(path).or_default();
+    // Where rg names no file, there is only one
+    let mut named = true;
+    for row in parse_rows(raw, only)? {
+        let (matches, items) = groups.entry(row.path).or_default();
         if items.is_empty() {
-            order.push(path);
+            order.push(row.path);
         }
-        *matches += usize::from(sep == ':');
-        items.push(MatchLine {
-            line_num: num,
-            sep,
-            text,
-        });
+        *matches += usize::from(row.sep == ':');
+        named &= row.named;
+        items.push(row);
     }
 
     if order.is_empty() {
@@ -842,22 +1032,16 @@ fn format_matches(
     let mut shown_total: usize = 0;
     let mut cap_hits = 0;
     let mut shortened = false;
-    let mut truncate_clean = |s: &str| {
-        let trimmed = s.trim();
-        if let Some(line) = crate::style::truncate_chars(trimmed, max_chars) {
-            shortened = true;
-            line
-        } else {
-            trimmed.to_string()
-        }
-    };
+    // Lines over the limit, and where in `out` they belong
+    let mut long: Vec<(usize, &str)> = Vec::new();
     let mut overflow_files: Vec<(&str, usize)> = Vec::new();
     let mut overflow_matches: usize = 0;
     let mut overflow_context = 0;
 
     let stdin_only = order.len() == 1 && order[0] == "<stdin>";
+    let bare = stdin_only || !named;
     let per_file = if order.len() == 1
-        && !explicit_per_file
+        && !limits.per_file_asked
         && (stdin_only || per_file == Config::default().rg_per_file)
     {
         usize::MAX
@@ -912,25 +1096,23 @@ fn format_matches(
             }
         }
 
-        if !stdin_only && count == 1 && take == 1 {
-            let m = &items[0];
-            out.push_str(&format!(
-                "{path}:{}: {}\n",
-                m.line_num,
-                truncate_clean(m.text)
-            ));
-            continue;
+        if !bare {
+            out.push_str(&heading_path(path));
+            if count == 1 && take == 1 {
+                out.push(items[0].sep);
+            } else {
+                out.push_str(&format!(" ({count})\n"));
+            }
         }
-        let indent = if stdin_only { "" } else { "  " };
-        if !stdin_only {
-            out.push_str(&format!("{path} ({count})\n"));
-        }
-        for m in &items[..take] {
-            out.push_str(indent);
-            out.push_str(m.line_num);
-            out.push(m.sep);
-            out.push(' ');
-            out.push_str(&truncate_clean(m.text));
+        for row in &items[..take] {
+            out.push_str(row.num);
+            out.push(row.sep);
+            let text = row.text.trim();
+            if text.len() > limits.chars && text.chars().count() > limits.chars {
+                long.push((out.len(), row.text));
+            } else {
+                out.push_str(text);
+            }
             out.push('\n');
         }
         if count > take {
@@ -943,9 +1125,7 @@ fn format_matches(
                 )
             };
             let hint = if stdin_only { " — pass --all" } else { "" };
-            out.push_str(&format!(
-                "{indent}… (+{omitted} over the {cap} limit{hint})\n"
-            ));
+            out.push_str(&format!("… (+{omitted} over the {cap} limit{hint})\n"));
         }
     }
 
@@ -974,6 +1154,26 @@ fn format_matches(
         ));
     }
 
+    if !long.is_empty() {
+        let lines: Vec<&str> = long.iter().map(|&(_, line)| line).collect();
+        let mut whole = String::with_capacity(out.len() + long.len() * limits.chars);
+        let mut done = 0;
+        for ((place, line), at) in long.iter().zip(first_matches(&lines)) {
+            let text = line.trim();
+            let indent = line.len() - line.trim_start().len();
+            let at = at.unwrap_or(0).saturating_sub(indent);
+            // A line just over the limit can be shorter than its cut form with the note
+            let cut = crate::style::truncate_around(text, limits.chars, at)
+                .filter(|cut| limits.chars_asked || cut.len() < text.len());
+            shortened |= cut.is_some();
+            whole.push_str(&out[done..*place]);
+            whole.push_str(cut.as_deref().unwrap_or(text));
+            done = *place;
+        }
+        whole.push_str(&out[done..]);
+        out = whole;
+    }
+
     let tuning = if cap_hits == 0 && !shortened {
         telemetry::RG_COMPLETE_ROWS
     } else {
@@ -983,7 +1183,7 @@ fn format_matches(
 }
 
 fn format_files_list(raw: &str, show_all: bool) -> String {
-    let files: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let files: Vec<&str> = raw.split_terminator('\n').collect();
     if files.len() <= 20 {
         return raw.to_string();
     }
@@ -1051,32 +1251,115 @@ fn format_files_list(raw: &str, show_all: bool) -> String {
 mod tests {
     use super::*;
 
+    fn limits(total: usize) -> Limits {
+        Limits {
+            total,
+            per_file: 6,
+            chars: 180,
+            ..Limits::NONE
+        }
+    }
+
+    /// Every line cut from its start
+    fn from_start(lines: &[&str]) -> Vec<Option<usize>> {
+        vec![None; lines.len()]
+    }
+
     #[test]
     fn separators_are_restored_only_when_a_line_number_follows() {
         assert_eq!(
-            restore_separators(b"a\x001-x\na\x002:y\n--\n"),
-            b"a-1-x\na:2:y\n--\n"
+            restore_separators(b"a\x001-x\na\x0012:y\n\0\n"),
+            (b"a-1-x\na:12:y\n--\n".to_vec(), 5)
+        );
+        // Without a file name, and with one that ends in a newline
+        assert_eq!(
+            restore_separators(b"1:x\n2-5-y\nend\n\x003:z\n"),
+            (b"1:x\n2-5-y\nend\n:3:z\n".to_vec(), 6)
         );
         // Nothing to read the separator from: the NUL stays rather than guessing
-        for row in [&b"a\0\x1b[32m1-x\n"[..], b"a\0text\n", b"a\x0012\n"] {
-            assert_eq!(restore_separators(row), row);
+        let notice = b"1-2/b: binary file matches (found \"\\0\" byte around offset 7)\n";
+        for row in [&b"a\0\x1b[32m1-x\n"[..], b"a\0text\n", b"a\x0012\n", notice] {
+            assert_eq!(restore_separators(row), (row.to_vec(), 0));
         }
+    }
+
+    #[test]
+    fn a_pattern_that_closes_a_group_it_did_not_open_is_not_put_in_one() {
+        for pattern in ["a|b", "(a)|(?:b(c))", r"a\)|b", "[(]", ""] {
+            assert!(closes_only_own(pattern), "{pattern}");
+        }
+        for pattern in ["a)|(b", "(a))", r"\\)|(b"] {
+            assert!(!closes_only_own(pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_newline_is_not_taken_for_a_row() {
+        // rg -H in a file named `12:x`, a newline, `f`
+        assert!(parse_rows("12:x\nf\x003:needle\n", "g").is_none());
+        let rows = parse_rows("3:needle\n4-after\n", "g").unwrap();
+        assert!(rows.iter().all(|row| row.path == "g" && !row.named));
+        let rows = parse_rows("12\x003:needle\n", "g").unwrap();
+        assert_eq!(
+            (rows[0].path, rows[0].num, rows[0].named),
+            ("12", "3", true)
+        );
+        for (path, shown) in [("12", "./12"), ("12-a", "./12-a"), ("1:a", "./1:a")] {
+            assert_eq!(heading_path(path), shown);
+        }
+        for path in ["a12", "12a", "/12", "12/a"] {
+            assert_eq!(heading_path(path), path);
+        }
+    }
+
+    #[test]
+    fn paths_that_stand_alone_are_told_from_standard_input() {
+        for (args, only) in [
+            ("needle f", "f"),
+            ("-n needle -g *.rs f", "f"),
+            ("-e needle f", "f"),
+            ("-ie needle f", "f"),
+            ("--regexp=needle -- f", "f"),
+            ("-- needle -f", "-f"),
+            ("needle", "<stdin>"),
+            ("needle -", "<stdin>"),
+            ("-e needle", "<stdin>"),
+        ] {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            assert_eq!(rg_form(&args).unwrap().only_path(), only, "{args:?}");
+        }
+        for (args, patterns, reading) in [
+            ("-iw needle f", &["needle"][..], "iw"),
+            ("-ine a -eb --regexp=c -e=d f", &["a", "b", "c", "d"], "i"),
+            ("--ignore-case -s --smart-case -F -- -x", &["-x"], "isSF"),
+        ] {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            let form = rg_form(&args).unwrap();
+            assert_eq!(form.patterns, patterns, "{args:?}");
+            assert_eq!(form.reading.iter().collect::<String>(), reading, "{args:?}");
+        }
+        let numbered = |args: &str| {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            rg_form(&args).unwrap().numbered
+        };
+        assert!(numbered("-in x f") && numbered("--line-number x"));
+        assert!(!numbered("-i x f") && !numbered("-gn x f") && !numbered("-e -n f"));
     }
 
     #[test]
     fn files_are_listed_by_path_unless_rg_was_asked_for_an_order() {
         // Parallel rg prints files in whatever order they finish
         let rows = "src/b.rs\x001:needle\nsrc/a.rs\x007:needle\nlib/c.rs\x002:needle\n";
-        let (text, _) = format_matches(rows, 50, 6, 180, false, false).unwrap();
+        let (text, _) = format_matches(rows, "<stdin>", limits(50), false, &from_start).unwrap();
         let a = text.find("src/a.rs").unwrap();
         assert!(
             text.find("lib/c.rs").unwrap() < a && a < text.find("src/b.rs").unwrap(),
             "{text}"
         );
         // The same files make the cut on every run
-        let (capped, _) = format_matches(rows, 1, 6, 180, false, false).unwrap();
+        let (capped, _) = format_matches(rows, "<stdin>", limits(1), false, &from_start).unwrap();
         assert!(capped.starts_with("lib/c.rs"), "{capped}");
-        let (kept, _) = format_matches(rows, 50, 6, 180, false, true).unwrap();
+        let (kept, _) = format_matches(rows, "<stdin>", limits(50), true, &from_start).unwrap();
         assert!(kept.starts_with("src/b.rs"), "{kept}");
 
         assert!(asks_for_order(&["--sort".into(), "path".into()]));
@@ -1102,10 +1385,10 @@ mod tests {
                 .collect()
         };
         // Parallel rg printed d, b, c, a: the first three by path are opened
-        let out = try_expand_blocks(&rows, true, false).unwrap();
+        let out = try_expand_blocks(&rows, "<stdin>", true, false).unwrap();
         assert_eq!(heads(&out), [file("a"), file("b"), file("c")], "{out}");
         assert!(out.contains("+1 more matches"), "{out}");
-        let kept = try_expand_blocks(&rows, true, true).unwrap();
+        let kept = try_expand_blocks(&rows, "<stdin>", true, true).unwrap();
         assert_eq!(heads(&kept), [file("d"), file("b"), file("c")], "{kept}");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1113,7 +1396,7 @@ mod tests {
     #[test]
     fn one_unexpected_row_among_matches_stops_grouping() {
         let rows = "a\x001:needle\na\x002-context\n\x00\nb\x009:needle\n";
-        assert!(format_matches(rows, 50, 6, 180, false, false).is_some());
+        assert!(format_matches(rows, "<stdin>", limits(50), false, &from_start).is_some());
         for odd in [
             "a: binary file matches",
             "",
@@ -1124,10 +1407,13 @@ mod tests {
         ] {
             let mixed = format!("{rows}{odd}\nc\x003:needle\n");
             assert!(
-                format_matches(&mixed, 50, 6, 180, false, false).is_none(),
+                format_matches(&mixed, "<stdin>", limits(50), false, &from_start).is_none(),
                 "{odd:?}"
             );
-            assert!(try_expand_blocks(&mixed, true, false).is_none(), "{odd:?}");
+            assert!(
+                try_expand_blocks(&mixed, "<stdin>", true, false).is_none(),
+                "{odd:?}"
+            );
         }
     }
 
@@ -1135,20 +1421,20 @@ mod tests {
     fn context_limits_preserve_order_and_count_omissions_by_kind() {
         let rows =
             "<stdin>\x001-before\n<stdin>\x002:first\n<stdin>\x003-after\n<stdin>\x004:second\n";
-        let (out, caps) = format_matches(rows, 1, 6, 180, false, false).unwrap();
+        let (out, caps) = format_matches(rows, "<stdin>", limits(1), false, &from_start).unwrap();
         assert_eq!(caps, telemetry::RG_TOTAL_CAP_HIT);
         assert!(
-            out.starts_with("2: first\n… (+3 rows (1 match, 2 context lines)"),
+            out.starts_with("2:first\n… (+3 rows (1 match, 2 context lines)"),
             "{out}"
         );
-        let (out, _) = format_matches(rows, 3, 6, 180, false, false).unwrap();
+        let (out, _) = format_matches(rows, "<stdin>", limits(3), false, &from_start).unwrap();
         assert!(
-            out.starts_with("1- before\n2: first\n4: second\n… (+1 context line "),
+            out.starts_with("1-before\n2:first\n4:second\n… (+1 context line "),
             "{out}"
         );
 
         let files = "a\x001:first\na\x002-after\nb\x001-before\nb\x002:second\n";
-        let (out, _) = format_matches(files, 1, 6, 180, false, false).unwrap();
+        let (out, _) = format_matches(files, "<stdin>", limits(1), false, &from_start).unwrap();
         assert!(
             out.contains("+2 rows (1 match, 1 context line) over the total limit"),
             "{out}"

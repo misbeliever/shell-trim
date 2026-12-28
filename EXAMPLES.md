@@ -90,16 +90,16 @@ src/swift.rs:171:pub fn trim_swift_test(raw: &str, success: bool) -> String {
 Groups by file, strips indentation noise, caps at 6/file & 50 total (with overflow summary + `--all` escape hatch):
 ```text
 src/cli.rs (5)
-  11: pub fn as_str(&self) -> &'static str {
-  21: pub fn parse(s: &str) -> Result<Self, String> {
-  42: pub fn parse(s: &str) -> Result<Self, String> {
-  92: pub fn format(&self) -> String {
-  246: pub fn parse(args: &[String]) -> Result<Command, String> {
-src/search.rs:14: pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
+11:pub fn as_str(&self) -> &'static str {
+21:pub fn parse(s: &str) -> Result<Self, String> {
+42:pub fn parse(s: &str) -> Result<Self, String> {
+92:pub fn format(&self) -> String {
+246:pub fn parse(args: &[String]) -> Result<Command, String> {
+src/search.rs:14:pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
 src/swift.rs (3)
-  7: pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
-  124: pub fn trim_swift_build(raw: &str, success: bool) -> String {
-  171: pub fn trim_swift_test(raw: &str, success: bool) -> String {
+7:pub fn run(bin: &str, opts: &ExecTrimOptions) -> Result<ExitCode, String> {
+124:pub fn trim_swift_build(raw: &str, success: bool) -> String {
+171:pub fn trim_swift_test(raw: &str, success: bool) -> String {
 ```
 
 > **Focused searches (`--block`):** `trm rg --block` expands up to three matches into their enclosing function bodies (`src/Calc.swift [L4-L7] (match L5): ...`) so the agent can edit in **1 tool call** instead of running `rg` followed by `read`. This is off by default; `rg_auto_block = true` turns it on for searches with 1–3 hits.

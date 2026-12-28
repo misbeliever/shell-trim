@@ -9,6 +9,7 @@
 - **Give ignored tests one line per reason in `trm cargo test`.** Tests with `#[ignore = "reason"]` were listed one by one on every run, while those without a reason were only counted. The reasons now follow the result, such as `  10 ignored: requires macOS sandbox-exec`; `--raw` names the tests.
 - **Send Antigravity to its own `read_file` for long ranges.** It cuts the middle out of shell output over about 10 KB, so a wide `trm read -r` arrived with a hole. Its rules now ask for `read_file` above 200 lines. Run `trm install` to update them.
 - **Stop recommending `delta`.** `trm stats --recommend` and the dashboard suggested turning on unchanged-read stubs, but `trm` cannot see when an agent cut its output, so a stub can stand for a file the agent never got.
+- **Print `trm rg` rows as `rg` does.** They were indented, had a space after the line number, and named the file even when only one was searched, so a third of the results were longer than `rg`'s. They now read `12:text` under one `path (count)` line, or alone when `rg` names no file. In 413 searches agents had run, this took 12% fewer tokens. Line numbers are still added when you leave out `-n`.
 
 ### Fixes
 
@@ -26,6 +27,12 @@
 - **Keep long numbers in `trm pipe --summary`.** The id `1234567890123456789` was printed as `1234567890123456800`. JSON with a form feed between values is refused, as in other parsers.
 - **Keep a failing test's output whole in `trm cargo test`.** When a test that runs `cargo test` itself failed and printed that output, some of its lines disappeared and its counts were added to the total.
 - **Keep the statistics of another `TRM_HOME` apart.** `trm stats` run with `TRM_HOME` set moved the events a sandbox had saved in `/tmp` for the user's own home into the other one.
+- **Keep the match in view when `trm rg` cuts a long line.** Lines were cut after 180 characters, so a match further in was not shown. They are now cut around the first match, and the characters left out are counted on both sides.
+- **Measure `trm rg` against what `rg` prints.** `trm stats` counted file names and line numbers that `rg` would not have printed for the same command, which overstated the savings. New searches are measured against the command as typed; earlier records keep their figures.
+- **Say when a name matches no test in `trm cargo test`.** `trm cargo test nosuchtest` ended in `ok. 0 passed; 0 failed`, like a run with nothing to test. It now adds `; 4 filtered out`.
+- **Do not wait for a named pipe in `trm rg --block`.** Searching one read it a second time and never returned. The matches found are now printed.
+- **Keep unusual names in `trm rg --files` on a terminal.** A name ending in a carriage return lost it, and a name made only of spaces was left out.
+- **Count calls that cost more than they save in the dashboard's 7-day bars.** Only the savings of each day were added up, so a day could look good while its total was negative.
 
 ## v0.3.40 — Safer Reads and Fairer Audits
 

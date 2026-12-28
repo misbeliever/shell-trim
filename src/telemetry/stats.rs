@@ -596,6 +596,19 @@ fn tally(
     rows
 }
 
+/// The tokens saved on each of the last 7 days, oldest first. A call can cost more than it
+/// saves, which counts against its day.
+fn daily_saved(events: &[Event], now: u64) -> Vec<usize> {
+    let mut daily = [0isize; 7];
+    for e in events {
+        let days_ago = (now.saturating_sub(e.ts) / 86_400) as usize;
+        if days_ago < 7 {
+            daily[6 - days_ago] += e.raw_tokens as isize - e.out_tokens as isize;
+        }
+    }
+    daily.map(|saved| saved.max(0) as usize).to_vec()
+}
+
 /// Every figure of a report that is a sum. Returns the raw and printed bytes.
 fn add_up(rows: &Rows, snap: &mut StatsSnapshot) -> (usize, usize) {
     let mut total = Counts::default();
@@ -745,17 +758,7 @@ fn compute_stats_with_cache(
     }
     let (total_raw_bytes, total_out_bytes) = add_up(&rows, &mut snap);
 
-    // 7-day savings sparkline buckets (oldest -> newest)
-    let mut daily = vec![0usize; 7];
-    for e in &events {
-        let age = now.saturating_sub(e.ts);
-        let days_ago = (age / 86_400) as usize;
-        if days_ago < 7 {
-            let saved = e.raw_tokens.saturating_sub(e.out_tokens);
-            daily[6 - days_ago] += saved;
-        }
-    }
-    snap.daily_saved = daily;
+    snap.daily_saved = daily_saved(&events, now);
 
     snap.recent_misses.reverse();
     snap.recent_events = events
@@ -1547,5 +1550,30 @@ mod cache_tests {
         assert_eq!(entry.timeline[0].2, "o3");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod daily_tests {
+    use super::*;
+
+    #[test]
+    fn a_day_that_cost_more_than_it_saved_shows_nothing_saved() {
+        let now = 1_797_552_100;
+        let event = |days: u64, raw: usize, out: usize| {
+            let ts = now - days * 86_400;
+            parse_event(&format!(
+                r#"{{"ts":{ts},"cmd":"rg","path":"rg","lang":"search","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":{raw},"out_tokens":{out}}}"#
+            ))
+            .unwrap()
+        };
+        let events = [
+            event(8, 900, 0),
+            event(1, 500, 100),
+            event(1, 100, 1000),
+            event(0, 500, 100),
+            event(0, 10, 30),
+        ];
+        assert_eq!(daily_saved(&events, now), [0, 0, 0, 0, 0, 0, 380]);
     }
 }

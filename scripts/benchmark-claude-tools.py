@@ -20,7 +20,7 @@ def hits(output):
             group = header[1]
             continue
         flat = re.fullmatch(r"(.+\.txt):(\d+):\s*(.*)", line)
-        row = re.fullmatch(r"  (\d+):\s*(.*)", line)
+        row = re.fullmatch(r"(\d+):\s*(.*)", line)
         if flat:
             matches[flat.groups()] += 1
         elif row and group:

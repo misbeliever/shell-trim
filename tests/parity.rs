@@ -91,8 +91,7 @@ fn rg_facts(output: &str) -> (Vec<Hit>, usize) {
             omitted += n;
         } else if let Some(n) = number_after(line, "… (+") {
             omitted += n;
-        } else if let Some(row) = line.strip_prefix("  ") {
-            let (n, body) = numbered(row).unwrap_or_else(|| panic!("row {line:?}"));
+        } else if let Some((n, body)) = numbered(line) {
             hits.push((group.clone(), n, body));
         } else if let Some((path, count)) = line.rsplit_once(" (")
             && count.ends_with(')')
@@ -215,7 +214,7 @@ fn rg_reserves_space_for_matches_before_context() {
 
     for limit in ["--max", "--per-file"] {
         let one = search(&["-C1", limit, "1", "needle", "b.txt"]);
-        assert!(one.contains("2: needle b"), "{one}");
+        assert!(one.contains("2:needle b"), "{one}");
         assert!(one.contains("+2 context"), "{one}");
         assert!(!one.contains("before") && !one.contains("after"), "{one}");
     }
@@ -307,15 +306,15 @@ fn rg_grouped_rows_keep_paths_that_look_like_separators() {
         args.extend_from_slice(context);
         args.extend_from_slice(&["needle", SEPARATOR_DIR]);
         let output = text(&trm(&dir, &args).stdout);
-        // Grouped form: a header per file, then indented rows
+        // Grouped form: a header per file, then its rows
         let (mut shown, mut path) = (BTreeSet::new(), String::new());
         for line in output.lines() {
-            if let Some(row) = line.strip_prefix("  ") {
-                let end = row.find([':', '-']).unwrap();
+            if line.starts_with(|c: char| c.is_ascii_digit()) {
+                let end = line.find([':', '-']).unwrap();
                 shown.insert((
                     path.clone(),
-                    row[..end].parse().unwrap(),
-                    row[end + 1..].trim().to_string(),
+                    line[..end].parse().unwrap(),
+                    line[end + 1..].trim().to_string(),
                 ));
             } else if !line.is_empty() {
                 path = line
@@ -2165,14 +2164,7 @@ fn rg_prints_everything_it_captured_when_a_row_is_not_understood() {
     let real = run(
         &dir,
         "rg",
-        &[
-            "--color=never",
-            "--no-heading",
-            "--with-filename",
-            "-n",
-            "needle",
-            "d/latin",
-        ],
+        &["--color=never", "--no-heading", "-n", "needle", "d/latin"],
     );
     let ours = trm(&dir, &["rg", "needle", "d/latin"]);
     assert_eq!(ours.stdout, real.stdout);
@@ -2261,7 +2253,7 @@ fn rg_says_when_a_trm_option_cannot_apply() {
 fn rg_searches_standard_input_once() {
     use std::io::Write;
     let dir = workspace("rg_stdin");
-    let input: String = (1..=53).map(|i| format!("needle {i}\n")).collect();
+    let input: String = (1..=70).map(|i| format!("needle {i}\n")).collect();
     let mut child = trm_command()
         .args(["rg", "needle"])
         .current_dir(&dir)
@@ -2276,9 +2268,9 @@ fn rg_searches_standard_input_once() {
         .write_all(input.as_bytes())
         .unwrap();
     let out = text(&child.wait_with_output().unwrap().stdout);
-    assert!(out.starts_with("1: needle 1\n"), "{out}");
+    assert!(out.starts_with("1:needle 1\n"), "{out}");
     assert!(
-        out.contains("+3 more matches over the total limit"),
+        out.contains("+20 more matches over the total limit"),
         "{out}"
     );
     let _ = fs::remove_dir_all(&dir);
@@ -2295,7 +2287,7 @@ fn rg_never_reads_part_of_a_filename_as_a_separator() {
     );
     write(&dir, "actual.txt", "one\nunrelated\nthree\n");
     for flags in [&[][..], &["-C1"], &["--no-block"], &["--block"]] {
-        let search = ["needle", "--", "--\nactual.txt"];
+        let search = ["-H", "needle", "--", "--\nactual.txt"];
         let native_args = [
             &["--color=never", "--no-heading", "--with-filename", "-n"][..],
             flags
@@ -2308,6 +2300,7 @@ fn rg_never_reads_part_of_a_filename_as_a_separator() {
         ]
         .concat();
         let real = text(&run(&dir, "rg", &native_args).stdout);
+        assert!(real.starts_with("--\nactual.txt"), "{real}");
         assert!(real.contains("needle captured"), "{real}");
         let ours = trm(&dir, &[&["rg"][..], flags, &search].concat());
         assert_eq!(text(&ours.stdout), real, "{flags:?}");
@@ -2332,7 +2325,7 @@ fn rg_never_reads_part_of_a_filename_as_a_separator() {
             "--block, --max, --max-chars",
         ),
     ] {
-        let search = ["needle", "--", "--\nactual.txt"];
+        let search = ["-H", "needle", "--", "--\nactual.txt"];
         let ours = trm(&dir, &[&["rg"][..], flags, &search].concat());
         assert_eq!(text(&ours.stdout), real, "{flags:?}");
         assert_eq!(
@@ -2344,8 +2337,13 @@ fn rg_never_reads_part_of_a_filename_as_a_separator() {
         );
         assert_eq!(ours.status.code(), Some(0), "{flags:?}");
     }
-    let all = ["rg", "--all", "needle", "--", "--\nactual.txt"];
+    let all = ["rg", "--all", "-H", "needle", "--", "--\nactual.txt"];
     assert_eq!(text(&trm(&dir, &all).stderr), "");
+    // Searched alone, the file is not named, so its rows are understood
+    let alone = ["rg", "--block", "needle", "--", "--\nactual.txt"];
+    let out = trm(&dir, &alone);
+    assert_eq!(text(&out.stderr), "");
+    assert!(text(&out.stdout).contains("one\nneedle captured\nneedle again\n"));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2402,7 +2400,7 @@ fn rg_limits_stop_automatic_expansion_and_an_explicit_block_says_it_wins() {
     let args = ["rg", "--max", "5", "needle", "wide.txt"];
     assert_eq!(
         text(&trm(&dir, &args).stdout),
-        "wide.txt:1:needle 12345678901234567890\n"
+        "1:needle 12345678901234567890\n"
     );
     for (flags, named) in [
         (&["--block", "--max", "1"][..], "--max"),

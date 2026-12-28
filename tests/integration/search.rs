@@ -46,9 +46,11 @@ fn rg_skips_only_complete_rechecks_of_growing_files() {
         (9, 1, 400, 2), // shortened lines
         (60, 1, 10, 3), // omitted rows
     ] {
-        let line = format!("result {}\n", "x".repeat(width));
+        // Indented, so that even the complete rows are shorter than rg's
+        let line = format!("        result {}\n", "x".repeat(width));
         fs::write(&file, line.repeat(rows)).unwrap();
-        assert!(run(&["rg", "result", path]).contains(&format!("({rows})")));
+        let shown = run(&["rg", "result", path]);
+        assert_eq!(shown.matches(":result").count(), rows.min(50), "{shown}");
         fs::write(&file, line.repeat(rows + extra)).unwrap();
         run(&["rg", "--all", "result", path]);
         let stats = run(&["stats", "--json"]);
@@ -481,6 +483,11 @@ fn rg_limit_notices_name_the_limit_that_dropped_matches() {
         total.contains("more matches over the total limit in 1 files"),
         "{total}"
     );
+    // No row to stand beside the name of a file with one match
+    fs::write(dir.join("c.txt"), "needle line\n").unwrap();
+    let none = run(&["--per-file", "0"]);
+    let heading = "./c.txt (1)\n… (+1 more over the per-file limit)\n";
+    assert!(none.contains(heading), "{none}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -673,8 +680,8 @@ fn rg_expands_focused_matches_only_when_asked() {
     let none = dir.join("missing.toml");
     let s = search(&none, &[]);
     assert!(!s.contains("(match L"), "got: {s}");
-    assert!(s.contains("5: let secret = 42"), "got: {s}");
-    assert!(s.contains("6: return secret * 2"), "got: {s}");
+    assert!(s.contains("5:let secret = 42"), "got: {s}");
+    assert!(s.contains("6:return secret * 2"), "got: {s}");
 
     // `auto_block = true` brings back the enclosing `computeSpecial` body for 1-3 hits
     let on = dir.join("on.toml");
@@ -733,11 +740,13 @@ fn trm_rg_searches_piped_stdin_instead_of_directory() {
 
     for (count, limits, shown, omission) in [
         (19, &[][..], 19, None),
+        // Leaving out 3 short rows would be longer than showing them
+        (53, &[][..], 53, None),
         (
-            53,
+            70,
             &[][..],
             50,
-            Some("+3 more matches over the total limit"),
+            Some("+20 more matches over the total limit"),
         ),
         (
             19,
@@ -816,11 +825,338 @@ fn trm_rg_passes_through_tiny_intact_results_without_false_miss() {
     assert!(stats.contains("\"trim_misses\":0"), "{stats}");
 
     // Larger intact output that saves >= 32 bytes still uses grouped layout.
-    let grouped = run(&["rg", "✘", "nested/subdir/browser.log"]);
+    let grouped = run(&["rg", "✘", "nested/subdir"]);
     assert!(
         grouped.contains("nested/subdir/browser.log (6)"),
         "{grouped}"
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// `trm rg` as an agent reads it, and `rg` run the same way.
+fn rg_pair(dir: &std::path::Path, trm_args: &[&str], args: &[&str]) -> (String, String) {
+    let ours = trm_command()
+        .current_dir(dir)
+        .args(["rg", "--no-stats"])
+        .args(trm_args)
+        .args(args)
+        .output()
+        .unwrap();
+    let native = Command::new("rg")
+        .current_dir(dir)
+        .env_remove("RIPGREP_CONFIG_PATH")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(ours.status.code(), native.status.code(), "{args:?}");
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (text(ours.stdout), text(native.stdout))
+}
+
+/// A row cut to its limit still shows what the search was for, and counts both cut sides.
+#[test]
+fn rg_cut_rows_show_the_match() {
+    let dir = temp_dir("rg_cut_rows");
+    let long =
+        |before: usize, after: usize| format!("{}NEEDLE{}", "é".repeat(before), "z".repeat(after));
+    for (before, after) in [
+        (0, 400),
+        (90, 400),
+        (170, 9),
+        (300, 0),
+        (300, 500),
+        (900, 20),
+    ] {
+        let line = long(before, after);
+        // Indentation is not part of the count, and moves rg's column
+        fs::write(dir.join("f"), format!("\t  {line}\n")).unwrap();
+        for limit in [None, Some(40), Some(20)] {
+            let flag = limit.map(|n| format!("--max-chars={n}"));
+            let flags: Vec<&str> = flag.as_deref().into_iter().collect();
+            let (out, _) = rg_pair(&dir, &flags, &["-n", "NEEDLE", "f"]);
+            let row = out.strip_prefix("1:").unwrap().trim();
+            if row == line {
+                continue;
+            }
+            assert!(row.contains("NEEDLE"), "{before} {after} {limit:?}: {out}");
+            let (front, rest) = match row.split_once(" chars] …") {
+                Some((n, rest)) => (n.strip_prefix("[+").unwrap().parse().unwrap(), rest),
+                None => (0, row),
+            };
+            let (shown, back) = match rest.split_once("… [+") {
+                Some((shown, n)) => (shown, n.strip_suffix(" chars]").unwrap().parse().unwrap()),
+                None => (rest, 0),
+            };
+            let kept = shown.chars().count();
+            assert_eq!(kept, limit.unwrap_or(180), "{out}");
+            assert_eq!(front + kept + back, line.chars().count(), "{out}");
+            let all: Vec<char> = line.chars().collect();
+            let part: String = all[front..front + kept].iter().collect();
+            assert_eq!(shown, part, "{out}");
+        }
+    }
+
+    // A cut that would take more room than the text it hides is made only when asked for
+    let line = format!("{}NEEDLE", "x".repeat(176));
+    fs::write(dir.join("f"), format!("{line}\n").repeat(3)).unwrap();
+    fs::write(dir.join("g"), format!("{line}\n").repeat(3)).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "NEEDLE", "./f", "./g"]);
+    assert_eq!(out.matches(&line).count(), 6, "{out}");
+    let (out, _) = rg_pair(&dir, &["--max-chars=180"], &["-n", "NEEDLE", "./f", "./g"]);
+    assert_eq!(out.matches("[+2 chars] …xxx").count(), 6, "{out}");
+
+    // Several matches: the first is shown. Context has none, unless `-v` made it context.
+    let two = format!("{}ONE{}TWO", "x".repeat(300), "x".repeat(300));
+    fs::write(dir.join("f"), format!("{two}\n{}\n", "y".repeat(400))).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "-A1", "ONE|TWO", "f"]);
+    assert!(out.contains("ONE") && !out.contains("TWO"), "{out}");
+    let after = format!("2-{}… [+220 chars]", "y".repeat(180));
+    assert_eq!(out.lines().nth(1), Some(after.as_str()), "{out}");
+    let (out, _) = rg_pair(&dir, &[], &["-n", "-v", "-B1", "ONE", "f"]);
+    let after = format!("2:{}… [+220 chars]", "y".repeat(180));
+    assert_eq!(out.lines().nth(1), Some(after.as_str()), "{out}");
+    assert!(out.starts_with("1-[+") && out.contains("ONE"), "{out}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Beside the line numbers, which `trm` always adds, output is never longer than ripgrep's.
+#[test]
+fn rg_output_is_no_longer_than_ripgreps_own() {
+    let dir = temp_dir("rg_no_longer");
+    let body: String = (1..=40).map(|i| format!("needle {i}\nother\n")).collect();
+    for name in ["a", "deep/er/file.txt", "2-1-notes.md"] {
+        fs::create_dir_all(dir.join("deep/er")).unwrap();
+        fs::write(dir.join(name), &body).unwrap();
+    }
+    fs::write(dir.join("one.txt"), "    needle\n").unwrap();
+    for args in [
+        &["-n", "needle", "a"][..],
+        &["-n", "needle", "one.txt"],
+        &["-n", "-H", "needle", "one.txt"],
+        &["-n", "-H", "needle", "a"],
+        &["-n", "needle 1", "."],
+        &["-n", "-C1", "needle 1$", "."],
+        &["-n", "-C1", "needle 7", "a"],
+        &["-n", "needle", "a", "one.txt"],
+        &["-n", "-v", "needle", "a"],
+    ] {
+        for flags in [&[][..], &["--all"]] {
+            let sorted = [&["--sort", "path"][..], args].concat();
+            let (ours, native) = rg_pair(&dir, flags, &sorted);
+            assert!(ours.len() <= native.len(), "{args:?}:\n{ours}\n{native}");
+            // A file is named where rg names it, and only there
+            assert_eq!(
+                native.contains("one.txt"),
+                ours.contains("one.txt"),
+                "{args:?}:\n{ours}"
+            );
+        }
+    }
+    // One file: rows alone, as rg prints them
+    let (ours, native) = rg_pair(&dir, &["--all"], &["-n", "needle", "a"]);
+    assert_eq!(ours, native);
+    let (ours, _) = rg_pair(&dir, &["--all"], &["needle", "a"]);
+    assert_eq!(ours, native, "line numbers are added");
+    // Two files: a heading, then rows that cannot be read as another file's
+    let (ours, _) = rg_pair(&dir, &["--all"], &["-C1", "needle", "a", "2-1-notes.md"]);
+    assert!(
+        ours.starts_with("./2-1-notes.md (80)\n1:needle 1\n2-other\n"),
+        "{ours}"
+    );
+    assert!(ours.contains("\na (80)\n1:needle 1\n"), "{ours}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The size `trm stats` measures against is what ripgrep prints for the same arguments.
+#[test]
+fn rg_savings_are_measured_against_ripgreps_own_output() {
+    let dir = temp_dir("rg_baseline");
+    let body: String = (1..=80)
+        .map(|i| format!("        needle number {i}\nother line\n"))
+        .collect();
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/a.txt"), &body).unwrap();
+    fs::write(dir.join("src/b.txt"), &body).unwrap();
+    for (i, args) in [
+        &["needle", "src/a.txt"][..],
+        &["-n", "needle", "src/a.txt"],
+        &["-H", "needle", "src/a.txt"],
+        &["needle", "src"],
+        &["-in", "NEEDLE", "src"],
+        &["--line-number", "-C1", "number 1", "src"],
+        &["-C2", "number 1$", "src/a.txt"],
+        &["-e", "needle", "src/a.txt", "src/b.txt"],
+        &["number 7$", "src"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let log = dir.join(format!("events{i}.jsonl"));
+        let sorted = [&["--sort", "path"][..], args].concat();
+        let ours = telemetry_command(&log)
+            .current_dir(&dir)
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .arg("rg")
+            .args(&sorted)
+            .output()
+            .unwrap();
+        let (_, native) = rg_pair(&dir, &[], &sorted);
+        let event = fs::read_to_string(&log).unwrap();
+        for size in [
+            format!("\"raw_bytes\":{},", native.len()),
+            format!("\"out_bytes\":{},", ours.stdout.len()),
+        ] {
+            assert!(event.contains(&size), "{args:?}: no {size} in {event}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Finding the match must not make a search slow: asked for columns, rg looks for every
+/// match in a line, which takes `x.*y|z` many seconds in a long one.
+#[test]
+fn rg_finds_the_match_in_a_very_long_line_at_once() {
+    let dir = temp_dir("rg_long_line");
+    let part = "var foo=1;e.exports=require(3);";
+    let line = format!("{}TARGET{}\n", "é".repeat(300), part.repeat(20_000));
+    fs::write(dir.join("m.js"), line.repeat(3)).unwrap();
+    let start = std::time::Instant::now();
+    for args in [
+        &["-n", "TARGET|export.*from|require"][..],
+        &["-n", "-e", "export.*from|TARGET", "-e", "require"],
+        &["-n", "-i", "target|export.*from"],
+        &["-n", "-S", "target|export.*from"],
+        &["-n", "-F", "-e", "TARGET", "-e", "require("],
+        &["-n", "-w", "-e", "éTARGETvar", "-e", "foo"],
+        &["-n", "-B2", "TARGET.*missing|require"],
+    ] {
+        let (out, _) = rg_pair(&dir, &[], &[args, &["m.js"]].concat());
+        assert!(out.len() < 2_000, "{args:?}: {}", out.len());
+        for row in out.lines() {
+            let seen = ["TARGET", "require", "foo"].iter().any(|m| row.contains(m));
+            assert!(seen, "{args:?}: {row}");
+        }
+    }
+    // The first match is there, not a later one
+    let (out, _) = rg_pair(&dir, &[], &["-n", "require|TARGET", "m.js"]);
+    assert_eq!(out.matches("TARGET").count(), 3, "{out}");
+    // Where it cannot be found in time, the line keeps its start and its count
+    let (out, _) = rg_pair(&dir, &[], &["-n", "-w", "export.*from|require", "m.js"]);
+    assert_eq!(out.matches(":ééé").count(), 3, "{out}");
+    // It took minutes with columns; the limits leave room for a busy machine
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+
+    // Many lines cost as much as one long line, so the time is limited for all of them
+    let start = std::time::Instant::now();
+    fs::write(
+        dir.join("z"),
+        format!("{}\n", "z ".repeat(8_000)).repeat(200),
+    )
+    .unwrap();
+    let (out, _) = rg_pair(&dir, &["--all"], &["-n", "-w", "z.*y|z", "z"]);
+    assert_eq!(out.lines().count(), 200, "{}", out.len());
+    // rg takes a pattern that closes the group rg itself puts around it
+    fs::write(dir.join("u"), "z ".repeat(100_000)).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "z.*y)|(?:z)|(?:w", "u"]);
+    assert!(out.starts_with("1:z z z"), "{}", out.len());
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    // Short enough lines still show the match
+    let line = format!(
+        "{}export a;require(b){}",
+        "é ".repeat(200),
+        ";z".repeat(200)
+    );
+    fs::write(dir.join("w"), format!("{line}\n").repeat(20)).unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["-n", "-w", "export.*from|require", "w"]);
+    assert_eq!(out.matches("require").count(), 20, "{out}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A byte-order mark, a match after `-m`, `(?x)` and anchors do not move the window.
+#[test]
+fn rg_cut_rows_show_the_match_in_odd_places() {
+    let dir = temp_dir("rg_cut_odd");
+    let wide = "x".repeat(400);
+    fs::write(
+        dir.join("f"),
+        format!("\u{feff}{wide}NEEDLE\n{wide}NEEDLE\n"),
+    )
+    .unwrap();
+    for args in [
+        &["-n", "NEEDLE", "f"][..],
+        &["-n", "NEEDLE$", "f"],
+        &["-n", "-m1", "-A1", "NEEDLE", "f"],
+        &["-n", "(?i)needle", "f"],
+        &["-n", "(?x) NEED LE", "f"],
+        &["-n", "a|(NEEDLE)", "f"],
+        &["-n", "--", "NEEDLE", "f"],
+    ] {
+        let (out, _) = rg_pair(&dir, &[], args);
+        assert_eq!(out.matches("NEEDLE").count(), 2, "{args:?}: {out}");
+        assert!(out.len() < 500, "{args:?}: {out}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rg_names_that_look_like_rows_stay_apart() {
+    let dir = temp_dir("rg_row_names");
+    let body = "                      error one\n".repeat(3);
+    fs::write(dir.join("0.log"), &body).unwrap();
+    fs::write(dir.join("12"), "x\ny\nerror two\n").unwrap();
+    let (out, _) = rg_pair(&dir, &[], &["error"]);
+    let want = "0.log (3)\n1:error one\n2:error one\n3:error one\n./12:3:error two\n";
+    assert_eq!(out, want);
+    // A name that ends in a newline: everything as rg prints it
+    fs::remove_file(dir.join("0.log")).unwrap();
+    fs::write(dir.join("end\n"), "error\n").unwrap();
+    let (ours, native) = rg_pair(&dir, &[], &["-n", "--sort", "path", "error"]);
+    assert_eq!(ours, native);
+    // rg's message about a binary file is not row 1 of a file
+    fs::create_dir(dir.join("1-2")).unwrap();
+    fs::write(dir.join("1-2/b.bin"), b"\0needle\n").unwrap();
+    for args in [
+        &["-uuu", "needle", "1-2/b.bin", "1-2/b.bin"][..],
+        &["-uuu", "needle"],
+    ] {
+        for flags in [&[][..], &["--max-chars=30"]] {
+            let (ours, native) = rg_pair(&dir, flags, args);
+            assert!(native.starts_with("1-2/b.bin: binary file"), "{native}");
+            assert_eq!(ours, native, "{flags:?} {args:?}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rg_block_does_not_wait_for_a_pipe_that_was_read() {
+    let dir = temp_dir("rg_fifo");
+    let fifo = dir.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = trm_command()
+        .current_dir(&dir)
+        .args(["rg", "--no-stats", "--block", "needle", "fifo"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    fs::write(&fifo, "needle one\nother\n").unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed().as_secs() > 20 {
+            child.kill().unwrap();
+            panic!("trm waits for the pipe");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "1:needle one\n");
+    fs::remove_dir_all(dir).unwrap();
 }

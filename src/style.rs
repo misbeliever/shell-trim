@@ -204,6 +204,22 @@ pub(crate) fn escape_controls(text: &str) -> String {
     out
 }
 
+/// `truncate_chars`, but keep the text at byte `at` in view: when the limit would hide it or
+/// leave little after it, the front is cut too and counted.
+pub(crate) fn truncate_around(text: &str, limit: usize, at: usize) -> Option<String> {
+    let before = text.char_indices().take_while(|&(i, _)| i < at).count();
+    let lead = limit / 3;
+    if text.len() <= limit || before + lead <= limit {
+        return truncate_chars(text, limit);
+    }
+    let front = text.chars().count().checked_sub(limit).filter(|&n| n > 0)?;
+    let front = front.min(before - lead);
+    let (start, _) = text.char_indices().nth(front)?;
+    let rest = &text[start..];
+    let shown = truncate_chars(rest, limit).unwrap_or_else(|| rest.to_string());
+    Some(format!("[+{front} chars] …{shown}"))
+}
+
 /// Apply a plain-text character limit, returning None when the original fits.
 pub(crate) fn truncate_chars(text: &str, limit: usize) -> Option<String> {
     if text.len() <= limit {

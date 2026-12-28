@@ -182,7 +182,18 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
         .args(["cargo", "test", "--offline", "--lib"])
         .output()
         .unwrap();
+    // A name that matches no test is said, not only `0 passed`
+    let none = trm_command()
+        .current_dir(&project)
+        .env("CARGO_TARGET_DIR", project.join("target"))
+        .args(["cargo", "test", "--offline", "--lib", "nosuchtest"])
+        .output()
+        .unwrap();
     fs::remove_dir_all(&project).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&none.stdout).trim(),
+        "test result: ok. 0 passed; 0 failed; 4 filtered out"
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
