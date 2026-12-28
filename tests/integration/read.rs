@@ -3178,6 +3178,18 @@ fn shown_lines_keep_their_white_space_and_all_others_are_counted() {
         .map(|i| crlf.replace(&comments, &notice(i)))
         .collect();
     assert_eq!(run("a.rs", &[]), expected);
+    // The mark for equal lines ends its line
+    fs::write(dir.join("b.log"), "a\r\n".repeat(50) + "b\r\n").unwrap();
+    assert_eq!(run("b.log", &["--minimal"]), "a  [×50]\nb\r\n");
+    // A command to copy must not take the name for an option
+    fs::write(dir.join("-a.rs"), "fn a() {}\n").unwrap();
+    let outline = trm_command()
+        .current_dir(&dir)
+        .args(["read", "--outline", "--", "-a.rs"])
+        .output()
+        .unwrap();
+    let outline = String::from_utf8(outline.stdout).unwrap();
+    assert!(outline.contains("`trm read ./-a.rs -r "), "{outline}");
 
     for (name, text) in [
         ("a.py", "\n\n\nimport a \n# c1\n# c2\n# c3\n  \nx=1\t\n\n\n"),
@@ -3255,6 +3267,7 @@ fn comments_that_a_compiler_acts_on_are_shown() {
             "// swift-tools-version: 6.0\n// note\nimport A",
             &[2],
         ),
+        ("b.go", "package a\n// #include <a.h>\nimport \"C\";", &[]),
         ("a.ts", "// @ts-ignore\n// note\nf();", &[2]),
     ] {
         fs::write(dir.join(name), source).unwrap();

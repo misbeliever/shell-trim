@@ -822,6 +822,8 @@ mod tests {
             "} else ‹/`/›.test(s); throw ‹/\"/›; «// yes»",
             "export default ‹/`/›; a.else / b / c; a > ‹/`/›.exec(s) «// yes»",
             "<p a={b} > /{c / 2}</p>",
+            "<p a > /{c / 2}</p>",
+            "  b>/{c / 2}</p>",
         ];
         check(Language::TypeScript, &lines);
         check(Language::JavaScript, &lines);

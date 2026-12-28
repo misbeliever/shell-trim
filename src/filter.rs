@@ -1810,6 +1810,17 @@ mod tests {
                 assert_eq!(kept_lines(&items), lines, "{strength:?}");
             }
         }
+        // A tag after it tells the same
+        for lines in [
+            &["f(", "  a // b</p>", ")"][..],
+            &["f(", "  // a <br />", ")"],
+            &["f(", "// a", "</p>"],
+        ] {
+            assert_eq!(code_lines(Language::TypeScript, lines), lines);
+        }
+        let lines = ["f(", "// a", "/* b", "c */", "</p>"];
+        let shown = ["f(", "// a", "</p>"];
+        assert_eq!(code_lines(Language::TypeScript, &lines), shown);
         // No tag is near
         let lines = [
             "f(a, /* b",

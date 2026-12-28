@@ -1905,23 +1905,24 @@ fn bytes_on_a_terminal(dir: &Path, command: &[&str]) -> Vec<u8> {
         let quoted: Vec<String> = command.iter().map(|a| format!("'{a}'")).collect();
         script.args(["-qec", &quoted.join(" "), "/dev/null"]);
     }
-    let out = script
+    let mut child = script
         .current_dir(dir)
-        .stdin(std::process::Stdio::null())
+        // Kept open: at the end of its input, macOS `script` can lose the output
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .env("TERM", "xterm")
         .env("GIT_PAGER", "cat")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("TRM_ABBREV", "12")
         .env("TRM_HOME", dir.join(".trm-home"))
-        .output()
+        .spawn()
         .unwrap();
+    let input = child.stdin.take();
+    let out = child.wait_with_output().unwrap();
+    drop(input);
     assert!(out.status.success(), "{command:?}: {}", text(&out.stderr));
-    // macOS `script` echoes the end of its own input
-    let echo = b"^D\x08\x08";
     out.stdout
-        .strip_prefix(echo)
-        .unwrap_or(&out.stdout)
-        .to_vec()
 }
 
 /// On a terminal rg names a file once and numbers lines on its own. The size `trm stats`
