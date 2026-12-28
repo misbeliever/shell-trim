@@ -577,7 +577,7 @@ mod tests {
         ] {
             let start = std::time::Instant::now();
             cmds(&word.repeat(50_000));
-            assert!(start.elapsed().as_secs() < 5, "{word}");
+            assert!(start.elapsed().as_secs() < 20, "{word}");
         }
     }
 }

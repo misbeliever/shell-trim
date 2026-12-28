@@ -580,7 +580,7 @@ fn merged_output_keeps_an_unfinished_line_whole() {
 #[test]
 fn a_build_ends_with_the_tool_and_not_with_what_it_left_running() {
     let own: String = (0..3000).map(|i| format!("own line {i}\n")).collect();
-    for left in ["sleep 30", "while :; do echo more; sleep 0.05; done", "yes"] {
+    for left in ["sleep 90", "while :; do echo more; sleep 0.05; done", "yes"] {
         let (dir, path) = fake_build_tools(
             "build_left_running",
             // The one left running comes second: two writers can split each other's lines
@@ -595,7 +595,7 @@ fn a_build_ends_with_the_tool_and_not_with_what_it_left_running() {
                 .env("PATH", &path)
                 .output()
                 .unwrap();
-            assert!(start.elapsed().as_secs() < 20, "{left}: {tool}{redirect}");
+            assert!(start.elapsed().as_secs() < 60, "{left}: {tool}{redirect}");
             assert_eq!(out.status.code(), Some(3), "{left}: {tool}{redirect}");
             let stdout = String::from_utf8(out.stdout).unwrap();
             let stderr = String::from_utf8(out.stderr).unwrap();

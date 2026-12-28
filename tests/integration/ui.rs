@@ -23,6 +23,8 @@ struct Ui {
     child: Child,
     keys: File,
     terminal: File,
+    /// The modes of the terminal before the dashboard changed them
+    before: String,
     printed: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -48,6 +50,7 @@ impl Ui {
             .stdin(terminal.try_clone().unwrap())
             .status();
         assert!(size.unwrap().success());
+        let before = modes(&terminal);
         let mut command = trm_command();
         command
             .env("HOME", home)
@@ -77,6 +80,7 @@ impl Ui {
             child,
             keys,
             terminal,
+            before,
             printed,
         }
     }
@@ -105,21 +109,21 @@ impl Ui {
     fn press(&mut self, keys: &[u8]) {
         self.keys.write_all(keys).unwrap();
     }
+}
 
-    fn modes(&self) -> String {
-        let out = Command::new("stty")
-            .arg("-a")
-            .stdin(self.terminal.try_clone().unwrap())
-            .output()
-            .unwrap();
-        // macOS sets `pendin` by itself until the next read
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .split_whitespace()
-            .filter(|word| !word.ends_with("pendin"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
+fn modes(terminal: &File) -> String {
+    let out = Command::new("stty")
+        .arg("-a")
+        .stdin(terminal.try_clone().unwrap())
+        .output()
+        .unwrap();
+    // macOS sets `pendin` by itself until the next read
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .split_whitespace()
+        .filter(|word| !word.ends_with("pendin"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A failed test leaves no dashboard running.
@@ -152,7 +156,6 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     fs::write(logs.join("events.jsonl"), records).unwrap();
 
     let mut ui = Ui::start(&home, 80, 24, false);
-    let before = ui.modes();
     ui.frame_with("Est. net reduction");
     assert!(ui.printed().contains("\u{1b}[1;30;48;5;208m"));
     ui.press(b"4");
@@ -172,12 +175,12 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     ui.press(b"[A");
     ui.frame_with("35-50/61");
 
-    assert_ne!(ui.modes(), before);
+    assert_ne!(modes(&ui.terminal), ui.before);
     // SAFETY: the child has not been waited for, so its id is still its own.
     unsafe { kill(ui.child.id() as i32, 15) };
     let status = ui.child.wait().unwrap();
     assert_eq!(status.signal(), Some(15), "{status:?}");
-    assert_eq!(ui.modes(), before);
+    assert_eq!(modes(&ui.terminal), ui.before);
     let started = Instant::now();
     while !ui.printed().ends_with("\u{1b}[?25h\u{1b}[?1049l") {
         assert!(started.elapsed() < Duration::from_secs(20));

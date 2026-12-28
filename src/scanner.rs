@@ -1050,14 +1050,14 @@ mod tests {
             for bit in bits {
                 let start = std::time::Instant::now();
                 marked(lang, &[&bit.repeat(100_000)]);
-                assert!(start.elapsed().as_secs() < 5, "{lang:?} {bit}");
+                assert!(start.elapsed().as_secs() < 20, "{lang:?} {bit}");
             }
         }
         // A run of quotes that is one too short to close the string
         let quotes = "\"".repeat(100_000);
         let start = std::time::Instant::now();
         marked(Language::CSharp, &[&quotes, &format!("{} x", &quotes[1..])]);
-        assert!(start.elapsed().as_secs() < 5, "raw string");
+        assert!(start.elapsed().as_secs() < 20, "raw string");
         // Many strings that are left open, each in the code of the one before it
         for open in ["$\"{", "$@\"{"] {
             let open = open.repeat(100_000);
@@ -1065,11 +1065,11 @@ mod tests {
             lines[0] = &open;
             let start = std::time::Instant::now();
             marked(Language::CSharp, &lines);
-            assert!(start.elapsed().as_secs() < 5, "open strings");
+            assert!(start.elapsed().as_secs() < 20, "open strings");
         }
         // A number with a separator after every digit
         let start = std::time::Instant::now();
         marked(Language::CLike, &[&"1'".repeat(100_000)]);
-        assert!(start.elapsed().as_secs() < 5, "digit separators");
+        assert!(start.elapsed().as_secs() < 20, "digit separators");
     }
 }

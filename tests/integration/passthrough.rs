@@ -682,7 +682,12 @@ fn a_stop_signal_reaches_the_tool() {
         };
         assert!(kill(signal, &child.id().to_string()));
         let out = child.wait_with_output().unwrap();
-        assert!(!kill("-0", &tool), "{args:?} still runs");
+        // trm does not wait for it
+        let start = std::time::Instant::now();
+        while kill("-0", &tool) {
+            assert!(start.elapsed().as_secs() < 10, "{args:?} still runs");
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
         out
     };
     for args in [

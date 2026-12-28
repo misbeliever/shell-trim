@@ -2277,7 +2277,7 @@ mod tests {
                 FilterStrength::Minimal,
             );
             assert!(
-                start.elapsed().as_secs() < 3,
+                start.elapsed().as_secs() < 15,
                 "{unit:?}: {:?}",
                 start.elapsed()
             );

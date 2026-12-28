@@ -11,8 +11,15 @@ pub fn trm_command() -> Command {
 /// Also used for shells that launch trm. Tests can set their own overrides afterwards.
 pub fn test_command(program: &str) -> Command {
     let home = std::env::temp_dir().join(format!("trm_test_{}_home", std::process::id()));
+    // Setup looks for `trm` there, and one installed on this machine must not answer
+    let bin = std::path::Path::new(trm_bin()).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)),
+    );
     let mut command = Command::new(program);
     command
+        .env("PATH", path.unwrap())
         .env("TRM_HOME", home)
         .env("TRM_NO_TELEMETRY", "1")
         .env_remove("TRM_CONFIG")
