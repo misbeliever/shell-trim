@@ -34,13 +34,152 @@ pub(crate) const O_NOFOLLOW: i32 = if BSD_FLAGS {
 pub(crate) const O_NONBLOCK: i32 = if BSD_FLAGS { 0x4 } else { 0x800 };
 
 #[cfg(unix)]
-use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    path::PathBuf,
+    sync::atomic::{AtomicI32, AtomicU32, Ordering},
+};
 
 #[cfg(unix)]
 unsafe extern "C" {
     fn geteuid() -> u32;
     fn flock(fd: i32, operation: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(sig: i32, action: usize) -> usize;
+    fn raise(sig: i32) -> i32;
+}
+
+/// The signals that ask a program to stop, with the same numbers on every Unix: a terminal
+/// that closes, Ctrl-C, and `kill`.
+#[cfg(unix)]
+const STOP_SIGNALS: [i32; 3] = [1, 2, 15];
+#[cfg(unix)]
+const SIG_DFL: usize = 0;
+/// The process that stop signals are passed on to, or 0.
+#[cfg(unix)]
+static CHILD: AtomicI32 = AtomicI32::new(0);
+/// The stop signals that came while a child ran, one bit for each.
+#[cfg(unix)]
+static CAUGHT: AtomicU32 = AtomicU32::new(0);
+/// The one of them that ended the child, or 0.
+#[cfg(unix)]
+static ENDED_BY: AtomicI32 = AtomicI32::new(0);
+
+/// Passes a signal on. The child decides what it means, as if it had been started without
+/// trm: many end, some clean up first. Only calls that a signal handler may make.
+#[cfg(unix)]
+extern "C" fn pass_on(sig: i32) {
+    CAUGHT.fetch_or(1 << sig, Ordering::SeqCst);
+    let child = CHILD.load(Ordering::SeqCst);
+    // SAFETY: these take plain integers.
+    if child > 0 && unsafe { kill(child, sig) } != 0 {
+        // Nobody to pass it on to, so it is for trm itself
+        unsafe {
+            signal(sig, SIG_DFL);
+            raise(sig);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn on_stop_signals(action: usize) {
+    const SIG_IGN: usize = 1;
+    for sig in STOP_SIGNALS {
+        // SAFETY: the action is the default or `pass_on`.
+        unsafe {
+            // Ignored since before trm started, as by `nohup`: the child ignores it too
+            if signal(sig, action) == SIG_IGN {
+                signal(sig, SIG_IGN);
+            }
+        }
+    }
+}
+
+/// Holds stop signals back until the child they are passed on to has started.
+#[cfg(unix)]
+pub(crate) fn catch_signals() {
+    on_stop_signals(pass_on as extern "C" fn(i32) as usize);
+}
+
+#[cfg(unix)]
+pub(crate) fn pass_signals_to(child: u32) {
+    CHILD.store(child as i32, Ordering::SeqCst);
+    for sig in STOP_SIGNALS {
+        if CAUGHT.load(Ordering::SeqCst) & 1 << sig != 0 {
+            // SAFETY: kill takes plain integers, and the child is not waited for yet.
+            unsafe { kill(child as i32, sig) };
+        }
+    }
+}
+
+/// Without a child, a stop signal ends trm again.
+#[cfg(unix)]
+pub(crate) fn release_signals() {
+    on_stop_signals(SIG_DFL);
+    CHILD.store(0, Ordering::SeqCst);
+}
+
+/// Remembers the signal that ended the child, if trm got it too.
+#[cfg(unix)]
+pub(crate) fn note_end(status: std::process::ExitStatus) {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(sig) = status.signal()
+        && CAUGHT.load(Ordering::SeqCst) & 1u32.checked_shl(sig as u32).unwrap_or(0) != 0
+    {
+        ENDED_BY.store(sig, Ordering::SeqCst);
+    }
+}
+
+/// If the tool ended by a signal sent to trm, ends trm the same way, as its caller expects.
+#[cfg(unix)]
+pub(crate) fn end_like_child() {
+    let sig = ENDED_BY.load(Ordering::SeqCst);
+    if sig != 0 {
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        // SAFETY: raise takes a plain integer.
+        unsafe { raise(sig) };
+    }
+}
+
+/// Which of the pipes has something to read or has ended, `first` before the other, or
+/// `None` if there is nothing for as long as `wait`.
+#[cfg(unix)]
+pub(crate) fn readable(
+    pipes: &[Option<File>; 2],
+    first: usize,
+    wait: std::time::Duration,
+) -> std::io::Result<Option<usize>> {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    #[cfg(target_os = "linux")]
+    type Count = std::ffi::c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    type Count = std::ffi::c_uint;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, count: Count, timeout_ms: i32) -> i32;
+    }
+    const POLLIN: i16 = 1;
+    // A negative descriptor is left out
+    let mut fds = pipes.each_ref().map(|pipe| PollFd {
+        fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        events: POLLIN,
+        revents: 0,
+    });
+    // SAFETY: the array holds two entries, and the borrowed files keep the descriptors open.
+    while unsafe { poll(fds.as_mut_ptr(), 2, wait.as_millis() as i32) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok([first, 1 - first]
+        .into_iter()
+        .find(|&stream| fds[stream].revents != 0))
 }
 
 /// Kill every process in the group a child led, such as a server an `npx` wrapper started.

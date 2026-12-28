@@ -57,7 +57,7 @@ pub fn run(opts: &SearchOptions) -> Result<ExitCode, String> {
     }
     cmd.args(&opts.rg_args);
 
-    let output = cmd.output().map_err(|e| {
+    let output = crate::child::output(&mut cmd).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             RG_MISSING.to_string()
         } else {
@@ -612,17 +612,15 @@ fn run_grep(opts: &SearchOptions) -> Result<ExitCode, String> {
     cmd.arg("--line-buffered")
         .args(&opts.rg_args)
         .stdout(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run grep: {e}"))?;
-    let stdout = child.stdout.take().ok_or("grep stdout not captured")?;
+    let mut child = crate::child::Running::start(&mut cmd, false)
+        .map_err(|e| crate::wrap::run_error("grep", e))?;
     let sizes = stream_capped(
-        BufReader::new(stdout),
+        BufReader::new(&mut child),
         opts.max_total.unwrap_or(usize::MAX),
         opts.max_chars.unwrap_or(usize::MAX),
     );
     if sizes.is_err() {
-        let _ = child.kill();
+        child.kill();
     }
     let status = child
         .wait()

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::IsTerminal;
 
 mod file_args;
@@ -360,6 +361,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "read" => parse_read(&args[1..]),
         "map" => parse_map(&args[1..]),
         "read-mode" => match &args[1..] {
+            [flag, ..] if asks_for_help(flag) => Ok(Command::Help),
             [mode, lang] => Ok(Command::ReadModeSetting(
                 mode.clone(),
                 lang.clone(),
@@ -373,6 +375,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             _ => Err("usage: trm read-mode outline|raw|auto|status <language> [dir]".into()),
         },
         "delta" => match &args[1..] {
+            [flag, ..] if asks_for_help(flag) => Ok(Command::Help),
             [action] if action == "on" => Ok(Command::Delta(Some(true))),
             [action] if action == "off" => Ok(Command::Delta(Some(false))),
             [action] if action == "status" => Ok(Command::Delta(None)),
@@ -397,14 +400,16 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Command::Cargo,
         ),
         "git" => parse_exec_trim("git", &args[1..], AllFlagMode::GitDiffStatus, Command::Git),
-        "ls" => parse_exec_trim_allow_empty("ls", &args[1..], AllFlagMode::Anywhere, Command::Ls),
-        "find" => {
-            parse_exec_trim_allow_empty("find", &args[1..], AllFlagMode::Anywhere, Command::Find)
-        }
+        "ls" => parse_exec_trim("ls", &args[1..], AllFlagMode::Anywhere, Command::Ls),
+        "find" => parse_exec_trim("find", &args[1..], AllFlagMode::Anywhere, Command::Find),
         "pipe" => parse_pipe(&args[1..]),
         "hook" => parse_hook(&args[1..]),
         "ui" | "top" => reports::parse_ui(&args[1..]),
-        "doctor" => Ok(Command::Doctor),
+        "doctor" => match &args[1..] {
+            [] => Ok(Command::Doctor),
+            [flag, ..] if asks_for_help(flag) => Ok(Command::Help),
+            [other, ..] => Err(format!("unknown doctor option '{other}'")),
+        },
         "stats" | "gain" => reports::parse_stats(&args[1..]),
         "audit" => reports::parse_audit(&args[1..]),
         "export" | "report" => reports::parse_export(&args[1..]),
@@ -413,6 +418,42 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "uninstall" => parse_install(&args[1..], true),
         other => Err(format!("unknown subcommand '{other}'")),
     }
+}
+
+fn asks_for_help(arg: &str) -> bool {
+    matches!(arg, "-h" | "--help")
+}
+
+/// For arguments that are not all UTF-8, as a file name on Linux can be: the real tool,
+/// with every argument as it came. trm's own flags are taken only from the front.
+pub fn undecoded(args: &[OsString]) -> Result<(&str, std::process::Command), String> {
+    const TOOLS: &[&str] = &[
+        "cat", "head", "tail", "sed", "rg", "grep", "swift", "swiftc", "cargo", "git", "ls", "find",
+    ];
+    let text = |arg: &OsString| arg.to_str().unwrap_or_default().to_string();
+    let tool = args.first().and_then(|tool| tool.to_str());
+    let Some(tool) = tool.filter(|tool| TOOLS.contains(tool)) else {
+        let bad = args.iter().find(|arg| arg.to_str().is_none());
+        return Err(format!(
+            "{:?} is not valid UTF-8",
+            bad.unwrap_or(&OsString::new())
+        ));
+    };
+    let own = args[1..]
+        .iter()
+        .take_while(|arg| TRM_FLAGS.contains(&&*text(arg)));
+    let args = &args[1 + own.count()..];
+    // grep would read `--max` as its limit for each file
+    if tool == "grep"
+        && let Some(limit) = args.first().map(text).filter(|arg| is_trm_limit(arg))
+    {
+        return Err(format!(
+            "{limit} takes only grep arguments that are valid UTF-8"
+        ));
+    }
+    let mut command = std::process::Command::new(tool);
+    command.args(args);
+    Ok((tool, command))
 }
 
 fn parse_map(args: &[String]) -> Result<Command, String> {
@@ -574,21 +615,6 @@ enum AllFlagMode {
 }
 
 fn parse_exec_trim<F>(
-    program: &str,
-    args: &[String],
-    all_mode: AllFlagMode,
-    wrap: F,
-) -> Result<Command, String>
-where
-    F: FnOnce(ExecTrimOptions) -> Command,
-{
-    if args.is_empty() {
-        return Ok(Command::Help);
-    }
-    parse_exec_trim_allow_empty(program, args, all_mode, wrap)
-}
-
-fn parse_exec_trim_allow_empty<F>(
     program: &str,
     args: &[String],
     all_mode: AllFlagMode,
@@ -1144,6 +1170,20 @@ mod tests {
             assert_eq!(got, slice, "{args:?}");
             assert_eq!(native.args, &args[1..], "{args:?}");
         }
+    }
+
+    #[test]
+    fn every_command_of_trm_itself_explains_its_options() {
+        for command in ["read-mode", "delta", "doctor", "map", "hook", "stats"] {
+            for flag in ["-h", "--help"] {
+                assert!(
+                    matches!(parse(&s(&[command, flag])), Ok(Command::Help)),
+                    "{command} {flag}"
+                );
+            }
+        }
+        assert!(matches!(parse(&s(&["doctor"])), Ok(Command::Doctor)));
+        assert!(parse(&s(&["doctor", "bogus"])).is_err());
     }
 
     #[test]

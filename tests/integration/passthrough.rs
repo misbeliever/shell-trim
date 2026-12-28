@@ -641,3 +641,186 @@ fn a_tool_killed_by_a_signal_gives_the_exit_status_a_shell_would() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A signal sent to trm alone means the tool: it ends, or does what it does then, and trm
+/// ends the same way.
+#[cfg(unix)]
+#[test]
+fn a_stop_signal_reaches_the_tool() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    let dir = temp_dir("stop_signal");
+    fs::write(dir.join("f"), "x\n").unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    // Runs a stand-in for the tool, signals trm once it is up, and gives the tool's pid
+    let stopped = |args: &[&str], body: &str, signal: &str| {
+        let tool = dir.join(args[0]);
+        fs::write(&tool, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let pid = dir.join("pid");
+        let _ = fs::remove_file(&pid);
+        // As under `nohup`, a hangup is ignored from the start
+        let child = common::test_command("sh")
+            .args(["-c", "trap '' HUP; exec \"$0\" \"$@\"", trm_bin()])
+            .args(args)
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let tool = loop {
+            match fs::read_to_string(&pid) {
+                Ok(pid) if pid.ends_with('\n') => break pid.trim().to_string(),
+                _ => assert!(start.elapsed().as_secs() < 10, "{args:?}"),
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let kill = |signal: &str, pid: &str| {
+            let out = Command::new("kill").args([signal, pid]).output().unwrap();
+            out.status.success()
+        };
+        assert!(kill(signal, &child.id().to_string()));
+        let out = child.wait_with_output().unwrap();
+        assert!(!kill("-0", &tool), "{args:?} still runs");
+        out
+    };
+    for args in [
+        &["git", "diff"][..],
+        &["cargo", "test"],
+        &["swift", "build"],
+        &["rg", "x", "f"],
+        &["grep", "--max", "5", "x", "f"],
+        &["cat", "f"],
+        &["find", ".", "-name", "f"],
+    ] {
+        let out = stopped(args, "echo $$ > pid; exec sleep 30", "-TERM");
+        assert_eq!(out.status.signal(), Some(15), "{args:?}");
+    }
+    // It can clean up, and what it prints then is shown
+    let cleans = "trap 'echo cleaned; exit 7' TERM; echo $$ > pid; while :; do sleep 0.05; done";
+    let out = stopped(&["cargo", "build"], cleans, "-TERM");
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cleaned\n");
+    // A signal that trm was started to ignore stays ignored
+    let out = stopped(
+        &["cargo", "build"],
+        "echo $$ > pid; sleep 1; echo done",
+        "-HUP",
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn arguments_that_are_not_utf8_reach_the_tool() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = temp_dir("not_utf8_arguments");
+    fs::write(dir.join("f"), "x\n").unwrap();
+    let run = |mut command: Command, args: &[&[u8]]| {
+        let out = command
+            .args(args.iter().map(|arg| OsStr::from_bytes(arg)))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        (out.status.code(), out.stdout, out.stderr)
+    };
+    for args in [
+        &[&b"find"[..], b".", b"-name", b"\xe9*"][..],
+        &[b"rg", b"caf\xe9", b"."],
+        &[b"grep", b"-a", b"caf\xe9", b"f"],
+        &[b"cat", b"f", b"\xff.txt"],
+        &[b"ls", b"\xff"],
+        &[b"git", b"show", b"\xff"],
+    ] {
+        let tool = std::str::from_utf8(args[0]).unwrap();
+        let native = run(common::test_command(tool), &args[1..]);
+        assert_eq!(run(trm_command(), args), native, "{tool}");
+        let own = [&args[..1], &[b"--no-stats", b"--raw"], &args[1..]].concat();
+        assert_eq!(run(trm_command(), &own), native, "{tool}");
+    }
+    for args in [
+        &[&b"read"[..], b"\xff"][..],
+        &[b"\xff"],
+        // grep would take it for its own limit
+        &[b"grep", b"--max", b"1", b"\xff", b"f"],
+    ] {
+        let (code, stdout, stderr) = run(trm_command(), args);
+        let error = String::from_utf8(stderr).unwrap();
+        assert_eq!((code, stdout.len()), (Some(2), 0), "{error}");
+        assert!(
+            error.starts_with("trm: ") && error.contains("valid UTF-8"),
+            "{error}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_in_csh_reads_exact_output() {
+    let dir = temp_dir("piped_csh");
+    let names: String = (0..200).map(|i| format!("file{i:03}\n")).collect();
+    for name in names.lines() {
+        fs::write(dir.join(name), "").unwrap();
+    }
+    for shell in ["csh", "tcsh"] {
+        for form in ["@ | cat", "set x=`@`; echo $x | tr ' ' '\\n'"] {
+            let script = form.replace('@', &format!("{} ls", trm_bin()));
+            let Ok(out) = common::test_command(shell)
+                .args(["-fc", &script])
+                .current_dir(&dir)
+                .output()
+            else {
+                continue; // Not installed
+            };
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                names,
+                "{shell}: {form}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wrapped_tool_without_arguments_is_the_tool() {
+    let dir = temp_dir("no_arguments");
+    for tool in ["git", "cargo"] {
+        let native = common::test_command(tool)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let ours = trm_command().arg(tool).current_dir(&dir).output().unwrap();
+        assert_eq!(ours.status, native.status, "{tool}");
+        assert_eq!(ours.stdout, native.stdout, "{tool}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_missing_tool_is_named() {
+    let dir = temp_dir("missing_tool");
+    for (args, error) in [
+        (
+            &["grep", "--max", "1", "x", "f"][..],
+            "trm grep: 'grep' not found in PATH\n",
+        ),
+        (&["grep", "x", "f"], "trm grep: 'grep' not found in PATH\n"),
+        (
+            &["rg", "x", "f"],
+            "trm rg: ripgrep ('rg') not found in PATH\n",
+        ),
+    ] {
+        let out = trm_command().args(args).env("PATH", &dir).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), error, "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

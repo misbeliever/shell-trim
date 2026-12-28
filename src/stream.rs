@@ -3,17 +3,19 @@
 //! filter reads both from one pipe, in the order the tool wrote them.
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::thread;
 use std::time::Duration;
+
+use crate::child::{Event, LEFT_RUNNING, Running};
 
 /// Silence after which the last hidden progress lines are shown.
 const QUIET: Duration = Duration::from_secs(30);
 const PROGRESS_KEPT: usize = 5;
 /// A longer line is printed as it comes, unfiltered, instead of being collected.
 const LINE_LIMIT: usize = 64 * 1024;
+/// What is kept of such a line, so the filter still sees how it ends.
+const LINE_END_KEPT: usize = 4 * 1024;
 
 pub(crate) enum Keep {
     Show,
@@ -127,7 +129,9 @@ impl Lines<'_> {
             } else if self.partial[stream].len() > LINE_LIMIT {
                 self.show_partial(stream);
                 self.see(stream);
-                self.partial[stream].clear();
+                let cut = self.partial[stream].len() - LINE_END_KEPT;
+                // Marked, so the rest is not taken for a line of its own
+                self.partial[stream].splice(..cut, "…".bytes());
             }
         }
     }
@@ -149,12 +153,14 @@ impl Lines<'_> {
 
     fn finish_line(&mut self, stream: usize) {
         self.see(stream);
-        // An open line is already printed
-        if !std::mem::take(&mut self.open[stream]) && !self.partial[stream].is_empty() {
+        let open = std::mem::take(&mut self.open[stream]);
+        if !self.partial[stream].is_empty() {
             let bytes = &self.partial[stream];
             let text = String::from_utf8_lossy(bytes);
             let text = text.trim_end_matches(['\n', '\r']);
             match self.filter.line(stream == 1, text) {
+                // Printed already: the filter only counts it
+                _ if open => {}
                 Keep::Show => self.printed.write(stream, bytes),
                 Keep::Hide => {}
                 Keep::Progress => {
@@ -188,22 +194,6 @@ impl Lines<'_> {
     }
 }
 
-fn read_into(mut from: impl Read, stream: usize, to: SyncSender<(usize, Vec<u8>)>) {
-    let mut chunk = [0u8; 32 * 1024];
-    loop {
-        match from.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if to.send((stream, chunk[..n].to_vec())).is_err() {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-}
-
 pub(crate) fn run(
     command: &mut Command,
     filter: &mut dyn Filter,
@@ -216,34 +206,10 @@ pub(crate) fn run(
         .map_or(QUIET, Duration::from_millis);
     let merged = filter.merged();
     command.stdin(Stdio::null());
-    let shared = if merged {
-        let (reader, writer) = io::pipe()?;
-        command.stdout(writer.try_clone()?).stderr(writer);
-        Some(reader)
-    } else {
+    if !merged {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        None
-    };
-    let child = command.spawn();
-    // The command keeps its copies of the pipe's writing end: dropped, so the reader
-    // sees the end once the tool exits
-    command.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = child?;
-    // Both pipes are read at once: a full one must not stall the tool
-    let (tx, rx) = mpsc::sync_channel(64);
-    if let Some(pipe) = shared {
-        let tx = tx.clone();
-        thread::spawn(move || read_into(pipe, 0, tx));
     }
-    if let Some(pipe) = child.stdout.take() {
-        let tx = tx.clone();
-        thread::spawn(move || read_into(pipe, 0, tx));
-    }
-    if let Some(pipe) = child.stderr.take() {
-        thread::spawn(move || read_into(pipe, 1, tx));
-    } else {
-        drop(tx);
-    }
+    let mut tool = Running::start(command, merged)?;
 
     let mut lines = Lines {
         filter,
@@ -255,24 +221,27 @@ pub(crate) fn run(
         merged,
     };
     let (mut raw_bytes, mut raw_lines) = (0usize, 0usize);
+    let mut buffer = [0u8; 32 * 1024];
     loop {
-        match rx.recv_timeout(quiet) {
-            Ok((stream, chunk)) => {
-                raw_bytes += chunk.len();
+        match tool.next(&mut buffer, Some(quiet))? {
+            Event::Output(stream, n) => {
+                let chunk = &buffer[..n];
+                raw_bytes += n;
                 raw_lines += chunk.iter().filter(|&&b| b == b'\n').count();
-                lines.feed(stream, &chunk);
+                lines.feed(stream, chunk);
             }
-            Err(RecvTimeoutError::Timeout) => lines.quiet(quiet),
-            Err(RecvTimeoutError::Disconnected) => break,
+            Event::Silence => lines.quiet(quiet),
+            Event::End => break,
         }
     }
-    let status = child.wait()?;
+    let left_running = tool.left_one_running();
+    let status = tool.wait()?;
     lines.finish_line(0);
     lines.finish_line(1);
     let shown_stdout = lines.printed.stdout_used;
     let summary = lines.filter.summary(status.success(), shown_stdout);
     // What trm adds after the tool, totals or a failure hint, starts on a new line
-    if summary.is_some() || !status.success() {
+    if summary.is_some() || !status.success() || left_running {
         for stream in 0..2 {
             if lines.printed.mid_line[stream] {
                 lines.printed.write(stream, b"\n");
@@ -281,6 +250,9 @@ pub(crate) fn run(
     }
     if let Some(summary) = summary {
         lines.printed.write(0, summary.as_bytes());
+    }
+    if left_running {
+        lines.printed.write(1, LEFT_RUNNING.as_bytes());
     }
     Ok(Run {
         status,

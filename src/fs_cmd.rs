@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
@@ -28,11 +30,22 @@ pub fn run_ls(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
         // `ls` itself, on the caller's terminal
         return tool.passthrough();
     };
+    // On a terminal `ls` prints `?` for what would control it. In a pipe, as here, it does not
+    if std::io::stdout().is_terminal()
+        && holds_name(dir, |name| {
+            name.to_str()
+                .is_none_or(|name| name.contains(char::is_control))
+        })
+    {
+        return tool.passthrough();
+    }
     tool.run(Mode::Stdout, |output, _| {
         // Decoding would change a name that is not UTF-8
         let raw = std::str::from_utf8(&output.stdout).ok()?;
         // Color codes are not part of a name, and a newline in a name looks like two
-        if raw.contains('\u{1b}') || holds_newline_name(dir) {
+        if raw.contains('\u{1b}')
+            || holds_name(dir, |name| name.as_encoded_bytes().contains(&b'\n'))
+        {
             return None;
         }
         if long {
@@ -85,12 +98,9 @@ fn ls_form(args: &[String]) -> Option<(bool, Option<&str>)> {
     Some((long, dir))
 }
 
-fn holds_newline_name(dir: &str) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| entry.file_name().to_string_lossy().contains('\n'))
-    })
+fn holds_name(dir: &str, such: impl Fn(&OsStr) -> bool) -> bool {
+    std::fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|entry| such(&entry.file_name())))
 }
 
 fn fs_tool<'a>(program: &'a str, opts: &'a ExecTrimOptions) -> Tool<'a> {
@@ -158,13 +168,8 @@ pub fn compact_ls_long(raw: &str, show_all: bool) -> Option<String> {
         if kind == 'd' {
             dirs.push(format!("{name}/"));
         } else {
-            match size.parse::<u64>() {
-                Ok(bytes) if bytes >= 1024 => files.push(format!("{name} ({})", fmt_size(bytes))),
-                // Small files show no size, with or without `-h`
-                Ok(_) => files.push(name),
-                Err(_) if size.ends_with('B') => files.push(name),
-                Err(_) => files.push(format!("{name} ({size})")),
-            }
+            // As `ls` gave it: a rounded or missing size would look like another file's
+            files.push(format!("{name} ({size})"));
         }
     }
 
@@ -317,7 +322,8 @@ fn print0_args(args: &[String]) -> Option<(Vec<String>, &[String], Vec<Token<'_>
                 i += 1;
                 continue;
             }
-            "-a" | "-and" | "-o" | "-or" if !need_operand && i > start => {
+            // After global options alone, parentheses would put it first in them
+            "-a" | "-and" | "-o" | "-or" if !need_operand && !globals_leading => {
                 has_or |= matches!(arg, "-o" | "-or");
                 need_operand = true;
                 globals_leading = false;
@@ -880,14 +886,6 @@ pub(crate) fn is_noisy_path(path: &str) -> bool {
     path.split('/').any(|seg| NOISY_DIRS.contains(&seg))
 }
 
-fn fmt_size(b: u64) -> String {
-    if b >= 1_048_576 {
-        format!("{:.1}M", b as f64 / 1_048_576.0)
-    } else {
-        format!("{}K", b / 1024)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,7 +903,7 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
         let out = compact_ls_long(raw, false).unwrap();
         assert!(out.contains("dirs (1): src/"), "got: {out}");
         assert!(
-            out.contains("files (2): Cargo.toml, README.md (5K)"),
+            out.contains("files (2): Cargo.toml (412), README.md (5120)"),
             "got: {out}"
         );
         assert!(!out.contains("alice"), "should strip owner/perms: {out}");

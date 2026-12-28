@@ -429,6 +429,8 @@ fn find_lists_only_real_paths_and_counts_the_rest() {
         // Appending an action must not change what these select
         (false, &["d", "-name", "file*", "-o", "-name", "top"]),
         (false, &["d", "-maxdepth", "2", "!", "-name", "top"]),
+        (false, &["d", "-maxdepth", "1", "-o", "-name", "top"]),
+        (false, &["d", "-mindepth", "2", "-a", "-name", "top"]),
         (
             false,
             &["d", "-name", "other", "-prune", "-o", "-type", "f"],
@@ -2086,7 +2088,16 @@ fn compact_ls_keeps_every_name_as_it_is() {
         assert_eq!(lines.len(), 2, "{flags:?}:\n{out}");
         assert_eq!(lines[0], "dirs (1): \"sub  dir \"/", "{flags:?}");
         let listed = lines[1].strip_prefix("files (39): ").unwrap();
-        let shown: BTreeSet<String> = grouped_names(listed, ", ").into_iter().collect();
+        // Each with the size `ls` gives it: an empty file is told from a small one
+        let sizes = if flags.iter().any(|f| f.contains('h')) && cfg!(target_os = "macos") {
+            " (0B)"
+        } else {
+            " (0)"
+        };
+        let shown: BTreeSet<String> = grouped_names(listed, ", ")
+            .iter()
+            .map(|file| file.strip_suffix(sizes).unwrap().to_string())
+            .collect();
         assert_eq!(shown, files, "{flags:?}:\n{out}");
     }
 
@@ -2106,6 +2117,46 @@ fn compact_ls_keeps_every_name_as_it_is() {
 
         let all = text(&trm(&dir, &[&["ls", "--all"][..], &args].concat()).stdout);
         assert_eq!(all, native, "--all {flags:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_long_listing_gives_each_size_as_ls_does() {
+    let dir = workspace("ls_sizes");
+    for (name, size) in [("empty", 0), ("small", 900), ("two", 2047), ("big", 70_000)] {
+        write(&dir, &format!("d/{name}"), &"x".repeat(size));
+    }
+    for flags in ["-l", "-lh"] {
+        let native = text(&run(&dir, "ls", &[flags, "d"]).stdout);
+        let sizes: Vec<String> = native
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let columns: Vec<&str> = line.split_whitespace().collect();
+                format!("{} ({})", columns[8], columns[4])
+            })
+            .collect();
+        assert_eq!(
+            text(&trm(&dir, &["ls", flags, "d"]).stdout),
+            format!("files (4): {}\n", sizes.join(", "))
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `ls` prints `?` on a terminal for a character that would control it.
+#[test]
+fn ls_sends_no_control_characters_to_a_terminal() {
+    let dir = workspace("ls_terminal");
+    write(&dir, "d/esc\x1b[31mred", "");
+    write(&dir, "d/plain", "");
+    let trm = common::trm_bin();
+    for args in [&["-1", "d"][..], &["d"], &["-l", "d"]] {
+        let native = on_a_terminal(&dir, &[&["ls"][..], args].concat());
+        assert!(!native.contains("\x1b[31m"), "{native:?}");
+        let ours = on_a_terminal(&dir, &[&[trm, "ls"][..], args].concat());
+        assert_eq!(ours, native, "{args:?}");
     }
     let _ = fs::remove_dir_all(&dir);
 }

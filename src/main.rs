@@ -2,6 +2,7 @@
 mod output;
 mod audit;
 mod cargo_cmd;
+mod child;
 mod cli;
 mod config;
 mod context_audit;
@@ -32,12 +33,34 @@ mod tui;
 mod turn_savings;
 mod wrap;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = run(&std::env::args_os().skip(1).collect::<Vec<_>>());
+    sys::end_like_child();
+    code
+}
+
+fn run(args: &[OsString]) -> ExitCode {
+    let decoded: Option<Vec<String>> = args
+        .iter()
+        .map(|arg| arg.to_str().map(String::from))
+        .collect();
+    let Some(args) = decoded else {
+        return match cli::undecoded(args) {
+            Ok((tool, command)) => {
+                finish_code(output::exec_native(command), &format!("trm {tool}"), 2)
+            }
+            Err(e) => usage_error(&e),
+        };
+    };
     let command = cli::parse(&args).map(|command| {
-        if output::stdout_is_saved() || output::stdout_feeds_a_command() {
+        let builds = matches!(command, cli::Command::Cargo(_) | cli::Command::Swift(..));
+        if output::stdout_is_saved()
+            || output::stdout_feeds_a_command()
+            || builds && output::stderr_is_kept()
+        {
             cli::exact_output(command, &args)
         } else {
             command
@@ -53,7 +76,10 @@ fn main() -> ExitCode {
             1,
         ),
         Ok(cli::Command::Read(opts)) => finish_code(read::run(&opts), "trm read", 1),
-        Ok(cli::Command::Search(opts)) => finish_code(search::run(&opts), "trm rg", 2),
+        Ok(cli::Command::Search(opts)) => {
+            let label = if opts.grep { "trm grep" } else { "trm rg" };
+            finish_code(search::run(&opts), label, 2)
+        }
         Ok(cli::Command::Native(opts)) => {
             finish_code(read::run_native(&opts), &format!("trm {}", opts.program), 1)
         }
@@ -86,11 +112,13 @@ fn main() -> ExitCode {
             finish_fs(install::run_uninstall(&opts), "trm uninstall", 1)
         }
         Ok(cli::Command::Doctor) => finish(doctor::run(), "trm doctor", 1),
-        Err(e) => {
-            eprintln!("trm: {e}\nRun 'trm --help' for usage.");
-            ExitCode::from(2)
-        }
+        Err(e) => usage_error(&e),
     }
+}
+
+fn usage_error(error: &str) -> ExitCode {
+    eprintln!("trm: {error}\nRun 'trm --help' for usage.");
+    ExitCode::from(2)
 }
 
 /// Map a unit-returning command to an exit code, exiting silently when the

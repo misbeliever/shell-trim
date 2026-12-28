@@ -106,7 +106,7 @@ src/swift.rs (3)
 
 ---
 
-## 5. File Listing &nbsp; ![65% saved](https://img.shields.io/badge/saved-~65%25-10B981?style=flat-square) ![trm rg --files](https://img.shields.io/badge/cmd-trm%20rg%20--files-F97316?style=flat-square)
+## 5. File Listing on a Terminal &nbsp; ![trm rg --files](https://img.shields.io/badge/cmd-trm%20rg%20--files-F97316?style=flat-square)
 
 ### ![Before](https://img.shields.io/badge/BEFORE-rg%20--files%20Sources%2F-DC2626?style=flat-square)
 Repeats the full directory prefix on every line:
@@ -118,7 +118,7 @@ Sources/App/Coordinators/WindowCoordinator.swift
 ```
 
 ### ![After](https://img.shields.io/badge/AFTER-trm%20rg%20--files%20Sources%2F-10B981?style=flat-square)
-Directory-grouped:
+Directory-grouped on a terminal. Through a pipe, as agents run it, `trm rg --files` prints what `rg --files` does:
 ```text
 Sources/App/Coordinators/ AppDelegate.swift, DictationController.swift, RecordingController.swift, WindowCoordinator.swift
 ```

@@ -7,6 +7,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
+use crate::child::Running;
 use crate::cli::{LineRange, NativeOptions, ReadMode, ReadOptions};
 use crate::config::ConfigSnapshot;
 use crate::filter::{self, FilterStrength, FilteredItem};
@@ -46,12 +47,11 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
         return crate::output::exec_native(cmd);
     };
     let failed = |e: io::Error| format!("failed to run {}: {e}", opts.program);
-    let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(failed)?;
-    let mut stdout = child.stdout.take().ok_or("stdout not captured")?;
+    let mut child = Running::start(cmd.stdout(Stdio::piped()), false).map_err(failed)?;
     let mut buf = [0u8; 16 * 1024];
     let mut bytes = 0usize;
     let copied = loop {
-        match stdout.read(&mut buf) {
+        match child.read(&mut buf) {
             Ok(0) => break Ok(()),
             Ok(n) => {
                 bytes += n;
@@ -64,7 +64,7 @@ pub fn run_native(opts: &NativeOptions) -> Result<ExitCode, String> {
         }
     };
     if copied.is_err() {
-        let _ = child.kill();
+        child.kill();
     }
     let status = child.wait().map_err(failed)?;
     copied?;

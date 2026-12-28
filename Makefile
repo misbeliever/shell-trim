@@ -15,12 +15,12 @@ build:
 	cargo build --release
 
 install: test build
-	mkdir -p $(HOME)/.local/bin
-	install -m 755 target/release/trm $(BIN)
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 target/release/trm "$(BIN)"
 	@echo "Installed $(BIN)"
 
 uninstall:
-	rm -f $(BIN)
+	rm -f "$(BIN)"
 	@echo "Removed $(BIN)"
 
 clean:

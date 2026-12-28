@@ -10,7 +10,17 @@ permissions:
 
 # Every action is pinned to a full commit ID: a tag can be moved to other code
 jobs:
+  # What is published cannot be taken back: a tag that was mistyped or pushed before the
+  # version was raised stops here
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Compare the tag with Cargo.toml and CHANGELOG.md
+        run: scripts/release-notes.sh "$GITHUB_REF_NAME"
+
   test:
+    needs: check
     strategy:
       matrix:
         os: [macos-latest, ubuntu-latest]
@@ -30,6 +40,7 @@ jobs:
         run: cargo test --locked
 
   build:
+    needs: check
     strategy:
       matrix:
         include:
@@ -78,34 +89,22 @@ jobs:
       - name: Extract release notes from CHANGELOG.md
         id: notes
         run: |
-          title=$(awk -v prefix="## ${GITHUB_REF_NAME}" '
-            BEGIN { len = length(prefix) }
-            substr($0, 1, len) == prefix && (length($0) == len || substr($0, len + 1, 1) == " ") {
-              print substr($0, 4)
-              exit
-            }
-          ' CHANGELOG.md)
-          echo "title=${title:-$GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-
-          awk -v prefix="## ${GITHUB_REF_NAME}" '
-            BEGIN { len = length(prefix) }
-            substr($0, 1, len) == prefix && (length($0) == len || substr($0, len + 1, 1) == " ") {
-              found = 1
-              next
-            }
-            found && /^## / { exit }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
+          scripts/release-notes.sh "$GITHUB_REF_NAME" > section.md
+          echo "title=$(head -n 1 section.md)" >> "$GITHUB_OUTPUT"
+          tail -n +2 section.md > release-notes.md
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: ${{ steps.notes.outputs.title }}
           body_path: release-notes.md
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/*
 
   homebrew:
     needs: release
+    # Homebrew users get final versions only, not v1.2.3-rc1
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download checksums

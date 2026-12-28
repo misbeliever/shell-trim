@@ -458,6 +458,8 @@ fn a_build_keeps_its_exit_status_when_the_reader_leaves() {
         .current_dir(&dir)
         .env("PATH", &path)
         .stdout(Stdio::piped())
+        // Not that of the test run, which can be a file
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     drop(child.stdout.take());
@@ -571,4 +573,126 @@ fn merged_output_keeps_an_unfinished_line_whole() {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// A test can start a server and leave it running. It holds the pipe the tool wrote to.
+#[cfg(unix)]
+#[test]
+fn a_build_ends_with_the_tool_and_not_with_what_it_left_running() {
+    let own: String = (0..3000).map(|i| format!("own line {i}\n")).collect();
+    for left in ["sleep 30", "while :; do echo more; sleep 0.05; done", "yes"] {
+        let (dir, path) = fake_build_tools(
+            "build_left_running",
+            &format!("({left}) &\ncat own\necho 'error: last' >&2\nexit 3\n"),
+        );
+        fs::write(dir.join("own"), &own).unwrap();
+        for (tool, redirect) in [("cargo", ""), ("swift", ""), ("cargo", " 2>&1")] {
+            let start = std::time::Instant::now();
+            let out = common::test_command("sh")
+                .args(["-c", &format!("'{}' {tool} test{redirect}", trm_bin())])
+                .current_dir(&dir)
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert!(start.elapsed().as_secs() < 20, "{left}: {tool}{redirect}");
+            assert_eq!(out.status.code(), Some(3), "{left}: {tool}{redirect}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            let shown: String = stdout
+                .split_inclusive('\n')
+                .filter(|line| line.starts_with("own line"))
+                .collect();
+            assert!(shown == own, "{left}: {tool}{redirect}: {}", shown.len());
+            let last = if redirect.is_empty() {
+                &stderr
+            } else {
+                &stdout
+            };
+            assert!(last.contains("error: last\n"), "{left}: {last:.300}");
+            assert!(
+                last.ends_with(
+                    "[trm: did not wait for a process that this command left running]\n"
+                ),
+                "{left}: {last:.300}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Such a line is printed as it comes, but what it ends with still counts.
+#[cfg(unix)]
+#[test]
+fn a_very_long_line_ends_or_begins_a_test_run_like_any_other() {
+    let long = "head -c 200000 /dev/zero | tr '\\0' x\n";
+    for (script, lost) in [
+        (
+            format!(
+                "echo '◇ Test run started.'\necho '◇ Test a() started.'\n{long}\
+                 echo '✔ Test run with 1 test in 0 suites passed after 0.001 seconds.'\n"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "{long}echo '◇ Test run started.'\necho '◇ Test a() started.'\n\
+                 echo 'T.swift:6: Fatal error: t'\nexit 1\n"
+            ),
+            true,
+        ),
+    ] {
+        let (dir, path) = fake_build_tools("build_long_line", &script);
+        let out = trm_command()
+            .args(["swift", "test"])
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(shown.matches('x').count(), 200000);
+        assert_eq!(
+            shown.contains("1 Swift Testing test began in a run without a total"),
+            lost,
+            "{}",
+            shown.replace('x', "")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Build tools print most of their output on stderr, so a saved or counted stderr is
+/// complete too.
+#[cfg(unix)]
+#[test]
+fn a_saved_stderr_is_the_tools_own() {
+    let progress = "   Compiling a v1.0.0\n   Compiling b v1.0.0\n";
+    let (dir, path) = fake_build_tools(
+        "build_saved_stderr",
+        "printf '   Compiling a v1.0.0\\n   Compiling b v1.0.0\\n' >&2\n",
+    );
+    for (form, exact) in [
+        ("@ 2> log; cat log", true),
+        ("@ 2>> log >&2; cat log", true),
+        ("@ 2>&1 >/dev/null | cat", true),
+        ("x=$(@ 2>&1 >/dev/null); echo \"$x\"", true),
+        ("@ 2>&1", false),
+        ("@", false),
+        ("@ 2>/dev/null", false),
+        ("@ >/dev/null", false),
+    ] {
+        let _ = fs::remove_file(dir.join("log"));
+        let out = common::test_command("sh")
+            .args([
+                "-c",
+                &form.replace('@', &format!("'{}' cargo build", trm_bin())),
+            ])
+            .current_dir(&dir)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let shown = [out.stdout, out.stderr].concat();
+        let expected = if exact { progress } else { "" };
+        assert_eq!(String::from_utf8(shown).unwrap(), expected, "{form}");
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

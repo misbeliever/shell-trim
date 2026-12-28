@@ -107,7 +107,7 @@ impl Tool<'_> {
         trim: impl FnOnce(&Output, &str) -> Option<String>,
     ) -> Result<ExitCode, String> {
         let program = self.program;
-        let output = self.command.output().map_err(|e| run_error(program, e))?;
+        let output = crate::child::output(&mut self.command).map_err(|e| run_error(program, e))?;
         let code = i32::from(crate::output::exit_status(output.status));
         let exit = ExitCode::from(code as u8);
         let hint = || {
@@ -194,7 +194,7 @@ impl Tool<'_> {
     }
 }
 
-fn run_error(program: &str, e: io::Error) -> String {
+pub(crate) fn run_error(program: &str, e: io::Error) -> String {
     if e.kind() == io::ErrorKind::NotFound {
         format!("'{program}' not found in PATH")
     } else {

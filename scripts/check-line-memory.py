@@ -447,6 +447,9 @@ def self_test(trm):
         root = Path(root)
         (root / "config.toml").write_text("[read]\ndelta = true\ndelta_ranges = true\n")
         env = dict(os.environ, TRM_HOME=str(root), TRM_CONFIG=str(root / "config.toml"), TRM_NO_TELEMETRY="1")
+        # Under Claude Code trm leaves nothing out, and this may run there
+        for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID"):
+            env.pop(key, None)
         for session in range(40):
             env["TRM_SESSION"] = f"check-{session}"
             lines = [f"{n} " + "x" * pick.choice([0, 5, 40, 90]) for n in range(1, 301)]

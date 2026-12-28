@@ -7,6 +7,8 @@
 //! Every other I/O error is still reported with its message.
 
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -159,29 +161,20 @@ pub(crate) fn exec_native(mut cmd: Command) -> Result<ExitCode, String> {
 /// agent's own capture is trimmed: an unknown one gets exact output.
 #[cfg(unix)]
 pub(crate) fn stdout_is_saved() -> bool {
-    use std::os::fd::AsFd;
-
-    let stdout = io::stdout();
-    let Ok(file) = stdout.as_fd().try_clone_to_owned().map(std::fs::File::from) else {
-        return false;
-    };
-    file.metadata().is_ok_and(|meta| meta.is_file()) && !is_agent_capture(&file)
+    is_saved(io::stdout().as_fd())
 }
 
 /// Whether stdout is `/dev/null` or a device like it: nobody sees what is printed.
 #[cfg(unix)]
 pub(crate) fn stdout_is_discarded() -> bool {
     use std::io::IsTerminal;
-    use std::os::fd::AsFd;
     use std::os::unix::fs::FileTypeExt;
 
     let stdout = io::stdout();
     !stdout.is_terminal()
-        && stdout
-            .as_fd()
-            .try_clone_to_owned()
-            .and_then(|fd| std::fs::File::from(fd).metadata())
-            .is_ok_and(|meta| meta.file_type().is_char_device())
+        && open_file(stdout.as_fd())
+            .and_then(|file| file.metadata().ok())
+            .is_some_and(|meta| meta.file_type().is_char_device())
 }
 
 #[cfg(not(unix))]
@@ -190,21 +183,53 @@ pub(crate) fn stdout_is_discarded() -> bool {
 }
 
 /// Whether stdout is a pipe that the agent is not known to read itself: `trm … | grep`,
-/// `x=$(trm …)`. A shell gives such a command another output than its own, while a command
-/// the agent reads shares it with every shell above. In doubt, another command reads it.
+/// `x=$(trm …)`.
 #[cfg(unix)]
 pub(crate) fn stdout_feeds_a_command() -> bool {
-    use std::os::fd::AsFd;
+    feeds_a_command(io::stdout().as_fd())
+}
+
+/// Whether stderr is saved or read by another command, as in `2> log` or
+/// `2>&1 >/dev/null | grep`. Build tools print most of their output there.
+#[cfg(unix)]
+pub(crate) fn stderr_is_kept() -> bool {
+    let stderr = io::stderr();
+    is_saved(stderr.as_fd()) || feeds_a_command(stderr.as_fd())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stderr_is_kept() -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn open_file(stream: BorrowedFd<'_>) -> Option<std::fs::File> {
+    stream.try_clone_to_owned().map(std::fs::File::from).ok()
+}
+
+#[cfg(unix)]
+fn is_saved(stream: BorrowedFd<'_>) -> bool {
+    open_file(stream).is_some_and(|file| {
+        file.metadata().is_ok_and(|meta| meta.is_file()) && !is_agent_capture(&file)
+    })
+}
+
+/// A shell gives a command whose output another one reads a different output than its own,
+/// while a command the agent reads shares it with every shell above. In doubt, another
+/// command reads it.
+#[cfg(unix)]
+fn feeds_a_command(stream: BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileTypeExt;
 
-    let stdout = io::stdout();
-    let Ok(file) = stdout.as_fd().try_clone_to_owned().map(std::fs::File::from) else {
+    let Some(file) = open_file(stream) else {
         return true;
     };
     if !file.metadata().is_ok_and(|meta| meta.file_type().is_fifo()) {
         return false;
     }
-    let Some(ours) = crate::sys::pipe_at(std::process::id(), 1) else {
+    let number = stream.as_raw_fd() as u32;
+    let Some(ours) = crate::sys::pipe_at(std::process::id(), number) else {
         return true;
     };
     let reads_ours = |pid, fd| crate::sys::pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.1);
@@ -215,10 +240,26 @@ pub(crate) fn stdout_feeds_a_command() -> bool {
         let Some((parent, name)) = crate::sys::process(pid).filter(|_| pid > 1) else {
             return true;
         };
-        let shares = crate::sys::pipe_at(pid, 1).is_some_and(|pipe| pipe.0 == ours.0);
+        // After `2>&1`, our stderr is the stdout of the shell
+        let shares = (1..=number)
+            .any(|fd| crate::sys::pipe_at(pid, fd).is_some_and(|pipe| pipe.0 == ours.0));
         let is_shell = matches!(
             name.trim_start_matches('-'),
-            "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "busybox"
+            "sh" | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "ksh"
+                | "mksh"
+                | "yash"
+                | "csh"
+                | "tcsh"
+                | "fish"
+                | "nu"
+                | "elvish"
+                | "xonsh"
+                | "pwsh"
+                | "busybox"
         );
         if !shares {
             // A shell can become the last command it runs, and is then no longer above us:
