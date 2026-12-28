@@ -908,22 +908,19 @@ fn trm_flag_allowed(program: &str, forwarded: &[String]) -> bool {
     if previous.starts_with('-') && !previous.contains('=') && !takes_no_value(program, previous) {
         return false;
     }
-    let first_word = || {
-        forwarded
-            .iter()
-            .map(String::as_str)
-            .find(|a| !a.starts_with(['-', '+']))
-    };
     match program {
         "git" => matches!(
             git_subcommand(forwarded),
             Some("diff" | "status" | "log" | "show")
         ),
         "cargo" => matches!(
-            first_word(),
+            crate::cargo_cmd::subcommand(forwarded),
             Some("build" | "b" | "check" | "c" | "clippy" | "test" | "t" | "fmt")
         ),
-        "swift" => matches!(first_word(), Some("build" | "test")),
+        "swift" => {
+            let mut words = forwarded.iter().map(String::as_str);
+            matches!(words.find(|a| !a.starts_with('-')), Some("build" | "test"))
+        }
         // These take more than one value
         "find" => !forwarded.iter().any(|a| {
             matches!(
@@ -1303,6 +1300,9 @@ mod tests {
             &["git", "log", "-n", "5", "--raw"],
             &["cargo", "--raw", "run"],
             &["cargo", "+nightly", "test", "--raw"],
+            &["cargo", "--color", "always", "test", "--raw"],
+            &["cargo", "--config", "build.jobs=1", "t", "-q", "--raw"],
+            &["swift", "test", "-v", "--raw"],
             &["swift", "build", "--no-stats"],
             &["swiftc", "a.swift", "--raw"],
             &["ls", "dir", "--all"],

@@ -703,24 +703,28 @@ fn a_saved_stderr_is_the_tools_own() {
 fn cargo_forms_of_test_are_shortened_unless_the_tests_print_their_output() {
     let (dir, path) = fake_build_tools(
         "cargo_forms",
-        "printf '\\nrunning 1 test\\ntest a ... ok\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n\\n'\n",
+        "test \"$CARGO_TERM_QUIET\" = true && line=. || line='test a ... ok'\nprintf '\\nrunning 1 test\\n%s\\n\\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\\n\\n' \"$line\"\n",
     );
     let (project, home) = (dir.join("project/sub"), dir.join("home"));
     fs::create_dir_all(project.join("other")).unwrap();
     fs::create_dir_all(&home).unwrap();
-    let stdout = |args: &[&str]| {
+    let run = |args: &[&str], quiet: &str| {
         let out = trm_command()
             .arg("cargo")
             .args(args)
             .current_dir(&project)
             .env("PATH", &path)
             .env("CARGO_HOME", &home)
+            .env("CARGO_TERM_QUIET", quiet)
             .env_remove("RUST_TEST_NOCAPTURE")
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
+    let stdout = |args: &[&str]| run(args, "false");
     let total = "test result: ok. 1 passed; 0 failed\n";
+    // As with `-q`, the tests have marks instead of names
+    assert_eq!(run(&["test"], "true"), total);
     for args in [
         &["test"][..],
         &["t"],
