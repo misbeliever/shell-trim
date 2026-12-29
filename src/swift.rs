@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::process::{Command, ExitCode};
 
+use crate::cargo_cmd::uncolored;
 use crate::cli::ExecTrimOptions;
 use crate::stream::{Filter, Keep};
 use crate::wrap::Tool;
@@ -166,6 +167,10 @@ struct SwiftFilter {
     /// The last hidden lines of the build, for one that fails and does not say why
     held: VecDeque<String>,
     explained: bool,
+    /// An error in a line of a file was shown since the last failed command
+    located: bool,
+    /// The line before said that the compiler's command follows
+    command_next: bool,
 }
 
 const HELD: usize = 5;
@@ -336,6 +341,26 @@ impl SwiftFilter {
 
 impl Filter for SwiftFilter {
     fn line(&mut self, _stderr: bool, line: &str) -> Keep {
+        // The compiler's whole command, 6 KB or more, says nothing about the error before it
+        let failed_command = std::mem::take(&mut self.command_next);
+        let command = line.contains("/swift-frontend -frontend ")
+            || line.trim_start().starts_with("builtin-SwiftDriver -- ");
+        if failed_command && command {
+            if std::mem::take(&mut self.located) {
+                return Keep::Instead(format!(
+                    "[trm: {} characters omitted — use --raw for all]\n",
+                    line.chars().count()
+                ));
+            }
+            return Keep::Show;
+        }
+        self.command_next = line == "Failed frontend command:"
+            || (line.starts_with("error: SwiftDriver ") && line.contains(" Command line: "));
+        self.located |= line.contains(".swift:") && {
+            let line = uncolored(line);
+            // The second form is that of an error found before compiling, as a missing `}`
+            line.contains(": error: ") || line.starts_with("error: ")
+        };
         let keep = self.judge(line);
         self.explained |=
             matches!(keep, Keep::Show) && line.to_ascii_lowercase().contains("error:");
@@ -412,6 +437,61 @@ Sources/App.swift:12:9: error: cannot find 'foo' in scope
         assert!(trimmed.contains("foo()"));
         assert!(!trimmed.contains("[1/12] Compiling"));
         assert!(!trimmed.contains("Building for debugging"));
+    }
+
+    #[test]
+    fn a_failed_compiler_command_is_left_out_after_its_error() {
+        let command = format!(
+            "/usr/bin/swift-frontend -frontend -c{}",
+            " -I /a".repeat(900)
+        );
+        let error =
+            "/p/Bad.swift:1:28: \x1b[1;31merror: \x1b[1;39mcannot find 'x' in scope\x1b[0;0m\n";
+        let failed = format!("Failed frontend command:\n{command}\n");
+        let notice = format!(
+            "Failed frontend command:\n[trm: {} characters omitted — use --raw for all]\n",
+            command.len()
+        );
+        for test in [false, true] {
+            let run = |raw: &str| filtered(&mut SwiftFilter::new(test), &[(false, raw)], false);
+            let end = "error: Build failed\n";
+            assert_eq!(
+                run(&format!("{error}{failed}{end}")),
+                format!("{error}{notice}{end}")
+            );
+            // After a crash of the compiler the command is what a report needs, and it stays
+            // if an earlier one had an error
+            let crash = "error: compile command failed due to signal 6\n";
+            for raw in [
+                format!("{crash}{failed}{end}"),
+                format!("{failed}{error}"),
+                format!("{error}Failed frontend command:\nsomething else\n{command}\n"),
+            ] {
+                assert_eq!(run(&raw), raw);
+            }
+            assert_eq!(
+                run(&format!("{error}{failed}{crash}{failed}")),
+                format!("{error}{notice}{crash}{failed}")
+            );
+            // A missing `}` or module fails before that, in a step with another command
+            let error = "error: /p/Bad.swift:3:1 expected '}' at end of brace statement\n";
+            let step = "error: SwiftDriver App normal arm64 com.apple.xcode.tools.swift.compiler \
+                        failed with a nonzero exit code. Command line:     cd /p\n";
+            let command = format!(
+                "    builtin-SwiftDriver -- /usr/bin/swiftc{}\n",
+                " -I /a".repeat(900)
+            );
+            let notice = format!(
+                "[trm: {} characters omitted — use --raw for all]\n",
+                command.len() - 1
+            );
+            assert_eq!(
+                run(&format!("{error}{step}{command}{end}")),
+                format!("{error}{step}{notice}{end}")
+            );
+            let unexplained = format!("{step}{command}{end}");
+            assert_eq!(run(&unexplained), unexplained);
+        }
     }
 
     #[test]

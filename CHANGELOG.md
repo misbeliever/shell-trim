@@ -5,6 +5,7 @@
 ### Fixes
 
 - **`trm map` shows new files and those in the top folder.** It listed only files that Git already tracks, so files just written were missing, and a new project got `Repo map (0 files)`. Files in the top folder, such as `README.md`, were counted but not named, and the last line still said `0 files` omitted. New files are now in the map unless Git ignores them or they are in a build folder or among installed packages (`venv`, `site-packages`). In a folder without Git, installed packages are now left out too. Files that were moved or deleted leave it at once, not when that is staged. After the folders, one row names up to 12 files of the top folder and counts the rest, and the last line says what kind of thing was left out: `Omitted: 95 symbols`.
+- **A Swift compile error no longer prints the compiler's whole command.** After the error, the newer SwiftPM prints the command that failed, a line of 5 to 7 KB and up to 90% of the output. This also happens for a missing `}` or module. `trm swift build` and `trm swift test` now show its length instead. After a crash of the compiler, where no line of a file is named, the command stays.
 
 ## v0.3.45 — Errors in the Middle of a Log and Repairs After 0.3.44
 

@@ -21,6 +21,8 @@ pub(crate) enum Keep {
     Show,
     /// Shown, after these lines for stdout that were hidden until now
     ShowAfter(String),
+    /// Hidden, with this line in its place
+    Instead(String),
     Hide,
     /// Hidden, but worth showing if the tool goes quiet
     Progress,
@@ -166,6 +168,7 @@ impl Lines<'_> {
                 // Printed already: the filter only counts it
                 _ if open => {}
                 Keep::Show | Keep::ShowAfter(_) => self.printed.write(stream, bytes),
+                Keep::Instead(line) => self.printed.write(stream, line.as_bytes()),
                 Keep::Hide => {}
                 Keep::Progress => {
                     if self.progress.len() == PROGRESS_KEPT {
@@ -288,8 +291,10 @@ pub(crate) fn filtered(filter: &mut dyn Filter, pieces: &[(bool, &str)], success
             if let Keep::ShowAfter(held) = &keep {
                 out.push_str(held);
             }
-            if matches!(keep, Keep::Show | Keep::ShowAfter(_)) {
-                out.push_str(line);
+            match keep {
+                Keep::Show | Keep::ShowAfter(_) => out.push_str(line),
+                Keep::Instead(line) => out.push_str(&line),
+                Keep::Hide | Keep::Progress => {}
             }
         }
     }
