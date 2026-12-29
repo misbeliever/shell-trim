@@ -43,83 +43,148 @@ pub fn outline_overlapping(
     start: usize,
     end: usize,
 ) -> Vec<String> {
-    let overlaps = |(first, last): (usize, usize)| first <= end && start <= last;
-    let mut entries: Vec<(usize, usize, String)> = extract_outline(lines, lang)
-        .into_iter()
-        .filter_map(|entry| {
-            let range = entry_range(&entry)?;
-            overlaps(range).then_some((range.0, range.1, entry))
-        })
-        .collect();
-    let brace = matches!(
-        lang,
-        Language::Swift
-            | Language::TypeScript
-            | Language::JavaScript
-            | Language::Rust
-            | Language::Go
-            | Language::CLike
-            | Language::CSharp
-            | Language::Kotlin
-    );
+    let overlaps = |entry: &Entry| entry.first <= end && start <= entry.last;
+    let mut entries = entries(lines, lang);
+    entries.retain(overlaps);
     // Look inside the innermost symbol that holds the whole range, then inside what it
     // holds, for as long as that finds more
     let mut opened = Vec::new();
-    while let Some((first, last, indent, text)) = entries
+    while let Some(entry) = entries
         .iter()
-        .filter(|(first, last, _)| {
-            brace
-                && *first <= start
-                && end <= *last
-                && last - first >= 2
-                && !opened.contains(&(*first, *last))
+        .filter(|entry| {
+            entry.first <= start
+                && end <= entry.last
+                && !opened.contains(&(entry.first, entry.last))
         })
-        .min_by_key(|(first, last, _)| last - first)
-        .map(|(first, last, entry)| {
-            let text = entry.split_once("| ").map_or("", |(_, text)| text.trim());
-            (*first, *last, entry_indent(entry), text.to_string())
-        })
+        .min_by_key(|entry| entry.last - entry.first)
     {
-        opened.push((first, last));
-        // The body: after the line that opens it, which follows the declaration's own
-        // line, past attributes and doc comments that may hold a `{`, and a signature
-        // over several lines whose parameters may hold one too
-        let Some(open) = (first - 1..last - 1)
-            .find(|&idx| compact_signature(lines[idx]) == text)
-            .and_then(|decl| body_open(&lines[decl..last - 1], lang).map(|at| decl + at))
-        else {
-            continue;
-        };
-        let body = &lines[open + 1..last - 1];
-        let known: Vec<usize> = entries.iter().map(|(first, ..)| *first).collect();
-        for entry in extract_outline(body, lang) {
-            let Some((sub_first, sub_last)) = entry_range(&entry) else {
-                continue;
-            };
-            let range = (sub_first + open + 1, sub_last + open + 1);
-            if !overlaps(range) || known.contains(&range.0) {
-                continue;
-            }
-            let text = entry.split_once("| ").map_or("", |(_, text)| text);
-            // A whole-file outline never reads code inside a function, so C-like rules
-            // that tell a declaration by its shape would take statements for one
-            if matches!(lang, Language::CLike | Language::CSharp | Language::Kotlin)
-                && !declares_in_body(text.trim())
-            {
-                continue;
-            }
-            let label = if range.0 == range.1 {
-                format!("L{}", range.0)
-            } else {
-                format!("L{}-{}", range.0, range.1)
-            };
-            let indent = " ".repeat(indent + 2);
-            entries.push((range.0, range.1, format!("{label:>11}| {indent}{text}")));
-        }
+        opened.push((entry.first, entry.last));
+        let inner = declared_in(lines, lang, entry);
+        let known: Vec<usize> = entries.iter().map(|entry| entry.first).collect();
+        entries.extend(
+            (inner.into_iter()).filter(|entry| overlaps(entry) && !known.contains(&entry.first)),
+        );
         // Document order; a container before what it holds
-        entries.sort_by_key(|(first, last, _)| (*first, std::cmp::Reverse(*last)));
+        entries.sort_by_key(|entry| (entry.first, std::cmp::Reverse(entry.last)));
     }
-    entries.into_iter().map(|(.., entry)| entry).collect()
+    entries.iter().map(Entry::row).collect()
+}
+
+/// Adds to the outline of a file what is declared in a function that takes up most of it, if
+/// the file is long: a React component, whose row alone would say nothing.
+pub fn with_large_functions(lines: &[&str], lang: Language, rows: Vec<String>) -> Vec<String> {
+    let mut entries = parsed(rows, 0, 0);
+    let mut opened = 0;
+    while let Some(at) = (opened..entries.len()).find(|&at| {
+        let length = entries[at].last + 1 - entries[at].first;
+        length >= 200 && length * 2 >= lines.len() && is_leaf(&entries, at)
+    }) {
+        let inner = functions_in(lines, lang, &entries[at]);
+        entries.splice(at + 1..at + 1, inner);
+        opened = at + 1;
+    }
+    entries.iter().map(Entry::row).collect()
+}
+
+/// A declaration and its lines in the file (1-based).
+struct Entry {
+    first: usize,
+    last: usize,
+    indent: usize,
+    text: String,
+}
+
+impl Entry {
+    fn row(&self) -> String {
+        let range = data::yaml_range(self.first, self.last);
+        format!("{range:>11}| {}{}", " ".repeat(self.indent), self.text)
+    }
+}
+
+/// Whether no entry after this one lies in it. They are in document order.
+fn is_leaf(entries: &[Entry], at: usize) -> bool {
+    (entries.get(at + 1)).is_none_or(|next| next.first > entries[at].last)
+}
+
+fn entries(lines: &[&str], lang: Language) -> Vec<Entry> {
+    parsed(extract_outline(lines, lang), 0, 0)
+}
+
+/// The rows of an outline of lines that `before` more come before in the file.
+fn parsed(rows: Vec<String>, before: usize, indent: usize) -> Vec<Entry> {
+    let rows = rows.into_iter();
+    rows.filter_map(|row| {
+        let (first, last) = entry_range(&row)?;
+        let (_, text) = row.split_once("| ")?;
+        let declared = text.trim_start();
+        Some(Entry {
+            first: first + before,
+            last: last + before,
+            indent: indent + text.len() - declared.len(),
+            text: declared.to_string(),
+        })
+    })
+    .collect()
+}
+
+/// What is declared in a function, in the languages whose functions often hold others and
+/// start with a word of their own: in C, a condition over two lines can look like one.
+fn functions_in(lines: &[&str], lang: Language, entry: &Entry) -> Vec<Entry> {
+    use Language::{JavaScript, Rust, Swift, TypeScript};
+    if !matches!(lang, JavaScript | Rust | Swift | TypeScript) {
+        return Vec::new();
+    }
+    let mut inner = declared_in(lines, lang, entry);
+    if !inner.is_empty() {
+        // Code in a string, as tests have it, is not declared here
+        let mut scanner = Scanner::new(lang);
+        let body = lines[entry.first - 1..entry.last].iter();
+        let in_text: Vec<bool> = body
+            .map(|line| {
+                let start = line.len() - line.trim_start().len();
+                let mut text = false;
+                scanner.line(line, |kind, part| {
+                    text |= kind == Kind::Text && part.contains(&start);
+                });
+                text
+            })
+            .collect();
+        inner.retain(|declared| !in_text[declared.first - entry.first]);
+    }
+    inner
+}
+
+/// What is declared in the body of a function or another entry in braces.
+fn declared_in(lines: &[&str], lang: Language, entry: &Entry) -> Vec<Entry> {
+    let c_like = matches!(lang, Language::CLike | Language::CSharp | Language::Kotlin);
+    let brace = c_like
+        || matches!(
+            lang,
+            Language::Swift
+                | Language::TypeScript
+                | Language::JavaScript
+                | Language::Rust
+                | Language::Go
+        );
+    if !brace || entry.last - entry.first < 2 {
+        return Vec::new();
+    }
+    // The body: after the line that opens it, which follows the declaration's own line, past
+    // attributes and doc comments that may hold a `{`, and a signature over several lines
+    // whose parameters may hold one too
+    let end = entry.last - 1;
+    let Some(open) = (entry.first - 1..end)
+        .find(|&idx| compact_signature(lines[idx]) == entry.text)
+        .and_then(|decl| body_open(&lines[decl..end], lang).map(|at| decl + at))
+    else {
+        return Vec::new();
+    };
+    let body = extract_outline(&lines[open + 1..end], lang);
+    let mut inner = parsed(body, open + 1, entry.indent + 2);
+    // A whole-file outline never reads code inside a function, so C-like rules that tell a
+    // declaration by its shape would take statements for one
+    inner.retain(|entry| !c_like || declares_in_body(&entry.text));
+    inner
 }
 
 /// Which of these lines, from a declaration's first, holds the `{` that opens its body:
@@ -200,13 +265,6 @@ fn entry_range(entry: &str) -> Option<(usize, usize)> {
         .and_then(|(range, _)| parse_outline_range(range.trim()))
 }
 
-/// How far an outline entry's text is indented
-fn entry_indent(entry: &str) -> usize {
-    entry
-        .split_once("| ")
-        .map_or(0, |(_, text)| text.len() - text.trim_start().len())
-}
-
 /// Outline entries with a row for each run of lines in `start..=end` (1-based) that none of
 /// them covers, in its place, so an outline names what it does not know too. A line that is
 /// blank or only punctuation neither makes a run nor begins or ends one.
@@ -247,17 +305,45 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
     if lang == Language::Yaml {
         return find_yaml_path_ranges(lines, symbol);
     }
-    let entries = extract_outline(lines, lang);
+    let mut outer = entries(lines, lang);
+    let mut found = defining(&outer, lang, symbol);
+    if !found.is_empty() {
+        return found;
+    }
+    // Otherwise the functions in others, as deep as they go
+    while !outer.is_empty() {
+        let leaves = (0..outer.len()).filter(|&at| is_leaf(&outer, at));
+        let inner = leaves.flat_map(|at| functions_in(lines, lang, &outer[at]));
+        outer = inner.collect();
+        // A function is full of rows that only use a name: `const shown = items.map((item) =>`
+        let declared = outer.iter().filter_map(|entry| {
+            let text = match lang {
+                Language::JavaScript | Language::TypeScript => brace::js_declared(&entry.text)?,
+                _ => entry.text.split(" = ").next()?,
+            };
+            let text = text.to_string();
+            Some(Entry { text, ..*entry })
+        });
+        found.extend(defining(&declared.collect::<Vec<_>>(), lang, symbol));
+    }
+    found.sort();
+    // One in another of the same name is shown with it
+    found.dedup_by(|inner, outer| inner.1 <= outer.1);
+    found
+}
+
+/// The lines of the entries that define `symbol`.
+fn defining(entries: &[Entry], lang: Language, symbol: &str) -> Vec<(usize, usize)> {
     let find = |defines: &dyn Fn(&str) -> bool| -> Vec<(usize, usize)> {
         entries
             .iter()
-            .filter_map(|entry| {
-                let (range, decl) = entry.split_once('|')?;
-                let decl = decl.trim();
+            .filter(|entry| {
+                let decl = entry.text.as_str();
                 let comment = lang != Language::Markdown
                     && (decl.starts_with("//") || decl.starts_with("# "));
-                (!comment && defines(decl)).then(|| parse_outline_range(range.trim()))?
+                !comment && defines(decl)
             })
+            .map(|entry| (entry.first, entry.last))
             .collect()
     };
     let named = |decl: &str| -> String {
@@ -3223,6 +3309,242 @@ export class DataService {
             let shown = with_uncovered(&lines, entries, start, end);
             let shown: Vec<&str> = shown.iter().map(|row| row.trim_start()).collect();
             assert_eq!(shown.join(";"), expected);
+        }
+    }
+
+    #[test]
+    fn a_function_that_fills_a_long_file_lists_what_is_declared_in_it() {
+        let inner = |name: &str, lines: usize| {
+            let body = "    go();\n".repeat(lines);
+            format!("  function {name}(a) {{\n{body}  }}\n")
+        };
+        let part = inner("first", 98) + "  const x = { a: 1 };\n" + &inner("second", 98);
+        let text = format!(
+            "/** {{ */\nexport function setup(\n  root,\n) {{\n{part}}}\nfunction after() {{\n{}}}\n",
+            inner("hidden", 3)
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let rows = with_large_functions(
+            &lines,
+            Language::JavaScript,
+            extract_outline(&lines, Language::JavaScript),
+        );
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_start()).collect();
+        assert_eq!(
+            rows,
+            [
+                "L1-206| export function setup(",
+                "L5-104|   function first(a)",
+                "L106-205|   function second(a)",
+                "L207-213| function after()",
+            ]
+        );
+        // Most of the file, and long: not with as much code after it, nor half as long
+        let long = format!("{text}{}", "function b() {\n}\n".repeat(150));
+        let short = text.replace(&"    go();\n".repeat(98), "    go();\n");
+        for text in [long, short] {
+            let lines: Vec<&str> = text.lines().collect();
+            let rows = with_large_functions(
+                &lines,
+                Language::JavaScript,
+                extract_outline(&lines, Language::JavaScript),
+            );
+            assert_eq!(rows, extract_outline(&lines, Language::JavaScript));
+        }
+        // A factory in a factory
+        let text = format!("function outer() {{\n{text}}}\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let rows = with_large_functions(
+            &lines,
+            Language::JavaScript,
+            extract_outline(&lines, Language::JavaScript),
+        )
+        .join("\n");
+        assert!(rows.contains("L6-105|     function first(a)"), "{rows}");
+    }
+
+    #[test]
+    fn a_name_declared_only_in_a_function_is_found() {
+        let js = "\
+export function setup(root) {
+  const draw = () => {
+    function deep() {
+      return 1;
+    }
+  };
+  function pause() {
+    draw();
+  }
+  pause();
+}
+function other() {
+  function pause() {
+  }
+  function other() {
+  }
+}
+class A {
+  run() {
+    function inRun() {
+    }
+  }
+}
+";
+        let js: Vec<&str> = js.lines().collect();
+        assert_symbols(
+            &js,
+            Language::JavaScript,
+            &[
+                ("draw", (2, 6)),
+                ("deep", (3, 5)),
+                ("inRun", (20, 21)),
+                // The one outside comes first
+                ("other", (12, 17)),
+            ],
+        );
+        let find = |name| find_symbol_ranges(&js, Language::JavaScript, name);
+        assert_eq!(find("pause"), [(7, 9), (13, 14)]);
+        // Also at different depths, in the order of the file
+        let nested = "\
+function player() {
+  function voice() {
+    function stop() {
+    }
+  }
+  function stop() {
+    const stop = () => {
+    };
+  }
+}
+";
+        let nested: Vec<&str> = nested.lines().collect();
+        let stops = find_symbol_ranges(&nested, Language::TypeScript, "stop");
+        assert_eq!(stops, [(3, 4), (6, 9)]);
+        assert_eq!(find("root"), []);
+        let rs = [
+            "fn main() {",
+            "    fn helper(a: u8) -> u8 {",
+            "        a",
+            "    }",
+            "    helper(1);",
+            "}",
+        ];
+        assert_symbols(&rs, Language::Rust, &[("helper", (2, 4))]);
+        // A statement of a C-like language can look like a declaration, so nothing in a function
+        // is searched there, and text in a string is none in any language
+        let c = "\
+int run(const char *path) {
+    struct stat st;
+    if (first(path) &&
+        helper(path)) {
+        go();
+    }
+}
+";
+        let go = "package a\nfunc run() {\n\tsrc := `\nfunc helper() {\n}\n`\n}\n";
+        let js = "function run() {\n  const a = `\nfunction helper() {\n}\n`;\n}\n";
+        let rs = "fn run() {\n    let a = \"\nfn helper() {\n}\n\";\n}\n";
+        for (lang, text) in [
+            (Language::CLike, c),
+            (Language::CSharp, c),
+            (Language::Kotlin, c),
+            (Language::Go, go),
+            (Language::JavaScript, js),
+            (Language::Rust, rs),
+        ] {
+            let lines: Vec<&str> = text.lines().collect();
+            for name in ["helper", "stat", "st"] {
+                assert_eq!(
+                    find_symbol_ranges(&lines, lang, name),
+                    [],
+                    "{lang:?} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_after_an_equals_sign_in_a_function_is_not_declared_there() {
+        let rs = [
+            "fn main() {",
+            "    type Alias = Used;",
+            "    pub(crate) fn helper(a: u8) -> u8 {",
+            "        a",
+            "    }",
+            "}",
+        ];
+        let declared = [
+            ("Alias", (2, 2)),
+            ("helper", (3, 5)),
+            ("helper(a: u8)", (3, 5)),
+        ];
+        assert_symbols(&rs, Language::Rust, &declared);
+        assert_eq!(find_symbol_ranges(&rs, Language::Rust, "Used"), []);
+        let swift = [
+            "func run() {",
+            "  typealias Alias = Used",
+            "  func helper(_ a: Int = Used.max, b: Int = 1) -> Int {",
+            "    a",
+            "  }",
+            "}",
+        ];
+        let declared = [("Alias", (2, 2)), ("helper", (3, 5)), ("helper()", (3, 5))];
+        assert_symbols(&swift, Language::Swift, &declared);
+        assert_eq!(find_symbol_ranges(&swift, Language::Swift, "Used"), []);
+    }
+
+    #[test]
+    fn a_name_that_is_only_used_in_a_js_function_is_not_declared_there() {
+        let js = "\
+export function Items({ id }) {
+  const [items, setItems] = useState([]);
+  useEffect(() => {
+    setItems((old) => {
+      return old.concat(id);
+    });
+  }, [id]);
+  const shown = items.map((item) => {
+    return item.name;
+  });
+  const [state, dispatch] = useReducer((old, action) => {
+    return old;
+  }, {});
+  const onSave: Handler = useCallback(async () => {
+    setItems([]);
+  }, []);
+  async function pick(id = shown) {
+  }
+  class Row extends Base {
+  }
+  $(id).onclick = () => {
+  };
+  return items;
+}
+";
+        let js: Vec<&str> = js.lines().collect();
+        for lang in [Language::JavaScript, Language::TypeScript] {
+            let declared = [
+                ("shown", (8, 10)),
+                ("dispatch", (11, 13)),
+                ("onSave", (14, 16)),
+                ("pick", (17, 18)),
+                ("pick()", (17, 18)),
+                ("Row", (19, 20)),
+            ];
+            assert_symbols(&js, lang, &declared);
+            for used in [
+                "items",
+                "setItems",
+                "useEffect",
+                "useReducer",
+                "useCallback",
+                "Handler",
+                "Base",
+                "onclick",
+                "id",
+            ] {
+                assert_eq!(find_symbol_ranges(&js, lang, used), [], "{used}");
+            }
         }
     }
 

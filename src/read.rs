@@ -437,6 +437,10 @@ fn run_single(
                     vec![Row::footer(format!("[trm: {reason} — use --raw]"))]
                 } else {
                     let (start, end) = whole_file_range.unwrap_or((1, lines.len()));
+                    let outlined = match whole_file_range {
+                        Some(_) => outlined,
+                        None => outline::with_large_functions(&lines, lang, outlined),
+                    };
                     let rows = outline::with_uncovered(&lines, outlined, start, end);
                     let mut v: Vec<Row> = rows.into_iter().map(Row::unnumbered).collect();
                     let (target, result) = match lang {

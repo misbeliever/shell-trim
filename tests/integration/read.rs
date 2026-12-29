@@ -2093,3 +2093,42 @@ fn reads_say_when_a_file_has_no_outline_and_name_paths_to_copy() {
     assert_eq!(run(&["--"]).0, Some(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn functions_inside_a_large_one_are_listed_and_found() {
+    let dir = temp_dir("inner_functions");
+    let handler = |name: &str| {
+        let body = "    go();\n".repeat(70);
+        format!("  const {name} = () => {{\n{body}  }};\n")
+    };
+    let handlers: String = ["open", "save", "close", "undo"].map(handler).concat();
+    let component = format!("export function Panel() {{\n{handlers}  return null;\n}}\n");
+    fs::write(dir.join("one.tsx"), &component).unwrap();
+    let small = "type Key = 'a' | 'b';\nfunction first() {}\nfunction last() {}\n";
+    fs::write(dir.join("long.tsx"), format!("{small}{component}")).unwrap();
+    let read = |args: &[&str]| {
+        let mut command = trm_command();
+        let output = command
+            .current_dir(&dir)
+            .arg("read")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let outline = read(&["long.tsx"]);
+    let rows: Vec<&str> = outline.lines().map(str::trim_start).collect();
+    let expected = [
+        "L4-294| export function Panel()",
+        "L5-76|   const open = () =>",
+        "L77-148|   const save = () =>",
+        "L149-220|   const close = () =>",
+        "L221-292|   const undo = () =>",
+    ];
+    assert_eq!(rows[3..8], expected, "{outline}");
+    let found = read(&["long.tsx", "-s", "save"]);
+    assert_eq!(found, format!("[L77-L148]\n{}", handler("save")));
+    // With fewer than three declarations of its own the file is shown, as before
+    assert_eq!(read(&["one.tsx"]), component);
+    fs::remove_dir_all(dir).unwrap();
+}

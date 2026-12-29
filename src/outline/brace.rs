@@ -1346,6 +1346,25 @@ fn declares_js_variable(core: &str) -> bool {
         .any(|word| starts_with_kw(core, word))
 }
 
+/// The part of a JS row that names what it declares, before its type, parameters and value.
+/// None if it declares nothing, as `setItems((old) =>` and `el.onclick = () =>`.
+pub(super) fn js_declared(row: &str) -> Option<&str> {
+    let core = js_core(row);
+    let declares = declares_js_variable(core)
+        || [
+            "function",
+            "class",
+            "interface",
+            "enum",
+            "namespace",
+            "type",
+        ]
+        .iter()
+        .any(|word| starts_with_kw(core, word));
+    let named = core.split(['=', ':', '(', '<']).next()?;
+    declares.then_some(named.split(" extends ").next()?)
+}
+
 /// Whether the value of a JS variable or class field is a function, as in
 /// `const run = async (a) => {`.
 fn is_js_function_value(lines: &[&str], idx: usize) -> bool {
