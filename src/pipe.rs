@@ -506,10 +506,8 @@ fn counts_none(before: &str, after: &str, plural: bool) -> bool {
     };
     let mut fillers = [" any", " tests"].iter();
     let filled = fillers.find_map(|filler| before.strip_suffix(filler));
-    let (rest, count) = filled
-        .unwrap_or(before)
-        .rsplit_once(' ')
-        .unwrap_or(("", before));
+    let before = filled.unwrap_or(before);
+    let (rest, count) = before.rsplit_once(' ').unwrap_or(("", before));
     match count.trim_start_matches(['(', '[']) {
         "no" | "without" => true,
         "0" | "zero" => {
@@ -1083,6 +1081,9 @@ mod tests {
             "Failures: 0 Errors: 0",
             "errors: 0 in 12 files",
             "processed=7 error_count=0 took=1ms",
+            "0 tests failed",
+            "No tests failed.",
+            "Without any errors",
             "{\"failed_jobs\":0,\"error_rate\":0.0,\"id\":7}",
             "level=info error=<nil> n=1",
             "finished without errors",
