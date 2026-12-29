@@ -196,8 +196,7 @@ fn cargo_test_trimming_works_live_and_preserves_summary() {
     assert!(time.ends_with('s'), "{diagnostics}");
     assert_eq!(
         shown,
-        "running 4 tests\ntest fetches ... ignored, needs network\n\
-         test uploads ... ignored, needs network\ntest waits ... ignored\n\n\
+        "running 4 tests\n\n[trm: 2 ignored, needs network]\n\
          test result: ok. 1 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in",
         "{diagnostics}"
     );

@@ -44,11 +44,43 @@ fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
     assert!(merged.contains("INFO tick (x200)"), "{merged}");
     let distinct: String = (0..50).map(|i| format!("event {i}\n")).collect();
     let capped = String::from_utf8(run(&["pipe", "-n", "10"], distinct.as_bytes())).unwrap();
-    assert!(capped.contains("40 of 50 lines left out"), "{capped}");
+    assert!(capped.contains("40 of 50 lines omitted"), "{capped}");
     assert_eq!(run(&["pipe"], json.as_bytes()), json.as_bytes());
     assert!(run(&["pipe", "--summary"], json.as_bytes()).len() < json.len());
     assert_eq!(run(&["pipe"], table.as_bytes()), table.as_bytes());
     assert!(run(&["pipe", "--summary"], table.as_bytes()).len() < table.len());
+}
+
+#[test]
+fn equal_lines_of_a_log_merge_whatever_the_file_is_called() {
+    let dir = temp_dir("log_names");
+    let waiting = "waiting for the database\n".repeat(300);
+    for (name, merges) in [
+        ("server.log", true),
+        ("server.err", true),
+        ("task.stdout", true),
+        ("server.log.old", true),
+        ("server.log.2026-12-28", true),
+        ("server.log-20261228", true),
+        ("server.log.bak", true),
+        ("server.log.py", false),
+        ("server.log.rb", false),
+        ("server.log.conf", false),
+        ("table.csv", false),
+        ("app.log.d/table.csv", false),
+        ("app.log-1/table.css", false),
+    ] {
+        fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+        fs::write(dir.join(name), format!("start\n{waiting}end\n")).unwrap();
+        let out = trm_command()
+            .arg("read")
+            .arg(dir.join(name))
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.lines().count() < 10, merges, "{name}: {out}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -160,11 +192,16 @@ fn pipe_summarizes_json_and_collapses_logs() {
 #[test]
 fn pipe_preserves_binary_and_non_utf8_bytes() {
     let log = [b"error: disk full \0\n".to_vec(), b"tick\n".repeat(200)].concat();
-    for payload in [b"A\0B".as_slice(), b"A\xffB", &log] {
+    let image = [b"\x89PNG\0\xff\n".to_vec(), b"tick\n".repeat(200)].concat();
+    for payload in [b"A\0B".as_slice(), b"A\xffB", &image, &log] {
         for flag in ["--raw", "--no-stats", "--logs", "--summary"] {
-            assert_eq!(pipe(&[flag], payload), payload, "{flag}");
+            if payload != log || flag != "--logs" {
+                assert_eq!(pipe(&[flag], payload), payload, "{flag}");
+            }
         }
     }
+    // A log with one stray NUL is still a log
+    assert!(pipe(&["--logs"], &log).starts_with(b"error: disk full \0\ntick (x200)\n"));
 }
 
 #[test]
@@ -321,7 +358,7 @@ fn the_limits_hold_for_input_that_is_not_utf8() {
     input.extend(b"line\n".repeat(20));
     input.extend(b"last \xff\n");
     let out = pipe(&["--max-lines", "4"], &input);
-    let shown = b"line 0\nline 1\n[trm: 499 of 522 lines left out here \xe2\x80\x94 use --raw for all]\nline (x20)\nlast \xff\n";
+    let shown = b"line 0\nline 1\n[trm: 499 of 522 lines omitted here \xe2\x80\x94 use --raw for all]\nline (x20)\nlast \xff\n";
     assert!(out == shown, "{}", String::from_utf8_lossy(&out));
 
     let table = [
@@ -333,6 +370,25 @@ fn the_limits_hold_for_input_that_is_not_utf8() {
     let out = pipe(&["--summary"], &table);
     assert!(out.starts_with(b"+----+\n|id|\n+----+\n|\xe9 |\n") && out.len() < table.len());
     assert!(String::from_utf8_lossy(&out).contains("(+87 lines omitted)"));
+}
+
+/// An app that shows the output, such as FreePaw, has no `--raw` to offer: it cuts the advice
+/// off behind the word `omitted`.
+#[test]
+fn the_notices_of_a_shortened_log_keep_their_advice_behind_the_word_omitted() {
+    let steps: String = (0..3000).map(|i| format!("step {i}\n")).collect();
+    let failing = steps.replace("step 1200\n", "ERROR: boom\n");
+    let repeated = "INFO tick\n".repeat(200);
+    for input in [&steps, &failing, &repeated] {
+        let out = String::from_utf8(pipe(&["--logs", "--no-stats"], input.as_bytes())).unwrap();
+        let notices: Vec<_> = out.lines().filter(|line| line.contains("trm")).collect();
+        assert!(notices.last().unwrap().ends_with(" — use --raw for all]"));
+        for notice in notices {
+            let before = notice.split(" — use --raw").next().unwrap();
+            assert!(before.contains("omitted"), "{notice}");
+        }
+        assert_eq!(out.contains("ERROR: boom\n"), input.contains("ERROR"));
+    }
 }
 
 fn pipe(args: &[&str], input: &[u8]) -> Vec<u8> {

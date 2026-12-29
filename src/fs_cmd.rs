@@ -259,7 +259,8 @@ pub fn run_find(opts: &ExecTrimOptions) -> Result<ExitCode, String> {
     tool.run(Mode::Records, |output| {
         // Decoding would change a name that is not UTF-8: keep the native bytes
         let records = std::str::from_utf8(&output.stdout).ok()?;
-        Some(compact_find_output(records, opts.all))
+        let asked = asks_for_build_dirs(&opts.args);
+        Some(compact_find_output(records, opts.all, asked))
     })
 }
 
@@ -357,7 +358,7 @@ fn print0_args(args: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn compact_find_output(raw: &str, show_all: bool) -> String {
+fn compact_find_output(raw: &str, show_all: bool, build_dirs_too: bool) -> String {
     // Folder, name and number of build folders on the path
     let mut paths: Vec<(String, String, usize)> = Vec::new();
     for line in raw.split_terminator('\0') {
@@ -372,7 +373,16 @@ fn compact_find_output(raw: &str, show_all: bool) -> String {
 
     let cap = if show_all { usize::MAX } else { MAX_FIND_ITEMS };
     paths.sort_by(|a, b| a.0.cmp(&b.0));
-    // Build output must not push the project's own files over the cap
+    // Build output is not to fill a long list, unless it is wanted or all there is
+    let own = paths
+        .iter()
+        .filter(|(_, _, build_dirs)| *build_dirs == 0)
+        .count();
+    let leaves_out = !build_dirs_too && own > 0 && paths.len() > cap;
+    let left_out = if leaves_out { paths.len() - own } else { 0 };
+    if left_out > 0 {
+        paths.retain(|(_, _, build_dirs)| *build_dirs == 0);
+    }
     let mut by_priority: Vec<usize> = (0..paths.len()).collect();
     by_priority.sort_by_key(|&i| paths[i].2);
     let mut shown = vec![false; paths.len()];
@@ -406,11 +416,23 @@ fn compact_find_output(raw: &str, show_all: bool) -> String {
         out.push('\n');
     }
 
+    let mut hidden = Vec::new();
     if hidden_files > 0 {
-        out.push_str(&format!(
-            "[trm: +{hidden_files} more in {hidden_dirs} dirs, cut from folders like target, \
-             node_modules or .git first, then from the end — pass --all to show all paths]\n"
-        ));
+        let order = if paths.iter().any(|(_, _, build_dirs)| *build_dirs > 0) {
+            ", cut from folders like target, node_modules or .git first, then from the end"
+        } else {
+            ""
+        };
+        hidden.push(format!("+{hidden_files} more in {hidden_dirs} dirs{order}"));
+    }
+    if left_out > 0 {
+        let named = |dir: &&&str| raw.split(['/', '\0']).any(|part| part == **dir);
+        let dirs: Vec<&str> = NOISY_DIRS.iter().filter(named).copied().collect();
+        hidden.push(format!("+{left_out} more in {}", dirs.join(" and ")));
+    }
+    if !hidden.is_empty() {
+        let hidden = hidden.join(", ");
+        out.push_str(&format!("[trm: {hidden} — pass --all to show all paths]\n"));
     }
 
     out
@@ -443,6 +465,56 @@ pub(crate) fn quote_name(name: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Whether a path or a pattern such as `*/target/*` or `.*/target.*` names such a folder,
+/// which `targeting` and `target.rs` do not.
+fn names_build_dir(arg: &str) -> bool {
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    NOISY_DIRS.iter().any(|dir| {
+        arg.match_indices(dir).any(|(at, _)| {
+            let after = arg[at + dir.len()..].trim_start_matches('.');
+            !arg[..at].ends_with(in_name) && !after.starts_with(in_name)
+        })
+    })
+}
+
+/// Whether a search wants what is in build folders: it starts in one or a pattern names one.
+/// What comes after `!` or before `-prune -o` is left out instead.
+fn asks_for_build_dirs(args: &[String]) -> bool {
+    let is_test = |arg: &str| arg.starts_with(['-', '!', '(', ')']);
+    let paths = args.iter().skip_while(|arg| arg.starts_with('-'));
+    let mut asked = paths
+        .take_while(|arg| !is_test(arg))
+        .any(|path| names_build_dir(path));
+    let mut args = args.iter().map(String::as_str).peekable();
+    let (mut depth, mut named) = (0usize, false);
+    while let Some(arg) = args.next() {
+        match arg {
+            "!" | "-not" => {
+                let mut open = usize::from(args.next() == Some("("));
+                while open > 0 {
+                    match args.next() {
+                        Some("(") => open += 1,
+                        Some(")") => open -= 1,
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                args.next_if(|value| !is_test(value));
+            }
+            "-prune" => {
+                // `( -path ./dist -prune ) -o …`
+                let next = args.clone().find(|next| !matches!(*next, ")" | "-false"));
+                named &= !matches!(next, Some("-o" | "-or"));
+            }
+            "-o" | "-or" if depth == 0 => asked |= std::mem::take(&mut named),
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            arg => named |= names_build_dir(arg),
+        }
+    }
+    asked || named
 }
 
 pub(crate) fn is_noisy_path(path: &str) -> bool {
@@ -493,7 +565,7 @@ drwxr-xr-x  12 alice staff   384 Nov 26 12:00 src
 ./tests/integration.rs
 ";
         assert_eq!(
-            compact_find_output(&raw.replace('\n', "\0"), false),
+            compact_find_output(&raw.replace('\n', "\0"), false, false),
             "./.git/ HEAD\n./src/ main.rs, cli.rs\n./target/debug/ trm\n./tests/ integration.rs\n"
         );
     }

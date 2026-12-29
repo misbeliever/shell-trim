@@ -745,8 +745,9 @@ impl<'a> GrepRows<'a> {
     fn prefix(&self, row: &str) -> Option<usize> {
         // A path is hardly ever longer
         const PATH_MAX: usize = 1024;
-        // A tenth of a second or so
+        // A tenth of a second or so, and then some for each row
         const LOOK_UPS: usize = 10_000;
+        const LATER: usize = 16;
         let nameless = self.only_file.is_some_and(|file| {
             let after = row.strip_prefix(file);
             !after.is_some_and(|after| after.starts_with([':', '-']))
@@ -763,9 +764,7 @@ impl<'a> GrepRows<'a> {
         {
             return Some(end);
         }
-        if self.looked_up.get() >= LOOK_UPS {
-            return None;
-        }
+        let spent = self.looked_up.get() >= LOOK_UPS;
         // Only the disk tells where a name ends that can hold these characters itself
         let ends = row
             .match_indices([':', '-'])
@@ -775,7 +774,12 @@ impl<'a> GrepRows<'a> {
             self.looked_up.set(self.looked_up.get() + 1);
             name == "(standard input)" || Path::new(name).exists()
         };
-        let (at, end) = ends.filter(|(at, _)| is_name(&row[..*at])).last()?;
+        let ends = ends.take(if spent { LATER } else { usize::MAX });
+        let Some((at, end)) = ends.filter(|(at, _)| is_name(&row[..*at])).last() else {
+            // Hardly any name holds a `:` itself
+            let at = row.find(':').filter(|at| spent && *at <= PATH_MAX)?;
+            return self.text_at(row, at + 1);
+        };
         self.last.replace(row[..at].to_string());
         Some(end)
     }
@@ -1790,15 +1794,16 @@ mod tests {
         assert!(rows.looked_up.get() < 100, "{}", rows.looked_up.get());
         // A line number has the same mark on both sides
         assert_eq!(rows.prefix("Cargo.toml-3-x"), Some(13));
-        // Nothing is looked up for ever, and then only the file of the row before is known
+        // Nothing is looked up for ever
         for _ in 0..1000 {
             rows.prefix(&format!("Cargo.toml-3-{text}"));
         }
-        assert!(rows.looked_up.get() < 11_000, "{}", rows.looked_up.get());
+        assert!(rows.looked_up.get() < 26_000, "{}", rows.looked_up.get());
         assert_eq!(rows.prefix("Cargo.toml:1:x"), Some(13));
-        for row in ["Cargo.toml-3-x", "Cargo.toml-2024:3:x", "src/search.rs:3:x"] {
-            assert_eq!(rows.prefix(row), None, "{row}");
-        }
+        assert_eq!(rows.prefix("Cargo.toml-3-x"), Some(13));
+        // Where that finds no file it is the first `:`, as in nearly every name
+        assert_eq!(rows.prefix("src/gone.rs:3:x"), Some(14));
+        assert_eq!(rows.prefix("src/gone.rs-3-x"), None);
     }
 
     #[test]

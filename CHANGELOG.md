@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Fixes
+
+Version 0.3.44 took away more than it said. These things work again:
+
+- **`trm pipe --logs` shows errors from the middle of a long log.** 0.3.44 kept only the first and last 60 lines, so a build with its one error between them looked as if nothing had failed. Up to 120 lines from between them are now shown as well: errors with the lines around them, then warnings. Each gap counts the lines left out and those among them that look like errors. Compared with 0.3.43, a compiler error or a stack trace keeps the lines that name the place, `segmentation fault`, `not found`, `Killed` or `CRITICAL` are recognised too, and names such as `testThrowsError` no longer push the real error out. Of 321 real logs with an error in the middle, 0.3.43 showed one in 295, 0.3.44 in 116, and now all do. Output of such logs is about 75% longer than in 0.3.44, and about half of the input. One stray NUL byte no longer makes a log appear whole.
+- **`trm read -s NAME` finds names that come after parentheses.** 0.3.44 had no entry for `__declspec(dllexport) int add(int a)`, `struct alignas(16) Vec`, `static STACK_OF(X) *name()`, `void (*signal(int sig))(int)`, C# methods that return a tuple, Kotlin's `fun (Int).twice()` or Rust's `impl<F: Fn(i32)> Pool<F>`. Later parts of an Objective-C method name, categories, names typed with parentheses (`fn run()`, `parse(int`) and Markdown headings in other letter case are found again, too.
+- **`trm read -s` says where a name is if no declaration has it.** Outlines list constants since 0.3.44, but `-s MAX_RETRIES` only said that it has no entry. The message now names the lines the word is on, for each name of a list.
+- **`trm cargo test` gives ignored tests one line per reason.** 0.3.44 listed each of them on every run.
+- **`trm cargo test` leaves out test programs without a test to run.** `trm cargo test NAME` printed an empty result for each of them. The last line counts them and the tests that the name filtered out.
+- **After a crash, tests that passed are counted, not listed.** In a crate with 400 tests, `trm cargo test` printed 400 lines after the error. `trm swift test` did the same, and no longer named the test that crashed; it now shows the lines of the tests that started and did not end. Up to 10 lines are still shown as they are.
+- **`trm find` no longer fills its list with paths from build folders.** For `trm find . -name 'README*'` in a project with 3 of its own and 150 in `.build`, it printed 80 paths. It now shows the 3 and says that 150 more are in `.build`, also if the command itself leaves out another such folder (`-not -path '*/node_modules/*'`). A list of up to 80 paths is complete, as before.
+- **`trm grep --max-chars` keeps shortening rows after many files.** After a few dozen minified files it printed whole rows of up to 100 KB. Rows around a match (`-C 2`) had this problem before 0.3.44, too.
+- **`trm read` merges equal lines in `.err`, `.stdout`, `.stderr` and rotated logs** such as `app.log.old` and `app.log.2026-12-28`.
+- **The notice of `trm git log` names `trm git log -20` again,** not only the command that prints the whole history.
+- **The notices of `trm pipe --logs` say `omitted` again.** Apps that show the output without the advice to use `--raw` cut it off behind that word.
+
 ### Changes
 
 - **`trm audit` reads FreePaw's chats.** FreePaw showed up in `trm stats` and in the live events of `trm ui`, but not in adoption. It now has its own row there. `trm audit -b --agent freepaw` lists what it ran without `trm`. FreePaw does not save when a command ran, so a chat used in the chosen period counts whole, and a period given as a date leaves FreePaw out.

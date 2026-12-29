@@ -3,6 +3,8 @@ mod data;
 mod ends;
 pub(crate) mod python;
 
+use std::borrow::Cow;
+
 use crate::lang::Language;
 use crate::scanner::{Kind, Scanner};
 
@@ -239,60 +241,189 @@ pub fn with_uncovered(
 }
 
 /// Find 1-based inclusive `(start, end)` line ranges of the declarations that define `symbol`.
+/// If none does, one can hold it with its parentheses, as in `fn run()` or `parse(int`, and
+/// a heading can differ in case.
 pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(usize, usize)> {
     if lang == Language::Yaml {
         return find_yaml_path_ranges(lines, symbol);
     }
-    extract_outline(lines, lang)
-        .iter()
-        .filter_map(|entry| {
-            let (range, decl) = entry.split_once('|')?;
-            let decl = decl.trim();
-            let defines = match lang {
-                Language::Json => data::json_key(decl).is_some_and(|(key, _)| key == symbol),
-                Language::Markdown => has_word_match(decl, symbol),
-                _ if decl.starts_with("//") || decl.starts_with("# ") => false,
-                _ => has_word_match(before_params(decl, lang), symbol),
-            };
-            defines.then(|| parse_outline_range(range.trim()))?
-        })
-        .collect()
+    let entries = extract_outline(lines, lang);
+    let find = |defines: &dyn Fn(&str) -> bool| -> Vec<(usize, usize)> {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let (range, decl) = entry.split_once('|')?;
+                let decl = decl.trim();
+                let comment = lang != Language::Markdown
+                    && (decl.starts_with("//") || decl.starts_with("# "));
+                (!comment && defines(decl)).then(|| parse_outline_range(range.trim()))?
+            })
+            .collect()
+    };
+    let named = |decl: &str| -> String {
+        match lang {
+            Language::Json => data::json_key(decl).map_or(String::new(), |(key, _)| key.into()),
+            Language::Markdown => decl.into(),
+            _ => before_params(decl, lang).into(),
+        }
+    };
+    let is = |name: &str, symbol: &str| match lang {
+        Language::Json => name == symbol,
+        _ => has_word_match(name, symbol),
+    };
+    let mut found = find(&|decl| is(&named(decl), symbol));
+    // The first two of `operator()(int a)` belong to the name
+    let call = symbol
+        .find("operator()")
+        .map_or(0, |at| at + "operator()".len());
+    let open = symbol[call..]
+        .find('(')
+        .map_or(symbol.len(), |at| call + at);
+    let (bare, params) = symbol.split_at(open);
+    if found.is_empty() && bare.len() < symbol.len() && lang != Language::Json {
+        if !params[1..].trim_start().starts_with(')') {
+            found = find(&|decl| has_word_match(decl, symbol));
+        }
+        if found.is_empty() {
+            found = find(&|decl| is(&named(decl), bare.trim_end()));
+        }
+    }
+    if found.is_empty() && lang == Language::Markdown {
+        let symbol = symbol.to_lowercase();
+        found = find(&|decl| has_word_match(&decl.to_lowercase(), &symbol));
+    }
+    found
 }
 
 /// The part of a declaration that names it, before its parameters and return type. A Go
 /// receiver stays: its methods belong to that type.
-fn before_params(decl: &str, lang: Language) -> &str {
+fn before_params(decl: &str, lang: Language) -> Cow<'_, str> {
     let decl = brace::skip_attributes(decl, lang);
-    let decl = brace::objc_type(decl).unwrap_or(decl);
-    if lang == Language::CLike && brace::starts_with_kw(decl, "typedef") {
-        return pointer_name(decl).unwrap_or(decl);
+    if let Some(objc) = brace::objc_type(decl) {
+        return objc.into();
     }
-    // Parentheses that come before the name
-    let from = if ["pub(", "private(", "func (", "- (", "+ (", "-(", "+("]
-        .iter()
-        .any(|prefix| decl.starts_with(prefix))
-    {
-        decl.find(')').map_or(0, |at| at + 1)
-    } else {
-        0
+    let c_like = lang == Language::CLike;
+    if c_like && brace::starts_with_kw(decl, "typedef") {
+        return pointer_name(decl).unwrap_or(decl).into();
+    }
+    if c_like && decl.starts_with(['-', '+']) {
+        return objc_selector(decl).into();
+    }
+    let receiver = match lang {
+        Language::Go if decl.starts_with("func (") => decl.find(')').map_or(0, |at| at + 1),
+        _ => 0,
     };
-    let end = decl[from..].find('(').map_or(decl.len(), |at| from + at);
-    // `it("adds one", …)`, and `TEST(Suite, Name)` or `API(char *) name(…)`
-    let titled = decl[end..]
-        .strip_prefix('(')
-        .is_some_and(|args| args.starts_with(['"', '\'', '`']));
-    let is_macro = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
-    if titled || lang == Language::CLike && decl[..end].chars().all(is_macro) {
-        return decl;
+    let mut named = decl[..receiver].to_string();
+    let mut rest = &decl[receiver..];
+    while let Some(open) = brace::params_open(rest) {
+        let (before, params) = rest.split_at(open);
+        // `it("adds one", …)`
+        if named.is_empty() && params[1..].starts_with(['"', '\'', '`']) {
+            return decl.into();
+        }
+        named.push_str(before);
+        // `void (*name(int a))(int)`
+        if c_like && params.starts_with("(*") {
+            named.push_str(pointer_name(params).unwrap_or_default());
+            return named.into();
+        }
+        // `TEST(Suite, Name)`, `static NAN_METHOD(Name)`, `API(char *) name(…)`
+        if c_like && ends_in_macro(before) {
+            let end = brace::skip_balanced_delim(params.as_bytes(), 0, b'(', b')');
+            named.push_str(&params[..end.unwrap_or(params.len())]);
+        }
+        // Go writes the return type after the parameters
+        let Some(after) = before_name(before, params, lang).filter(|_| lang != Language::Go) else {
+            return named.into();
+        };
+        named.push(' ');
+        rest = after;
     }
-    &decl[..end]
+    named.push_str(rest);
+    named.into()
 }
 
-/// The `(*name)` of a C `typedef void (*name)(int a)`, whose parameters come after it.
+/// Whether this is `NAME` in capitals with no type before it, which can be a macro whose
+/// parentheses hold the name.
+fn ends_in_macro(before: &str) -> bool {
+    let is_macro = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let mut words = before.split_whitespace().rev();
+    words.next().is_none_or(|name| name.chars().all(is_macro))
+        && words.all(|word| ["static", "extern", "inline", "const"].contains(&word))
+}
+
+/// What follows parentheses that come before the name, up to where a body or type starts:
+/// `pub(crate) fn name`, `__declspec(dllexport) int name`, `fun (Int).name`.
+fn before_name<'a>(before: &str, params: &'a str, lang: Language) -> Option<&'a str> {
+    let end = brace::skip_balanced_delim(params.as_bytes(), 0, b'(', b')')?;
+    let after = &params[end..];
+    // `STACK_OF(X) *name`, `(int, int)[] name`
+    let next = after.trim_start_matches([' ', '*', '&', '[', ']', '?']);
+    let word = next
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()?;
+    let receiver = lang == Language::Kotlin && next.starts_with('.');
+    if before.contains('=')
+        || word.is_empty() && !receiver
+        || ["throws", "where", "requires"].contains(&word)
+    {
+        return None;
+    }
+    // `Foo::name` goes on, `name: Type` does not
+    let paths = after.replace("::", "..");
+    let ends = [paths.find(['{', ';', '=', ':']), paths.find("->")];
+    Some(&after[..ends.into_iter().flatten().min().unwrap_or(after.len())])
+}
+
+/// `tableView:didSelectRowAtIndexPath:` for
+/// `- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path`.
+fn objc_selector(decl: &str) -> String {
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for c in decl[1..].chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                plain.push(' ');
+            }
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let parts = plain.split_whitespace().enumerate();
+    let names = parts.filter(|(at, part)| *at == 0 || part.ends_with(':'));
+    names.map(|(_, part)| part).collect()
+}
+
+/// The `name` of a C `typedef void (*name)(int a)`, whose parameters come after it.
 fn pointer_name(decl: &str) -> Option<&str> {
     let at = decl.find("(*").or_else(|| decl.find("(^"))?;
-    let end = decl[at..].find(')')?;
-    Some(&decl[at..=at + end])
+    let name = decl[at..].trim_start_matches(['(', '*', '^', ' ']);
+    Some(&name[..name.find(['(', ')'])?])
+}
+
+/// `, but it is on lines 3 and 17` for a name that no declaration has: a constant or a
+/// local variable, say.
+pub fn lines_with(lines: &[&str], name: &str) -> String {
+    const SHOWN: usize = 5;
+    let found: Vec<String> = (1..)
+        .zip(lines)
+        .filter(|(_, line)| has_word_match(line, name))
+        .map(|(number, _)| number.to_string())
+        .collect();
+    let more = match found.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(" (+{more} more)"),
+    };
+    match found.len() {
+        0 => String::new(),
+        1 => format!(", but it is on line {}", found[0]),
+        count => format!(
+            ", but it is on lines {}{more}",
+            found[..count.min(SHOWN)].join(", ")
+        ),
+    }
 }
 
 /// Find exact YAML keys and paths, a root key before a nested one.
@@ -482,7 +613,8 @@ fn has_word_match(haystack: &str, needle: &str) -> bool {
         let start = pos + idx;
         let end = start + needle.len();
         let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        // `tableView:` ends by itself
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]) || needle.ends_with(':');
         if left_ok && right_ok {
             return true;
         }
@@ -3125,6 +3257,178 @@ export class DataService {
             (yaml, Language::Yaml, "release", (4, 5)),
         ] {
             assert_eq!(find_symbol_ranges(lines, lang, name), [range], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_after_parentheses_is_found() {
+        let found = |lang, decl: &str, name: &str| {
+            let line = format!("{decl} {{");
+            !find_symbol_ranges(&[&line, "  f();", "}"], lang, name).is_empty()
+        };
+        for (lang, decls) in [
+            (
+                Language::CLike,
+                &[
+                    "__declspec(dllexport) int NAME(int a)",
+                    "__attribute__((noinline)) static void NAME(int a)",
+                    "static int __attribute__((noinline)) NAME(int a)",
+                    "class __declspec(dllexport) NAME",
+                    "struct alignas(16) NAME",
+                    "struct __attribute__((packed)) NAME",
+                    "class __attribute__((visibility(\"default\"))) NAME : public Base",
+                    "std::function<void(int)> NAME(int a)",
+                    "decltype(auto) NAME(int a)",
+                    "virtual STDMETHODIMP_(void) NAME(int a)",
+                    "explicit(true) NAME(int a)",
+                    "__declspec(dllexport) void Foo::NAME(int a)",
+                    "void (*NAME(int sig))(int)",
+                    "static STACK_OF(OPENSSL_STRING) *NAME(X509_NAME *name)",
+                    "decltype(x) &NAME(int a)",
+                    "static NAN_METHOD(NAME)",
+                    "FUNC(NAME)(int a)",
+                    "public @Nullable(when = X) String NAME(int a)",
+                ][..],
+            ),
+            (
+                Language::CSharp,
+                &[
+                    "public (int a, int b) NAME()",
+                    "public static (string, int) NAME(int a)",
+                    "private Func<(int, int), string> NAME(int a)",
+                    "public async Task<(int a, int b)> NAME()",
+                    "public (int a, int b)[] NAME()",
+                    "public (int a, int b)? NAME()",
+                ],
+            ),
+            (
+                Language::Kotlin,
+                &[
+                    "fun (Int).NAME(): Int",
+                    "private fun <T> ((T) -> Unit).NAME(a: Int)",
+                    "suspend fun List<(Int) -> Unit>.NAME()",
+                ],
+            ),
+            (Language::Swift, &["nonisolated(unsafe) static func NAME()"]),
+            (
+                Language::Rust,
+                &[
+                    "pub(crate) fn NAME(a: i32)",
+                    "pub(in crate::x) fn NAME(a: i32)",
+                    "impl Fn(i32) for NAME",
+                    "impl<F: Fn(i32)> NAME<F>",
+                    "impl From<(i32, i32)> for NAME",
+                ],
+            ),
+        ] {
+            for decl in decls {
+                assert!(
+                    found(lang, &decl.replace("NAME", "target"), "target"),
+                    "{decl}"
+                );
+            }
+        }
+        // Not what comes after the parameters
+        for (lang, decl) in [
+            (Language::CLike, "void f() throws NAME"),
+            (Language::CLike, "void f(T a) requires NAME<T>"),
+            (Language::CLike, "static int LIMIT(int NAME)"),
+            (Language::Rust, "fn f(operator: Op, a: NAME)"),
+            (
+                Language::TypeScript,
+                "function f(operator: string, NAME: number)",
+            ),
+            (Language::Python, "def f(operator, NAME)"),
+            (Language::CLike, "Text(int size) : NAME(size)"),
+            (
+                Language::CLike,
+                "explicit Text(int size) noexcept : NAME(size)",
+            ),
+            (Language::CLike, "__declspec(x) auto f(int a) -> NAME"),
+            (Language::CLike, "__declspec(x) void f(NAME a)"),
+            (
+                Language::CSharp,
+                "public (int a, int b) f(NAME c) where T : NAME",
+            ),
+            (Language::Swift, "func f(_ a: Int) async throws -> NAME"),
+            (Language::Swift, "func f(_ a: Int) throws(NAME)"),
+            (Language::Go, "func f(a int) NAME"),
+            (Language::Go, "func f(a int) (NAME, error)"),
+            (Language::Rust, "pub(crate) fn f(a: NAME) -> NAME"),
+        ] {
+            assert!(
+                !found(lang, &decl.replace("NAME", "target"), "target"),
+                "{decl}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_can_have_parentheses_and_a_heading_can_differ_in_case() {
+        let rs: &[&str] = &["fn run() {}", "struct Run;", "fn Limit(a: u8) {}"];
+        let md: &[&str] = &["## Quick start", "text", "## Install (macOS)", "text"];
+        let java: &[&str] = &[
+            "class A {",
+            "  int parse(int a) {",
+            "  }",
+            "  int parse(String a) {",
+            "  }",
+            "}",
+        ];
+        let cpp: &[&str] = &[
+            "struct A {",
+            "  bool operator==(int v) const { return v; }",
+            "  int operator()(int v) { return v; }",
+            "  int operator()(char v) { return v; }",
+            "};",
+        ];
+        for (lines, lang, name, expected) in [
+            (cpp, Language::CLike, "operator()", &[(3, 3), (4, 4)][..]),
+            (cpp, Language::CLike, "operator()(int v)", &[(3, 3)]),
+            (cpp, Language::CLike, "operator()(int x)", &[(3, 3), (4, 4)]),
+            (cpp, Language::CLike, "operator==(int v)", &[(2, 2)]),
+            (rs, Language::Rust, "run", &[(1, 1)][..]),
+            (rs, Language::Rust, "Run", &[(2, 2)]),
+            (rs, Language::Rust, "limit", &[]),
+            (rs, Language::Rust, "fn run()", &[(1, 1)]),
+            (rs, Language::Rust, "Limit(", &[(3, 3)]),
+            (md, Language::Markdown, "quick start", &[(1, 2)]),
+            (md, Language::Markdown, "Install (macOS)", &[(3, 4)]),
+            (java, Language::CLike, "parse(String", &[(4, 5)]),
+            (java, Language::CLike, "parse()", &[(2, 3), (4, 5)]),
+        ] {
+            assert_eq!(find_symbol_ranges(lines, lang, name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_part_of_an_objective_c_name_is_found() {
+        let m = [
+            "@interface Hello (Building)",
+            "- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path;",
+            "@end",
+            "@implementation Hello",
+            "- (void)tableView:(UITableView *)table didSelectRowAtIndexPath:(NSIndexPath *)path {",
+            "}",
+            "+ (instancetype)shared {",
+            "}",
+            "@end",
+        ];
+        for (name, last) in [
+            ("tableView", Some((5, 6))),
+            ("didSelectRowAtIndexPath", Some((5, 6))),
+            ("shared", Some((7, 8))),
+            ("tableView:", Some((5, 6))),
+            ("didSelectRowAtIndexPath:", Some((5, 6))),
+            ("tableView:didSelectRowAtIndexPath:", Some((5, 6))),
+            ("shared:", None),
+            ("Building", Some((1, 3))),
+            ("table", None),
+            ("path", None),
+            ("UITableView", None),
+        ] {
+            let found = find_symbol_ranges(&m, Language::CLike, name);
+            assert_eq!(found.last().copied(), last, "{name}");
         }
     }
 

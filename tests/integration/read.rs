@@ -1603,6 +1603,34 @@ fn a_failed_file_does_not_stop_a_read_of_several() {
     let (code, _, stderr) = run(&["a.rs", "b.rs"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
 
+    // An outline lists constants too, but `-s` only finds what has a body or parameters
+    let uses = "fn f() { g(LIMIT); }\n".repeat(7);
+    fs::write(dir.join("d.rs"), format!("const LIMIT: u8 = 5;\n{uses}")).unwrap();
+    let (code, _, stderr) = run(&["d.rs", "-s", "LIMIT"]);
+    assert_eq!(code, Some(1));
+    let expected =
+        "-s has no entry for 'LIMIT' in 'd.rs', but it is on lines 1, 2, 3, 4, 5 (+3 more)";
+    assert!(stderr.contains(expected), "{stderr}");
+    let (_, _, stderr) = run(&["d.rs", "-s", ","]);
+    assert!(
+        stderr.contains("-s has no entry for ',' in 'd.rs'"),
+        "{stderr}"
+    );
+    let (_, _, stderr) = run(&["d.rs", "-s", "LIMIT,GONE,GONE,u8"]);
+    assert_eq!(stderr.matches("GONE").count(), 1, "{stderr}");
+    for expected in [
+        expected,
+        "-s has no entry for 'GONE' in 'd.rs'\n",
+        "-s has no entry for 'u8' in 'd.rs', but it is on line 1\n",
+    ] {
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    let (_, stdout, _) = run(&["d.rs", "-s", "f", "-s", "LIMIT"]);
+    assert!(
+        stdout.contains("[trm: -s has no entry for 'LIMIT', but it is on lines 1, 2"),
+        "{stdout}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

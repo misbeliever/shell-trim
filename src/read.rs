@@ -1152,7 +1152,9 @@ fn run_symbol_read(
     for q in &queries {
         let found = outline::find_symbol_ranges(&clean_lines, lang, q);
         if found.is_empty() {
-            missing.push(q);
+            if !missing.contains(q) {
+                missing.push(q);
+            }
         } else {
             for r in found {
                 if !ranges.contains(&r) {
@@ -1163,8 +1165,14 @@ fn run_symbol_read(
     }
 
     if ranges.is_empty() {
-        // It can still be in the file: a constant or a local variable, say
-        let mut msg = format!("-s has no entry for '{sym}' in '{path}'");
+        if missing.is_empty() {
+            missing.push(sym);
+        }
+        let missing = missing.iter().map(|name| {
+            let found = outline::lines_with(&clean_lines, name);
+            format!("-s has no entry for '{name}' in '{path}'{found}")
+        });
+        let mut msg = missing.collect::<Vec<_>>().join("\n");
         let argument = path_argument(path);
         let suggestions = outline::suggest_symbols(
             &clean_lines,
@@ -1203,11 +1211,14 @@ fn run_symbol_read(
     }
     for m in missing {
         let sugg = outline::suggest_symbols(&clean_lines, lang, m, 2);
+        let found = outline::lines_with(&clean_lines, m);
         if sugg.is_empty() {
-            rows.push(Row::footer(format!("[trm: -s has no entry for '{m}']")));
+            rows.push(Row::footer(format!(
+                "[trm: -s has no entry for '{m}'{found}]"
+            )));
         } else {
             rows.push(Row::footer(format!(
-                "[trm: -s has no entry for '{m}' — closest: {}]",
+                "[trm: -s has no entry for '{m}'{found} — closest: {}]",
                 sugg.join(" | ")
             )));
         }

@@ -248,9 +248,11 @@ USAGE:
   trm ls [options] [args...]               compact directory listing (ls -l: names and sizes)
   trm find [options] [args...]             directory-grouped find (up to 80 paths)
   trm pipe [--summary] [--logs] [-n N]     piped input is returned as it is, unless you ask:
-                                           --logs merges equal lines and keeps the first and
-                                           last 60 (-n N: N in all); --summary samples large
-                                           JSON and previews box tables (or run bare `cmd | trm`)
+                                           --logs merges equal lines, keeps the first and last
+                                           60 (-n N: N in all) and up to as many between them
+                                           that look like errors or warnings; --summary samples
+                                           large JSON and previews box tables (or run bare
+                                           `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
   trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health

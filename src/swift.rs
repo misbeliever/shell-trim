@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::process::{Command, ExitCode};
 
 use crate::cli::ExecTrimOptions;
@@ -157,10 +157,12 @@ struct SwiftFilter {
     parallel: String,
     /// An XCTest suite has just ended, so its total comes next. `true` for the outermost
     /// one, whose total is that of the run
-    ended: Option<bool>,
+    total_next: Option<bool>,
     /// The hidden lines of the test run that goes on. Its total stands for them; a test that
-    /// ends its whole program leaves none, and they are shown
-    run: String,
+    /// ends its whole program leaves none, and those of tests that did not end are shown
+    run: Vec<String>,
+    /// How often a test or suite of each name has ended in that run
+    ended: HashMap<String, usize>,
     /// The last hidden lines of the build, for one that fails and does not say why
     held: VecDeque<String>,
     explained: bool,
@@ -189,6 +191,7 @@ impl SwiftFilter {
             let total = event.strip_prefix("Test run with ");
             if total.is_some_and(|total| starts_with_digit(total) && total.contains(" after ")) {
                 self.run.clear();
+                self.ended.clear();
                 return None;
             }
             if STARTED.contains(&mark) && event.ends_with(" started.") {
@@ -206,7 +209,7 @@ impl SwiftFilter {
                 .split_once(" at ")
                 .filter(|(_, date)| starts_with_digit(date))?;
             if matches!(event, "passed" | "failed") {
-                self.ended = Some(matches!(name, "All tests" | "Selected tests"));
+                self.total_next = Some(matches!(name, "All tests" | "Selected tests"));
             }
             return matches!(event, "started" | "passed").then_some(Keep::Hide);
         }
@@ -230,11 +233,46 @@ impl SwiftFilter {
         {
             return None;
         }
-        if self.ended.take()? {
+        if self.total_next.take()? {
             self.run.clear();
+            self.ended.clear();
             return None;
         }
         Some(Keep::Progress)
+    }
+
+    /// The hidden lines that no total counts so far, as after a crash. Of many, only those
+    /// of tests that did not end.
+    fn unfinished(&mut self) -> String {
+        let run = std::mem::take(&mut self.run);
+        let mut ended = std::mem::take(&mut self.ended);
+        if run.len() <= 10 {
+            return run.concat();
+        }
+        let mut left: Vec<(&str, &str)> = Vec::new();
+        for line in &run {
+            if let Some((test, false)) = event(line.trim_end()) {
+                match ended.get_mut(test) {
+                    Some(count @ 1..) => *count -= 1,
+                    _ => left.push((test, line)),
+                }
+            }
+        }
+        // Swift does not say when `Test case passing 1 argument x → 1 to f(x:)` ends: with
+        // its test
+        let is_case = |test: &str| test.starts_with("Test case passing ");
+        let open: Vec<String> = left
+            .iter()
+            .filter(|(test, _)| !is_case(test))
+            .filter_map(|(test, _)| Some(format!(" to {}", test.strip_prefix("Test ")?)))
+            .collect();
+        left.retain(|(test, _)| !is_case(test) || open.iter().any(|open| test.ends_with(open)));
+        let shown: String = left.iter().map(|(_, line)| *line).collect();
+        format!(
+            "[trm: {} lines of tests that ended omitted, no total so far counts them — use --raw for all]\n{}",
+            run.len() - left.len(),
+            shown
+        )
     }
 
     /// Keeps a hidden line of the build in case nothing else tells why it failed.
@@ -255,9 +293,13 @@ impl SwiftFilter {
             ];
             if begins.iter().any(|begin| line.contains(begin)) {
                 self.testing = true;
-                if !self.run.is_empty() {
-                    return Keep::ShowAfter(std::mem::take(&mut self.run));
+                let before = self.unfinished();
+                if !before.is_empty() {
+                    return Keep::ShowAfter(before);
                 }
+            }
+            if let Some((test, true)) = event(line) {
+                *self.ended.entry(test.to_string()).or_default() += 1;
             }
         }
         if crate::stream::diagnostic(line) {
@@ -266,8 +308,7 @@ impl SwiftFilter {
         if self.test
             && let Some(keep) = self.passing(line)
         {
-            self.run.push_str(line);
-            self.run.push('\n');
+            self.run.push(format!("{line}\n"));
             return keep;
         }
         if self.testing {
@@ -302,7 +343,7 @@ impl Filter for SwiftFilter {
     }
 
     fn summary(&mut self, success: bool) -> Option<String> {
-        let mut summary = std::mem::take(&mut self.run) + &self.parallel;
+        let mut summary = self.unfinished() + &self.parallel;
         // A build tool can fail without a reason, or with one that looked like progress
         if !success && !self.testing && !self.explained && !self.held.is_empty() {
             summary.push_str("[trm: last hidden lines:]\n");
@@ -312,6 +353,42 @@ impl Filter for SwiftFilter {
         }
         (!summary.is_empty()).then_some(summary)
     }
+}
+
+/// The test or suite of a line that says that it started, or that it ended (`true`).
+fn event(line: &str) -> Option<(&str, bool)> {
+    // `Test Case '-[T testA]' skipped (0.001 seconds).`, `Test Suite 'T' failed at <date>`.
+    // What a test printed last can stand before it
+    let mut kinds = ["Test Case '", "Test Suite '"].iter();
+    if let Some(at) = kinds.find_map(|kind| line.find(kind)) {
+        let (test, event) = line[at..].rsplit_once("' ")?;
+        let ended = ["passed", "failed", "skipped"]
+            .iter()
+            .any(|end| event.starts_with(end));
+        return (ended || event.starts_with("started")).then_some((test, ended));
+    }
+    // `◇ Test f(x:) started.`, `✔ Test f(x:) with 3 test cases passed after 0.001 seconds.`
+    let event = line.split_once(' ')?.1.trim_start();
+    if !event.starts_with("Test ") && !event.starts_with("Suite ") {
+        return None;
+    }
+    if let Some(test) = event.strip_suffix(" started.") {
+        return Some((test, false));
+    }
+    let ends = [" passed after ", " failed after ", " was cancelled after "];
+    let test = &event[..ends.iter().filter_map(|end| event.rfind(end)).max()?];
+    let cases = |(_, cases): &(&str, &str)| {
+        let count = cases
+            .strip_suffix('s')
+            .unwrap_or(cases)
+            .strip_suffix(" test case");
+        count.is_some_and(|count| count.parse::<usize>().is_ok())
+    };
+    let test = test
+        .rsplit_once(" with ")
+        .filter(cases)
+        .map_or(test, |(test, _)| test);
+    Some((test, true))
 }
 
 #[cfg(test)]
@@ -509,6 +586,139 @@ Fetching /api/v1/users/42
 
     /// Output of `swift test` 6.4: a run per target and framework, one after another, each
     /// with its own total. A crash or `exit()` leaves none.
+    #[test]
+    fn after_a_crash_the_tests_that_did_not_finish_are_named() {
+        let suite = |name: &str, event: &str| {
+            format!("Test Suite '{name}' {event} at 2026-12-28 04:56:30.630.\n")
+        };
+        let case = |i: usize| {
+            format!(
+                "Test Case '-[D.A t{i}]' started.\nTest Case '-[D.A t{i}]' passed (0.001 seconds).\n"
+            )
+        };
+        let cases: String = (0..200).map(case).collect();
+        let began = [suite("All tests", "started"), suite("A", "started")].concat();
+        let last = "Test Case '-[D.A boom]' started.\n";
+        let crash = "D/A.swift:3: Fatal error: Index out of range\n";
+        let notice = |n| {
+            format!(
+                "[trm: {n} lines of tests that ended omitted, no total so far counts them — use --raw for all]\n"
+            )
+        };
+        let run = |raw: &str| filtered(&mut SwiftFilter::new(true), &[(false, raw)], false);
+        // What is shown when it ends has ended as well
+        let shown = [
+            "Test Case '-[D.A skips]' started.\nD/A.swift:9: -[D.A skips] : Test skipped - later\nTest Case '-[D.A skips]' skipped (0.001 seconds).\n",
+            "Test Case '-[D.A wrong]' started.\nD/A.swift:9: error: -[D.A wrong] : no\nprinted Test Case '-[D.A wrong]' failed (0.001 seconds).\n",
+            &suite("Z", "started"),
+            &suite("Z", "failed"),
+        ]
+        .concat();
+        let (starts, ends): (Vec<&str>, Vec<&str>) = shown
+            .split_inclusive('\n')
+            .partition(|line| line.contains("started"));
+        assert_eq!(
+            run(&[&began, &cases, &shown, last, crash].concat()),
+            [
+                &ends.concat(),
+                crash,
+                &notice(400 + starts.len()),
+                &began,
+                last
+            ]
+            .concat()
+        );
+        assert_eq!(
+            run(&[&began, &cases, last, crash].concat()),
+            [crash, &notice(400), &began, last].concat()
+        );
+        // Two tests of the same name in different suites
+        let testing: String = (0..100)
+            .map(|i| format!("\u{25C7} Test a{i}() started.\n\u{2714} Test a{i}() passed after 0.001 seconds.\n"))
+            .collect();
+        let started = "\u{25C7} Test same() started.\n";
+        let passed = "\u{2714} Test same() passed after 0.001 seconds.\n";
+        assert_eq!(
+            run(&[
+                "\u{25C7} Test run started.\n",
+                &testing,
+                started,
+                started,
+                passed,
+                crash
+            ]
+            .concat()),
+            [crash, &notice(202), "\u{25C7} Test run started.\n", started].concat()
+        );
+    }
+
+    /// The lines of a real run with Swift 6.4.
+    #[test]
+    fn swift_tests_that_ended_are_not_named_after_a_crash() {
+        let begin = "\u{25C7} Test run started.\n\u{25C7} Suite \"All of it\" started.\n";
+        let mut raw = begin.to_string();
+        for name in ["p(x:)", "pfail(x:)"] {
+            raw.push_str(&format!("\u{25C7} Test {name} started.\n"));
+            for x in 1..=20 {
+                raw.push_str(&format!(
+                    "\u{25C7} Test case passing 1 argument x \u{2192} {x} to {name} started.\n"
+                ));
+            }
+        }
+        let shown = "\u{2718} Test pfail(x:) with 20 test cases failed after 0.001 seconds with 1 issue.\n\u{279C} Test off() skipped: \"later\"\n\u{2501} Test known() passed after 0.001 seconds with 1 known issue.\n";
+        raw.push_str("\u{2714} Test p(x:) with 20 test cases passed after 0.001 seconds.\n");
+        raw.push_str("\u{25C7} Test known() started.\n");
+        raw.push_str(shown);
+        let crash = "D/A.swift:3: Fatal error: Index out of range\n";
+        let notice = "[trm: 44 lines of tests that ended omitted, no total so far counts them — use --raw for all]\n";
+        // The name can say what ends other lines
+        for name in [
+            "\"returns nil when passed an empty array\"",
+            "\"it passed after 3 tries\"",
+            "boom()",
+        ] {
+            let last = format!("\u{25C7} Test {name} started.\n");
+            assert_eq!(
+                filtered(
+                    &mut SwiftFilter::new(true),
+                    &[(false, &[&raw, &last, crash].concat())],
+                    false
+                ),
+                [shown, crash, notice, begin, &last].concat()
+            );
+        }
+        // Which of its cases ended is not known, also if one of the same name has ended
+        for name in ["last(x:)", "\"goes from a to b\"", "off(x:)"] {
+            let ended = [
+                "\u{25C7} Test off(x:) started.\n",
+                "\u{2714} Test off(x:) with 1 test case passed after 0.001 seconds.\n",
+            ]
+            .concat();
+            let crashed = format!(
+                "\u{25C7} Test {name} started.\n\u{25C7} Test case passing 1 argument x \u{2192} \"a to b\" to {name} started.\n"
+            );
+            assert_eq!(
+                filtered(
+                    &mut SwiftFilter::new(true),
+                    &[(false, &[&raw, &ended, &crashed, crash].concat())],
+                    false
+                ),
+                [shown, crash, &notice.replace("44", "46"), begin, &crashed].concat()
+            );
+        }
+        // Names that sound like the end of a line, and other ways to end
+        let odd = "\u{25C7} Test \"copes with 3 test cases\" started.\n\u{2714} Test \"copes with 3 test cases\" passed after 0.001 seconds.\n\u{25C7} Test gone() started.\n";
+        let cancelled = "\u{279C} Test gone() was cancelled after 0.001 seconds: \"not here\"\n";
+        assert_eq!(
+            filtered(
+                &mut SwiftFilter::new(true),
+                &[(false, &[&raw, odd, cancelled, crash].concat())],
+                false
+            ),
+            [shown, cancelled, crash, &notice.replace("44", "47"), begin].concat()
+        );
+    }
+
     #[test]
     fn a_run_without_a_total_is_shown_as_it_was() {
         let begin = "Test Suite 'All tests' started at 2026-12-28 04:56:30.630.\n";

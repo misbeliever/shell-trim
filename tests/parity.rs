@@ -425,7 +425,11 @@ fn find_lists_only_real_paths_and_counts_the_rest() {
         }
         for line in output.split_terminator('\n') {
             if line.starts_with("[trm:") {
-                hidden += number_after(line, "[trm: +").unwrap_or(0);
+                // `[trm: +20 more in 1 dirs, +100 more in target — …]`
+                let counts = line.match_indices('+').map(|(at, _)| &line[at..]);
+                hidden += counts
+                    .filter_map(|count| number_after(count, "+"))
+                    .sum::<usize>();
                 continue;
             }
             let (parent, names) = line
@@ -493,6 +497,140 @@ fn find_hides_no_path_for_the_name_of_its_folder() {
         &["pkgs", "-name", "target", "-prune", "-o", "-type", "f"],
     ] {
         assert_find_shows_all(&dir, args);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_names_build_folders_instead_of_filling_a_long_list_from_them() {
+    let dir = workspace("find_build_folders");
+    for i in 0..60 {
+        write(&dir, &format!("app/node_modules/p{i}/README.md"), "");
+        write(&dir, &format!(".build/checkouts/p{i}/README.md"), "");
+    }
+    for file in ["README.md", "app/README.md"] {
+        write(&dir, file, "");
+    }
+    let find = |args: &[&str]| {
+        let args = [&["find"][..], args].concat();
+        text(&trm(&dir, &args).stdout)
+    };
+    assert_eq!(
+        find(&[".", "-name", "README*"]),
+        "./ README.md\n./app/ README.md\n[trm: +120 more in .build and node_modules — pass --all to show all paths]\n"
+    );
+    // A folder that is left out, or a name that only sounds like one, does not ask for the others
+    write(&dir, "targeting-app/dist.md", "");
+    for i in 0..90 {
+        write(&dir, &format!("targeting-app/dist/{i}.md"), "");
+    }
+    for (args, hidden) in [
+        (
+            &[".", "-name", "*.md", "-not", "-path", "*/node_modules/*"][..],
+            "+150 more in .build and dist",
+        ),
+        (
+            &[".", "-name", "*.md", "!", "-path", "./.build/*"],
+            "+150 more in node_modules and dist",
+        ),
+        (
+            &[
+                ".", "(", "-path", "./dist", "-prune", ")", "-o", "-name", "*.md",
+            ],
+            "+210 more in .build and node_modules and dist",
+        ),
+        // Here `find` lists `./.build` itself
+        (
+            &[".", "-path", "./.build", "-prune", "-o", "-name", "*.md"],
+            "+151 more in .build and node_modules and dist",
+        ),
+    ] {
+        let out = find(args);
+        let expected = format!(
+            "./app/ README.md\n./targeting-app/ dist.md\n[trm: {hidden} — pass --all to show all paths]\n"
+        );
+        assert!(
+            out.starts_with("./ README.md") && out.ends_with(&expected),
+            "{args:?}: {out}"
+        );
+    }
+    assert_eq!(
+        find(&["targeting-app", "-name", "*.md"]),
+        "targeting-app/ dist.md\n[trm: +90 more in dist — pass --all to show all paths]\n"
+    );
+    // Too many of its own as well: both are counted
+    for i in 0..100 {
+        write(&dir, &format!("docs/{i}.txt"), "");
+        write(&dir, &format!("a, b/target/{i}.txt"), "");
+    }
+    for (path, hidden) in [
+        (".", "+20 more in 1 dirs, +100 more in target"),
+        ("docs", "+20 more in 1 dirs"),
+    ] {
+        let out = find(&[path, "-name", "*.txt"]);
+        let expected = format!("[trm: {hidden} — pass --all to show all paths]\n");
+        assert!(out.ends_with(&expected), "{out}");
+    }
+    // Asked for, or nothing else to show
+    for args in [
+        &[".", "app/node_modules", "-name", "README*"][..],
+        &[".build", "-name", "README*"],
+        &["app", "-path", "*node_modules*", "-name", "*.md"],
+        &[".", "-path", "*/node_modules/*", "-o", "-name", "README.md"],
+        &[
+            ".",
+            "-path",
+            "*/node_modules/*",
+            "-o",
+            "-name",
+            "README.md",
+            "!",
+            "-path",
+            "*/dist/*",
+        ],
+        &[
+            ".",
+            "(",
+            "-path",
+            "*/.build/*",
+            "-o",
+            "-path",
+            "./app/*",
+            ")",
+            "-name",
+            "*.md",
+            "-not",
+            "(",
+            "-path",
+            "*/dist/*",
+            ")",
+        ],
+        &[
+            ".",
+            "-path",
+            "*/dist",
+            "-prune",
+            "-o",
+            "-path",
+            "*/.build/*",
+            "-name",
+            "*.md",
+            "-o",
+            "-name",
+            "README.md",
+        ],
+        &[
+            "app/node_modules/",
+            "app",
+            "-name",
+            "*.md",
+            "-not",
+            "-path",
+            "*/.git/*",
+        ],
+    ] {
+        let out = find(args);
+        assert!(out.matches("README.md").count() >= 60, "{args:?}: {out}");
     }
     let _ = fs::remove_dir_all(&dir);
 }
@@ -791,7 +929,7 @@ fn a_plain_git_log_shows_twenty_commits_and_always_says_what_is_left_out() {
         .trim()
         .parse()
         .unwrap();
-    let notice = "[trm: one line per commit, newest 20 at most, no author, date, message body or notes — `trm git --raw log` for all]\n";
+    let notice = "[trm: one line per commit, newest 20 at most, no author, date, message body or notes — `trm git log -20` for those, `trm git --raw log` for all]\n";
     for total in [start, 20, 21, 25] {
         let have: usize = git(&dir, &["rev-list", "--count", "HEAD"])
             .trim()

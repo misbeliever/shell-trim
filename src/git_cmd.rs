@@ -6,7 +6,7 @@ use crate::wrap::{Mode, Tool};
 
 const MAX_DIFF_LINES_PER_FILE: usize = 120;
 const LOG_NOTICE: &str = "[trm: one line per commit, newest 20 at most, no author, date, \
-    message body or notes — `trm git --raw log` for all]\n";
+    message body or notes — `trm git log -20` for those, `trm git --raw log` for all]\n";
 
 const LOCKFILES: &[&str] = &[
     "Cargo.lock",

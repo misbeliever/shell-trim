@@ -226,8 +226,9 @@ fn is_verbose(args: &[String]) -> bool {
     })
 }
 
-/// Hides Cargo's progress and, for `cargo test`, the lines of passing tests that a result
-/// counts. All else is shown as it arrives: it may be all a stalled run says.
+/// Hides Cargo's progress and, for `cargo test`, the lines of passing and ignored tests that
+/// a result counts and programs without a test to run. All else is shown as it arrives: it
+/// may be all a stalled run says.
 #[derive(Default)]
 struct CargoFilter {
     test: bool,
@@ -240,8 +241,16 @@ struct CargoFilter {
     in_build_output: bool,
     /// After `failures:`: what the failing tests printed can look like anything
     in_failures: bool,
-    /// The lines of passing tests since `running N tests`, until the result
+    /// The lines of passing and ignored tests since `running N tests`, until the result
     held: Option<Vec<String>>,
+    /// The last of them gives a reason, which can go on in the next line
+    after_reason: bool,
+    /// `running 0 tests` and the empty line after it, until the result
+    empty: String,
+    /// How many programs had no test to run, and how many tests a filter left out of them
+    without_tests: (usize, usize),
+    /// Empty lines follow the result of such a program
+    after_empty: bool,
 }
 
 impl CargoFilter {
@@ -253,17 +262,81 @@ impl CargoFilter {
         }
     }
 
-    /// Forgets the held lines if this is a result that counts at least as many tests.
-    fn settle(&mut self, line: &str) {
-        let held = self.held.as_ref().map_or(0, Vec::len);
-        if passed(line).is_some_and(|passed| passed >= held) {
-            self.held = None;
+    /// The held lines in short if this is a result that counts at least as many tests: one
+    /// line for each reason to ignore some.
+    fn settle(&mut self, line: &str) -> String {
+        let Some((held, (passed, ignored))) = self.held.as_ref().zip(counts(line)) else {
+            return String::new();
+        };
+        let mut reasons: Vec<(String, usize)> = Vec::new();
+        let mut with_ok = 0;
+        for line in held {
+            match verdict(uncolored(line).trim_end_matches('\n')) {
+                Some(reason) if reason != "ok" => {
+                    match reasons.iter_mut().find(|(known, _)| known == reason) {
+                        Some((_, count)) => *count += 1,
+                        None => reasons.push((reason.to_string(), 1)),
+                    }
+                }
+                _ => with_ok += 1,
+            }
         }
+        if with_ok > passed || held.len() - with_ok > ignored {
+            return String::new();
+        }
+        self.held = None;
+        reasons
+            .iter()
+            .filter(|(reason, _)| !matches!(reason.trim_end(), "ignored" | "ignored,"))
+            .map(|(reason, count)| format!("[trm: {count} {reason}]\n"))
+            .collect()
+    }
+
+    /// The held lines that no result counts so far, as after a crash, or how many they are.
+    fn unsettled(&mut self) -> String {
+        match self.held.take().unwrap_or_default() {
+            held if held.len() <= 10 => held.concat(),
+            held => format!(
+                "[trm: {} lines of passed or ignored tests omitted, no result so far counts them — use --raw for all]\n",
+                held.len()
+            ),
+        }
+    }
+
+    /// Hides what a program without a test to run prints, unless something else comes with it.
+    fn without_tests(&mut self, line: &str) -> bool {
+        if line.is_empty() && self.after_empty {
+            return true;
+        }
+        self.after_empty = false;
+        if self.empty.is_empty() {
+            let begins = line == "running 0 tests" && self.held.as_ref().is_none_or(Vec::is_empty);
+            if begins {
+                self.held = None;
+                self.empty = format!("{line}\n");
+            }
+            return begins;
+        }
+        if line.is_empty() && self.empty.lines().count() == 1 {
+            self.empty.push('\n');
+            return true;
+        }
+        let nothing = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; ";
+        let filtered = line
+            .strip_prefix(nothing)
+            .and_then(|rest| rest.split_once(" filtered out")?.0.parse::<usize>().ok());
+        if let Some(filtered) = filtered {
+            self.empty.clear();
+            self.without_tests.0 += 1;
+            self.without_tests.1 += filtered;
+            self.after_empty = true;
+        }
+        filtered.is_some()
     }
 }
 
-impl Filter for CargoFilter {
-    fn line(&mut self, stderr: bool, raw: &str) -> Keep {
+impl CargoFilter {
+    fn judge(&mut self, stderr: bool, raw: &str) -> Keep {
         let line = &*uncolored(raw);
         let trimmed = line.trim();
         let from_cargo = stderr || self.merged;
@@ -289,8 +362,7 @@ impl Filter for CargoFilter {
         }
         if in_failures && !stderr {
             // The line that names the next program is shown too: a test can have printed it
-            self.settle(line);
-            return Keep::Show;
+            return Keep::ShowAfter(self.settle(line));
         }
         if status {
             // `Finished` ends a build's output, but `cargo test` goes on to its tests
@@ -307,24 +379,37 @@ impl Filter for CargoFilter {
         if stderr || !self.test {
             return Keep::Show;
         }
+        let after_reason = std::mem::take(&mut self.after_reason);
+        if self.without_tests(line) {
+            return Keep::Hide;
+        }
         if let Some(held) = &mut self.held
-            && has_passed(line)
+            && let Some(verdict) = verdict(line)
         {
+            self.after_reason = verdict.starts_with("ignored, ");
             held.push(format!("{raw}\n"));
             return Keep::Hide;
         }
         self.in_failures = line == "failures:";
         let running = is_running(line);
         if !running && !line.starts_with("test result: ") {
-            return Keep::Show;
+            let goes_on = after_reason && !line.is_empty() && !line.starts_with("test ");
+            let first = self.held.as_mut().and_then(|held| held.pop_if(|_| goes_on));
+            return first.map_or(Keep::Show, Keep::ShowAfter);
         }
-        self.settle(line);
-        let held = self.held.take().unwrap_or_default();
+        let before = self.settle(line) + &self.unsettled();
         self.held = running.then(Vec::new);
-        if held.is_empty() {
-            Keep::Show
-        } else {
-            Keep::ShowAfter(held.concat())
+        Keep::ShowAfter(before)
+    }
+}
+
+impl Filter for CargoFilter {
+    fn line(&mut self, stderr: bool, raw: &str) -> Keep {
+        match self.judge(stderr, raw) {
+            // Something else came before the result
+            Keep::Show if !stderr => Keep::ShowAfter(std::mem::take(&mut self.empty)),
+            Keep::ShowAfter(before) => Keep::ShowAfter(before + &std::mem::take(&mut self.empty)),
+            keep => keep,
         }
     }
 
@@ -332,16 +417,23 @@ impl Filter for CargoFilter {
         self.merged
     }
 
-    /// The tests that passed in a run without a result, as after a crash.
     fn summary(&mut self, _success: bool) -> Option<String> {
-        let held = self.held.take()?.concat();
-        (!held.is_empty()).then_some(held)
+        let mut summary = std::mem::take(&mut self.empty) + &self.unsettled();
+        let s = |count| if count == 1 { "" } else { "s" };
+        if let (programs @ 1.., filtered) = self.without_tests {
+            summary.push_str(&format!(
+                "[trm: {programs} test program{} without a test to run omitted, {filtered} test{} filtered out]\n",
+                s(programs),
+                s(filtered)
+            ));
+        }
+        (!summary.is_empty()).then_some(summary)
     }
 }
 
 /// The line without the codes that color it, as with `--color=always`: `ESC[…m`, and the
 /// `ESC(B` that some terminals need as well.
-fn uncolored(line: &str) -> Cow<'_, str> {
+pub(crate) fn uncolored(line: &str) -> Cow<'_, str> {
     if !line.contains('\x1b') {
         return Cow::Borrowed(line);
     }
@@ -373,18 +465,22 @@ fn is_running(line: &str) -> bool {
         .is_some_and(|tests| tests.parse::<usize>().is_ok())
 }
 
-/// `test name ... ok`, with nothing between the name and the verdict: that is what the test
-/// or a program it runs printed.
-fn has_passed(line: &str) -> bool {
-    line.strip_prefix("test ")
-        .and_then(|test| test.split_once(" ... "))
-        .is_some_and(|(_, verdict)| verdict == "ok")
+/// The `ok`, `ignored` or `ignored, reason` of `test name ... ok`, with nothing between the
+/// name and the verdict: that is what the test or a program it runs printed.
+fn verdict(line: &str) -> Option<&str> {
+    let (_, verdict) = line.strip_prefix("test ")?.split_once(" ... ")?;
+    let known = matches!(verdict, "ok" | "ignored") || verdict.starts_with("ignored, ");
+    known.then_some(verdict)
 }
 
-/// How many tests passed, in a line like `test result: ok. 3 passed; 0 failed; …`.
-fn passed(line: &str) -> Option<usize> {
-    let (before, _) = line.strip_prefix("test result: ")?.split_once(" passed;")?;
-    before.rsplit(' ').next()?.parse().ok()
+/// How many tests passed and were ignored, in a line like
+/// `test result: ok. 3 passed; 0 failed; 1 ignored; …`.
+fn counts(line: &str) -> Option<(usize, usize)> {
+    let count = |of: &str| {
+        let (before, _) = line.strip_prefix("test result: ")?.split_once(of)?;
+        before.rsplit(' ').next()?.parse().ok()
+    };
+    Some((count(" passed;")?, count(" ignored;").unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -404,6 +500,12 @@ mod tests {
     /// What `trm cargo test` prints for this, from two pipes and from one.
     fn tested(raw: &str, merged: bool) -> String {
         filtered(&mut filter("test", merged), &[(false, raw)], true)
+    }
+
+    fn omitted(lines: usize) -> String {
+        format!(
+            "[trm: {lines} lines of passed or ignored tests omitted, no result so far counts them — use --raw for all]\n"
+        )
     }
 
     fn result(passed: usize) -> String {
@@ -620,8 +722,9 @@ Checking permissions... denied
     fn only_passing_tests_that_a_result_counts_are_left_out() {
         let ok = "test a ... ok\ntest src/lib.rs - f (line 3) - compile ... ok\n";
         let colored = "test c ... \x1b[32mok\x1b[m\n";
-        let kept = "test d ... ignored, needs network
-test e ... bench:         300 ns/iter (+/- 24)
+        let ignored = "test d ... ignored, needs network\n";
+        let counted = result(3).replace("0 ignored", "1 ignored");
+        let kept = "test e ... bench:         300 ns/iter (+/- 24)
 test f ... 3 rows lost, retrying... ok
 test g ... ok <0.001s>
 printed by a test
@@ -632,18 +735,142 @@ printed by a test
         for merged in [false, true] {
             let out = tested(
                 &format!(
-                    "{after}\nrunning 8 tests\n{ok}{kept}{colored}{}{after}\nrunning 0 tests\n{}",
-                    result(3),
+                    "{after}\nrunning 8 tests\n{ok}{ignored}{kept}{colored}{counted}{after}\nrunning 0 tests\n{}",
                     result(0)
                 ),
                 merged,
             );
             let shown = format!(
-                "{after}\nrunning 8 tests\n{kept}{}{after}\nrunning 0 tests\n{}",
-                result(3),
-                result(0)
+                "{after}\nrunning 8 tests\n{kept}\n[trm: 1 ignored, needs network]\n{}{after}\n[trm: 1 test program without a test to run omitted, 7 tests filtered out]\n",
+                counted.trim_start()
             );
             assert_eq!(out, shown);
+        }
+    }
+
+    #[test]
+    fn ignored_tests_take_one_line_for_each_reason() {
+        let raw = "running 6 tests
+test net1 ... ignored, needs network
+test net2 ... \x1b[33mignored, needs network\x1b[m
+test plain ... ignored
+test slow ... ignored, takes a minute
+test a ... ok
+test b ... FAILED
+";
+        let end = "\ntest result: FAILED. 1 passed; 1 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let grouped = "\n[trm: 2 ignored, needs network]\n[trm: 1 ignored, takes a minute]\n";
+        for merged in [false, true] {
+            assert_eq!(
+                tested(&format!("{raw}{end}"), merged),
+                format!(
+                    "running 6 tests\ntest b ... FAILED\n{grouped}{}",
+                    end.trim_start()
+                )
+            );
+            // No result, or one that counts fewer: a test printed such a line
+            assert_eq!(
+                tested(raw, merged),
+                raw.replace("test b ... FAILED\n", "")
+                    .replacen('\n', "\ntest b ... FAILED\n", 1)
+            );
+            let fewer = end.replace("4 ignored", "3 ignored");
+            let out = tested(&format!("{raw}{fewer}"), merged);
+            assert!(
+                out.contains("test net1 ... ignored, needs network\n"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_crash_many_passed_tests_are_only_counted() {
+        let tests: String = (0..400).map(|i| format!("test t{i} ... ok\n")).collect();
+        let crash = "error: test failed, to rerun pass `--lib`\n";
+        let notice = &omitted(400);
+        for merged in [false, true] {
+            assert_eq!(
+                tested(&format!("running 401 tests\n{tests}{crash}"), merged),
+                format!("running 401 tests\n{crash}{notice}")
+            );
+        }
+    }
+
+    /// As in a test with `trybuild`, or one that starts its own program again.
+    #[test]
+    fn many_lines_that_no_result_counts_yet_are_not_called_a_crash() {
+        let lines = |count: usize| -> String {
+            (0..count)
+                .map(|i| format!("test ui/{i}.rs ... ok\n"))
+                .collect()
+        };
+        for merged in [false, true] {
+            let printed = format!("running 1 test\n{}{}", lines(13), result(1));
+            assert_eq!(
+                tested(&printed, merged),
+                format!(
+                    "running 1 test\n\n{}{}",
+                    omitted(13),
+                    result(1).trim_start()
+                )
+            );
+            let inner = format!("running 1 test\n{}", result(1));
+            let again = format!("running 32 tests\n{}{inner}{}", lines(30), result(32));
+            assert_eq!(
+                tested(&again, merged),
+                format!("running 32 tests\n{}{inner}{}", omitted(30), result(32))
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_that_is_empty_or_has_several_lines_is_kept_right() {
+        let tests: String = (0..12).map(|i| format!("test t{i} ... ok\n")).collect();
+        let several = "test c ... ignored, needs a server:\n  docker run redis\n  then rerun\n";
+        let end = |ignored| result(12).replace("0 ignored", &format!("{ignored} ignored"));
+        for merged in [false, true] {
+            let raw = format!("running 13 tests\ntest b ... ignored, \n{tests}{}", end(1));
+            assert_eq!(
+                tested(&raw, merged),
+                format!("running 13 tests\n{}", end(1))
+            );
+            let raw = format!("running 13 tests\n{several}{tests}{}", end(1));
+            assert_eq!(
+                tested(&raw, merged),
+                format!("running 13 tests\n{several}{}", end(1))
+            );
+        }
+    }
+
+    #[test]
+    fn programs_without_a_test_to_run_are_counted() {
+        let ran = format!("\nrunning 1 test\n{}", result(1));
+        let empty = |filtered| {
+            format!(
+                "\nrunning 0 tests\n{}",
+                result(0).replace("7 filtered", &format!("{filtered} filtered"))
+            )
+        };
+        for merged in [false, true] {
+            let raw = [
+                empty(4),
+                ran.replace("test\n", "test\ntest a ... ok\n"),
+                empty(12),
+                empty(0),
+            ]
+            .concat();
+            let out = tested(&raw, merged);
+            assert_eq!(
+                out.trim_start(),
+                format!(
+                    "{}\n[trm: 3 test programs without a test to run omitted, 16 tests filtered out]\n",
+                    ran.trim_start()
+                )
+            );
+            // Not when anything else is printed
+            let failed = "\nrunning 0 tests\nthread 'main' panicked\n";
+            assert_eq!(tested(failed, merged), failed);
+            assert_eq!(tested("\nrunning 0 tests\n", merged), "\nrunning 0 tests\n");
         }
     }
 

@@ -883,7 +883,8 @@ fn a_plain_git_log_names_the_command_that_shows_the_rest() {
     let repo = Repo::new("git_log_notice");
     repo.commit("first\n\nthe reason");
     let log = repo.trm(&["log"]);
-    assert_eq!(repo.named(&log), [repo.git(&["log"])], "{log}");
+    let native = repo.git(&["log"]);
+    assert_eq!(repo.named(&log), [native.as_str(), &native], "{log}");
 }
 
 /// What git printed before it failed is there, and its error once.

@@ -405,7 +405,7 @@ fn c_signature_end(lines: &[&str], lang: Language, idx: usize, typed: bool) -> O
     {
         return None;
     }
-    let open = c_params_open(decl)?;
+    let open = params_open(decl)?;
     let head = without_angles(decl[..open].trim());
     let words = head.trim_end();
     let name = words.rsplit(char::is_whitespace).next().unwrap_or("");
@@ -535,8 +535,15 @@ pub(super) fn skip_attributes(mut decl: &str, lang: Language) -> &str {
 
 /// The byte of the `(` that opens the parameters: not one in `function<void(int)>` or the
 /// name `operator()`.
-fn c_params_open(decl: &str) -> Option<usize> {
-    if let Some((before, _)) = decl.split_once("operator") {
+pub(super) fn params_open(decl: &str) -> Option<usize> {
+    // Not a parameter of that name
+    let operator = decl.split_once("operator").filter(|(before, after)| {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        !before.ends_with(word)
+            && !after.starts_with(word)
+            && before.matches('(').count() == before.matches(')').count()
+    });
+    if let Some((before, _)) = operator {
         let name = before.len() + "operator".len();
         let rest = &decl[name..];
         let blank = rest.len() - rest.trim_start().len();
@@ -553,13 +560,13 @@ fn c_params_open(decl: &str) -> Option<usize> {
         match c {
             b'(' if angles == 0 => return Some(at),
             b'<' => angles += 1,
-            b'>' if previous != b'-' => angles = angles.saturating_sub(1),
+            b'>' if !matches!(previous, b'-' | b'=') => angles = angles.saturating_sub(1),
             _ => {}
         }
         previous = c;
     }
     // A `<` that opens no type arguments, or ones that go on
-    decl.find('(')
+    decl.find('(').filter(|_| angles > 0)
 }
 
 /// `Map<K, V> get` as `Map get`.
@@ -2229,7 +2236,12 @@ fn is_standalone_attr_line(trimmed: &str, lang: Language) -> bool {
     }
 }
 
-fn skip_balanced_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+pub(super) fn skip_balanced_delim(
+    bytes: &[u8],
+    start: usize,
+    open: u8,
+    close: u8,
+) -> Option<usize> {
     if bytes.get(start) != Some(&open) {
         return None;
     }
