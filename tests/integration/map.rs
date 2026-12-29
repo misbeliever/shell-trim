@@ -122,10 +122,7 @@ fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
         );
     }
     let tracked = run(&["map", "src"]);
-    assert!(
-        tracked.contains("PublicType") && !tracked.contains("worker_entry"),
-        "{tracked}"
-    );
+    assert!(tracked.contains("PublicType"), "{tracked}");
     // The name of a folder does not make a tracked file build output
     assert!(tracked.contains("src/dist/index.js:1"), "{tracked}");
     assert!(
@@ -141,6 +138,93 @@ fn repo_map_prioritizes_public_symbols_and_respects_scope_and_budget() {
 }
 
 #[cfg(unix)]
+#[test]
+fn repo_map_names_new_files_and_those_of_the_top_folder() {
+    let dir = temp_dir("repo_map_new");
+    for (name, text) in [
+        ("README.md", "# Fixture\n"),
+        (".gitignore", "ignored.rs\nignored/\n"),
+        ("ignored/a.rs", "pub fn a() {}\n"),
+        ("ignored.rs", "pub fn ignored() {}\n"),
+        ("src/old.rs", "pub fn old() {}\n"),
+        ("src/new.rs", "pub fn just_written() {}\n"),
+        // Build output of a project that does not ignore it yet
+        ("target/built.rs", "pub fn built() {}\n"),
+        (
+            "venv/lib/site-packages/pip/main.py",
+            "def pip():\n    pass\n",
+        ),
+        (
+            "env/lib/site-packages/pip/main.py",
+            "def pip():\n    pass\n",
+        ),
+    ] {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        assert!(
+            command
+                .current_dir(&dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let map = |args: &[&str]| {
+        let output = trm_command().current_dir(&dir).args(args).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let expected = "Repo map (4 files)
+  src/ (2 files)
+  ./ (2 files): .gitignore, README.md
+src/new.rs:1 pub fn just_written() {}
+src/old.rs:1 pub fn old() {}
+";
+    // Nothing added yet, then a part, then all but the build output
+    git(&["init", "-q"]);
+    assert_eq!(map(&["map"]), expected);
+    git(&["add", "README.md", ".gitignore", "src/old.rs"]);
+    assert_eq!(map(&["map"]), expected);
+    git(&["add", "src/new.rs"]);
+    assert_eq!(map(&["map"]), expected);
+    // A file that was moved or deleted is gone at once, not when that is added
+    git(&["mv", "src/new.rs", "src/moved.rs"]);
+    fs::rename(dir.join("src/moved.rs"), dir.join("src/new.rs")).unwrap();
+    assert_eq!(map(&["map"]), expected);
+    // Asked for a folder that Git ignores
+    let target = map(&["map", "ignored"]);
+    assert_eq!(
+        target,
+        "Repo map (1 files)\n  ./ (1 files): a.rs\nignored/a.rs:1 pub fn a() {}\n"
+    );
+
+    // The count says how many there are, and what is left out is named by its kind
+    for i in 10..40 {
+        fs::write(dir.join(format!("note{i}.md")), "").unwrap();
+    }
+    let long = map(&["map"]);
+    let row = "  ./ (32 files): .gitignore, README.md, note10.md, note11.md, note12.md, note13.md, \
+               note14.md, note15.md, note16.md, note17.md, note18.md, note19.md (+20 more)\n";
+    assert!(long.contains(row) && !long.contains("Omitted"), "{long}");
+    fs::write(dir.join("src/old.rs"), "pub fn old() {}\n".repeat(7)).unwrap();
+    let long = map(&["map"]);
+    assert!(long.ends_with("\nOmitted: 2 symbols\n"), "{long}");
+    // Folders come before the names of files, which leave no room for them otherwise
+    for i in 10..28 {
+        fs::create_dir(dir.join(format!("part{i}"))).unwrap();
+        fs::write(dir.join(format!("part{i}/a.md")), "").unwrap();
+    }
+    let long = map(&["map"]);
+    for i in 10..28 {
+        assert!(long.contains(&format!("  part{i}/ (1 files)\n")), "{long}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn map_on_asks_the_checkouts_agents_to_run_map_and_off_takes_it_back() {
     let dir = temp_dir("map_note");

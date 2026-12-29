@@ -10,6 +10,7 @@ const WALK_LIMIT: usize = 20_000;
 const OUTLINE_FILE_LIMIT: usize = 256;
 const FILE_BYTES_LIMIT: usize = 256 * 1024;
 const DECLS_PER_FILE: usize = 5;
+const TOP_FILES_NAMED: usize = 12;
 
 pub(crate) fn run_setting(setting: Option<bool>, dir: &str) -> Result<(), String> {
     let path = fs::canonicalize(dir).map_err(|error| format!("{dir}: {error}"))?;
@@ -44,11 +45,12 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
         return Err("map is off for this checkout; run trm map on to enable it".into());
     }
     let (mut files, partial_walk) =
-        tracked_files(&root).map_or_else(|| walk_files(&root), |files| (files, false));
+        git_files(&root).map_or_else(|| walk_files(&root), |files| (files, false));
     // Cached: the priority detects each file's language, too slow to repeat per comparison
     files.sort_by_cached_key(|path| (file_priority(path), path.clone()));
     files.dedup();
 
+    let mut top = Vec::new();
     let mut groups = BTreeMap::new();
     let mut entries = Vec::new();
     let mut sources = Vec::new();
@@ -56,6 +58,8 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
         let test = is_test_path(path);
         if let Some((dir, _)) = path.split_once('/') {
             *groups.entry(dir).or_insert(0usize) += 1;
+        } else {
+            top.push(path.as_str());
         }
         if !test && is_entry(path) {
             entries.push(path.as_str());
@@ -76,6 +80,15 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
     sorted_groups.sort_by_key(|(dir, _)| (!is_source_dir(dir), **dir));
     for (&name, &count) in sorted_groups {
         let line = format!("  {name}/ ({count} files)\n");
+        shown_shape += usize::from(append_if_fits(&mut shape, &line, shape_budget));
+    }
+    if !top.is_empty() {
+        let (named, more) = top.split_at(top.len().min(TOP_FILES_NAMED));
+        let mut line = format!("  ./ ({} files): {}", top.len(), named.join(", "));
+        if !more.is_empty() {
+            line.push_str(&format!(" (+{} more)", more.len()));
+        }
+        line.push('\n');
         shown_shape += usize::from(append_if_fits(&mut shape, &line, shape_budget));
     }
 
@@ -111,14 +124,21 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
         }
     }
 
-    let hidden_shape = entries.len() + groups.len() - shown_shape;
-    let hidden_decls = total_declarations - shown_declarations;
-    let unscanned = sources.len() - scanned;
-    if hidden_shape > 0 || hidden_decls > 0 || unscanned > 0 || partial_walk {
-        let footer = format!(
-            "Omitted: {hidden_shape} shape, {hidden_decls} symbols, {unscanned} files{}\n",
-            if partial_walk { " (walk capped)" } else { "" }
-        );
+    let hidden_shape = entries.len() + usize::from(!top.is_empty()) + groups.len() - shown_shape;
+    let mut omitted: Vec<String> = [
+        (hidden_shape, "entries or folders"),
+        (total_declarations - shown_declarations, "symbols"),
+        (sources.len() - scanned, "files not read for symbols"),
+    ]
+    .iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect();
+    if partial_walk {
+        omitted.push("some folders".into());
+    }
+    if !omitted.is_empty() {
+        let footer = format!("Omitted: {}\n", omitted.join(", "));
         if !append_if_fits(&mut output, &footer, opts.budget) {
             append_if_fits(&mut output, "More omitted\n", opts.budget);
         }
@@ -140,21 +160,39 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn tracked_files(root: &Path) -> Option<Vec<String>> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args(["ls-files", "-z", "--", "."])
-        .output()
-        .ok()?;
-    output.status.success().then(|| {
-        output
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter_map(|name| std::str::from_utf8(name).ok())
-            .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
-            .map(str::to_owned)
-            .collect()
-    })
+/// Whether this is build output, or in a folder of installed packages.
+fn is_noisy(path: &str) -> bool {
+    is_noisy_path(path) || (path.split('/')).any(|part| matches!(part, "venv" | "site-packages"))
+}
+
+/// The files that Git tracks, and new ones that it does not ignore. None if it knows none:
+/// the folder itself can be ignored.
+fn git_files(root: &Path) -> Option<Vec<String>> {
+    let list = |which: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(["ls-files", "-z"])
+            .args(which)
+            .args(["--", "."])
+            .output()
+            .ok()?;
+        let names = output.stdout.split(|&byte| byte == 0);
+        output.status.success().then(|| {
+            names
+                .filter_map(|name| std::str::from_utf8(name).ok())
+                .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut files = list(&["--cached"])?;
+    // Git lists a file that was moved or deleted until that is added
+    files.retain(|name| root.join(name).symlink_metadata().is_ok());
+    let new = list(&["--others", "--exclude-standard"])?;
+    // Without the build output of a project that does not ignore it yet, and without other
+    // checkouts, which Git names with a `/` at the end
+    files.extend((new.into_iter()).filter(|name| !is_noisy(name) && !name.ends_with('/')));
+    (!files.is_empty()).then_some(files)
 }
 
 fn walk_files(root: &Path) -> (Vec<String>, bool) {
@@ -174,7 +212,7 @@ fn walk_files(root: &Path) -> (Vec<String>, bool) {
         for entry in entries.into_iter().flatten() {
             let path = dir.join(entry.file_name());
             let Some(name) = path.to_str() else { continue };
-            if is_noisy_path(name) || name.chars().any(char::is_control) {
+            if is_noisy(name) || name.chars().any(char::is_control) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
@@ -284,7 +322,7 @@ fn is_public(declaration: &str, lang: Language) -> bool {
 }
 
 fn file_priority(path: &str) -> u8 {
-    if is_test_path(path) || is_noisy_path(path) {
+    if is_test_path(path) || is_noisy(path) {
         3
     } else if is_entry(path) {
         0

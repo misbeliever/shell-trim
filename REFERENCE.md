@@ -250,7 +250,7 @@ trm map
 trm map src --budget 400
 ```
 
-The map shows entry points, directory counts, and selected top-level declarations with line references. It uses the files Git tracks, with build folders such as `dist` last. Without Git it walks the directory and skips those folders. It favors source directories and public declarations, caps declarations per file, and shows tests and fixtures as counts unless you map those directories directly. The default budget is 600 estimated output tokens. Roughly one quarter is available for repo shape, with the rest used for symbols and omission counts. Use `--budget N` for a different budget (minimum 32).
+The map shows entry points, directory counts, up to 12 files of the top folder, and selected top-level declarations with line references. It uses the files Git tracks, with build folders such as `dist` last, and new files that Git does not ignore, without those in build folders or installed packages (`venv`, `site-packages`). Without Git it walks the directory and skips all of these. It favors source directories and public declarations, caps declarations per file, and shows tests and fixtures as counts unless you map those directories directly. The default budget is 600 estimated output tokens. Roughly one quarter is available for repo shape, with the rest used for symbols and omission counts. Use `--budget N` for a different budget (minimum 32).
 
 ### Savings and retries
 
