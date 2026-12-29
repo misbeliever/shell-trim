@@ -255,7 +255,7 @@ USAGE:
   trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health
   trm stats [options]                      (alias: trm gain)
-  trm audit [options]                      scan Codex/Antigravity/Claude/Copilot/Pi logs for adoption %
+  trm audit [options]                      scan Codex/Antigravity/Claude/Copilot/Pi/FreePaw logs for adoption %
   trm export [options]                     export shareable JSON report with full misses & bypasses (alias: trm report)
   trm inspect <report.json|->              render a compact summary from a 'trm export' JSON report
   trm install [options]                    install always-on agent rules
@@ -309,8 +309,8 @@ STATS OPTIONS:
 
 AUDIT OPTIONS:
   -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: 7d)
-      --agent <name>     filter to one agent (codex, claude, agy, copilot, pi;
-                         with --context also cursor, agents, repo)
+      --agent <name>     filter to one agent (codex, claude, agy, copilot, pi,
+                         freepaw; with --context cursor, agents, repo instead of freepaw)
   -m, --by-model         show adoption breakdown by agent/model
   -b, --bypasses         list recent bypassed rg/ls/find/git/build commands
   -j, --json             output audit as JSON

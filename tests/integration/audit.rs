@@ -1682,6 +1682,102 @@ fn audit_counts_a_pi_command_once_whatever_its_length_and_neighbors() {
     has(&home_audit("audit_pi_copy", &copies, &[]), &["\"rg\":2"]);
 }
 
+/// A chat as FreePaw saves it: one JSON object, with these commands before and after the
+/// point where the chat was shortened.
+fn freepaw_chat(before: &[&str], after: &[&str]) -> String {
+    let calls = |name: &str, commands: &[&str]| {
+        let calls: Vec<String> = commands
+            .iter()
+            .enumerate()
+            .map(|(at, command)| {
+                let arguments = json_text(&format!("{{\"command\":{}}}", json_text(command)));
+                format!(
+                    r#"{{"type":"function_call","name":"shell","call_id":"{name}{at}","arguments":{arguments}}},{{"type":"function_call_output","call_id":"{name}{at}","output":"{{\"model\":\"not-this\",\"timestamp\":\"2020-01-01T00:00:00Z\"}}"}}"#
+                )
+            })
+            .collect();
+        calls.join(",")
+    };
+    let (before, after) = (calls("a", before), calls("b", after));
+    // `working` is a second copy for the model, which it may have edited
+    format!(
+        r#"{{"archive":[{before}],"input":[{{"role":"user","content":"say \"model\":\"nor-this\""}},{after}],"model":"gpt-6.3-astra","project":"/p","provider":"openai","working":{{"after":2,"items":[{after}]}}}}"#
+    )
+}
+
+fn json_text(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[test]
+fn audit_reads_the_chats_freepaw_saves() {
+    let chat = freepaw_chat(
+        &["trm git diff", "ls -la src"],
+        &["trm rg \"a b\" src", "cd x && git diff", "cat f"],
+    );
+    let files = [
+        (".freepaw/sessions/one.json", chat),
+        // What the user attached is no chat
+        (
+            ".freepaw/sessions/one.attachments/two.json",
+            freepaw_chat(&[], &["git diff"]).replace("\"b0\"", "\"c0\""),
+        ),
+        // FreePaw is still writing this one
+        (".freepaw/sessions/three.7.tmp", "{\"input\":[".to_string()),
+        (".freepaw/sessions/four.json", "{\"input\":[".to_string()),
+    ];
+    let json = home_audit("audit_freepaw", &files, &[]);
+    let counts = [
+        "\"trm_git\":1",
+        "\"trm_rg\":1",
+        "\"ls\":1",
+        "\"git\":1",
+        "\"cat\":1",
+        "\"adopted\":2",
+        "\"bypasses\":2",
+    ];
+    has(&json, &counts);
+    let home = temp_dir("audit_freepaw_model");
+    put_bytes(&home.join(files[0].0), files[0].1.as_bytes());
+    let out = trm_command()
+        .env("TRM_HOME", &home)
+        .args(["audit", "--by-model"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("freepaw/gpt-6.3-astra"), "{text}");
+    assert!(!text.contains("-this"), "{text}");
+    let _ = fs::remove_dir_all(&home);
+    let only = |agent| home_audit("audit_freepaw_only", &files, &["--agent", agent]);
+    has(&only("freepaw"), &["\"adopted\":2"]);
+    has(&only("codex"), &["\"adopted\":0"]);
+}
+
+/// FreePaw does not save when a command ran: a chat used in the window counts whole, and an
+/// explicit date leaves it out, as for other commands without a time.
+#[test]
+fn audit_counts_a_freepaw_chat_by_when_it_was_last_used() {
+    let home = temp_dir("audit_freepaw_time");
+    let chat = home.join(".freepaw/sessions/one.json");
+    put_bytes(&chat, freepaw_chat(&[], &["trm git diff"]).as_bytes());
+    let adopted = |since: &str| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .args(["audit", "--json", "--since", since])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("\"adopted\":1")
+    };
+    assert!(adopted("1h") && adopted("all") && !adopted("2020-01-01"));
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    let file = fs::File::options().write(true).open(&chat).unwrap();
+    file.set_modified(old).unwrap();
+    assert!(!adopted("1h") && adopted("24h"));
+    let _ = fs::remove_dir_all(&home);
+}
+
 /// A row of a Codex session with this item.
 /// The commands ran in other folders, so what holds where the audit runs says nothing.
 #[test]
@@ -1941,11 +2037,17 @@ fn audit_refuses_an_agent_it_does_not_know() {
     for agent in ["cluade", "opencode", "cursor", "repo", ""] {
         let (ok, error) = run(&["--agent", agent]);
         assert!(!ok, "{agent}");
-        assert!(error.contains("codex, claude, agy, copilot, pi"), "{error}");
+        assert!(
+            error.contains("codex, claude, agy, copilot, pi, freepaw"),
+            "{error}"
+        );
     }
+    // It has no rules or skills that `--context` could measure
+    assert!(!run(&["--context", "--agent", "freepaw"]).0);
     for args in [
         &["--agent=Antigravity"][..],
         &["--agent", "pi"],
+        &["--agent", "freepaw"],
         &["--agent", "cursor", "--context"],
         &["--context", "--agent", "repo"],
     ] {

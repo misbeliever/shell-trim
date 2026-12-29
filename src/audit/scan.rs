@@ -117,6 +117,7 @@ pub(super) fn scan_sessions_with_cache(
             ("claude", crate::config::claude_home().join("projects")),
             ("copilot", home_path.join(".copilot").join("session-state")),
             ("pi", home_path.join(".pi").join("agent").join("sessions")),
+            ("freepaw", home_path.join(".freepaw").join("sessions")),
         ];
         for (agent, dir) in dirs {
             if want_agent(agent) && dir.exists() {
@@ -215,6 +216,14 @@ pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec
     }
 }
 
+/// FreePaw's chats: one JSON file each. The folders beside them hold what the user attached.
+fn collect_freepaw_chats(dir: &Path, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    out.extend(entries.map(|entry| entry.path()).filter(|path| {
+        path.extension().is_some_and(|e| e == "json") && file_passes_cutoff(path, cutoff)
+    }));
+}
+
 fn session_id_for_transcript(agent: &str, path: &Path) -> Option<String> {
     match agent {
         "agy" | "antigravity" => path
@@ -246,7 +255,11 @@ fn scan_dir(
     // Claude copies calls between files: an older one may hold a call's first record
     let read_cutoff = file_cutoff.filter(|_| agent != "claude");
     let mut files = Vec::new();
-    collect_jsonl_files(dir, read_cutoff, &mut files);
+    if agent == "freepaw" {
+        collect_freepaw_chats(dir, read_cutoff, &mut files);
+    } else {
+        collect_jsonl_files(dir, read_cutoff, &mut files);
+    }
     let mut recent_files = 0;
     for file in &files {
         let recent = file_passes_cutoff(file, file_cutoff);
@@ -369,6 +382,10 @@ fn scan_audit_line(
     context: &mut Context,
     entries: &mut Vec<(Option<String>, Call)>,
 ) {
+    if agent == "freepaw" {
+        entries.extend(freepaw_calls(line).unwrap_or_default());
+        return;
+    }
     // Most rows run nothing, and finding that out is much faster than parsing them
     let row = may_run_commands(agent, line)
         .then(|| JsonParser::parse(line).ok())
@@ -436,6 +453,39 @@ fn scan_audit_line(
         };
         entries.push((id, call));
     }
+}
+
+/// The commands of a chat FreePaw saved, which is one JSON object on one line. It holds no
+/// times, and text in it could look like one, or like a model.
+fn freepaw_calls(chat: &str) -> Option<Vec<(Option<String>, Call)>> {
+    let chat = JsonParser::parse(chat).ok()?;
+    let model = chat.get("model")?.as_str()?;
+    // What was said before the chat was shortened is in `archive`
+    let items = ["archive", "input"]
+        .into_iter()
+        .filter_map(|part| chat.get(part)?.as_array())
+        .flatten();
+    let calls = items.filter_map(|item| {
+        let is = |key: &str, value: &str| item.get(key).and_then(JsonValue::as_str) == Some(value);
+        if !is("type", "function_call") || !is("name", "shell") {
+            return None;
+        }
+        let arguments = JsonParser::parse(item.get("arguments")?.as_str()?).ok()?;
+        let call = Call {
+            agent: "freepaw".to_string(),
+            ts: None,
+            timed: false,
+            end: None,
+            recent: false,
+            counted: false,
+            model: model.to_string(),
+            cmd: arguments.get("command")?.as_str()?.to_string(),
+            cwd: None,
+            sessions: Vec::new(),
+        };
+        Some((item.get("call_id")?.as_str().map(str::to_string), call))
+    });
+    Some(calls.collect())
 }
 
 /// Whether a row can hold a shell command, by the words every such row has.

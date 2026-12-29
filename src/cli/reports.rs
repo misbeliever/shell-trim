@@ -214,11 +214,17 @@ pub(super) fn parse_audit(args: &[String]) -> Result<Command, String> {
         return Err("--cost supports only Codex transcripts".into());
     }
     if let Some(agent) = &agent_filter {
-        let scanned = ["codex", "claude", "agy", "copilot", "pi"].contains(&agent.as_str());
-        // `trm` reads no transcripts of these. `agents` is the shared `~/.agents` folder
-        if !(scanned || context && ["cursor", "agents", "repo"].contains(&agent.as_str())) {
+        let both = ["codex", "claude", "agy", "copilot", "pi"].contains(&agent.as_str());
+        // `trm` reads no transcripts of the last three, and no rules of FreePaw. `agents` is
+        // the shared `~/.agents` folder
+        let one: &[&str] = if context {
+            &["cursor", "agents", "repo"]
+        } else {
+            &["freepaw"]
+        };
+        if !(both || one.contains(&agent.as_str())) {
             return Err(format!(
-                "unknown agent '{agent}' (expected: codex, claude, agy, copilot, pi; with --context also cursor, agents, repo)"
+                "unknown agent '{agent}' (expected: codex, claude, agy, copilot, pi, freepaw; with --context cursor, agents, repo instead of freepaw)"
             ));
         }
     }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- **`trm audit` reads FreePaw's chats.** FreePaw showed up in `trm stats` and in the live events of `trm ui`, but not in adoption. It now has its own row there. `trm audit -b --agent freepaw` lists what it ran without `trm`. FreePaw does not save when a command ran, so a chat used in the chosen period counts whole, and a period given as a date leaves FreePaw out.
+
 ## v0.3.44 — Comments Kept, Real Output When Unsure and Fewer Options
 
 ### Changes
