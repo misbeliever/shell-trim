@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.45 — Errors in the Middle of a Log and Repairs After 0.3.44
 
 ### Fixes
 

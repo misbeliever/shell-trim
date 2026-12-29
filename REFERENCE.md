@@ -372,15 +372,15 @@ In automatic mode, Markdown, JSON, and YAML files of at least 10 KiB (10,240 byt
 
 ### Listing benchmark
 
-Measured stdout bytes with `trm 0.3.44` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
+Measured stdout bytes with `trm 0.3.45` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
 
 | Command | Native stdout | TRM stdout | Byte reduction |
 |---|---:|---:|---:|
 | `trm ls -la src/` | 1,497 B | 516 B | 65.5% |
-| `trm find .` | 2,998 B | 1,262 B | 57.9% |
+| `trm find .` | 2,998 B | 603 B | 79.9% |
 | `trm rg --files` | 636 B | 636 B | 0.0% |
 
-The measured `find` output shows 80 paths and counts 42 more under `target/`. Both `rg --files` runs honor the fixture's `.ignore` file; `trm` groups that list only on a terminal.
+The measured `find` output shows the 40 paths of the checkout itself and counts the 82 under `target/`. Both `rg --files` runs honor the fixture's `.ignore` file; `trm` groups that list only on a terminal.
 
 Regenerate with Python 3 and ripgrep installed. Native listing metadata can vary by machine.
 
