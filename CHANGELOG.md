@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.47 — A Faster Dashboard That Rests When Idle
 
 ### Fixes
 

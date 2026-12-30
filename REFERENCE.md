@@ -376,7 +376,7 @@ In automatic mode, Markdown, JSON, and YAML files of at least 10 KiB (10,240 byt
 
 ### Listing benchmark
 
-Measured stdout bytes with `trm 0.3.46` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
+Measured stdout bytes with `trm 0.3.47` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
 
 | Command | Native stdout | TRM stdout | Byte reduction |
 |---|---:|---:|---:|
