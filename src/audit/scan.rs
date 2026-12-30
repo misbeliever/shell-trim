@@ -66,50 +66,95 @@ impl Default for CachedAuditFile {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct Transcript {
+    agent: String,
+    path: PathBuf,
+    recent: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
 #[derive(Default)]
 pub struct AuditCache {
+    // Only the standalone audit reports how much of each tool result Codex read.
+    count_output: bool,
     files: HashMap<(String, PathBuf), CachedAuditFile>,
     buf: Vec<u8>,
+    previous: Vec<Transcript>,
+    oldest: Option<u64>,
+    last_cutoff: Option<u64>,
+}
+
+impl AuditCache {
+    /// Equality at the cutoff still counts. A clock moving back can bring records back.
+    fn reusable(&self, files: &[Transcript], cutoff: Option<u64>) -> bool {
+        self.previous == files
+            && match (self.last_cutoff, cutoff) {
+                (None, None) => true,
+                (Some(last), Some(next)) => last <= next && self.oldest.is_none_or(|ts| next <= ts),
+                _ => false,
+            }
+    }
+
+    /// The dashboard may keep its last result until a call or file ages out, a
+    /// transcript changes, or the caller reports new hook evidence.
+    pub(super) fn refresh(
+        &mut self,
+        cutoff: Option<u64>,
+        force: bool,
+    ) -> Option<ScanSessionsResult> {
+        self.refresh_files(transcripts(cutoff, None), cutoff, force)
+    }
+
+    fn refresh_files(
+        &mut self,
+        files: Vec<Transcript>,
+        cutoff: Option<u64>,
+        force: bool,
+    ) -> Option<ScanSessionsResult> {
+        if !force && self.reusable(&files, cutoff) {
+            return None;
+        }
+        // Release cached commands when their transcript leaves the window or is deleted.
+        let paths: std::collections::HashSet<_> =
+            files.iter().map(|f| (&f.agent, &f.path)).collect();
+        self.files
+            .retain(|(agent, path), _| paths.contains(&(agent, path)));
+        let result = scan_files(&files, cutoff, false, self);
+        self.previous = files;
+        self.last_cutoff = cutoff;
+        Some(result)
+    }
 }
 
 pub(super) fn scan_sessions(
     cutoff: Option<u64>,
     exclude_undated: bool,
     agent_filter: Option<&str>,
+    count_output: bool,
 ) -> ScanSessionsResult {
-    let mut cache = AuditCache::default();
-    scan_sessions_with_cache(cutoff, exclude_undated, agent_filter, &mut cache)
+    // An explicit cutoff uses transcript timestamps even for restored files.
+    let files = transcripts(if exclude_undated { None } else { cutoff }, agent_filter);
+    scan_files(
+        &files,
+        cutoff,
+        exclude_undated,
+        &mut AuditCache {
+            count_output,
+            ..Default::default()
+        },
+    )
 }
 
-pub(super) fn scan_sessions_with_cache(
-    cutoff: Option<u64>,
-    exclude_undated: bool,
-    agent_filter: Option<&str>,
-    cache: &mut AuditCache,
-) -> ScanSessionsResult {
+fn transcripts(file_cutoff: Option<u64>, agent_filter: Option<&str>) -> Vec<Transcript> {
+    let mut files = Vec::new();
     let home_path = crate::config::Config::home_dir();
-    let now = crate::telemetry::now_secs();
-    // An explicit cutoff uses transcript timestamps even for files restored with older mtimes.
-    let file_cutoff = if exclude_undated { None } else { cutoff };
-
-    let mut by_agent: BTreeMap<String, AuditBucket> = BTreeMap::new();
-    let mut by_model: BTreeMap<String, AuditBucket> = BTreeMap::new();
-    let mut samples: Vec<BypassSample> = Vec::new();
-    let mut files_scanned = 0usize;
-    let mut runner_candidates = BTreeMap::new();
-    let mut calls = Calls::default();
     let want_agent = |name: &str| -> bool { agent_filter.is_none_or(|f| f == name) };
 
     if let Ok(custom) = env::var("TRM_AUDIT_DIR") {
         if let Some((agent, dir)) = custom.split_once(':') {
-            files_scanned += scan_dir(
-                agent,
-                Path::new(dir),
-                file_cutoff,
-                exclude_undated,
-                &mut calls,
-                cache,
-            );
+            list_dir(agent, Path::new(dir), file_cutoff, &mut files);
         }
     } else {
         let dirs: &[(&str, PathBuf)] = &[
@@ -121,8 +166,7 @@ pub(super) fn scan_sessions_with_cache(
         ];
         for (agent, dir) in dirs {
             if want_agent(agent) && dir.exists() {
-                files_scanned +=
-                    scan_dir(agent, dir, file_cutoff, exclude_undated, &mut calls, cache);
+                list_dir(agent, dir, file_cutoff, &mut files);
             }
         }
         if want_agent("agy") {
@@ -137,22 +181,54 @@ pub(super) fn scan_sessions_with_cache(
                         .join(".system_generated")
                         .join("logs")
                         .join("transcript.jsonl");
-                    if transcript.exists() && file_passes_cutoff(&transcript, file_cutoff) {
-                        files_scanned += 1;
-                        scan_file("agy", &transcript, true, exclude_undated, &mut calls, cache);
-                    }
+                    add_file("agy", transcript, file_cutoff, &mut files);
                 }
             }
         }
     }
 
+    files
+}
+
+fn scan_files(
+    files: &[Transcript],
+    cutoff: Option<u64>,
+    exclude_undated: bool,
+    cache: &mut AuditCache,
+) -> ScanSessionsResult {
+    let now = crate::telemetry::now_secs();
+    let mut by_agent: BTreeMap<String, AuditBucket> = BTreeMap::new();
+    let mut by_model: BTreeMap<String, AuditBucket> = BTreeMap::new();
+    let mut samples = Vec::new();
+    let mut runner_candidates = BTreeMap::new();
+    let mut calls = Calls::default();
+    let mut files_scanned = 0;
+    for file in files {
+        files_scanned += usize::from(file.recent);
+        scan_file(
+            &file.agent,
+            &file.path,
+            file.recent,
+            exclude_undated,
+            &mut calls,
+            cache,
+        );
+    }
     // Only now is it known when each call first ran. A call that only old files hold
     // stays out, as those files do
     mark_counted(&mut calls.all, cutoff, exclude_undated);
+    cache.oldest = calls
+        .all
+        .iter()
+        .filter(|c| c.counted)
+        .filter_map(|c| c.ts)
+        .min();
     calls.set_ends();
-    let read = OutputTotals::of(&calls.outputs, cutoff, exclude_undated);
-    if read.calls > 0 {
-        by_agent.entry("codex".to_string()).or_default().output = read;
+    if cache.count_output {
+        let read = OutputTotals::of(&calls.outputs, cutoff, exclude_undated);
+        if read.calls > 0 {
+            by_agent.entry("codex".to_string()).or_default().output = read;
+        }
     }
     // The calls of the day before still claim their own events, though they do not count
     let hook_events = calls
@@ -189,14 +265,17 @@ fn file_passes_cutoff(path: &Path, cutoff: Option<u64>) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    let Ok(mtime) = meta.modified() else {
-        return true;
-    };
-    let secs = mtime
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    secs >= c
+    recent_enough(meta.modified().ok(), c)
+}
+
+fn recent_enough(modified: Option<SystemTime>, cutoff: u64) -> bool {
+    modified.is_none_or(|mtime| {
+        mtime
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            >= cutoff
+    })
 }
 
 pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
@@ -243,30 +322,34 @@ fn session_id_for_transcript(agent: &str, path: &Path) -> Option<String> {
     }
 }
 
-/// Scan a folder of transcripts, returning how many are new enough for the report.
-fn scan_dir(
-    agent: &str,
-    dir: &Path,
-    file_cutoff: Option<u64>,
-    exclude_undated: bool,
-    calls: &mut Calls,
-    cache: &mut AuditCache,
-) -> usize {
-    // Claude copies calls between files: an older one may hold a call's first record
-    let read_cutoff = file_cutoff.filter(|_| agent != "claude");
+fn list_dir(agent: &str, dir: &Path, cutoff: Option<u64>, out: &mut Vec<Transcript>) {
     let mut files = Vec::new();
     if agent == "freepaw" {
-        collect_freepaw_chats(dir, read_cutoff, &mut files);
+        collect_freepaw_chats(dir, None, &mut files);
     } else {
-        collect_jsonl_files(dir, read_cutoff, &mut files);
+        collect_jsonl_files(dir, None, &mut files);
     }
-    let mut recent_files = 0;
-    for file in &files {
-        let recent = file_passes_cutoff(file, file_cutoff);
-        recent_files += usize::from(recent);
-        scan_file(agent, file, recent, exclude_undated, calls, cache);
+    for path in files {
+        add_file(agent, path, cutoff, out);
     }
-    recent_files
+}
+
+fn add_file(agent: &str, path: PathBuf, cutoff: Option<u64>, out: &mut Vec<Transcript>) {
+    let Ok(meta) = fs::metadata(&path) else {
+        return;
+    };
+    let modified = meta.modified().ok();
+    let recent = cutoff.is_none_or(|c| recent_enough(modified, c));
+    // Claude copies calls between files: an older one may hold the first record.
+    if recent || agent == "claude" {
+        out.push(Transcript {
+            agent: agent.into(),
+            path,
+            recent,
+            len: meta.len(),
+            modified,
+        });
+    }
 }
 
 fn scan_file(
@@ -343,7 +426,7 @@ fn scan_file(
                 &mut cached.context,
                 &mut cached.entries,
             );
-            if agent == "codex" {
+            if cache.count_output && agent == "codex" {
                 let output = extract_codex_output(&line, cached.context.ts);
                 cached.outputs.extend(output);
             }
@@ -448,6 +531,7 @@ fn scan_audit_line(
             counted: false,
             model: context.model.clone(),
             cmd,
+            classified: Default::default(),
             cwd: cwd.clone(),
             sessions: session.clone().into_iter().collect(),
         };
@@ -480,6 +564,7 @@ fn freepaw_calls(chat: &str) -> Option<Vec<(Option<String>, Call)>> {
             counted: false,
             model: model.to_string(),
             cmd: arguments.get("command")?.as_str()?.to_string(),
+            classified: Default::default(),
             cwd: None,
             sessions: Vec::new(),
         };
@@ -881,6 +966,37 @@ mod cache_tests {
     }
 
     #[test]
+    fn unchanged_dashboard_audits_skip_counting_until_an_input_or_the_window_changes() {
+        let dir = env::temp_dir().join(format!("trm_audit_idle_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.jsonl");
+        let line = r#"{"timestamp":"2026-12-18T00:00:00Z","type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"trm git status\"}"}"#;
+        let ts = parse_iso8601_utc("2026-12-18T00:00:00Z").unwrap();
+        let mut cache = AuditCache::default();
+        let mut refresh = |cutoff, force| {
+            let mut files = Vec::new();
+            list_dir("codex", &dir, None, &mut files);
+            cache
+                .refresh_files(files, Some(cutoff), force)
+                .map(|scan| scan.0.values().map(AuditBucket::adopted).sum::<usize>())
+        };
+        fs::write(&file, format!("{line}\n")).unwrap();
+        assert_eq!(refresh(ts - 1, true), Some(1));
+        assert_eq!(refresh(ts, false), None);
+        assert_eq!(refresh(ts + 1, false), Some(0));
+        assert_eq!(refresh(ts + 2, false), None);
+        assert_eq!(refresh(ts, false), Some(1)); // clock went back
+        assert_eq!(refresh(ts, true), Some(1)); // new hook evidence
+        fs::write(&file, format!("{line}\n{line}\n")).unwrap();
+        assert_eq!(refresh(ts, false), Some(2));
+        assert_eq!(refresh(ts, false), None);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(refresh(ts, false), Some(0));
+        assert!(cache.files.is_empty());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn audit_cache_handles_append_partial_line_window_change_and_truncation() {
         let dir = env::temp_dir().join(format!("trm_audit_cache_test_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -902,6 +1018,10 @@ mod cache_tests {
         scan_file("codex", &file, false, false, &mut calls2, &mut cache);
         assert_eq!(calls2.all.len(), 1);
         assert!(!calls2.all[0].recent);
+        assert!(std::ptr::eq(
+            calls.all[0].segments(),
+            calls2.all[0].segments()
+        ));
 
         // Complete the partial line: must resume cleanly without duplicating line1.
         let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
@@ -949,7 +1069,10 @@ mod cache_tests {
         };
         let save = row("store('r',`async(cmd)=>tools.exec_command({cmd})`)");
         let call = row("eval(load('r'))('trm git status')");
-        let mut cache = AuditCache::default();
+        let mut cache = AuditCache {
+            count_output: true,
+            ..Default::default()
+        };
         let mut scan = |text: &str| {
             fs::write(&file, text).unwrap();
             let mut calls = Calls::default();
@@ -961,6 +1084,17 @@ mod cache_tests {
         let call = format!("{call}{output}\n");
         assert_eq!(scan(&save), 0);
         assert_eq!(scan(&format!("{save}{call}")), 1);
+        let mut dashboard = Calls::default();
+        scan_file(
+            "codex",
+            &file,
+            true,
+            false,
+            &mut dashboard,
+            &mut AuditCache::default(),
+        );
+        assert_eq!(dashboard.all.len(), 1);
+        assert!(dashboard.outputs.is_empty());
         // The last line is not finished yet, then it is
         let half = &call[..call.len() / 4];
         // Whole but for its line end, a row counts, and once

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **`trm ui` opens sooner and uses less CPU.** Savings appear while the session audit runs in the background. Only live statistics update on a timer. The dashboard reuses parsed commands and checks session logs when you return to Overview, Misses or the terminal. Recommendations load when you open tab 6. Automatic refreshes stop when the terminal reports loss of focus. Press `p` to pause or `r` to refresh immediately.
+
 ## v0.3.46 — New Files in the Map, Shorter Swift Errors and Functions Inside Functions
 
 ### Fixes

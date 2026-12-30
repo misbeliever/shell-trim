@@ -73,7 +73,7 @@ pub(crate) fn logged_search_fingerprint(
     ))
 }
 
-fn fingerprint_key_paths() -> Vec<PathBuf> {
+pub(super) fn fingerprint_key_paths() -> Vec<PathBuf> {
     [Some(primary_log_path()), fallback_log_path()]
         .into_iter()
         .flatten()

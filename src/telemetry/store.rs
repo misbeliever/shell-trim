@@ -34,6 +34,27 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Files that can change dashboard counts without a new transcript. Include both
+/// sides of log migration, as a second process can file records between polls.
+pub(crate) fn dashboard_inputs() -> Vec<(PathBuf, u64, Option<SystemTime>)> {
+    let mut paths = maintenance::unfiled_logs(true);
+    paths.extend(fingerprint::fingerprint_key_paths());
+    paths.push(Config::path());
+    if let Some(dir) = history::history_dir()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        paths.extend(entries.flatten().map(|e| e.path()));
+    }
+    paths.sort_unstable();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let meta = fs::metadata(&path).ok()?;
+            Some((path, meta.len(), meta.modified().ok()))
+        })
+        .collect()
+}
+
 /// Index of logged `trm` executions keyed by `(session_id, cmd)` -> sorted `(ts, identity)`
 /// entries: the search fingerprint for `rg`, otherwise the logged path.
 /// Used by `audit` to recognize pre-hook raw commands that `trm hook` rewrote at runtime.

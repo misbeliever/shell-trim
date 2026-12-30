@@ -23,6 +23,7 @@ fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
         counted: true,
         model: "unknown".into(),
         cmd: cmd.into(),
+        classified: Default::default(),
         cwd: None,
         sessions: vec![session.into()],
     };
@@ -712,6 +713,7 @@ fn fixture_calls(fx: &Fixture) -> Calls {
                 counted: false,
                 model: "model".into(),
                 cmd: copy.cmd.to_string(),
+                classified: Default::default(),
                 cwd: None,
                 sessions: vec![copy.session.to_string()],
             },
@@ -1275,6 +1277,7 @@ fn counted(cmd: &str) -> AuditBucket {
         counted: true,
         model: String::new(),
         cmd: cmd.into(),
+        classified: Default::default(),
         cwd: None,
         sessions: Vec::new(),
     };

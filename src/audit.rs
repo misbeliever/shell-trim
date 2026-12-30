@@ -8,7 +8,7 @@ mod shell;
 #[cfg(test)]
 mod tests;
 
-pub use report::{load_summary, load_summary_full, load_summary_with_cache, run_audit};
+pub use report::{load_summary, load_summary_full, refresh_summary, run_audit};
 pub use scan::AuditCache;
 pub(crate) use scan::{collect_jsonl_files, parse_iso8601_utc};
 
@@ -245,6 +245,7 @@ pub struct BypassSample {
 
 #[derive(Debug, Default, Clone)]
 pub struct AuditSummary {
+    pub as_of: u64,
     pub files_scanned: usize,
     pub adopted: usize,
     pub bypasses: usize,
@@ -252,7 +253,6 @@ pub struct AuditSummary {
     pub by_agent: Vec<(String, usize, usize, f64)>, // name, adopted, total, pct
     pub by_model: Vec<(String, usize, usize, f64)>, // name, adopted, total, pct
     pub bypass_samples: Vec<BypassSample>,
-    pub recent_bypasses: Vec<String>,
     pub runner_candidates: BTreeMap<&'static str, usize>,
     /// Not counted in `adopted`, `bypasses` or `adoption_pct`
     pub piped: Piped,
@@ -289,9 +289,18 @@ struct Call {
     counted: bool,
     model: String,
     cmd: String,
+    // A cached transcript and all its replays share the parse, including empty results.
+    classified: std::sync::Arc<std::sync::OnceLock<Vec<shell::Classified>>>,
     cwd: Option<String>,
     /// Every session whose transcript holds the call: telemetry may name any of them
     sessions: Vec<String>,
+}
+
+impl Call {
+    fn segments(&self) -> &[shell::Classified] {
+        self.classified
+            .get_or_init(|| shell::classify_shell_command(&self.cmd))
+    }
 }
 
 /// When a call ended and which row says so, in the order they are trusted: the result of a
@@ -360,6 +369,7 @@ impl Calls {
             known.timed = call.timed;
             known.model = call.model;
             known.cmd = call.cmd;
+            known.classified = call.classified;
             known.cwd = call.cwd.or_else(|| known.cwd.take());
         } else if known.cwd.is_none() {
             known.cwd = call.cwd;

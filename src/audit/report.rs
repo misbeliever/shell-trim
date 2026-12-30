@@ -8,36 +8,30 @@ use crate::cli::AuditOptions;
 use crate::json::JsonParser;
 use crate::style::{self, Cell, Theme};
 
-use super::scan::{AuditCache, scan_sessions, scan_sessions_with_cache};
+use super::scan::{AuditCache, ScanSessionsResult, scan_sessions};
 use super::{AuditBucket, AuditSummary, Piped, collect_jsonl_files, parse_iso8601_utc};
 
 pub fn load_summary(since_secs: Option<u64>) -> AuditSummary {
-    let mut cache = AuditCache::default();
-    load_summary_with_cache(since_secs, &mut cache)
+    let cutoff = since_secs.map(|d| crate::telemetry::now_secs().saturating_sub(d));
+    summarize(scan_sessions(cutoff, false, None, false), Some(200))
 }
 
-pub fn load_summary_with_cache(since_secs: Option<u64>, cache: &mut AuditCache) -> AuditSummary {
-    load_summary_inner(
-        since_secs.map(|d| crate::telemetry::now_secs().saturating_sub(d)),
-        false,
-        Some(200),
-        cache,
-    )
+pub fn refresh_summary(
+    cutoff: Option<u64>,
+    cache: &mut AuditCache,
+    force: bool,
+) -> Option<AuditSummary> {
+    cache
+        .refresh(cutoff, force)
+        .map(|scan| summarize(scan, Some(200)))
 }
 
 pub fn load_summary_full(cutoff: Option<u64>, exclude_undated: bool) -> AuditSummary {
-    let mut cache = AuditCache::default();
-    load_summary_inner(cutoff, exclude_undated, None, &mut cache)
+    summarize(scan_sessions(cutoff, exclude_undated, None, false), None)
 }
 
-fn load_summary_inner(
-    cutoff: Option<u64>,
-    exclude_undated: bool,
-    sample_limit: Option<usize>,
-    cache: &mut AuditCache,
-) -> AuditSummary {
-    let (by_agent, by_model, mut samples, runner_candidates, files_scanned, now) =
-        scan_sessions_with_cache(cutoff, exclude_undated, None, cache);
+fn summarize(scan: ScanSessionsResult, sample_limit: Option<usize>) -> AuditSummary {
+    let (by_agent, by_model, mut samples, runner_candidates, files_scanned, as_of) = scan;
 
     let mut adopted = 0usize;
     let mut bypasses = 0usize;
@@ -78,19 +72,8 @@ fn load_summary_inner(
     {
         samples.drain(..samples.len() - limit);
     }
-    let recent_bypasses: Vec<String> = samples
-        .iter()
-        .rev()
-        .take(100)
-        .map(|s| {
-            let age =
-                s.ts.map(|t| format!("{:>7} ", crate::telemetry::fmt_age(t, now)))
-                    .unwrap_or_default();
-            format!("{age}[{}/{}] ({}) {}", s.agent, s.model, s.kind, s.cmd)
-        })
-        .collect();
-
     AuditSummary {
+        as_of,
         files_scanned,
         adopted,
         bypasses,
@@ -98,7 +81,6 @@ fn load_summary_inner(
         by_agent: agents,
         by_model: models,
         bypass_samples: samples,
-        recent_bypasses,
         runner_candidates,
         piped,
         git_checks,
@@ -257,6 +239,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         cutoff,
         opts.since.excludes_undated(),
         opts.agent_filter.as_deref(),
+        true,
     );
 
     let mut total = AuditBucket::default();

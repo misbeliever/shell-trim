@@ -3,8 +3,8 @@ use std::hash::Hash;
 use std::path::Path;
 
 use super::shell::{
-    Classified, classify_shell_command, explicit_trm_telemetry_cmd, from_program, is_trm,
-    piped_kind, program_name, read_command, runs_by_name,
+    Classified, explicit_trm_telemetry_cmd, from_program, is_trm, piped_kind, program_name,
+    read_command, runs_by_name,
 };
 use super::{AuditBucket, BypassSample, Call, ReadCmdKind};
 
@@ -168,7 +168,7 @@ pub(super) fn hooked_segments(calls: &[Call], events: &HookEvents) -> HashSet<(u
             *rewritten
                 .get_or_insert_with(|| crate::hook::rewrite_shell_command(&call.cmd).is_some())
         };
-        for (part, segment) in classify_shell_command(&call.cmd).iter().enumerate() {
+        for (part, segment) in call.segments().iter().enumerate() {
             // The hook leaves a pipeline alone, and a saved run logs nothing
             if segment.piped.is_some() || segment.saved {
                 continue;
@@ -235,8 +235,8 @@ pub(super) fn count_calls(
         }
         let (agent, current_ts) = (call.agent.as_str(), call.ts);
         let current_model = call.model.as_str();
-        for (part, segment) in classify_shell_command(&call.cmd).into_iter().enumerate() {
-            let (raw_kind, sub_cmd, words) = (segment.kind, segment.cmd, &segment.words);
+        for (part, segment) in call.segments().iter().enumerate() {
+            let (raw_kind, sub_cmd, words) = (segment.kind, segment.cmd.as_str(), &segment.words);
             let kind = match hooked_form(raw_kind) {
                 Some((_, promoted)) if hooked.contains(&(index, part)) => promoted,
                 _ => raw_kind,
@@ -273,7 +273,7 @@ pub(super) fn count_calls(
                 || match raw_kind {
                     ReadCmdKind::Grep => {
                         !(kind == ReadCmdKind::TrmRg
-                            && crate::hook::rewrite_shell_command(&sub_cmd)
+                            && crate::hook::rewrite_shell_command(sub_cmd)
                                 .is_some_and(|cmd| cmd.starts_with("trm grep --max")))
                     }
                     _ => segment.same,
@@ -378,7 +378,7 @@ fn record_sample(
     agent: &str,
     model: &str,
     kind: &'static str,
-    cmd: String,
+    cmd: &str,
 ) {
     samples.push(BypassSample {
         ts,

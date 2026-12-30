@@ -145,9 +145,11 @@ pub(super) fn render_loading_frame(
     lines.push(format!(
         "  {} {}",
         t.brand(&spinner.to_string()),
-        t.dim(&format!(
-            "Loading telemetry and session logs ({win_label})…"
-        ))
+        t.dim(&if tab == 5 {
+            format!("Loading recommendations ({win_label})…")
+        } else {
+            format!("Loading telemetry and session logs ({win_label})…")
+        })
     ));
     while lines.len() < rows.saturating_sub(2) {
         lines.push(String::new());
@@ -181,7 +183,7 @@ pub(super) fn render_frame(
     cols: usize,
     rows: usize,
     stats: &StatsSnapshot,
-    aud: &AuditSummary,
+    aud: Option<&AuditSummary>,
     ctx: &ContextSnapshot,
 ) -> Frame {
     if let Some(text) = too_small(cols, rows) {
@@ -322,7 +324,7 @@ fn render_kpi_header(
     w: usize,
     room: usize,
     stats: &StatsSnapshot,
-    aud: &AuditSummary,
+    aud: Option<&AuditSummary>,
     ctx: &ContextSnapshot,
 ) -> Vec<String> {
     if room >= 4
@@ -341,7 +343,7 @@ fn figure_cards(
     t: &Theme,
     w: usize,
     stats: &StatsSnapshot,
-    aud: &AuditSummary,
+    aud: Option<&AuditSummary>,
     ctx: &ContextSnapshot,
 ) -> Option<Vec<String>> {
     let card_w = w.saturating_sub(3) / 4;
@@ -364,27 +366,37 @@ fn figure_cards(
         ),
     )?;
 
-    let adopt_val = format!(
-        "{:.1}% ({}/{})",
-        aud.adoption_pct,
-        aud.adopted,
-        aud.adopted + aud.bypasses
-    );
-    let card2 = make_card(
-        t,
-        card_w,
-        "NON-PIPED ADOPTION",
-        &t.pct_color(aud.adoption_pct, &adopt_val),
-        &format!(
-            "{} {}",
-            t.bar(aud.adoption_pct, 8),
-            t.dim(&format!(
-                "{} logs, {} piped",
-                aud.files_scanned,
-                aud.piped.total()
-            ))
-        ),
-    )?;
+    let card2 = if let Some(aud) = aud {
+        let adopt_val = format!(
+            "{:.1}% ({}/{})",
+            aud.adoption_pct,
+            aud.adopted,
+            aud.adopted + aud.bypasses
+        );
+        make_card(
+            t,
+            card_w,
+            "NON-PIPED ADOPTION",
+            &t.pct_color(aud.adoption_pct, &adopt_val),
+            &format!(
+                "{} {}",
+                t.bar(aud.adoption_pct, 8),
+                t.dim(&format!(
+                    "{} logs, {} piped",
+                    aud.files_scanned,
+                    aud.piped.total()
+                ))
+            ),
+        )?
+    } else {
+        make_card(
+            t,
+            card_w,
+            "NON-PIPED ADOPTION",
+            &t.dim("Loading audit…"),
+            "",
+        )?
+    };
 
     let miss_colored = if stats.misses_count > 0 {
         t.red(&format!("{} miss", stats.misses_count))
@@ -431,20 +443,13 @@ fn compact_figures(
     t: &Theme,
     w: usize,
     stats: &StatsSnapshot,
-    aud: &AuditSummary,
+    aud: Option<&AuditSummary>,
     ctx: &ContextSnapshot,
 ) -> Vec<String> {
     let net = format!(
         "{} tok ({:.1}%)",
         style::fmt_compact_signed(stats.net_saved),
         stats.net_pct
-    );
-    let adoption = format!(
-        "{}/{} ({:.1}%) +{} piped",
-        aud.adopted,
-        aud.adopted + aud.bypasses,
-        aud.adoption_pct,
-        aud.piped.total()
     );
     let context = ctx
         .by_agent
@@ -468,7 +473,18 @@ fn compact_figures(
             t.dim("7d:"),
             t.green(&sparkline(&stats.daily_saved))
         ),
-        with_bar("Non-piped adoption:", aud.adoption_pct, &adoption),
+        if let Some(aud) = aud {
+            let adoption = format!(
+                "{}/{} ({:.1}%) +{} piped",
+                aud.adopted,
+                aud.adopted + aud.bypasses,
+                aud.adoption_pct,
+                aud.piped.total()
+            );
+            with_bar("Non-piped adoption:", aud.adoption_pct, &adoption)
+        } else {
+            t.dim("Non-piped adoption: Loading audit…")
+        },
         format!("{} {}", t.dim("TRM events:"), stats.events_count),
         format!(
             "{} {}",

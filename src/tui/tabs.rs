@@ -13,7 +13,7 @@ pub(super) fn render_overview_tab(
     bar_w: usize,
     name_w: usize,
     stats: &StatsSnapshot,
-    aud: &AuditSummary,
+    aud: Option<&AuditSummary>,
     body: &mut Vec<String>,
 ) {
     body.push(t.dim("Estimated tool-output reduction · tokens estimated from bytes"));
@@ -34,16 +34,6 @@ pub(super) fn render_overview_tab(
         }
     }
     body.push(String::new());
-    let recommendation_count = stats.recommendations.actions.len();
-    body.push(if recommendation_count == 0 {
-        t.dim("Recommendations: 0  ·  press 6 to view")
-    } else {
-        t.amber(&format!(
-            "Recommendations: {recommendation_count}  ·  press 6 to view"
-        ))
-    });
-    body.push(String::new());
-
     let mut left_col = Vec::new();
     left_col.push(t.bold("Tool output and savings by command:"));
     if stats.by_cmd.is_empty() {
@@ -88,8 +78,48 @@ pub(super) fn render_overview_tab(
         left_col.extend(style::render_table(t, headers, &table_rows));
     }
 
+    let right_col = match aud {
+        Some(audit) => adoption_column(t, w, name_w, bar_w, audit),
+        None => vec![t.dim("Loading audit…")],
+    };
+    let left_w = left_col
+        .iter()
+        .map(|l| style::visible_width(l))
+        .max()
+        .unwrap_or(0);
+    let right_w = right_col
+        .iter()
+        .map(|l| style::visible_width(l))
+        .max()
+        .unwrap_or(0);
+    if w >= 108 && left_w + right_w + 3 <= w {
+        body.extend(join_columns(&left_col, &right_col, left_w, 3));
+    } else {
+        body.extend(left_col);
+        body.push(String::new());
+        body.extend(right_col);
+    }
+}
+
+fn audit_time(audit: &AuditSummary) -> String {
+    format!(
+        "Audit at {:02}:{:02}:{:02} UTC · r to refresh",
+        audit.as_of / 3600 % 24,
+        audit.as_of / 60 % 60,
+        audit.as_of % 60
+    )
+}
+
+fn adoption_column(
+    t: &Theme,
+    w: usize,
+    name_w: usize,
+    bar_w: usize,
+    aud: &AuditSummary,
+) -> Vec<String> {
     let mut right_col = Vec::new();
     right_col.push(t.bold("Command adoption by agent/model:"));
+    right_col.push(t.dim(&audit_time(aud)));
     if aud.exact > 0 {
         right_col.push(t.dim(&format!("Exact output outside adoption: {}", aud.exact)));
     }
@@ -140,23 +170,7 @@ pub(super) fn render_overview_tab(
         }
     }
 
-    let left_w = left_col
-        .iter()
-        .map(|l| style::visible_width(l))
-        .max()
-        .unwrap_or(0);
-    let right_w = right_col
-        .iter()
-        .map(|l| style::visible_width(l))
-        .max()
-        .unwrap_or(0);
-    if w >= 108 && left_w + right_w + 3 <= w {
-        body.extend(join_columns(&left_col, &right_col, left_w, 3));
-    } else {
-        body.extend(left_col);
-        body.push(String::new());
-        body.extend(right_col);
-    }
+    right_col
 }
 
 pub(super) fn render_agents_tab(
@@ -242,19 +256,21 @@ pub(super) fn render_misses_tab(
     t: &Theme,
     w: usize,
     stats: &StatsSnapshot,
-    aud: &AuditSummary,
+    aud: Option<&AuditSummary>,
     body: &mut Vec<String>,
 ) {
     body.push(t.bold("Possible trim misses (recent retries):"));
+    let now = telemetry::now_secs();
     let unlisted = stats.unlisted_misses();
     if stats.recent_misses.is_empty() && unlisted.is_none() {
         body.push(t.green("  None detected in this window."));
     } else {
-        for m in &stats.recent_misses {
+        for (ts, text) in &stats.recent_misses {
+            let m = format!("{:>7} {text}", telemetry::fmt_age(*ts, now));
             body.push(format!(
                 "  {} {}",
                 t.dim("?"),
-                truncate_ansi(&escape_controls(m), w.saturating_sub(6))
+                truncate_ansi(&escape_controls(&m), w.saturating_sub(6))
             ));
         }
         if let Some(note) = unlisted {
@@ -262,22 +278,35 @@ pub(super) fn render_misses_tab(
         }
     }
     body.push(String::new());
-    let latest = if aud.recent_bypasses.len() < aud.bypass_samples.len() {
-        format!(", latest {}", aud.recent_bypasses.len())
-    } else {
-        String::new()
-    };
-    body.push(t.bold(&format!("Detected bypasses (from session logs{latest}):")));
-    if aud.recent_bypasses.is_empty() {
-        body.push(t.green("  No bypasses detected in this window."));
-    } else {
-        for b in &aud.recent_bypasses {
-            body.push(format!(
-                "  {} {}",
-                t.amber("!"),
-                truncate_ansi(&escape_controls(b), w.saturating_sub(6))
-            ));
+    if let Some(aud) = aud {
+        let latest = if aud.bypass_samples.len() > 100 {
+            ", latest 100".to_string()
+        } else {
+            String::new()
+        };
+        body.push(t.bold(&format!("Detected bypasses (from session logs{latest}):")));
+        body.push(t.dim(&audit_time(aud)));
+        if aud.bypass_samples.is_empty() {
+            body.push(t.green("  No bypasses detected in this window."));
+        } else {
+            for sample in aud.bypass_samples.iter().rev().take(100) {
+                let age = sample
+                    .ts
+                    .map(|ts| format!("{:>7} ", telemetry::fmt_age(ts, now)))
+                    .unwrap_or_default();
+                let b = format!(
+                    "{age}[{}/{}] ({}) {}",
+                    sample.agent, sample.model, sample.kind, sample.cmd
+                );
+                body.push(format!(
+                    "  {} {}",
+                    t.amber("!"),
+                    truncate_ansi(&escape_controls(&b), w.saturating_sub(6))
+                ));
+            }
         }
+    } else {
+        body.push(t.dim("Detected bypasses: Loading audit…"));
     }
     body.push(String::new());
     body.push(t.bold(&format!(

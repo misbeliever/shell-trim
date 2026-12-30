@@ -9,9 +9,11 @@ use crate::style::{self, Theme};
 use crate::telemetry::{self, StatsSnapshot};
 
 mod recommendations;
+mod refresh;
 mod render;
 mod tabs;
 
+use refresh::{Refresh, Workers};
 use render::{is_wide, render_frame, render_loading_frame};
 
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -46,7 +48,7 @@ impl RawTermGuard {
             .status();
 
         let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?1049h\x1b[?25l");
+        let _ = write!(out, "\x1b[?1049h\x1b[?25l\x1b[?1004h");
         let _ = out.flush();
 
         Self { saved_stty }
@@ -56,7 +58,7 @@ impl RawTermGuard {
 impl Drop for RawTermGuard {
     fn drop(&mut self) {
         let mut out = io::stdout();
-        let _ = write!(out, "\x1b[?25h\x1b[?1049l");
+        let _ = write!(out, "\x1b[?1004l\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
         if let Some(ref saved) = self.saved_stty {
             let _ = Command::new("stty").arg(saved).status();
@@ -65,6 +67,8 @@ impl Drop for RawTermGuard {
         }
     }
 }
+
+const STATS_INTERVAL: Duration = Duration::from_secs(2);
 
 pub fn run(opts: &UiOptions) -> Result<(), String> {
     let since = opts.since_label.as_deref().unwrap_or("24h");
@@ -76,6 +80,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let mut place = Place::default();
     let mut recommendation_detail = false;
     let mut paused = false;
+    let mut focused = true;
 
     // Without a terminal no key can arrive to quit it
     if opts.once || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -97,7 +102,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             cols,
             rows,
             &stats,
-            &aud,
+            Some(&aud),
             &ctx,
         );
         crate::output::write_flush(frame.text.as_bytes())?;
@@ -109,11 +114,11 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let theme = Theme::detect();
 
     let mut stats = StatsSnapshot::default();
-    let mut aud = AuditSummary::default();
+    let mut audit_result = None;
+    let mut loading_recommendations = false;
     let mut ctx = ContextSnapshot::default();
     let mut data_win_idx = win_idx;
     let mut initial_loading = true;
-    let mut ctx_loaded = false;
     let mut spinner_idx = 0usize;
     let mut last_spinner = Instant::now();
     let mut last_refresh = Instant::now();
@@ -122,63 +127,50 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let mut needs_redraw = true;
     let mut last_frame = String::new();
 
-    // Offload telemetry / session-log / context disk scans to a background worker
-    // so startup and keypresses (tab switching, scrolling, window cycling, quit) stay <1ms instant.
-    let (req_tx, req_rx) = std::sync::mpsc::channel::<(usize, bool)>();
-    let (res_tx, res_rx) =
-        std::sync::mpsc::channel::<(usize, StatsSnapshot, AuditSummary, Option<ContextSnapshot>)>();
-    let _worker = std::thread::spawn(move || {
-        let mut model_cache = telemetry::ModelTimelineCache::default();
-        let mut audit_cache = audit::AuditCache::default();
-        while let Ok(mut req) = req_rx.recv() {
-            // Coalesce rapid `w` / `r` presses so we only scan the latest requested window.
-            let mut include_ctx = req.1;
-            while let Ok(newer) = req_rx.try_recv() {
-                include_ctx |= newer.1;
-                req = newer;
-            }
-            let secs = WINDOWS[req.0].1;
-            let new_stats = telemetry::load_snapshot_with_cache(secs, &mut model_cache);
-            let new_aud = audit::load_summary_with_cache(secs, &mut audit_cache);
-            let new_ctx = if include_ctx {
-                Some(context_audit::load_snapshot())
-            } else {
-                None
-            };
-            if res_tx.send((req.0, new_stats, new_aud, new_ctx)).is_err() {
-                break;
-            }
-        }
-    });
-    let mut refresh_in_flight = req_tx.send((win_idx, true)).is_ok();
+    let mut workers = Workers::start();
+    workers.request(win_idx, tab, Refresh::Full);
     let mut action_message = String::new();
-    let mut discard_refresh = false;
 
     let mut stdin = io::stdin();
     let mut buf = [0u8; 64];
     let mut typed: Vec<u8> = Vec::new();
     let mut typed_at = Instant::now();
     let mut typed_together = 0;
+    let mut key_reported = false;
 
     while crate::sys::ending_signal().is_none() {
-        while let Ok((resp_win, new_stats, new_aud, new_ctx)) = res_rx.try_recv() {
-            refresh_in_flight = false;
-            // Context audit has no time window — always apply it even if the user switched windows.
-            if let Some(c) = new_ctx {
-                ctx = c;
-                ctx_loaded = true;
+        while let Ok((window, summary)) = workers.summaries.try_recv() {
+            if window == win_idx {
+                audit_result = Some((window, summary));
                 needs_redraw = true;
             }
-            if std::mem::take(&mut discard_refresh) {
-                continue;
+        }
+        while let Some(update) = workers.update() {
+            // Context audit has no time window — always apply it even if the user switched windows.
+            if let Some(c) = update.context {
+                ctx = c;
+                needs_redraw = true;
             }
-            if resp_win == win_idx {
+            if update.window == win_idx {
+                if update.recommended && !workers.pending() {
+                    loading_recommendations = false;
+                    needs_redraw = true;
+                }
+                // Ages on the Live and Misses tabs change without new data.
+                needs_redraw |= matches!(tab, 2 | 3);
+                let Some(mut new_stats) = update.stats else {
+                    needs_redraw |= stats.advance_chart(telemetry::now_secs());
+                    continue;
+                };
                 let selected = |stats: &StatsSnapshot, place: &Place| {
                     // The evidence changes with every call that agents make
                     let selected = stats.recommendations.actions.get(place.selected);
                     selected.map(|rec| rec.title.clone())
                 };
                 let before = selected(&stats, &place);
+                if !update.recommended && data_win_idx == update.window {
+                    new_stats.recommendations = std::mem::take(&mut stats.recommendations);
+                }
                 stats = new_stats;
                 let last = stats.recommendations.actions.len().saturating_sub(1);
                 place.selected = place.selected.min(last);
@@ -188,8 +180,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 if stats.recommendations.actions.is_empty() {
                     recommendation_detail = false;
                 }
-                aud = new_aud;
-                data_win_idx = resp_win;
+                data_win_idx = update.window;
                 if initial_loading {
                     initial_loading = false;
                     last_refresh = Instant::now();
@@ -198,24 +189,23 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
         }
 
-        if initial_loading && last_spinner.elapsed() >= Duration::from_millis(80) {
+        if focused && initial_loading && last_spinner.elapsed() >= Duration::from_millis(80) {
             spinner_idx = (spinner_idx + 1) % SPINNER.len();
             last_spinner = Instant::now();
             needs_redraw = true;
         }
 
-        if !initial_loading
+        if focused
+            && !initial_loading
             && !paused
-            && !refresh_in_flight
-            && last_refresh.elapsed() >= Duration::from_secs(2)
+            && !workers.pending()
+            && last_refresh.elapsed() >= STATS_INTERVAL
         {
-            if req_tx.send((win_idx, false)).is_ok() {
-                refresh_in_flight = true;
-            }
+            workers.request(win_idx, tab, Refresh::Tick);
             last_refresh = Instant::now();
         }
 
-        if last_size_check.elapsed() >= Duration::from_millis(300) {
+        if focused && last_size_check.elapsed() >= Duration::from_millis(300) {
             let cur_size = term_size();
             last_size_check = Instant::now();
             if cur_size != last_size {
@@ -224,9 +214,9 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
         }
 
-        if needs_redraw {
+        if focused && needs_redraw {
             let (cols, rows) = last_size;
-            let mut frame = if initial_loading {
+            let mut frame = if initial_loading || tab == 5 && loading_recommendations {
                 render_loading_frame(
                     &theme,
                     tab,
@@ -249,7 +239,10 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                     cols,
                     rows,
                     &stats,
-                    &aud,
+                    audit_result
+                        .as_ref()
+                        .filter(|(w, _)| *w == data_win_idx)
+                        .map(|(_, summary)| summary),
                     &ctx,
                 );
                 // Further would only have to be scrolled back unseen
@@ -257,6 +250,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 frame.text
             };
             if !initial_loading
+                && !loading_recommendations
                 && tab == 5
                 && !action_message.is_empty()
                 && let Some((body, _)) = frame.trim_end_matches('\n').rsplit_once('\n')
@@ -303,14 +297,22 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                     if typed_at.elapsed() >= ESC_WAIT {
                         typed.clear();
                     }
-                    let wait = if initial_loading || refresh_in_flight || !typed.is_empty() {
-                        Duration::from_millis(16)
-                    } else {
-                        Duration::from_millis(50)
-                    };
-                    std::thread::sleep(wait);
+                    let wait =
+                        if !typed.is_empty() || focused && (initial_loading || workers.pending()) {
+                            Duration::from_millis(16)
+                        } else if focused {
+                            Duration::from_millis(300)
+                        } else {
+                            Duration::from_secs(1)
+                        };
+                    // Input was reported, but there was none: do not ask again at once
+                    if key_reported {
+                        std::thread::sleep(wait.min(Duration::from_millis(50)));
+                    }
+                    key_reported = crate::sys::wait_for_key(wait);
                 }
                 Ok(n) => {
+                    key_reported = false;
                     typed.extend_from_slice(&buf[..n]);
                     typed_at = Instant::now();
                     typed_together = n;
@@ -328,6 +330,21 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         if matches!(slice, b"q" | b"Q" | b"\x1b") {
             break;
         }
+        // Terminals supporting focus reports send these on tab/window changes.
+        // Never undo a manual pause, or treat a focus report as a user action.
+        if matches!(slice, b"\x1b[O" | b"\x1b[I") {
+            let returning = !focused && slice == b"\x1b[I";
+            focused = slice == b"\x1b[I";
+            if returning {
+                needs_redraw = true;
+                if !paused && !initial_loading {
+                    workers.request(win_idx, tab, Refresh::Resume);
+                    loading_recommendations = tab == 5;
+                    last_refresh = Instant::now();
+                }
+            }
+            continue;
+        }
         if !action_message.is_empty() {
             action_message.clear();
             needs_redraw = true;
@@ -339,6 +356,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         } else {
             0
         };
+        let previous_tab = tab;
         match slice {
             b"1" => {
                 tab = 0;
@@ -398,6 +416,11 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 needs_redraw = true;
             }
             b"\r" | b"\n" if tab == 5 => {
+                if loading_recommendations {
+                    action_message = "Press the key again to apply.".into();
+                    needs_redraw = true;
+                    continue;
+                }
                 if (wide || recommendation_detail)
                     && let Some(action) = stats
                         .recommendations
@@ -407,6 +430,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                 {
                     if matches!(action, telemetry::RecommendationAction::InspectMisses) {
                         tab = 2;
+                        workers.request(win_idx, tab, Refresh::Tab);
                         place.scroll = 0;
                         needs_redraw = true;
                         continue;
@@ -432,13 +456,8 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                         Err(error) => error.chars().filter(|c| !c.is_control()).collect(),
                     };
                     if refresh {
-                        // Ignore an in-flight snapshot built before the config was checked.
-                        discard_refresh = refresh_in_flight;
-                        stats = telemetry::load_snapshot(WINDOWS[win_idx].1);
-                        data_win_idx = win_idx;
-                        place.selected = place
-                            .selected
-                            .min(stats.recommendations.actions.len().saturating_sub(1));
+                        workers.request(win_idx, tab, Refresh::Applied);
+                        loading_recommendations = true;
                         recommendation_detail = false;
                         place.scroll = 0;
                     }
@@ -463,25 +482,32 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
             b"p" | b"P" => {
                 paused = !paused;
+                if !paused && focused && !initial_loading {
+                    workers.request(win_idx, tab, Refresh::Resume);
+                    loading_recommendations = tab == 5;
+                    last_refresh = Instant::now();
+                }
                 needs_redraw = true;
             }
             b"w" | b"W" => {
                 win_idx = (win_idx + 1) % WINDOWS.len();
                 place.scroll = 0;
-                if req_tx.send((win_idx, !ctx_loaded)).is_ok() {
-                    refresh_in_flight = true;
-                }
+                workers.request(win_idx, tab, Refresh::Window);
+                loading_recommendations = tab == 5;
                 last_refresh = Instant::now();
                 needs_redraw = true;
             }
             b"r" | b"R" => {
-                if req_tx.send((win_idx, true)).is_ok() {
-                    refresh_in_flight = true;
-                }
+                workers.request(win_idx, tab, Refresh::Full);
+                loading_recommendations = tab == 5;
                 last_refresh = Instant::now();
                 needs_redraw = true;
             }
             _ => {}
+        }
+        if tab != previous_tab {
+            loading_recommendations = tab == 5;
+            workers.request(win_idx, tab, Refresh::Tab);
         }
     }
 
@@ -546,6 +572,9 @@ impl Place {
 }
 
 fn term_size() -> (usize, usize) {
+    if let Some(size) = crate::sys::terminal_size() {
+        return size;
+    }
     if let Ok(out) = Command::new("stty")
         .arg("size")
         .stdin(Stdio::inherit())
@@ -619,6 +648,39 @@ mod tests {
     }
 
     #[test]
+    fn pending_audit_shows_usable_stats_without_claiming_zero_adoption() {
+        let mut stats = StatsSnapshot::default();
+        stats.events_count = 57;
+        for (color, width) in [(true, 150), (false, 80)] {
+            for tab in [0, 2] {
+                let frame = render_frame(
+                    &Theme { color },
+                    tab,
+                    "24h",
+                    None,
+                    0,
+                    0,
+                    false,
+                    false,
+                    width,
+                    36,
+                    &stats,
+                    None,
+                    &ContextSnapshot::default(),
+                )
+                .text;
+                assert!(
+                    frame.contains("Loading audit…") && frame.contains("57"),
+                    "{frame}"
+                );
+                for misleading in ["0/0", "No bypasses detected", "No agent session logs"] {
+                    assert!(!frame.contains(misleading), "{frame}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_misses_tab_does_not_call_older_misses_none() {
         for (misses_count, expected) in [
             (0, "None detected in this window."),
@@ -638,7 +700,7 @@ mod tests {
                 120,
                 40,
                 &stats,
-                &AuditSummary::default(),
+                Some(&AuditSummary::default()),
                 &ContextSnapshot::default(),
             )
             .text;
@@ -653,7 +715,7 @@ mod tests {
         let now = telemetry::now_secs();
         let mut stats = StatsSnapshot::default();
         stats.misses_count = 1;
-        stats.recent_misses = vec![evil()];
+        stats.recent_misses = vec![(now, evil())];
         stats.recent_events = vec![(now, evil(), evil(), evil(), 4, 3)];
         stats.large_passthroughs.push(telemetry::LargePassthrough {
             ts: now,
@@ -670,7 +732,13 @@ mod tests {
         }
         let aud = AuditSummary {
             by_model: vec![(evil(), 1, 2, 50.0)],
-            recent_bypasses: vec![evil()],
+            bypass_samples: vec![audit::BypassSample {
+                ts: None,
+                agent: evil(),
+                model: evil(),
+                kind: "rg",
+                cmd: evil(),
+            }],
             ..AuditSummary::default()
         };
         let ctx = ContextSnapshot {
@@ -696,7 +764,7 @@ mod tests {
                     cols,
                     80,
                     &stats,
-                    &aud,
+                    Some(&aud),
                     &ctx,
                 )
                 .text;
@@ -739,7 +807,7 @@ mod tests {
                 cols,
                 40,
                 &StatsSnapshot::default(),
-                &aud,
+                Some(&aud),
                 &ContextSnapshot::default(),
             )
             .text;
@@ -774,7 +842,7 @@ mod tests {
             120,
             40,
             &StatsSnapshot::default(),
-            &AuditSummary::default(),
+            Some(&AuditSummary::default()),
             &ContextSnapshot::default(),
         )
         .text;
@@ -807,7 +875,7 @@ mod tests {
             120,
             30,
             &stats,
-            &aud,
+            Some(&aud),
             &ctx,
         )
         .text;
@@ -818,7 +886,19 @@ mod tests {
         assert!(overview.contains("→7d…"));
 
         let context = render_frame(
-            &t, 4, "24h", None, 0, 0, false, true, 120, 30, &stats, &aud, &ctx,
+            &t,
+            4,
+            "24h",
+            None,
+            0,
+            0,
+            false,
+            true,
+            120,
+            30,
+            &stats,
+            Some(&aud),
+            &ctx,
         )
         .text;
         assert!(context.contains("[PAUSED]"));
@@ -833,7 +913,19 @@ mod tests {
             ..ctx
         };
         let narrow = render_frame(
-            &t, 4, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &wide_ctx,
+            &t,
+            4,
+            "24h",
+            None,
+            0,
+            0,
+            false,
+            false,
+            60,
+            20,
+            &stats,
+            Some(&aud),
+            &wide_ctx,
         )
         .text;
         let narrow_lines: Vec<&str> = narrow.lines().collect();
@@ -859,7 +951,19 @@ mod tests {
         let (c40, r20) = parse_stty_size(b"20 40\n").unwrap();
         assert_eq!((c40, r20), (40, 20));
         let tiny = render_frame(
-            &t, 4, "24h", None, 0, 0, false, false, c40, r20, &stats, &aud, &wide_ctx,
+            &t,
+            4,
+            "24h",
+            None,
+            0,
+            0,
+            false,
+            false,
+            c40,
+            r20,
+            &stats,
+            Some(&aud),
+            &wide_ctx,
         )
         .text;
         for (idx, line) in tiny.lines().enumerate() {
@@ -892,13 +996,37 @@ mod tests {
         let ctx = ContextSnapshot::default();
 
         let overview = render_frame(
-            &t, 0, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,
+            &t,
+            0,
+            "24h",
+            None,
+            0,
+            0,
+            false,
+            false,
+            60,
+            20,
+            &stats,
+            Some(&aud),
+            &ctx,
         )
         .text;
-        assert!(overview.contains("Recommendations: 1"), "got: {overview}");
+        assert!(!overview.contains("Recommendations:"), "got: {overview}");
 
         let list = render_frame(
-            &t, 5, "24h", None, 0, 0, false, false, 60, 20, &stats, &aud, &ctx,
+            &t,
+            5,
+            "24h",
+            None,
+            0,
+            0,
+            false,
+            false,
+            60,
+            20,
+            &stats,
+            Some(&aud),
+            &ctx,
         )
         .text;
         assert!(list.contains("Inspect YAML trim misses"), "got: {list}");
@@ -912,7 +1040,19 @@ mod tests {
         }
 
         let detail = render_frame(
-            &t, 5, "24h", None, 0, 0, true, false, 60, 20, &stats, &aud, &ctx,
+            &t,
+            5,
+            "24h",
+            None,
+            0,
+            0,
+            true,
+            false,
+            60,
+            20,
+            &stats,
+            Some(&aud),
+            &ctx,
         )
         .text;
         assert!(
@@ -931,7 +1071,19 @@ mod tests {
         }
 
         let wide = render_frame(
-            &t, 5, "24h", None, 0, 0, false, false, 140, 30, &stats, &aud, &ctx,
+            &t,
+            5,
+            "24h",
+            None,
+            0,
+            0,
+            false,
+            false,
+            140,
+            30,
+            &stats,
+            Some(&aud),
+            &ctx,
         )
         .text;
         assert!(wide.contains("1 of 5 trimmed YAML reads"), "got: {wide}");
@@ -973,7 +1125,7 @@ mod tests {
             120,
             14,
             &stats,
-            &AuditSummary::default(),
+            Some(&AuditSummary::default()),
             &ContextSnapshot::default(),
         )
         .text;
@@ -1023,7 +1175,7 @@ mod tests {
                     cols,
                     rows,
                     stats,
-                    &AuditSummary::default(),
+                    Some(&AuditSummary::default()),
                     &ContextSnapshot::default(),
                 );
                 place.scroll = place.scroll.min(frame.max_scroll);
@@ -1084,7 +1236,7 @@ mod tests {
         stats.by_agent = [bucket("codex"), bucket("漢字漢字漢字漢字漢字漢字漢字漢字")].into();
         stats.by_cmd = [bucket("read")].into();
         stats.misses_count = 40;
-        stats.recent_misses = vec!["漢字 🚀 ".repeat(30); 40];
+        stats.recent_misses = vec![(0, "漢字 🚀 ".repeat(30)); 40];
         stats.recent_events = vec![
             (
                 0,
@@ -1096,7 +1248,7 @@ mod tests {
             );
             60
         ];
-        stats.daily_saved = vec![1, 2, 3, 4, 5, 6, 7];
+        stats.daily_saved = [1, 2, 3, 4, 5, 6, 7];
         for cols in (1..=26)
             .chain((30..=170).step_by(9))
             .chain([79, 80, 81, 92, 93, 109])
@@ -1118,7 +1270,7 @@ mod tests {
                         cols,
                         rows,
                         &stats,
-                        &AuditSummary::default(),
+                        Some(&AuditSummary::default()),
                         &ContextSnapshot::default(),
                     )
                     .text;
@@ -1171,7 +1323,7 @@ mod tests {
         stats.events_count = 506;
         stats.misses_count = 73;
         stats.wasted_tokens = 1_300_000;
-        stats.daily_saved = vec![1, 2, 3, 4, 5, 6, 7];
+        stats.daily_saved = [1, 2, 3, 4, 5, 6, 7];
         let mut aud = AuditSummary {
             files_scanned: 1,
             adopted: 1200,
@@ -1200,7 +1352,7 @@ mod tests {
                 cols,
                 24,
                 &stats,
-                &aud,
+                Some(&aud),
                 &ctx,
             )
             .text;

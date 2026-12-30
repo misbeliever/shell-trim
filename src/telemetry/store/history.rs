@@ -113,7 +113,7 @@ pub(in crate::telemetry) struct History {
 }
 
 /// `None` when `TRM_LOG_PATH` names one log: it stays the single file it was named as.
-fn history_dir() -> Option<PathBuf> {
+pub(super) fn history_dir() -> Option<PathBuf> {
     fallback_log_path()?;
     Some(primary_log_path().parent()?.join("history"))
 }

@@ -158,6 +158,7 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     let mut ui = Ui::start(&home, 80, 24, false);
     ui.frame_with("Est. net reduction");
     assert!(ui.printed().contains("\u{1b}[1;30;48;5;208m"));
+    assert!(ui.printed().contains("\x1b[?1004h"));
     ui.press(b"4");
     // One heading, then the newest first
     let live = ui.frame_with("1-16/61");
@@ -175,6 +176,19 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     ui.press(b"[A");
     ui.frame_with("35-50/61");
 
+    // A hidden dashboard leaves new records alone, then catches up on focus.
+    ui.press(b"\x1b[O");
+    thread::sleep(Duration::from_millis(100));
+    let before = ui.printed();
+    OpenOptions::new().create(true).append(true).open(logs.join("events.jsonl")).unwrap()
+        .write_all(format!(r#"{{"ts":{now},"cmd":"read","path":"/focus.rs","lang":"rust","req_mode":"auto","eff_mode":"outline","raw_bytes":400,"out_bytes":100,"raw_tokens":100,"out_tokens":25,"total_lines":300}}
+"#).as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(2300));
+    assert_eq!(ui.printed().len(), before.len());
+    ui.press(b"\x1b[I");
+    ui.frame_with("/62");
+    ui.press(b"p\x1b[O\x1b[I");
+    ui.frame_with("[PAUSED]");
     assert_ne!(modes(&ui.terminal), ui.before);
     // SAFETY: the child has not been waited for, so its id is still its own.
     unsafe { kill(ui.child.id() as i32, 15) };
@@ -187,10 +201,37 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
         thread::sleep(Duration::from_millis(10));
     }
 
-    let mut plain = Ui::start(&home, 80, 24, true);
-    plain.frame_with("Est. net reduction");
+    assert!(ui.printed().contains("\x1b[?1004l"));
+
+    let mut plain = Ui::start(&home, 160, 36, true);
+    let initial = plain.frame_with("Non-piped adoption: 0/0");
+    assert!(!initial.contains("Recommendations:"));
     plain.press(b"4");
     plain.frame_with("[4 Live]");
+
+    // An audit on entering Overview, Misses, returning to the terminal or
+    // pressing r must notice new session data even without a telemetry write.
+    let sessions = home.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let mut log = fs::File::create(sessions.join("events.jsonl")).unwrap();
+    let command = r#"{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"trm git status\"}"}"#;
+    for (count, key) in [
+        (1, b"1".as_slice()),
+        (2, b"3"),
+        (3, b"\x1b[O\x1b[I"),
+        (4, b"r"),
+    ] {
+        writeln!(log, "{command}").unwrap();
+        plain.press(key);
+        plain.frame_with(&format!("Non-piped adoption: {count}/{count}"));
+    }
+    fs::write(
+        home.join(".codex/config.toml"),
+        "[mcp_servers.changed_server]\ncommand = 'tool'\n",
+    )
+    .unwrap();
+    plain.press(b"5");
+    plain.frame_with("changed_server");
     let printed = plain.printed();
     assert!(!printed.contains("\u{1b}[1;") && !printed.contains("\u{1b}[0m"));
     plain.press(b"\x1b");

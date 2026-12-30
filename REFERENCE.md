@@ -217,7 +217,11 @@ trm find . -name "*.swift"
 
 ### Terminal dashboard
 
-Run `trm ui` or `trm top` for a dashboard that refreshes every two seconds. Without a terminal it prints one frame and exits. It needs a screen of at least 20x6, and shows its figures without cards where they would not fit and with `NO_COLOR`.
+Run `trm ui` or `trm top` for the dashboard. Without a terminal it prints one frame and exits. It needs a screen of at least 20x6, and shows its figures without cards where they would not fit and with `NO_COLOR`.
+
+The dashboard checks live statistics every two seconds. At startup you can use the dashboard while the session audit loads. The audit time is shown in UTC. Changing the time window refreshes adoption and bypasses. Returning to Overview or Misses checks for changes, and opening Context rescans its sources. Recommendations load on tab 6. Press `r` to refresh the dashboard immediately, including recommendations if you are viewing them.
+
+In terminals that report focus changes, automatic updates stop when you switch away. Returning checks live statistics, the audit, Context and the current tab. A manual pause with `p` lasts until you press `p` again. The single-frame `--once` command waits for the audit. Use `trm audit` for Codex output and truncation counts.
 
 - **KPI Header Cards**: Net saved + net savings of the last seven days, whatever the window, Adoption %, Health (misses/waste), and Turn-0 Tax
 - **`[1] Overview`**: 2-column wide layout with Command breakdown & Agent/Model adoption

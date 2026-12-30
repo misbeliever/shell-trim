@@ -126,7 +126,8 @@ pub struct StatsSnapshot {
     pub wasted_tokens: usize,
     pub misses_count: usize,
     pub drilldowns: usize,
-    pub daily_saved: Vec<usize>, // last 7 days net tokens saved (oldest -> newest)
+    pub daily_saved: [usize; 7], // last 7 days net tokens saved (oldest -> newest)
+    pub(super) daily: DailySaved,
     pub by_cmd: BTreeMap<String, Bucket>,
     pub by_mode: BTreeMap<String, Bucket>,
     pub by_agent: BTreeMap<String, Bucket>,
@@ -135,11 +136,17 @@ pub struct StatsSnapshot {
     pub recommendations: RecommendationReport,
     pub misses: Vec<TrimMiss>,
     pub large_passthroughs: Vec<LargePassthrough>,
-    pub recent_misses: Vec<String>,
+    pub recent_misses: Vec<(u64, String)>,
     pub recent_events: Vec<(u64, String, String, String, usize, usize)>, // ts, agent, cmd, path, raw_tok, out_tok
 }
 
 impl StatsSnapshot {
+    /// Advance the chart without reloading and tallying seven days of events.
+    pub(crate) fn advance_chart(&mut self, now: u64) -> bool {
+        let bars = self.daily.bars(now);
+        std::mem::replace(&mut self.daily_saved, bars) != bars
+    }
+
     /// For misses that only the totals of older days still count.
     pub fn unlisted_misses(&self) -> Option<String> {
         let n = self.misses_count.saturating_sub(self.misses.len());
@@ -386,7 +393,7 @@ const LOOKBACK_DAYS: u64 = 7;
 
 /// Save the totals of each finished day before `recent` that has none, or that got late
 /// records since.
-fn summarize_days(recent: u64, now: u64, window: u64, model_cache: &mut ModelTimelineCache) {
+fn summarize_days(recent: u64, window: u64, model_cache: &mut ModelTimelineCache) {
     for day in days() {
         if day.number >= recent || day.records.is_none() || day.summarized {
             continue;
@@ -403,7 +410,7 @@ fn summarize_days(recent: u64, now: u64, window: u64, model_cache: &mut ModelTim
         events.append(&mut next);
         // Sessions are deleted sooner than totals: name their models now
         enrich_models_from_sessions(&mut events, model_cache);
-        let rows = tally(&events, owned, now, window, &mut StatsSnapshot::default());
+        let rows = tally(&events, owned, window, &mut StatsSnapshot::default());
         if !write_totals(&day, &rows) {
             return; // read-only here, as in a sandbox
         }
@@ -415,7 +422,6 @@ fn summarize_days(recent: u64, now: u64, window: u64, model_cache: &mut ModelTim
 fn tally(
     events: &[Event],
     owned: usize,
-    now: u64,
     reread_window_secs: u64,
     snap: &mut StatsSnapshot,
 ) -> Rows {
@@ -568,12 +574,14 @@ fn tally(
             delta_secs: delta,
             wasted_tokens: e.out_tokens,
         });
-        snap.recent_misses.push(format!(
-            "{:>7} [{who}] {} ({} -> {followup_mode} in {delta}s, -{} tok)",
-            fmt_age(e.ts, now),
-            short_path(&e.path),
-            e.eff_mode,
-            e.out_tokens
+        snap.recent_misses.push((
+            e.ts,
+            format!(
+                "[{who}] {} ({} -> {followup_mode} in {delta}s, -{} tok)",
+                short_path(&e.path),
+                e.eff_mode,
+                e.out_tokens
+            ),
         ));
     }
 
@@ -589,19 +597,23 @@ fn tally(
 
 /// The tokens saved on each of the last 7 days, oldest first. A call can cost more than it
 /// saves, and a trimmed run that was repeated in full is wasted: both count against their day.
-#[derive(Default)]
-struct DailySaved([isize; 7]);
+#[derive(Debug, Default, Clone)]
+pub(super) struct DailySaved(Vec<(u64, isize)>);
 
 impl DailySaved {
-    fn add(&mut self, now: u64, ts: u64, raw_tokens: usize, out_tokens: usize) {
-        let days_ago = (now.saturating_sub(ts) / DAY_SECS) as usize;
-        if days_ago < 7 {
-            self.0[6 - days_ago] += raw_tokens as isize - out_tokens as isize;
-        }
+    fn add(&mut self, ts: u64, raw_tokens: usize, out_tokens: usize) {
+        self.0.push((ts, raw_tokens as isize - out_tokens as isize));
     }
 
-    fn bars(self) -> Vec<usize> {
-        self.0.map(|saved| saved.max(0) as usize).to_vec()
+    fn bars(&self, now: u64) -> [usize; 7] {
+        let mut totals = [0isize; 7];
+        for &(ts, net) in &self.0 {
+            let days_ago = now.saturating_sub(ts) / DAY_SECS;
+            if days_ago < 7 {
+                totals[6 - days_ago as usize] += net;
+            }
+        }
+        totals.map(|saved| saved.max(0) as usize)
     }
 }
 
@@ -694,7 +706,7 @@ fn compute_stats_with_cache(
     let today = now / DAY_SECS;
     let recent = today.saturating_sub(keep.map_or(RECENT_DAYS, |days| days.min(RECENT_DAYS)));
     maintain_logs(Wait::UntilFree);
-    summarize_days(recent, now, usual_window, model_cache);
+    summarize_days(recent, usual_window, model_cache);
     if let Some(days) = keep {
         expire_records(today.saturating_sub(days));
     }
@@ -736,7 +748,7 @@ fn compute_stats_with_cache(
         session_starts,
         ..StatsSnapshot::default()
     };
-    let mut rows = tally(&events, events.len(), now, reread_window_secs, &mut snap);
+    let mut rows = tally(&events, events.len(), reread_window_secs, &mut snap);
     for (_, totals) in history.totals {
         for (group, counts) in totals {
             if wanted(&group.agent, &group.model_key) {
@@ -806,27 +818,36 @@ fn compute_stats_with_cache(
 
 pub fn load_snapshot(since_secs: Option<u64>) -> StatsSnapshot {
     let mut cache = ModelTimelineCache::default();
-    load_snapshot_with_cache(since_secs, &mut cache)
+    load_snapshot_with_cache(since_secs, &mut cache, false).0
 }
 
 pub fn load_snapshot_with_cache(
     since_secs: Option<u64>,
     model_cache: &mut ModelTimelineCache,
-) -> StatsSnapshot {
+    recommend: bool,
+) -> (StatsSnapshot, u64) {
     let now = now_secs();
     let cutoff = since_secs.map(|d| now.saturating_sub(d));
     let window = crate::config::Config::load().reread_window_secs;
-    let load = compute_stats_with_cache(cutoff, None, None, window, true, false, model_cache);
+    let load = compute_stats_with_cache(cutoff, None, None, window, recommend, false, model_cache);
+    // Also periodically pick up changed model timelines and checkout preferences.
+    let mut expires = (now + 60).min((now / DAY_SECS + 1) * DAY_SECS);
     let mut snap = match load {
-        StatsLoad::Ready { snap, .. } => *snap,
+        StatsLoad::Ready { snap, events, .. } => {
+            if let (Some(first), Some(window)) = (events.first(), since_secs) {
+                expires = expires.min(first.ts.saturating_add(window).saturating_add(1));
+            }
+            *snap
+        }
         _ => StatsSnapshot::default(),
     };
-    snap.daily_saved = saved_by_day(now, window);
-    snap
+    snap.daily = saved_by_day(now, window);
+    snap.advance_chart(now);
+    (snap, expires)
 }
 
 /// The net tokens saved on each of the last 7 days, oldest first, whatever window is shown.
-fn saved_by_day(now: u64, reread_window_secs: u64) -> Vec<usize> {
+fn saved_by_day(now: u64, reread_window_secs: u64) -> DailySaved {
     let history = read_history(Query {
         cutoff: Some(now.saturating_sub(7 * DAY_SECS)),
         detail_from: 0,
@@ -842,22 +863,22 @@ fn saved_by_day(now: u64, reread_window_secs: u64) -> Vec<usize> {
     events.sort_by_key(|event| event.ts);
     let mut daily = DailySaved::default();
     for event in &events {
-        daily.add(now, event.ts, event.raw_tokens, event.out_tokens);
+        daily.add(event.ts, event.raw_tokens, event.out_tokens);
     }
     let mut retries = StatsSnapshot::default();
-    tally(&events, events.len(), now, reread_window_secs, &mut retries);
+    tally(&events, events.len(), reread_window_secs, &mut retries);
     for miss in &retries.misses {
-        daily.add(now, miss.ts, 0, miss.wasted_tokens);
+        daily.add(miss.ts, 0, miss.wasted_tokens);
     }
     for (day, totals) in history.totals {
         // Of a day known only as a whole: it goes where most of it lies
         let noon = day * DAY_SECS + DAY_SECS / 2;
         for counts in totals.values() {
             let spent = counts.out_tokens + counts.wasted_tokens;
-            daily.add(now, noon, counts.raw_tokens, spent);
+            daily.add(noon, counts.raw_tokens, spent);
         }
     }
-    daily.bars()
+    daily
 }
 
 pub fn load_report_stats(cutoff: Option<u64>) -> (StatsSnapshot, Vec<Event>) {
@@ -1623,8 +1644,10 @@ mod daily_tests {
             (0, 500, 100),
             (0, 10, 30),
         ] {
-            daily.add(now, now - days * DAY_SECS, raw, out);
+            daily.add(now - days * DAY_SECS, raw, out);
         }
-        assert_eq!(daily.bars(), [70, 0, 0, 0, 0, 0, 380]);
+        assert_eq!(daily.bars(now), [70, 0, 0, 0, 0, 0, 380]);
+        assert_eq!(daily.bars(now + DAY_SECS - 1), daily.bars(now));
+        assert_eq!(daily.bars(now + DAY_SECS), [0, 0, 0, 0, 0, 380, 0]);
     }
 }

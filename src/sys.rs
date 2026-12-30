@@ -161,6 +161,32 @@ pub(crate) fn readable(
     first: usize,
     wait: std::time::Duration,
 ) -> std::io::Result<Option<usize>> {
+    poll_readable(
+        pipes
+            .each_ref()
+            .map(|p| p.as_ref().map_or(-1, AsRawFd::as_raw_fd)),
+        first,
+        wait,
+    )
+}
+
+/// Let a key wake the dashboard immediately, even when refreshes are suspended. True when
+/// input is reported: a closed terminal, and `/dev/tty` on macOS, report it without a key.
+pub(crate) fn wait_for_key(wait: std::time::Duration) -> bool {
+    #[cfg(unix)]
+    if let Ok(ready) = poll_readable([0, -1], 0, wait) {
+        return ready.is_some();
+    }
+    std::thread::sleep(wait.min(std::time::Duration::from_millis(50)));
+    false
+}
+
+#[cfg(unix)]
+fn poll_readable(
+    descriptors: [i32; 2],
+    first: usize,
+    wait: std::time::Duration,
+) -> std::io::Result<Option<usize>> {
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -176,21 +202,51 @@ pub(crate) fn readable(
     }
     const POLLIN: i16 = 1;
     // A negative descriptor is left out
-    let mut fds = pipes.each_ref().map(|pipe| PollFd {
-        fd: pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+    let mut fds = descriptors.map(|fd| PollFd {
+        fd,
         events: POLLIN,
         revents: 0,
     });
-    // SAFETY: the array holds two entries, and the borrowed files keep the descriptors open.
+    // SAFETY: the array holds two entries. Invalid descriptors are reported by poll.
     while unsafe { poll(fds.as_mut_ptr(), 2, wait.as_millis() as i32) } < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error);
         }
+        if ending_signal().is_some() {
+            return Ok(None);
+        }
     }
     Ok([first, 1 - first]
         .into_iter()
         .find(|&stream| fds[stream].revents != 0))
+}
+
+/// Read the terminal size without launching stty for each resize check.
+pub(crate) fn terminal_size() -> Option<(usize, usize)> {
+    #[cfg(any(
+        target_vendor = "apple",
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
+    ))]
+    {
+        unsafe extern "C" {
+            fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+        }
+        let tiocgwinsz = if cfg!(target_vendor = "apple") {
+            0x40087468
+        } else {
+            0x5413
+        };
+        let mut size = [0u16; 4];
+        // SAFETY: winsize is four unsigned shorts (rows, cols, xpixel, ypixel).
+        if unsafe { ioctl(0, tiocgwinsz, size.as_mut_ptr()) } == 0 && size[0] != 0 && size[1] != 0 {
+            return Some((size[1] as usize, size[0] as usize));
+        }
+    }
+    None
 }
 
 /// The stop signal that was only noted, or 0.
