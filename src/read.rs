@@ -1221,6 +1221,13 @@ fn run_symbol_read(
         let slice = &all_lines[s_idx..e_idx];
         rows.extend(format_raw(slice, start, opts.line_numbers));
     }
+    for name in queries.iter().filter(|name| !missing.contains(name)) {
+        if let Some(lines) = outline::declared_elsewhere(&clean_lines, lang, name, &ranges) {
+            rows.push(Row::footer(format!(
+                "[trm: '{name}' is also declared on {lines}]"
+            )));
+        }
+    }
     for m in missing {
         let sugg = outline::suggest_symbols(&clean_lines, lang, m, 2);
         let found = outline::lines_with(&clean_lines, m);

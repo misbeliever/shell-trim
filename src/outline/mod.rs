@@ -492,24 +492,150 @@ fn pointer_name(decl: &str) -> Option<&str> {
 /// `, but it is on lines 3 and 17` for a name that no declaration has: a constant or a
 /// local variable, say.
 pub fn lines_with(lines: &[&str], name: &str) -> String {
-    const SHOWN: usize = 5;
-    let found: Vec<String> = (1..)
+    let found = (1..)
         .zip(lines)
         .filter(|(_, line)| has_word_match(line, name))
-        .map(|(number, _)| number.to_string())
-        .collect();
+        .map(|(number, _)| number);
+    match line_list(&found.collect::<Vec<_>>()) {
+        None => String::new(),
+        Some(found) => format!(", but it is on {found}"),
+    }
+}
+
+/// `line 4` or `lines 4, 9, 12`, with no more than five of them.
+fn line_list(found: &[usize]) -> Option<String> {
+    const SHOWN: usize = 5;
+    let numbers: Vec<String> = found.iter().take(SHOWN).map(usize::to_string).collect();
     let more = match found.len().saturating_sub(SHOWN) {
         0 => String::new(),
         more => format!(" (+{more} more)"),
     };
-    match found.len() {
-        0 => String::new(),
-        1 => format!(", but it is on line {}", found[0]),
-        count => format!(
-            ", but it is on lines {}{more}",
-            found[..count.min(SHOWN)].join(", ")
-        ),
+    let lines = if found.len() == 1 { "line" } else { "lines" };
+    (!found.is_empty()).then(|| format!("{lines} {}{more}", numbers.join(", ")))
+}
+
+/// The lines outside `shown` where a word such as `let` or `fn` declares `name` too: a plain
+/// variable has no outline entry, and neither has what most functions hold.
+pub fn declared_elsewhere(
+    lines: &[&str],
+    lang: Language,
+    name: &str,
+    shown: &[(usize, usize)],
+) -> Option<String> {
+    use Language::{Go, JavaScript, Kotlin, Rust, Swift, TypeScript};
+    if !matches!(lang, Go | JavaScript | Kotlin | Rust | Swift | TypeScript) {
+        return None;
     }
+    let declares = |number: usize, line: &str| {
+        let hidden = !shown
+            .iter()
+            .any(|&(from, to)| (from..=to).contains(&number));
+        hidden && (line.match_indices(name)).any(|(at, _)| is_declared_at(line, at, name, lang))
+    };
+    // Most names are declared once: then nothing has to be read as code
+    let last = (1..)
+        .zip(lines)
+        .filter(|&(number, line)| declares(number, line))
+        .last()?
+        .0;
+    let mut scanner = Scanner::new(lang);
+    let mut found = Vec::new();
+    for (number, line) in (1..=last).zip(lines) {
+        let mut declared = false;
+        scanner.line(line, |kind, part| {
+            declared |= kind == Kind::Code
+                && (line.match_indices(name))
+                    .any(|(at, _)| part.contains(&at) && is_declared_at(line, at, name, lang));
+        });
+        if declared && declares(number, line) {
+            found.push(number);
+        }
+    }
+    line_list(&found)
+}
+
+/// Whether the word before the `name` at this byte declares it, as in `let mut size`.
+fn is_declared_at(line: &str, at: usize, name: &str, lang: Language) -> bool {
+    const DECLARES: [&str; 17] = [
+        "actor",
+        "class",
+        "const",
+        "enum",
+        "fn",
+        "fun",
+        "func",
+        "function",
+        "interface",
+        "let",
+        "namespace",
+        "protocol",
+        "static",
+        "struct",
+        "trait",
+        "val",
+        "var",
+    ];
+    let in_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let before = line[..at].trim_end();
+    let after = &line[at + name.len()..];
+    if after.starts_with(in_name) || line[..at].ends_with(in_name) {
+        return false;
+    }
+    // Go's `size := 2`. With more names before the `:=`, some can be older ones.
+    if lang == Language::Go && after.trim_start().starts_with(":=") {
+        let word = &before[before.trim_end_matches(in_name).len()..];
+        return before.is_empty()
+            || before.ends_with(['{', ';'])
+            || matches!(word, "if" | "for" | "switch" | "case");
+    }
+    if before.len() == at {
+        return false;
+    }
+    let before = match before.strip_suffix(" mut") {
+        Some(rest) => rest.trim_end(),
+        None => before,
+    };
+    let start = before.trim_end_matches(in_name).len();
+    let word = &before[start..];
+    // `let Some(size)` and `let Size { width }` take a value apart
+    if matches!(word, "let" | "var")
+        && (after.trim_start().starts_with(['(', '{', '.']) || after.starts_with("::"))
+    {
+        return false;
+    }
+    if matches!(lang, Language::JavaScript | Language::TypeScript)
+        && !is_js_declaration(&before[..start], word, after)
+    {
+        return false;
+    }
+    // Not a type, as in `&'static str` and `*const T`
+    DECLARES.contains(&word) && !before[..start].ends_with(['\'', '*', '.', '`'])
+}
+
+/// Whether what is around `let size` can only be code: the text of a page, as in
+/// `<p>Please let user know</p>`, is not told apart from it.
+fn is_js_declaration(before: &str, word: &str, after: &str) -> bool {
+    const FIRST: [&str; 7] = [
+        "abstract", "async", "const", "declare", "default", "export", "static",
+    ];
+    let before = before.trim_end();
+    let starts = before.is_empty()
+        || before.ends_with(['{', '}', ';', '(', ')', ':', '=', ','])
+        || (before.split_whitespace().next_back()).is_some_and(|last| FIRST.contains(&last));
+    let next = after.trim_start();
+    let follows = match word {
+        "function" => next.starts_with(['(', '<']),
+        "class" | "interface" | "enum" | "namespace" => {
+            next.starts_with(['{', '<'])
+                || next.starts_with("extends ")
+                || next.starts_with("implements ")
+        }
+        _ => {
+            next.starts_with(['=', ':', ';', ','])
+                || before.ends_with('(') && (next.starts_with("of ") || next.starts_with("in "))
+        }
+    };
+    starts && follows
 }
 
 /// Find exact YAML keys and paths, a root key before a nested one.

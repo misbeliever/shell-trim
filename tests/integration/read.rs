@@ -2142,3 +2142,64 @@ fn functions_inside_a_large_one_are_listed_and_found() {
     assert_eq!(read(&["one.tsx"]), plain);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_symbol_read_names_the_other_lines_that_declare_the_name() {
+    let dir = temp_dir("also_declared");
+    let read = |name: &str, text: &str, symbol: &str| {
+        fs::write(dir.join(name), text).unwrap();
+        let output = trm_command()
+            .current_dir(&dir)
+            .args(["read", name, "-s", symbol])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let ts = "function outer() {
+  const index = rows.findIndex((row) => {
+    return row.id;
+  });
+  const index2 = 1;
+}
+function other() {
+  const index = rows.length; // const index
+  use(index, `const index = 1`);
+}
+";
+    let first = "  const index = rows.findIndex((row) => {\n    return row.id;\n  });\n";
+    assert_eq!(
+        read("a.ts", ts, "index"),
+        format!("[L2-L4]\n{first}[trm: 'index' is also declared on line 8]\n")
+    );
+    // At file level too, and not the lines of what is shown
+    let rs = "fn size() -> usize {\n    let size = 1;\n    size\n}\nfn a() {\n    let mut size = 2;\n    // let size = 3\n    let sized = \"let size\";\n    if let size::A | size(1) = 1 {}\n    let size { x } = y;\n    let a: &'static size;\n}\nfn b(size: u8) {}\n";
+    let shown = "[L1-L4]\nfn size() -> usize {\n    let size = 1;\n    size\n}\n";
+    assert_eq!(
+        read("a.rs", rs, "size"),
+        format!("{shown}[trm: 'size' is also declared on line 6]\n")
+    );
+    let many = "    let size = 0;\n".repeat(7);
+    let found = read(
+        "a.rs",
+        &format!("fn size() {{}}\nfn a() {{\n{many}}}\n"),
+        "size",
+    );
+    let expected = "[trm: 'size' is also declared on lines 3, 4, 5, 6, 7 (+2 more)]\n";
+    assert_eq!(found, format!("[L1-L1]\nfn size() {{}}\n{expected}"));
+    assert_eq!(
+        read("b.rs", "fn size() {}\nfn b() {\n    size();\n}\n", "size"),
+        "[L1-L1]\nfn size() {}\n"
+    );
+    // The text of a page is not code
+    let page = "function user() {}\nconst a = (\n  <p>\n    Please let user know, class user\n    let user\n  </p>\n);\nfor (const user of a) {}\n";
+    assert_eq!(
+        read("a.tsx", page, "user"),
+        "[L1-L1]\nfunction user() {}\n[trm: 'user' is also declared on line 8]\n"
+    );
+    let go = "package a\n\nfunc size() {}\nfunc b() {\n\tsize := 2\n\tif size := 3; size > 2 {\n\t}\n\tmysize := size\n\t// size := 4\n}\n";
+    assert_eq!(
+        read("a.go", go, "size"),
+        "[L3-L3]\nfunc size() {}\n[trm: 'size' is also declared on lines 5, 6]\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

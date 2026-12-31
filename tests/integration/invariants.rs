@@ -198,7 +198,26 @@ fn check_file(path: &Path, broken: &mut Vec<String>) {
         }
         let out = read(path, &["-s", symbol]);
         let text = String::from_utf8_lossy(&out.stdout);
-        let blocks = symbol_blocks(&text);
+        // Its last line can name others that declare the symbol: they hold it, and are not shown
+        let note = format!("[trm: '{symbol}' is also declared on line");
+        let (text, elsewhere) = match text.rfind(&note) {
+            Some(at) if at > 0 && text[at..].trim_end().find('\n').is_none() => text.split_at(at),
+            _ => (&*text, ""),
+        };
+        let blocks = symbol_blocks(text);
+        let numbers = elsewhere.get(note.len()..).unwrap_or_default();
+        let numbers = numbers.trim_start_matches('s').split(['(', ']']).next();
+        for number in numbers.unwrap_or_default().split(',').map(str::trim) {
+            let Ok(line) = number.parse::<usize>() else {
+                assert!(elsewhere.is_empty(), "{elsewhere}");
+                continue;
+            };
+            let shown = blocks.iter().any(|&(a, b, _)| a <= line && line <= b);
+            let held = line <= n && String::from_utf8_lossy(&slice(line, line)).contains(symbol);
+            if shown || !held {
+                broken.push(format!("{name}: -s {symbol} names line {line} wrongly"));
+            }
+        }
         for &(a, b, body) in &blocks {
             let mut want = if a >= 1 && a <= b && b <= n {
                 slice(a, b)
