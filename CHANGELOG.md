@@ -5,6 +5,7 @@
 ### Fixes
 
 - **`trm ui` keeps updating when its pane loses focus.** In terminals that report focus, 0.3.47 stopped the live figures as soon as you typed in another pane, such as that of the agent you were watching. Coming back still checks the session logs too.
+- **`trm read` outlines a long file that is mostly one or two functions.** A file with fewer than three declarations was always printed whole, also a React component of 117 KB, of which Claude Code shows only the start. From 30,000 bytes on, it is now outlined with the functions inside, if there are any: JavaScript, TypeScript, Rust and Swift.
 - **`trm map` is faster again.** It asks Git once instead of twice, which takes back most of the 10 ms that 0.3.46 added.
 
 ## v0.3.47 — A Faster Dashboard That Rests When Idle

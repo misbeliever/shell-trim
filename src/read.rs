@@ -180,6 +180,9 @@ fn report_and_go_on(error: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Claude Code shows a longer result only in part.
+const LONG_OUTPUT_BYTES: usize = 30_000;
+
 fn run_single(
     path: &str,
     opts: &ReadOptions,
@@ -418,6 +421,15 @@ fn run_single(
                     Some((start, end)) => format!("lines {start}-{end} of {total_lines}"),
                     None => format!("{total_lines} lines"),
                 };
+                // Few declarations say little, so the file is shown, but an agent cuts what is
+                // longer than this: then what is in its functions says more
+                let shown = mode == ReadMode::Auto
+                    && outlined.len() < 3
+                    && baseline_bytes < LONG_OUTPUT_BYTES;
+                let outlined = match whole_file_range {
+                    None if !shown => outline::with_large_functions(&lines, lang, outlined),
+                    _ => outlined,
+                };
                 if outlined.len() < 3 && mode == ReadMode::Auto {
                     eff_mode = ReadMode::Minimal;
                     shortened(&mut eff_mode)
@@ -437,10 +449,6 @@ fn run_single(
                     vec![Row::footer(format!("[trm: {reason} — use --raw]"))]
                 } else {
                     let (start, end) = whole_file_range.unwrap_or((1, lines.len()));
-                    let outlined = match whole_file_range {
-                        Some(_) => outlined,
-                        None => outline::with_large_functions(&lines, lang, outlined),
-                    };
                     let rows = outline::with_uncovered(&lines, outlined, start, end);
                     let mut v: Vec<Row> = rows.into_iter().map(Row::unnumbered).collect();
                     let (target, result) = match lang {

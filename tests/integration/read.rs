@@ -2128,7 +2128,17 @@ fn functions_inside_a_large_one_are_listed_and_found() {
     assert_eq!(rows[3..8], expected, "{outline}");
     let found = read(&["long.tsx", "-s", "save"]);
     assert_eq!(found, format!("[L77-L148]\n{}", handler("save")));
-    // With fewer than three declarations of its own the file is shown, as before
+    // With fewer than three declarations of its own the file is shown, unless it is so long
+    // that an agent would not see all of it
     assert_eq!(read(&["one.tsx"]), component);
+    let long = component.replace("go();", &"go(); ".repeat(20));
+    fs::write(dir.join("one.tsx"), &long).unwrap();
+    let outline = read(&["one.tsx"]);
+    assert!(outline.contains("|   const undo = () =>"), "{outline}");
+    assert!(outline.contains("[trm: outline of 291 lines"), "{outline}");
+    // One that holds no functions is still shown
+    let plain = long.replace(" = () => {", ";").replace("  };\n", "");
+    fs::write(dir.join("one.tsx"), &plain).unwrap();
+    assert_eq!(read(&["one.tsx"]), plain);
     fs::remove_dir_all(dir).unwrap();
 }
