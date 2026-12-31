@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.48 — A Dashboard That Stays Live Beside Your Agent
 
 ### Fixes
 
