@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Improvements
+
+- **`trm audit` and `trm ui` use the times of FreePaw's commands.** FreePaw now saves when each command started. A chat used today counted all its commands as today's, however old they were, and its bypasses had no time and came last. Now a command with a time counts only in its own window, and bypasses are listed by time with those of other agents. Commands that an older FreePaw saved, or that it skipped, have no time and count as before.
+
 ## v0.3.48 — A Dashboard That Stays Live Beside Your Agent
 
 ### Fixes

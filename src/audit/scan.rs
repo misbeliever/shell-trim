@@ -539,11 +539,22 @@ fn scan_audit_line(
     }
 }
 
-/// The commands of a chat FreePaw saved, which is one JSON object on one line. It holds no
-/// times, and text in it could look like one, or like a model.
+/// The commands of a chat FreePaw saved, which is one JSON object on one line. Text in it
+/// could look like a time or a model, so both are read only where FreePaw writes them.
 fn freepaw_calls(chat: &str) -> Option<Vec<(Option<String>, Call)>> {
     let chat = JsonParser::parse(chat).ok()?;
     let model = chat.get("model")?.as_str()?;
+    // By the ID of the call. Older chats, and calls that were skipped, have none
+    let started: HashMap<&str, u64> = match chat.get("command_started_ms") {
+        Some(JsonValue::Object(times)) => times
+            .iter()
+            .filter_map(|(id, time)| match time {
+                JsonValue::Num(ms) if *ms >= 1000.0 => Some((id.as_str(), *ms as u64 / 1000)),
+                _ => None,
+            })
+            .collect(),
+        _ => HashMap::new(),
+    };
     // What was said before the chat was shortened is in `archive`
     let items = ["archive", "input"]
         .into_iter()
@@ -555,10 +566,12 @@ fn freepaw_calls(chat: &str) -> Option<Vec<(Option<String>, Call)>> {
             return None;
         }
         let arguments = JsonParser::parse(item.get("arguments")?.as_str()?).ok()?;
+        let id = item.get("call_id")?.as_str();
+        let ts = id.and_then(|id| started.get(id).copied());
         let call = Call {
             agent: "freepaw".to_string(),
-            ts: None,
-            timed: false,
+            ts,
+            timed: ts.is_some(),
             end: None,
             recent: false,
             counted: false,
@@ -568,7 +581,7 @@ fn freepaw_calls(chat: &str) -> Option<Vec<(Option<String>, Call)>> {
             cwd: None,
             sessions: Vec::new(),
         };
-        Some((item.get("call_id")?.as_str().map(str::to_string), call))
+        Some((id.map(str::to_string), call))
     });
     Some(calls.collect())
 }

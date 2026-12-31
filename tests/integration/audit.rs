@@ -1753,8 +1753,97 @@ fn audit_reads_the_chats_freepaw_saves() {
     has(&only("codex"), &["\"adopted\":0"]);
 }
 
-/// FreePaw does not save when a command ran: a chat used in the window counts whole, and an
-/// explicit date leaves it out, as for other commands without a time.
+/// FreePaw saves when each command started. Those of older chats have no time: they count if
+/// the chat was used in the window, and an explicit date leaves them out.
+#[test]
+fn audit_reads_when_a_freepaw_command_started() {
+    let home = temp_dir("audit_freepaw_started");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let ago = |minutes: u64| now - minutes * 60_000;
+    // `b0` is in both parts, and `b3` has no time
+    let commands = [
+        "git diff b0",
+        "git diff b1",
+        "trm git diff b2",
+        "git diff b3",
+    ];
+    let chat = freepaw_chat(&["git diff a0"], &commands);
+    let chat = chat.replace("\"archive\":[", "\"archive\":[COPY,");
+    let from = chat
+        .find(r#"{"type":"function_call","name":"shell","call_id":"b0""#)
+        .unwrap();
+    let to = from
+        + chat[from..]
+            .find(r#",{"type":"function_call_output""#)
+            .unwrap();
+    let copy = chat[from..to].to_string();
+    let chat = chat.replace("COPY", &copy);
+    let audit = |times: &str, args: &[&str]| {
+        let chat = chat.replacen('{', &format!("{{{times}"), 1);
+        put_bytes(&home.join(".freepaw/sessions/one.json"), chat.as_bytes());
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .arg("audit")
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let times = format!(
+        r#""command_ms":{{"b3":5}},"command_started_ms":{{"a0":{},"b0":{},"b1":{},"b2":{}}},"#,
+        ago(3 * 24 * 60),
+        ago(30),
+        ago(10),
+        ago(5)
+    );
+    let counted = |times: &str, since: &str| {
+        let json = audit(times, &["--json", "--since", since]);
+        let count = |key: &str| {
+            let rest = &json[json.find(key).unwrap() + key.len()..];
+            rest[..rest.find([',', '}', '\n']).unwrap()]
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        (count("\"adopted\":"), count("\"bypasses\":"))
+    };
+    let counted = |times, since| -> (usize, usize) { counted(times, since) };
+    assert_eq!(counted(&times, "all"), (1, 4));
+    assert_eq!(counted(&times, "24h"), (1, 3));
+    assert_eq!(counted(&times, "20m"), (1, 2));
+    assert_eq!(counted(&times, "2020-01-01"), (1, 3));
+    // The newest first, and those without a time last
+    let list = audit(&times, &["-b", "--since", "all"]);
+    let rows: Vec<_> = list
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- "))
+        .map(str::trim)
+        .collect();
+    let row = |age: &str, name: &str| format!("{age}[freepaw/gpt-6.3-astra] (git) git diff {name}");
+    let expected = [
+        row("10m ago ", "b1"),
+        row("30m ago ", "b0"),
+        row("3d ago ", "a0"),
+        row("", "b3"),
+    ];
+    assert_eq!(rows, expected, "{list}");
+    // No time that can be read is no time
+    for times in [
+        "",
+        r#""command_started_ms":null,"#,
+        r#""command_started_ms":[1,2],"#,
+        r#""command_started_ms":{"a0":"2026","b0":null,"b1":-5,"b2":0.5},"#,
+    ] {
+        assert_eq!(counted(times, "24h"), (1, 4), "{times}");
+        assert_eq!(counted(times, "2020-01-01"), (0, 0), "{times}");
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A chat without the times of its commands, as FreePaw saved it before.
 #[test]
 fn audit_counts_a_freepaw_chat_by_when_it_was_last_used() {
     let home = temp_dir("audit_freepaw_time");
