@@ -168,30 +168,28 @@ fn is_noisy(path: &str) -> bool {
 /// The files that Git tracks, and new ones that it does not ignore. None if it knows none:
 /// the folder itself can be ignored.
 fn git_files(root: &Path) -> Option<Vec<String>> {
-    let list = |which: &[&str]| {
-        let output = Command::new("git")
-            .current_dir(root)
-            .args(["ls-files", "-z"])
-            .args(which)
-            .args(["--", "."])
-            .output()
-            .ok()?;
-        let names = output.stdout.split(|&byte| byte == 0);
-        output.status.success().then(|| {
-            names
-                .filter_map(|name| std::str::from_utf8(name).ok())
-                .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["ls-files", "-z", "-t", "--cached", "--others"])
+        .args(["--exclude-standard", "--", "."])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let names = output.stdout.split(|&byte| byte == 0);
+    let files: Vec<String> = names
+        .filter_map(|name| std::str::from_utf8(name).ok()?.split_once(' '))
+        .filter(|(_, name)| !name.chars().any(char::is_control))
+        .filter(|(tag, name)| match *tag {
+            // Without the build output of a project that does not ignore it yet, and without
+            // other checkouts, which Git names with a `/` at the end
+            "?" => !is_noisy(name) && !name.ends_with('/'),
+            // Git lists a file that was moved or deleted until that is added
+            _ => root.join(name).symlink_metadata().is_ok(),
         })
-    };
-    let mut files = list(&["--cached"])?;
-    // Git lists a file that was moved or deleted until that is added
-    files.retain(|name| root.join(name).symlink_metadata().is_ok());
-    let new = list(&["--others", "--exclude-standard"])?;
-    // Without the build output of a project that does not ignore it yet, and without other
-    // checkouts, which Git names with a `/` at the end
-    files.extend((new.into_iter()).filter(|name| !is_noisy(name) && !name.ends_with('/')));
+        .map(|(_, name)| name.to_string())
+        .collect();
     (!files.is_empty()).then_some(files)
 }
 
