@@ -8,6 +8,7 @@
 - **`trm read` outlines a long file that is mostly one or two functions.** A file with fewer than three declarations was always printed whole, also a React component of 117 KB, of which Claude Code shows only the start. From 30,000 bytes on, it is now outlined with the functions inside, if there are any: JavaScript, TypeScript, Rust and Swift.
 - **`trm read -s` says where else a name is declared.** `-s index` showed the function `index` and did not mention `const index = rows.length` further down. It now ends with `[trm: 'index' is also declared on line 8]`, in JavaScript, TypeScript, Rust, Swift, Go and Kotlin. It leaves out parameters, names taken out of an object or a tuple, and those after the first in `const a = 1, b = 2` and in Go's `a, b := f()`.
 - **`trm map` is faster again.** It asks Git once instead of twice, which takes back most of the 10 ms that 0.3.46 added.
+- **`trm stats` and `trm ui` no longer show terminal apps as agents.** Commands run without a known agent were listed under the name of the terminal, such as `rex`, `apple_terminal` or `shell`. They now share one row, `terminal`, also for older records. `--agent terminal` selects them all, and `--agent rex` still selects one.
 
 ## v0.3.47 — A Faster Dashboard That Rests When Idle
 
