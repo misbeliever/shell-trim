@@ -2874,6 +2874,40 @@ fn a_session_does_not_start_with_the_window() {
 
 #[cfg(unix)]
 #[test]
+fn terminal_rows_combine_only_in_reports() {
+    let store = Store::new("terminal_rows");
+    let read = |ago, agent| trimmed_read(ago, &format!(r#","path":"a.rs","agent":"{agent}""#));
+    let records = read(90, "shell")
+        + &read(80, "rex")
+            .replace("auto", "raw")
+            .replace("outline", "raw")
+        + &read(20 * 86400, "apple_terminal") // From saved daily totals.
+        + &read(60, "freepaw")
+        + &read(50, "my-agent");
+    fs::write(store.logs.join("events.jsonl"), records).unwrap();
+    let json = store.run(&["stats", "-a", "-m", "--json"]);
+    for (name, reads) in [("terminal", 3), ("freepaw", 1), ("my-agent", 1)] {
+        let row = format!(r#""{name}":{{"reads": {reads},"#);
+        assert_eq!(json.matches(&row).count(), 2, "{json}");
+    }
+    let combined = store.run(&["stats", "--agent", "terminal", "-a", "--json"]);
+    assert!(
+        combined.contains(r#""by_agent":{"terminal":{"reads": 3,"#),
+        "{combined}"
+    );
+    assert!(combined.contains(r#""trim_misses":0"#), "{combined}");
+    let by_model = store.run(&["stats", "--model", "terminal", "-a", "--json"]);
+    assert_eq!(by_model, combined);
+    let rex = store.run(&["stats", "--agent", "rex", "-a", "--json"]);
+    assert!(
+        rex.contains(r#""by_agent":{"terminal":{"reads": 1,"#),
+        "{rex}"
+    );
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn cut_lists_say_so_and_the_json_has_what_was_asked_for() {
     let store = Store::new("telemetry_cut_lists");
     let agent = ",\"agent\":\"codex\",\"session\":\"s\"";

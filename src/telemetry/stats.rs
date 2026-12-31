@@ -617,6 +617,18 @@ impl DailySaved {
     }
 }
 
+/// Combine terminal launches only for reports. Retry matching and saved daily
+/// totals still distinguish the original callers, including their sessions.
+fn report_labels<'a>(agent: &'a str, model_key: &'a str) -> (&'a str, &'a str) {
+    let label = match agent {
+        "shell" | "rex" | "apple_terminal" | "iterm.app" | "ghostty" | "wezterm"
+        | "warpterminal" | "tmux" | "vscode" => "terminal",
+        _ => agent,
+    };
+    // Without model information the model key is the agent itself.
+    (label, if model_key == agent { label } else { model_key })
+}
+
 /// Every figure of a report that is a sum. Returns the raw and printed bytes.
 fn add_up(rows: &Rows, snap: &mut StatsSnapshot) -> (usize, usize) {
     let mut total = Counts::default();
@@ -626,11 +638,12 @@ fn add_up(rows: &Rows, snap: &mut StatsSnapshot) -> (usize, usize) {
         if group.rg_all {
             rg_all.add(counts);
         }
+        let (agent, model) = report_labels(&group.agent, &group.model_key);
         for bucket in [
             snap.by_cmd.entry(group.cmd.clone()).or_default(),
             snap.by_mode.entry(group.mode.clone()).or_default(),
-            snap.by_agent.entry(group.agent.clone()).or_default(),
-            snap.by_model.entry(group.model_key.clone()).or_default(),
+            snap.by_agent.entry(agent.to_owned()).or_default(),
+            snap.by_model.entry(model.to_owned()).or_default(),
             snap.by_lang.entry(group.lang.clone()).or_default(),
         ] {
             bucket.reads += counts.calls;
@@ -737,8 +750,12 @@ fn compute_stats_with_cache(
     }
     enrich_models_from_sessions(&mut events, model_cache);
     let wanted = |agent: &str, model_key: &str| {
-        agent_filter.is_none_or(|af| agent.to_lowercase() == af)
-            && model_filter.is_none_or(|mf| model_key.to_lowercase().contains(mf))
+        // Accept the displayed row as well as a specific original caller.
+        let (row, model) = report_labels(agent, model_key);
+        agent_filter.is_none_or(|af| row == af || agent.to_lowercase() == af)
+            && model_filter.is_none_or(|mf| {
+                model_key.to_lowercase().contains(mf) || (model != model_key && model.contains(mf))
+            })
     };
     events.retain(|e| wanted(&e.agent, &e.model_key()));
     events.sort_by_key(|e| e.ts);
