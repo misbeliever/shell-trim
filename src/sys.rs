@@ -170,8 +170,8 @@ pub(crate) fn readable(
     )
 }
 
-/// Let a key wake the dashboard immediately, even when refreshes are suspended. True when
-/// input is reported: a closed terminal, and `/dev/tty` on macOS, report it without a key.
+/// Let a key wake the dashboard immediately. True when input is reported: a closed terminal,
+/// and `/dev/tty` on macOS, report it without a key.
 pub(crate) fn wait_for_key(wait: std::time::Duration) -> bool {
     #[cfg(unix)]
     if let Ok(ready) = poll_readable([0, -1], 0, wait) {

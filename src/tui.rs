@@ -80,7 +80,6 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     let mut place = Place::default();
     let mut recommendation_detail = false;
     let mut paused = false;
-    let mut focused = true;
 
     // Without a terminal no key can arrive to quit it
     if opts.once || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -189,14 +188,13 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
         }
 
-        if focused && initial_loading && last_spinner.elapsed() >= Duration::from_millis(80) {
+        if initial_loading && last_spinner.elapsed() >= Duration::from_millis(80) {
             spinner_idx = (spinner_idx + 1) % SPINNER.len();
             last_spinner = Instant::now();
             needs_redraw = true;
         }
 
-        if focused
-            && !initial_loading
+        if !initial_loading
             && !paused
             && !workers.pending()
             && last_refresh.elapsed() >= STATS_INTERVAL
@@ -205,7 +203,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             last_refresh = Instant::now();
         }
 
-        if focused && last_size_check.elapsed() >= Duration::from_millis(300) {
+        if last_size_check.elapsed() >= Duration::from_millis(300) {
             let cur_size = term_size();
             last_size_check = Instant::now();
             if cur_size != last_size {
@@ -214,7 +212,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
         }
 
-        if focused && needs_redraw {
+        if needs_redraw {
             let (cols, rows) = last_size;
             let mut frame = if initial_loading || tab == 5 && loading_recommendations {
                 render_loading_frame(
@@ -297,14 +295,11 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
                     if typed_at.elapsed() >= ESC_WAIT {
                         typed.clear();
                     }
-                    let wait =
-                        if !typed.is_empty() || focused && (initial_loading || workers.pending()) {
-                            Duration::from_millis(16)
-                        } else if focused {
-                            Duration::from_millis(300)
-                        } else {
-                            Duration::from_secs(1)
-                        };
+                    let wait = if !typed.is_empty() || initial_loading || workers.pending() {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_millis(300)
+                    };
                     // Input was reported, but there was none: do not ask again at once
                     if key_reported {
                         std::thread::sleep(wait.min(Duration::from_millis(50)));
@@ -330,18 +325,15 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         if matches!(slice, b"q" | b"Q" | b"\x1b") {
             break;
         }
-        // Terminals supporting focus reports send these on tab/window changes.
-        // Never undo a manual pause, or treat a focus report as a user action.
+        // Terminals that report focus say when someone comes back: then also check the session
+        // logs. Without focus the figures go on, as in a pane next to an agent. A manual pause
+        // stays, and neither report is a user action.
         if matches!(slice, b"\x1b[O" | b"\x1b[I") {
-            let returning = !focused && slice == b"\x1b[I";
-            focused = slice == b"\x1b[I";
-            if returning {
+            if slice == b"\x1b[I" && !paused && !initial_loading {
+                workers.request(win_idx, tab, Refresh::Resume);
+                loading_recommendations = tab == 5;
+                last_refresh = Instant::now();
                 needs_redraw = true;
-                if !paused && !initial_loading {
-                    workers.request(win_idx, tab, Refresh::Resume);
-                    loading_recommendations = tab == 5;
-                    last_refresh = Instant::now();
-                }
             }
             continue;
         }
@@ -482,7 +474,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
             }
             b"p" | b"P" => {
                 paused = !paused;
-                if !paused && focused && !initial_loading {
+                if !paused && !initial_loading {
                     workers.request(win_idx, tab, Refresh::Resume);
                     loading_recommendations = tab == 5;
                     last_refresh = Instant::now();

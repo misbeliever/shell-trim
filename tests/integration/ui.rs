@@ -176,16 +176,11 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     ui.press(b"[A");
     ui.frame_with("35-50/61");
 
-    // A hidden dashboard leaves new records alone, then catches up on focus.
+    // In a pane next to an agent it has no focus, and still shows new records
     ui.press(b"\x1b[O");
-    thread::sleep(Duration::from_millis(100));
-    let before = ui.printed();
     OpenOptions::new().create(true).append(true).open(logs.join("events.jsonl")).unwrap()
         .write_all(format!(r#"{{"ts":{now},"cmd":"read","path":"/focus.rs","lang":"rust","req_mode":"auto","eff_mode":"outline","raw_bytes":400,"out_bytes":100,"raw_tokens":100,"out_tokens":25,"total_lines":300}}
 "#).as_bytes()).unwrap();
-    thread::sleep(Duration::from_millis(2300));
-    assert_eq!(ui.printed().len(), before.len());
-    ui.press(b"\x1b[I");
     ui.frame_with("/62");
     ui.press(b"p\x1b[O\x1b[I");
     ui.frame_with("[PAUSED]");
