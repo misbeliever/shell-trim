@@ -34,7 +34,7 @@ trm uninstall              # remove the rules and hooks
 
 | Command | What a reader gets | How to get the rest |
 | --- | --- | --- |
-| `trm read FILE` | Up to 260 lines: the file. Longer, or Markdown, JSON and YAML from 10 KiB on: an outline with line ranges | `-s NAME`, `-r 40-80`, `--raw` |
+| `trm read FILE` | Up to 260 lines: the file. Longer, or Markdown, JSON and YAML from 10 KiB on: an outline with line ranges, unless there is little to list | `-s NAME`, `-r 40-80`, `--raw` |
 | `trm rg x` | Matches grouped by file: 6 for each of several files, 50 in total, about 180 characters a line | `--all`, `--raw`, `--max N` |
 | `trm ls` | The first 80 names; with `-l` names and sizes, without permissions, owners and dates | `--all` for more names, `--raw` for the columns |
 | `trm find DIR …` | Paths grouped by folder, 80 at most. In a longer list, build and Git folders are left out first | `--all`, `--raw` |
@@ -96,9 +96,10 @@ flowchart TD
 ```
 
 - **Languages with outlines:** Swift, Rust, TypeScript and JavaScript, Python, Go, C, C++, Objective-C, Java, C#, Kotlin, Markdown, JSON and YAML.
+- With fewer than three entries, or if the outline would not be shorter, you usually get the whole file.
 - In a whole file, very long lines are cut and equal lines of a log are merged, both with a mark.
 - `-r` and `-s` print lines unchanged, so they are safe to edit from.
-- `-s` also takes a Markdown heading or a JSON or YAML key, such as `-s jobs.build`.
+- `-s` also takes a Markdown heading or a JSON or YAML key. In YAML the key can be a path, such as `-s jobs.build`.
 
 ### Searching
 

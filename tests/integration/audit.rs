@@ -1785,6 +1785,13 @@ fn audit_says_how_many_compressed_logs_it_did_not_read() {
     for name in ["a.jsonl", "b.jsonl.zst", "c.jsonl.zst"] {
         put_bytes(&sessions.join(name), b"{}\n");
     }
+    // Codex moves the chats that you archive
+    let archived = home.join(".codex/archived_sessions");
+    put_bytes(&archived.join("d.jsonl.zst"), b"{}\n");
+    put_bytes(
+        &archived.join("e.jsonl"),
+        br#"{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git status\"}"}"#,
+    );
     fs::File::options()
         .write(true)
         .open(sessions.join("c.jsonl.zst"))
@@ -1799,10 +1806,11 @@ fn audit_says_how_many_compressed_logs_it_did_not_read() {
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
-    for (since, unread) in [("24h", 1), ("7d", 2), ("all", 2)] {
+    for (since, unread) in [("24h", 2), ("7d", 3), ("all", 3)] {
         let json = run(&["audit", "--json", "--since", since]);
-        let fields = format!("\"files_scanned\":1,\"compressed_logs_not_read\":{unread},");
+        let fields = format!("\"files_scanned\":2,\"compressed_logs_not_read\":{unread},");
         assert!(json.contains(&fields), "{since} {json}");
+        assert!(json.contains("\"git\":1,"), "{since} {json}");
         let text = run(&["audit", "--since", since]);
         assert!(
             text.contains(&format!("Not read: {unread} Codex log")),
@@ -1818,7 +1826,7 @@ fn audit_says_how_many_compressed_logs_it_did_not_read() {
     let tomorrow = run(&["audit", "--since", "2999-01-01"]);
     assert!(!tomorrow.contains("Not read"), "{tomorrow}");
     let past = run(&["audit", "--since", "2020-01-01"]);
-    assert!(past.contains("Not read: 2 Codex logs"), "{past}");
+    assert!(past.contains("Not read: 3 Codex logs"), "{past}");
     fs::remove_dir_all(&home).unwrap();
 }
 

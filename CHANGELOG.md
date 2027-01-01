@@ -7,7 +7,7 @@
 - **`trm ui` and `trm stats` no longer overstate savings.** They counted everything a command would have printed, although agents cut long results themselves. One search in a 62 MB file counted as 16.9 million tokens saved and made up 78% of a week. One call now counts for at most 64 KB of raw output, or for what it printed if that is more. Older days are corrected too, as long as their full records are kept (90 days by default), so expect lower figures: in one log, a week went from 58% to 12%.
 - **Adoption appears sooner in `trm ui`.** The audit read every Claude Code log on disk, whatever the time window. It now reads only those changed in the window: 0.8 instead of 6 seconds for the last hour with 2 GB of logs. A week or more gains little.
 - **Old FreePaw commands no longer count in every window.** A command saved without a time counted whenever its chat was used. It now stays out of a window that starts after a later command of the chat that has a time. In one chat, adoption in the last hour was 99% instead of 90%.
-- **`trm audit` and `trm ui` say how many Codex logs they could not read.** Codex compresses its older sessions, and `trm` left them out without a word. This mostly affects windows of 30 days and more.
+- **`trm audit` and `trm ui` say how many Codex logs they could not read.** Codex compresses its older sessions, and `trm` left them out without a word. This mostly affects windows of 30 days and more. Archived Codex chats, which were ignored too, now count.
 
 - **`trm map on` no longer hides `AGENTS.md` from Claude Code.** It created a `CLAUDE.md` with only its own line, and Claude Code then read that file instead of the rules in `AGENTS.md`. Now it adds the line to `CLAUDE.md` only if Claude Code has instructions of its own in the checkout. If you used `trm map on` before, run it again: it removes a `CLAUDE.md` that holds nothing else.
 - **`trm audit --json` no longer ignores `-m` and `-b`.** `-m` adds `by_model`, and `-b` adds the latest 20 bypasses as `recent_bypasses`, with the number of older ones.
@@ -17,7 +17,7 @@
 
 - **`trm export`, `trm report` and `trm inspect`.** They mostly repeated `trm stats` and `trm audit`, and a report meant for sharing could still hold a password that `trm` did not recognize. Use `trm stats --json` with `--misses` or `--recommend`, `trm audit --json`, and `trm audit -b` for the latest 20 bypasses, which now says how many older ones there are.
 - **The turn-savings block of `trm stats --recommend`.** It was an estimate of how often a saved token would have been sent again, built on guesses. The repeated ranges and repeated operations stay.
-- **`trm stats --window`.** Set `reread_window_secs` in the config file instead.
+- **`trm stats --window`.** Set `reread_window_secs` in the config file instead. Days that `trm stats` has already added up (older than 14 days) keep their old figures; `trm stats --misses` counts them again.
 - **`trm audit --cost`.** It added up the tokens in Codex's own logs, which has nothing to do with `trm`, and it left out the sessions that Codex had compressed.
 - **`trm read --head` and `--tail`.** No agent used them in 33,000 recorded reads. `trm head`, `trm tail` and `-r 1-N` do the same, and the error names them.
 - **`trm pipe --summary`.** It showed the first rows of JSON and tables, so the one row that failed could be missing, and no agent used it in 84,000 recorded commands. The option is still accepted, and the input now comes back whole.

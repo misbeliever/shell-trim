@@ -159,6 +159,11 @@ fn transcripts(file_cutoff: Option<u64>, agent_filter: Option<&str>) -> Vec<Tran
     } else {
         let dirs: &[(&str, PathBuf)] = &[
             ("codex", crate::config::codex_home().join("sessions")),
+            // Chats that you archive move here
+            (
+                "codex",
+                crate::config::codex_home().join("archived_sessions"),
+            ),
             ("claude", crate::config::claude_home().join("projects")),
             ("copilot", home_path.join(".copilot").join("session-state")),
             ("pi", home_path.join(".pi").join("agent").join("sessions")),
