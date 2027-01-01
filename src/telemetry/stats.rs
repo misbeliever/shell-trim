@@ -928,6 +928,13 @@ struct CachedModelTimeline {
     missing_since: Option<Instant>,
 }
 
+impl CachedModelTimeline {
+    /// Codex compresses old chats and moves those that you archive.
+    fn is_gone(&self) -> bool {
+        self.path.as_ref().is_none_or(|path| !path.is_file())
+    }
+}
+
 const MISSING_SESSION_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -993,8 +1000,8 @@ impl ModelTimelineCache {
         let mut kept: Vec<_> = self
             .entries
             .iter()
+            .filter(|(_, entry)| !entry.timeline.is_empty() || !entry.is_gone())
             .filter_map(|(key, entry)| Some((key, entry, entry.path.as_ref()?.to_str()?)))
-            .filter(|(_, _, path)| std::path::Path::new(path).is_file())
             .collect();
         kept.sort_by_key(|(_, entry, _)| std::cmp::Reverse(entry.current_ts));
         let mut out = String::new();
@@ -1063,8 +1070,14 @@ fn enrich_models_with(
         };
         let key = (e.agent.clone(), sid.clone());
         let entry = cache.entries.entry(key.clone()).or_default();
-        if refreshed.insert(key) {
+        // Without its transcript, only the part that was read is known
+        let known = !entry.timeline.is_empty() && e.ts <= entry.current_ts;
+        if !refreshed.contains(&key) && !(known && entry.is_gone()) {
+            refreshed.insert(key);
             changed |= refresh_model_timeline(homes, &e.agent, sid, entry, &mut cache.buf);
+        }
+        if !known && entry.missing_since.is_some() {
+            continue;
         }
         if let Some((prov, model)) = pick_model_at_ts(&entry.timeline, e.ts) {
             e.provider = prov.clone();
@@ -1120,7 +1133,9 @@ fn resolve_session_transcript_path(
                 .join("events.jsonl");
             p.exists().then_some(p)
         }
-        "codex" => find_file_containing(&homes.codex.join("sessions"), session_id),
+        "codex" => ["sessions", "archived_sessions"]
+            .iter()
+            .find_map(|folder| find_file_containing(&homes.codex.join(folder), session_id)),
         "claude" => find_file_containing(&homes.claude.join("projects"), session_id),
         "pi" => find_file_containing(
             &homes.user.join(".pi").join("agent").join("sessions"),
@@ -1137,21 +1152,18 @@ fn refresh_model_timeline(
     entry: &mut CachedModelTimeline,
     buf: &mut Vec<u8>,
 ) -> bool {
-    if entry.path.as_ref().is_none_or(|p| !p.is_file()) {
+    if entry.is_gone() {
         if entry
             .missing_since
             .is_some_and(|since| since.elapsed() < MISSING_SESSION_RETRY)
         {
             return false;
         }
-        let had_path = entry.path.is_some();
-        entry.path = resolve_session_transcript_path(homes, agent, session_id);
-        entry.missing_since = entry.path.is_none().then(Instant::now);
-        // A transcript that went away leaves nothing worth saving
-        if had_path && entry.path.is_none() {
-            entry.timeline.clear();
-            return true;
-        }
+        let Some(path) = resolve_session_transcript_path(homes, agent, session_id) else {
+            entry.missing_since = Some(Instant::now());
+            return false;
+        };
+        entry.path = Some(path);
         entry.len = 0;
         entry.offset = 0;
         entry.modified = None;
@@ -1159,6 +1171,7 @@ fn refresh_model_timeline(
         entry.current_provider = None;
         entry.timeline.clear();
     }
+    entry.missing_since = None;
     let Some(path) = entry.path.as_deref() else {
         return false;
     };
@@ -1523,13 +1536,49 @@ mod cache_tests {
         enrich_models_with(&homes, &saved, &mut [event()], &mut later);
         assert_eq!(fs::read_to_string(&saved).unwrap(), before);
 
-        // A transcript that is gone is not kept
-        fs::remove_file(&file).unwrap();
-        let mut gone = ModelTimelineCache::default();
-        enrich_models_with(&homes, &saved, &mut [event()], &mut gone);
-        let mut reloaded = ModelTimelineCache::default();
-        reloaded.load_saved(&saved);
-        assert!(reloaded.entries.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Codex compresses old chats and moves those that you archive.
+    #[test]
+    fn models_stay_known_when_the_transcript_goes() {
+        let dir = env::temp_dir().join(format!("trm_model_gone_{}", std::process::id()));
+        let homes = Homes::usual(dir.clone());
+        let _ = fs::remove_dir_all(&dir);
+        let (sessions, archived) = (
+            dir.join(".codex/sessions"),
+            dir.join(".codex/archived_sessions"),
+        );
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let file = sessions.join("rollout-gone-sid.jsonl");
+        // 1797552000, and ten minutes later
+        let text = "{\"timestamp\":\"2026-12-18T00:00:00Z\",\"model\":\"gpt-5\"}\n{\"timestamp\":\"2026-12-18T00:10:00Z\"}\n";
+        fs::write(&file, text).unwrap();
+        let saved = dir.join("cache/model-timelines");
+        // Each run starts from what was saved
+        let model_at = |ts: u64, saved: &std::path::Path| {
+            let mut events = [parse_event(&format!(r#"{{"ts":{ts},"agent":"codex","session":"gone-sid","cmd":"read","path":"a","lang":"rust","req_mode":"auto","eff_mode":"raw","raw_bytes":1,"out_bytes":1,"raw_tokens":1,"out_tokens":1}}"#)).unwrap()];
+            let mut cache = ModelTimelineCache::default();
+            enrich_models_with(&homes, saved, &mut events, &mut cache);
+            cache.save(saved);
+            events[0].model.clone()
+        };
+        assert_eq!(model_at(1_797_552_100, &saved), "gpt-5");
+
+        fs::rename(&file, sessions.join("rollout-gone-sid.jsonl.zst")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(model_at(1_797_552_100, &saved), "gpt-5");
+        }
+        // After the part that was read, the model can have changed
+        assert_eq!(model_at(1_797_559_000, &saved), "unknown");
+        assert_eq!(model_at(1_797_552_100, &saved), "gpt-5");
+
+        // An archived chat is read where it is now, also the first time
+        let newer = text.replace("gpt-5", "gpt-6").replace("00:10", "03:00");
+        fs::write(archived.join("rollout-gone-sid.jsonl"), newer).unwrap();
+        assert_eq!(model_at(1_797_559_000, &saved), "gpt-6");
+        assert_eq!(model_at(1_797_552_100, &dir.join("new")), "gpt-6");
         let _ = fs::remove_dir_all(&dir);
     }
 
