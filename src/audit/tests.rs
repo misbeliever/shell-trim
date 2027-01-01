@@ -1282,7 +1282,6 @@ fn counted(cmd: &str) -> AuditBucket {
         &mut agents,
         &mut BTreeMap::new(),
         &mut Vec::new(),
-        &mut BTreeMap::new(),
     );
     agents.remove("codex").unwrap_or_default()
 }

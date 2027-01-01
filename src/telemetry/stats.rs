@@ -27,9 +27,6 @@ pub struct LargePassthrough {
     pub cmd: String,
     pub lang: String,
     pub path: String,
-    pub agent: String,
-    pub model_key: String,
-    pub total_lines: usize,
     pub raw_tokens: usize,
 }
 
@@ -53,8 +50,7 @@ pub struct TrimMiss {
 }
 
 impl TrimMiss {
-    /// As `trm export` and `trm stats --misses --json` write it, with `path` for its own.
-    pub fn json(&self, path: &str) -> String {
+    pub fn json(&self) -> String {
         let range = self.followup_range.as_deref();
         format!(
             "{{\"ts\": {}, \"agent\": {}, \"model\": {}, \"cmd\": {}, \"path\": {}, \"first_mode\": {}, \"followup_mode\": {}, \"followup_range\": {}, \"total_lines\": {}, \"delta_secs\": {}, \"wasted_tokens_est\": {}}}",
@@ -62,7 +58,7 @@ impl TrimMiss {
             json_string(&self.agent),
             json_string(&self.model_key),
             json_string(&self.cmd),
-            json_string(path),
+            json_string(&self.path),
             json_string(&self.first_mode),
             json_string(&self.followup_mode),
             range.map_or_else(|| "null".into(), json_string),
@@ -228,7 +224,6 @@ impl RecommendationAction {
 
 #[derive(Default)]
 pub struct RepeatedOperation<'a> {
-    pub cmd: &'a str,
     pub path: &'a str,
     pub match_kind: &'static str,
     pub calls: usize,
@@ -252,7 +247,6 @@ pub fn repeated_operations(events: &[Event]) -> Vec<RepeatedOperation<'_>> {
             e.fp.as_deref().unwrap_or(&e.path),
         );
         let group = groups.entry(key).or_insert_with(|| RepeatedOperation {
-            cmd: &e.cmd,
             path: &e.path,
             match_kind: if e.fp.is_some() {
                 "invocation"
@@ -297,16 +291,12 @@ pub fn repeated_operations(events: &[Event]) -> Vec<RepeatedOperation<'_>> {
 struct ReadOverlap {
     overlapping_reads: usize,
     overlapping_lines: usize,
-    early_overlapping_lines: usize,
 }
 
-fn repeated_read_overlap<'a>(
-    events: &'a [Event],
-    early_events: &std::collections::HashSet<usize>,
-) -> Vec<(&'a str, ReadOverlap)> {
+fn repeated_read_overlap(events: &[Event]) -> Vec<(&str, ReadOverlap)> {
     let mut seen = BTreeMap::<_, Vec<(usize, usize)>>::new();
     let mut by_path = BTreeMap::<_, ReadOverlap>::new();
-    for (index, event) in events.iter().enumerate() {
+    for event in events {
         if event.cmd != "read" || event.eff_mode != "raw" || event.path == "<stdin>" {
             continue;
         }
@@ -363,31 +353,11 @@ fn repeated_read_overlap<'a>(
             let overlap = by_path.entry(event.path.as_str()).or_default();
             overlap.overlapping_reads += 1;
             overlap.overlapping_lines = overlap.overlapping_lines.saturating_add(shared);
-            if early_events.contains(&index) {
-                overlap.early_overlapping_lines =
-                    overlap.early_overlapping_lines.saturating_add(shared);
-            }
         }
     }
     let mut ranked: Vec<_> = by_path.into_iter().collect();
     ranked.sort_by_key(|(_, overlap)| std::cmp::Reverse(overlap.overlapping_lines));
     ranked
-}
-
-pub fn format_repeated_operation(
-    label: &str,
-    match_kind: &str,
-    calls: usize,
-    tokens: usize,
-    modes: (usize, usize, usize),
-    suggestion: Option<&str>,
-) -> String {
-    let (raw, all, pass) = modes;
-    let hint = suggestion.map_or(String::new(), |s| format!("  {s}"));
-    format!(
-        "  {} tok over {calls} calls  {label} [{match_kind}; raw {raw}, all {all}, auto passthrough {pass}]{hint}",
-        fmt_num(tokens)
-    )
 }
 
 enum StatsLoad {
@@ -510,9 +480,6 @@ fn tally(
                 cmd: e.cmd.clone(),
                 lang: e.lang.clone(),
                 path: e.path.clone(),
-                agent: e.agent.clone(),
-                model_key: e.model_key(),
-                total_lines: e.total_lines,
                 raw_tokens: e.raw_tokens,
             });
         }
@@ -739,7 +706,6 @@ fn compute_stats(
     cutoff: Option<u64>,
     agent_filter: Option<&str>,
     model_filter: Option<&str>,
-    reread_window_secs: u64,
     recommend: bool,
     every_record: bool,
 ) -> StatsLoad {
@@ -748,7 +714,6 @@ fn compute_stats(
         cutoff,
         agent_filter,
         model_filter,
-        reread_window_secs,
         recommend,
         every_record,
         &mut cache,
@@ -760,20 +725,17 @@ fn compute_stats_with_cache(
     cutoff: Option<u64>,
     agent_filter: Option<&str>,
     model_filter: Option<&str>,
-    reread_window_secs: u64,
     recommend: bool,
     every_record: bool,
     model_cache: &mut ModelTimelineCache,
 ) -> StatsLoad {
     let now = now_secs();
-    let usual_window = crate::config::Config::load().reread_window_secs;
-    // Saved totals count retries within the usual window, never one given for a single run
-    let every_record = every_record || reread_window_secs != usual_window;
+    let reread_window_secs = crate::config::Config::load().reread_window_secs;
     let keep = crate::config::Config::history_days();
     let today = now / DAY_SECS;
     let recent = today.saturating_sub(keep.map_or(RECENT_DAYS, |days| days.min(RECENT_DAYS)));
     maintain_logs(Wait::UntilFree);
-    summarize_days(recent, usual_window, model_cache);
+    summarize_days(recent, reread_window_secs, model_cache);
     if let Some(days) = keep {
         expire_records(today.saturating_sub(days));
     }
@@ -900,7 +862,7 @@ pub fn load_snapshot_with_cache(
     let now = now_secs();
     let cutoff = since_secs.map(|d| now.saturating_sub(d));
     let window = crate::config::Config::load().reread_window_secs;
-    let load = compute_stats_with_cache(cutoff, None, None, window, recommend, false, model_cache);
+    let load = compute_stats_with_cache(cutoff, None, None, recommend, false, model_cache);
     // Also periodically pick up changed model timelines and checkout preferences.
     let mut expires = (now + 60).min((now / DAY_SECS + 1) * DAY_SECS);
     let mut snap = match load {
@@ -950,14 +912,6 @@ fn saved_by_day(now: u64, reread_window_secs: u64) -> DailySaved {
         }
     }
     daily
-}
-
-pub fn load_report_stats(cutoff: Option<u64>) -> (StatsSnapshot, Vec<Event>) {
-    let window = crate::config::Config::load().reread_window_secs;
-    match compute_stats(cutoff, None, None, window, false, true) {
-        StatsLoad::Ready { snap, events, .. } => (*snap, events),
-        _ => (StatsSnapshot::default(), Vec::new()),
-    }
 }
 
 #[derive(Default)]

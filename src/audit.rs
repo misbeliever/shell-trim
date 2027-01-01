@@ -8,9 +8,9 @@ mod shell;
 #[cfg(test)]
 mod tests;
 
-pub use report::{load_summary, load_summary_full, refresh_summary, run_audit};
+pub use report::{load_summary, refresh_summary, run_audit};
 pub use scan::AuditCache;
-pub(crate) use scan::{collect_jsonl_files, parse_iso8601_utc};
+pub(crate) use scan::parse_iso8601_utc;
 
 /// Pipelines, which the hook never rewrites, by form and by the kind of their first
 /// command. They are not part of adoption.
@@ -231,7 +231,6 @@ enum ReadCmdKind {
     TrmFs,
     Ls,
     Find,
-    Runner(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -252,10 +251,8 @@ pub struct AuditSummary {
     pub adopted: usize,
     pub bypasses: usize,
     pub adoption_pct: f64,
-    pub by_agent: Vec<(String, usize, usize, f64)>, // name, adopted, total, pct
     pub by_model: Vec<(String, usize, usize, f64)>, // name, adopted, total, pct
     pub bypass_samples: Vec<BypassSample>,
-    pub runner_candidates: BTreeMap<&'static str, usize>,
     /// Not counted in `adopted`, `bypasses` or `adoption_pct`
     pub piped: Piped,
     /// Git diff checks outside the adoption denominator.

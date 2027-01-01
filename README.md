@@ -75,7 +75,7 @@ trm rg --all "trim_logs" src/
 trm git --raw diff | tee changes.patch
 ```
 
-Ordinary file redirects preserve the requested output. [Claude Code task captures](REFERENCE.md#commands) are a special case. Plain `trm pipe` passes text through unchanged. Use `--logs` for logs or `--summary` to preview JSON and tables.
+Ordinary file redirects preserve the requested output. [Claude Code task captures](REFERENCE.md#commands) are a special case. Plain `trm pipe` passes text through unchanged. Use `--logs` to shorten logs.
 
 ## Measure savings locally
 
@@ -87,7 +87,7 @@ trm audit -s 24h           # Check agent adoption in local transcripts
 
 TRM estimates tokens from byte counts and adjusts savings for likely retries. A retry can also be deliberate. [Read how estimates work](REFERENCE.md#savings-and-retries).
 
-Usage records stay local and can include file paths. Set `TRM_NO_TELEMETRY=1` to disable logging. See [stored data](REFERENCE.md#local-telemetry), [audit and export](REFERENCE.md#audits-and-reports), and [configuration](REFERENCE.md#configuration).
+Usage records stay local and can include file paths. Set `TRM_NO_TELEMETRY=1` to disable logging. See [stored data](REFERENCE.md#local-telemetry), [audits](REFERENCE.md#audits-and-reports), and [configuration](REFERENCE.md#configuration).
 
 ## Development
 

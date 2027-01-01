@@ -1,4 +1,4 @@
-use super::{Command, expand_home_path, normalize_agent_name};
+use super::{Command, normalize_agent_name};
 
 #[derive(Debug, Clone)]
 pub struct StatsOptions {
@@ -12,7 +12,6 @@ pub struct StatsOptions {
     pub recommend: bool,
     pub json: bool,
     pub reset: bool,
-    pub reread_window_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +36,6 @@ impl ReportSince {
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
     pub since: ReportSince,
-    pub cost: bool,
     pub agent_filter: Option<String>,
     pub by_model: bool,
     pub bypasses: bool,
@@ -55,19 +53,6 @@ pub struct UiOptions {
     pub once: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct ExportOptions {
-    pub since: ReportSince,
-    pub out_path: Option<String>,
-    pub redact: bool,
-    pub anon: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct InspectOptions {
-    pub path: String,
-}
-
 pub(super) fn parse_stats(args: &[String]) -> Result<Command, String> {
     let mut since = ReportSince::Relative(None);
     let mut by_lang = false;
@@ -79,7 +64,6 @@ pub(super) fn parse_stats(args: &[String]) -> Result<Command, String> {
     let mut recommend = false;
     let mut json = false;
     let mut reset = false;
-    let mut reread_window_secs = crate::config::Config::load().reread_window_secs;
 
     let mut i = 0;
     while i < args.len() {
@@ -118,9 +102,7 @@ pub(super) fn parse_stats(args: &[String]) -> Result<Command, String> {
             "-j" | "--json" => json = true,
             "--reset" => reset = true,
             "--window" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing value for --window")?;
-                reread_window_secs = v.parse().map_err(|_| format!("invalid --window '{v}'"))?;
+                return Err("set reread_window_secs in the config file instead of --window".into());
             }
             other => return Err(format!("unknown stats option '{other}'")),
         }
@@ -138,13 +120,11 @@ pub(super) fn parse_stats(args: &[String]) -> Result<Command, String> {
         recommend,
         json,
         reset,
-        reread_window_secs,
     }))
 }
 
 pub(super) fn parse_audit(args: &[String]) -> Result<Command, String> {
     let mut since = ReportSince::Relative(Some(7 * 86_400));
-    let mut cost = false;
     let mut agent_filter: Option<String> = None;
     let mut by_model = false;
     let mut bypasses = false;
@@ -179,7 +159,6 @@ pub(super) fn parse_audit(args: &[String]) -> Result<Command, String> {
             "-b" | "--bypasses" => bypasses = true,
             "-j" | "--json" => json = true,
             "--context" => context = true,
-            "--cost" => cost = true,
             "--all" => all = true,
             "--probe-mcp" => {
                 context = true;
@@ -203,16 +182,6 @@ pub(super) fn parse_audit(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
-    if cost && (by_model || bypasses || context || all) {
-        return Err("--cost supports --since, --json, and --agent codex".into());
-    }
-    if cost
-        && agent_filter
-            .as_deref()
-            .is_some_and(|agent| agent != "codex")
-    {
-        return Err("--cost supports only Codex transcripts".into());
-    }
     if let Some(agent) = &agent_filter {
         let both = ["codex", "claude", "agy", "copilot", "pi"].contains(&agent.as_str());
         // `trm` reads no transcripts of the last three, and no rules of FreePaw. `agents` is
@@ -231,7 +200,6 @@ pub(super) fn parse_audit(args: &[String]) -> Result<Command, String> {
 
     Ok(Command::Audit(AuditOptions {
         since,
-        cost,
         agent_filter,
         by_model,
         bypasses,
@@ -240,73 +208,6 @@ pub(super) fn parse_audit(args: &[String]) -> Result<Command, String> {
         probe_mcp,
         approve_mcp,
         all,
-    }))
-}
-
-pub(super) fn parse_export(args: &[String]) -> Result<Command, String> {
-    let mut since = ReportSince::Relative(Some(7 * 86_400));
-    let mut out_path: Option<String> = None;
-    let mut redact = true;
-    let mut anon = false;
-    let mut with_text = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "-h" | "--help" => return Ok(Command::Help),
-            "-s" | "--since" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing value for -s/--since")?;
-                since = parse_report_since(v)?;
-            }
-            s if s.starts_with("--since=") => {
-                since = parse_report_since(&s["--since=".len()..])?;
-            }
-            "-o" | "--out" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing value for -o/--out")?;
-                out_path = Some(v.clone());
-            }
-            s if s.starts_with("--out=") => {
-                out_path = Some(s["--out=".len()..].to_string());
-            }
-            "--with-text" => with_text = true,
-            "--no-redact" => (redact, with_text) = (false, true),
-            "--anon" | "--hash-paths" => anon = true,
-            other => return Err(format!("unknown export option '{other}'")),
-        }
-        i += 1;
-    }
-
-    Ok(Command::Export(ExportOptions {
-        since,
-        out_path: out_path.as_deref().map(expand_home_path),
-        redact,
-        // Shared by default: command text and paths only when asked; `--anon` wins
-        anon: anon || !with_text,
-    }))
-}
-
-pub(super) fn parse_inspect(args: &[String]) -> Result<Command, String> {
-    let mut path: Option<String> = None;
-    for a in args {
-        match a.as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
-            other if other.starts_with('-') && other != "-" => {
-                return Err(format!("unknown inspect option '{other}'"));
-            }
-            p => {
-                if path.is_some() {
-                    return Err(format!("unexpected extra argument '{p}'"));
-                }
-                path = Some(p.to_string());
-            }
-        }
-    }
-    let path = path.ok_or("missing report path (usage: trm inspect <report.json|->)")?;
-    Ok(Command::Inspect(InspectOptions {
-        path: expand_home_path(&path),
     }))
 }
 
@@ -455,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn short_flags_work_for_stats_audit_export_and_ui() {
+    fn short_flags_work_for_stats_audit_and_ui() {
         let Ok(Command::Stats(st)) = parse(&s(&["stats", "-s", "24h", "-a", "-m", "-l", "-j"]))
         else {
             panic!("expected Stats");
@@ -469,12 +370,10 @@ mod tests {
         assert_eq!(au.since, ReportSince::Relative(Some(7 * 86_400)));
         assert!(au.by_model && au.bypasses && au.json);
 
-        let Ok(Command::Export(ex)) = parse(&s(&["export", "-s", "24h", "-o", "out.json"])) else {
-            panic!("expected Export");
-        };
-        assert_eq!(ex.since, ReportSince::Relative(Some(86_400)));
-        assert_eq!(ex.out_path.as_deref(), Some("out.json"));
-        assert!(ex.redact);
+        for gone in ["export", "report", "inspect"] {
+            let error = parse(&s(&[gone, "--since", "all"])).unwrap_err();
+            assert!(error.contains("trm stats --json"), "{error}");
+        }
 
         let Ok(Command::Ui(ui)) = parse(&s(&["ui", "-s", "24h"])) else {
             panic!("expected Ui");

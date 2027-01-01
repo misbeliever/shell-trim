@@ -9,6 +9,16 @@
 - **Old FreePaw commands no longer count in every window.** A command saved without a time counted whenever its chat was used. It now stays out of a window that starts after a later command of the chat that has a time. In one chat, adoption in the last hour was 99% instead of 90%.
 - **`trm audit` and `trm ui` say how many Codex logs they could not read.** Codex compresses its older sessions, and `trm` left them out without a word. This mostly affects windows of 30 days and more.
 
+### Removed
+
+- **`trm export`, `trm report` and `trm inspect`.** They mostly repeated `trm stats` and `trm audit`, and a report meant for sharing could still hold a password that `trm` did not recognize. Use `trm stats --json` with `--misses` or `--recommend`, `trm audit --json`, and `trm audit -b` for the latest 20 bypasses, which now says how many older ones there are.
+- **The turn-savings block of `trm stats --recommend`.** It was an estimate of how often a saved token would have been sent again, built on guesses. The repeated ranges and repeated operations stay.
+- **`trm stats --window`.** Set `reread_window_secs` in the config file instead.
+- **`trm audit --cost`.** It added up the tokens in Codex's own logs, which has nothing to do with `trm`, and it left out the sessions that Codex had compressed.
+- **`trm read --head` and `--tail`.** No agent used them in 33,000 recorded reads. `trm head`, `trm tail` and `-r 1-N` do the same, and the error names them.
+- **`trm pipe --summary`.** It showed the first rows of JSON and tables, so the one row that failed could be missing, and no agent used it in 84,000 recorded commands. The option is still accepted, and the input now comes back whole.
+- **`trm read-mode`.** It set how files of one language are read in one checkout. No agent used it in 22,000 recorded reads. A setting made earlier has no effect any more. Use `--outline` or `--raw`, or `outline_lines` in the config file.
+
 ### Improvements
 
 - **`trm ui` and `trm stats` also show the savings on shortened output.** Most calls are exact ranges, which `trm` prints unchanged on purpose, so the share of all output says little about how well it shortens. In one week it was 12.5% of all output and 35% of what was shortened. In `--json` it is `net_pct_of_shortened`.

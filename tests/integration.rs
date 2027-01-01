@@ -6,8 +6,6 @@ mod audit;
 mod builds;
 #[path = "integration/context.rs"]
 mod context;
-#[path = "integration/export.rs"]
-mod export;
 #[path = "integration/git.rs"]
 mod git;
 #[path = "integration/install.rs"]

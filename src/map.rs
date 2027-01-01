@@ -22,9 +22,9 @@ pub(crate) fn run_setting(setting: Option<bool>, dir: &str) -> Result<(), String
         for line in crate::install::set_map_note(root, enabled)? {
             outln!("  {line}");
         }
-        crate::repo_preferences::set(root, "map", if enabled { "on" } else { "off" })?;
+        crate::repo_preferences::set(root, if enabled { "on" } else { "off" })?;
     }
-    let (value, _) = crate::repo_preferences::get(root, "map")
+    let (value, _) = crate::repo_preferences::get(root)
         .unwrap_or_else(|| ("available (no preference)".into(), 0));
     outln!("Map: {value} ({})", root.display());
     if setting == Some(true) {
@@ -40,7 +40,7 @@ pub fn run(opts: &MapOptions) -> Result<(), String> {
         return Err(format!("{} is not a directory", dir.display()));
     }
     if let Some(checkout) = crate::repo_preferences::root(&root)
-        && crate::repo_preferences::get(checkout, "map").is_some_and(|(value, _)| value == "off")
+        && crate::repo_preferences::get(checkout).is_some_and(|(value, _)| value == "off")
     {
         return Err("map is off for this checkout; run trm map on to enable it".into());
     }

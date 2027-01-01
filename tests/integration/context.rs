@@ -340,9 +340,8 @@ fn context_audit_flags_repeated_rules_and_keeps_skill_bodies_out_of_startup_tota
 }
 
 #[test]
-fn audit_context_offline_and_export_anon() {
-    let dir = temp_dir("context_anon");
-    let log = dir.join("events.jsonl");
+fn audit_context_lists_rules_skills_and_servers() {
+    let dir = temp_dir("context_offline");
     let claude_dir = dir.join(".claude");
     let skill_dir = dir.join(".agents").join("skills").join("sample");
     let gemini_cfg = dir.join(".gemini").join("config");
@@ -377,28 +376,6 @@ fn audit_context_offline_and_export_anon() {
     assert!(ctx_str.contains("CLAUDE.md"), "got: {ctx_str}");
     assert!(ctx_str.contains("sample"), "got: {ctx_str}");
     assert!(ctx_str.contains("demo"), "got: {ctx_str}");
-
-    // Populate a large passthrough event so export --anon hashes the file path
-    let secret_file = dir.join("secret-repo").join("payroll.md");
-    fs::create_dir_all(secret_file.parent().unwrap()).unwrap();
-    let big_md = "Prose line with enough bytes to exceed 300 tokens in telemetry.\n".repeat(40);
-    fs::write(&secret_file, &big_md).unwrap();
-
-    let r = telemetry_command(&log)
-        .args(["read", secret_file.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(r.status.success());
-
-    let exp = telemetry_command(&log)
-        .args(["export", "--since", "all", "--anon"])
-        .output()
-        .unwrap();
-    assert!(exp.status.success());
-    let exp_str = String::from_utf8(exp.stdout).unwrap();
-    assert!(exp_str.contains("\"anonymized\": true"), "got: {exp_str}");
-    assert!(!exp_str.contains("payroll"), "leaked filename: {exp_str}");
-    assert!(exp_str.contains(".md\""), "lost extension: {exp_str}");
 
     let _ = fs::remove_dir_all(&dir);
 }

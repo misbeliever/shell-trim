@@ -5,7 +5,7 @@ use crate::json::json_string;
 use crate::style::{self, Cell, Theme};
 
 use super::{
-    Bucket, StatsLoad, StatsSnapshot, compute_stats, fmt_age, fmt_num, now_secs, pct,
+    Bucket, StatsLoad, StatsSnapshot, TrimMiss, compute_stats, fmt_age, fmt_num, now_secs, pct,
     primary_log_path, repeated_operations, repeated_read_overlap, reset_logs, short_path,
 };
 
@@ -21,7 +21,6 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         opts.since.cutoff(now_secs()),
         opts.agent_filter.as_deref(),
         opts.model_filter.as_deref(),
-        opts.reread_window_secs,
         opts.recommend,
         opts.recommend || opts.misses,
     ) {
@@ -48,13 +47,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     };
 
     let now = now_secs();
-    let turns = opts
-        .recommend
-        .then(|| crate::turn_savings::TurnSavings::collect(&events, &snap.misses));
-
-    let overlaps = turns
-        .as_ref()
-        .map(|turns| repeated_read_overlap(&events, &turns.early_events));
+    let overlaps = opts.recommend.then(|| repeated_read_overlap(&events));
 
     if opts.json {
         let reduction_json = format!(
@@ -70,17 +63,17 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.shortened_pct()
                 .map_or_else(|| "null".into(), |n| format!("{n:.1}"))
         );
-        let turn_json = turns.as_ref().map_or_else(String::new, |summary| {
-            let overlap_json = overlaps.iter().flatten().take(OVERLAP_ROWS).map(|(path, overlap)| {
-                format!("{{\"path\":{},\"overlapping_reads\":{},\"overlapping_lines\":{},\"early_overlapping_lines\":{}}}",
+        let overlap_json = overlaps.as_ref().map_or_else(String::new, |overlaps| {
+            let rows = overlaps.iter().take(OVERLAP_ROWS).map(|(path, overlap)| {
+                format!("{{\"path\":{},\"overlapping_reads\":{},\"overlapping_lines\":{}}}",
                     json_string(path), overlap.overlapping_reads,
-                    overlap.overlapping_lines, overlap.early_overlapping_lines)
+                    overlap.overlapping_lines)
             }).collect::<Vec<_>>().join(",");
-            format!(",\"turn_savings\":{},\"repeated_read_overlap_basis\":\"requested_ranges\",\"repeated_read_overlap_total\":{},\"repeated_read_overlap\":[{overlap_json}]", summary.json(), overlaps.as_ref().map_or(0, Vec::len))
+            format!(",\"repeated_read_overlap_basis\":\"requested_ranges\",\"repeated_read_overlap_total\":{},\"repeated_read_overlap\":[{rows}]", overlaps.len())
         });
         let groups_json = groups_json(opts, &snap);
         outln!(
-            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{turn_json}{groups_json}}}",
+            "{{\"events\":{},\"raw_bytes\":{},\"out_bytes\":{},\"raw_tokens\":{},\"out_tokens\":{},\"gross_saved_tokens\":{},\"gross_saved_pct\":{:.1},\"trim_misses\":{},\"wasted_tokens\":{},\"outline_drilldowns\":{},\"net_saved_tokens\":{},\"net_saved_pct\":{:.1}{reduction_json}{overlap_json}{groups_json}}}",
             snap.events_count,
             total_raw_bytes,
             total_out_bytes,
@@ -220,7 +213,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
     if opts.misses {
         outln!(
             "\nPossible trim misses (raw or full follow-up within {}s):",
-            opts.reread_window_secs
+            crate::config::Config::load().reread_window_secs
         );
         let unlisted = snap.unlisted_misses();
         if snap.misses.is_empty() && unlisted.is_none() {
@@ -251,41 +244,12 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         }
     }
 
-    if let Some(turns) = turns {
-        let summary = crate::json::JsonParser::parse(&turns.json())?;
-        crate::output::text(format_args!("\n{}", crate::turn_savings::render(&summary)))?;
-        if !turns.leaks.is_empty() {
-            print_title(&theme, "Trim misses by modeled replay impact")?;
-            let rows: Vec<Vec<Cell>> = turns
-                .leaks
-                .iter()
-                .take(LEAK_ROWS)
-                .map(|&(index, remaining, impact)| {
-                    let miss = &snap.misses[index];
-                    vec![
-                        path_cell(&theme, &miss.path),
-                        Cell::right(fmt_num(impact)),
-                        Cell::right(fmt_num(miss.wasted_tokens)),
-                        Cell::right(remaining.to_string()),
-                    ]
-                })
-                .collect();
-            let headers = [
-                ("operation", false),
-                ("replay_tok", true),
-                ("wasted", true),
-                ("later turns", true),
-            ];
-            for line in style::render_table(&theme, &headers, &rows) {
-                outln!("{line}");
-            }
-            note_more(turns.leaks.len(), LEAK_ROWS)?;
-        }
-        if let Some(overlaps) = overlaps.filter(|rows| !rows.is_empty()) {
+    if let Some(overlaps) = overlaps {
+        if !overlaps.is_empty() {
             print_title(&theme, "Requested-range overlap in the same session")?;
             outln!(
                 "  {}",
-                theme.dim("before output limits; files may have changed; early = lines in matched early turns")
+                theme.dim("before output limits; files may have changed")
             );
             let rows: Vec<Vec<Cell>> = overlaps
                 .iter()
@@ -295,16 +259,10 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
                         path_cell(&theme, path),
                         Cell::right(fmt_num(overlap.overlapping_lines)),
                         Cell::right(overlap.overlapping_reads.to_string()),
-                        Cell::right(fmt_num(overlap.early_overlapping_lines)),
                     ]
                 })
                 .collect();
-            let headers = [
-                ("file", false),
-                ("lines", true),
-                ("reads", true),
-                ("early", true),
-            ];
+            let headers = [("file", false), ("lines", true), ("reads", true)];
             for line in style::render_table(&theme, &headers, &rows) {
                 outln!("{line}");
             }
@@ -409,7 +367,6 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
 
 /// How many rows of a list are printed.
 const MISS_ROWS: usize = 20;
-const LEAK_ROWS: usize = 5;
 const OVERLAP_ROWS: usize = 10;
 const REPEATED_ROWS: usize = 10;
 
@@ -438,7 +395,7 @@ fn groups_json(opts: &StatsOptions, snap: &StatsSnapshot) -> String {
         }
     }
     if opts.misses {
-        let rows: Vec<String> = snap.misses.iter().map(|m| m.json(&m.path)).collect();
+        let rows: Vec<String> = snap.misses.iter().map(TrimMiss::json).collect();
         out.push_str(&format!(",\"misses\":[{}]", rows.join(",")));
     }
     if opts.recommend {

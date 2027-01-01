@@ -165,78 +165,6 @@ fn audit_filters_commands_by_per_line_timestamp() {
 }
 
 #[test]
-fn audit_cost_reports_codex_usage_deltas_within_the_cutoff() {
-    let dir = temp_dir("audit_cost");
-    let snapshot = |date, input, cached, output| {
-        format!(
-            r#"{{"timestamp":"2026-03-{date}T00:00:00.123Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output}}},"last_token_usage":{{"input_tokens":999}}}}}}}}"#
-        )
-    };
-    fs::write(
-        dir.join("first.jsonl"),
-        [
-            snapshot("01", 100, 25, 10),
-            snapshot("02", 150, 45, 12),
-            snapshot("02", 150, 45, 12),
-            snapshot("02", 100, 25, 10),
-            snapshot("03", 200, 80, 14),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-    fs::write(dir.join("second.jsonl"), snapshot("02", 60, 10, 4)).unwrap();
-    fs::write(
-        dir.join("missing.jsonl"),
-        r#"{"type":"event_msg","payload":{"type":"token_count","info":null}}"#,
-    )
-    .unwrap();
-
-    let run = |since| {
-        let output = trm_command()
-            .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
-            .args(["audit", "--cost", "--json", "--since", since])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{:?}", output.stderr);
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let report = run("2026-03-02");
-    for field in [
-        "\"files_scanned\":3",
-        "\"files_with_usage\":2",
-        r#""usage":{"input_tokens":160,"cached_input_tokens":65,"uncached_input_tokens":95,"output_tokens":8}"#,
-    ] {
-        assert!(report.contains(field), "{report}");
-    }
-
-    let report = run("2026-03-04");
-    assert!(report.contains("\"files_with_usage\":0"), "{report}");
-    assert!(report.contains("\"usage\":null"), "{report}");
-
-    fs::write(
-        dir.join("first.jsonl"),
-        snapshot("05", 1_250_000_000, 199_083_791, 999_995_000),
-    )
-    .unwrap();
-    let output = trm_command()
-        .env("TRM_AUDIT_DIR", format!("codex:{}", dir.display()))
-        .args(["audit", "--cost", "--since", "2026-03-05"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{:?}", output.stderr);
-    let report = String::from_utf8(output.stdout).unwrap();
-    for total in [
-        "1.25B (1,250,000,000)",
-        "199.08M (199,083,791)",
-        "1.05B (1,050,916,209)",
-        "1.00B (999,995,000)",
-    ] {
-        assert!(report.contains(total), "{report}");
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn audit_counts_each_claude_tool_call_once() {
     let dir = temp_dir("audit_repeats");
     let transcripts = dir.join("transcripts");
@@ -2142,29 +2070,16 @@ fn audit_reads_the_folders_that_codex_and_claude_are_told_to_use() {
 #[test]
 fn audits_read_past_bytes_that_are_not_utf8() {
     let home = temp_dir("audit_not_utf8");
-    let usage = |input: u32, cached: u32, output: u32| {
-        format!(
-            "{{\"timestamp\":\"2026-12-20T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":{input},\"cached_input_tokens\":{cached},\"output_tokens\":{output}}}}}}}}}\n"
-        )
-    };
     let call = codex_row(
         r#"{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"git diff caf~\"}","call_id":"c"}"#,
     );
-    let rows: Vec<u8> = (usage(100, 50, 10) + "{\"a\":\"~\"}\n" + &call + &usage(1000, 500, 100))
+    let rows: Vec<u8> = ("{\"a\":\"~\"}\n".to_string() + &call)
         .bytes()
         .map(|b| if b == b'~' { 0xff } else { b })
         .collect();
     put_bytes(&home.join(".codex/sessions/a.jsonl"), &rows);
-    let audit = |extra: &[&str]| audit_of(trm_command().env("TRM_HOME", &home), extra);
-    has(
-        &audit(&["--cost"]),
-        &[
-            "\"files_unreadable\":0",
-            "\"input_tokens\":1000",
-            "\"output_tokens\":100",
-        ],
-    );
-    has(&audit(&[]), &["\"git\":1"]);
+    let audit = audit_of(trm_command().env("TRM_HOME", &home), &[]);
+    has(&audit, &["\"git\":1"]);
     let _ = fs::remove_dir_all(&home);
 }
 
@@ -2214,4 +2129,82 @@ fn audit_reads_a_long_command_in_linear_time() {
         has(&commands_audit(name, &[&command]), &[count]);
         assert!(start.elapsed().as_secs() < 10, "{name}");
     }
+}
+
+#[test]
+fn stats_and_audit_share_an_inclusive_rollout_cutoff() {
+    let dir = temp_dir("rollout_cutoff");
+    let audit_dir = dir.join("audit");
+    fs::create_dir_all(&audit_dir).unwrap();
+    let mut transcript = String::new();
+    for (timestamp, name) in [
+        ("", "undated"),
+        (r#""timestamp":"2026-02-27T23:59:59Z","#, "before"),
+        (r#""timestamp":"2026-02-28T02:00:00+02:00","#, "at"),
+        (r#""timestamp":"2026-02-28T00:00:01Z","#, "after"),
+        (r#""timestamp":"invalid","#, "invalid"),
+    ] {
+        transcript.push_str(&format!(
+            r#"{{{timestamp}"message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"ls -l {name}.txt"}}}}]}}}}"#
+        ));
+        transcript.push('\n');
+    }
+    fs::write(audit_dir.join("session.jsonl"), transcript).unwrap();
+
+    let cutoff = 1_772_236_800_u64;
+    let log = dir.join("events.jsonl");
+    let events: String = [cutoff - 1, cutoff, cutoff + 1]
+        .iter()
+        .map(|ts| format!(
+            r#"{{"ts":{ts},"cmd":"read","path":"file.txt","lang":"text","req_mode":"auto","eff_mode":"raw","total_lines":10,"raw_bytes":300,"out_bytes":200,"raw_tokens":75,"out_tokens":50}}"#
+        ) + "\n")
+        .collect();
+    fs::write(&log, events).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&log)
+            .env("TRM_HOME", &dir)
+            .env("TRM_AUDIT_DIR", format!("claude:{}", audit_dir.display()))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for args in [
+        &["stats", "--json", "--since=2026-02-28"][..],
+        &["stats", "--json", "-s", "2026-02-28T00:00:00Z"][..],
+    ] {
+        let stats = run(args);
+        assert!(stats.contains(r#""events":2"#), "{stats}");
+    }
+    let stats = run(&["stats", "--json"]);
+    assert!(stats.contains(r#""events":3"#), "{stats}");
+
+    let audit = run(&["audit", "--since=2026-02-28", "--json"]);
+    assert!(
+        audit.contains(&format!(r#""since_cutoff_unix_secs":{cutoff}"#)),
+        "{audit}"
+    );
+    assert!(audit.contains(r#""bypasses":2"#), "{audit}");
+
+    let listed = run(&["audit", "-b", "-s", "2026-02-28T00:00:00Z"]);
+    for name in ["at", "after"] {
+        assert!(listed.contains(&format!("ls -l {name}.txt")), "{listed}");
+    }
+    for name in ["before", "undated", "invalid"] {
+        assert!(!listed.contains(&format!("ls -l {name}.txt")), "{listed}");
+    }
+
+    let all = run(&["audit", "-s", "all", "--json"]);
+    assert!(all.contains(r#""bypasses":5"#), "{all}");
+    assert!(all.contains(r#""since_cutoff_unix_secs":null"#), "{all}");
+    let relative = run(&["audit", "-s", "36500d", "--json"]);
+    assert!(relative.contains(r#""bypasses":5"#), "{relative}");
+
+    let _ = fs::remove_dir_all(&dir);
 }

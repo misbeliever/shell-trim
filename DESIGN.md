@@ -43,7 +43,7 @@ These rules apply to all new and changed behavior. Some older wrappers do not me
 - **Finding:** Stripping comments or whitespace from code right before an exact-match edit (`edit_file` / `apply_patch`) causes patch failures and forces a full raw re-read—costing _more_ tokens than reading raw once.
 - **Decision:**
   - `trm cat`, `trm head`, `trm tail` and `trm sed` are the native tools: their output is always exact. Shortening happens only when `trm read` is asked.
-  - Explicit slices (`-r`, `--head`, `--tail`, `-s <symbol>`) always output **exact unmodified `raw` lines**.
+  - Explicit slices (`-r`, `-s <symbol>`) always output **exact unmodified `raw` lines**.
   - In `trm read`, small files (`≤ 80` lines) pass through `raw` untouched. Medium files are shown whole too: until 0.3.43 their comments were left out, which made up under 0.1% of all savings in daily use, needed a reader for the strings of every language, and could hide real lines.
   - Large files (`> 260` lines, configurable via `~/.config/trm/config.toml`) default to `outline` with line ranges so agents drill into the exact slice they need.
   - When unsure, `trm read` shows the file's own text. An outline has a row for every run of lines that no declaration covers, so code its rules do not know is still named, and it is replaced by the file when it is not shorter. `-s` returns only declarations that define the name: a guess at a similar one looked like an answer.

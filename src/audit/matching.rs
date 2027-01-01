@@ -225,7 +225,6 @@ pub(super) fn count_calls(
     by_agent: &mut BTreeMap<String, AuditBucket>,
     by_model: &mut BTreeMap<String, AuditBucket>,
     samples: &mut Vec<BypassSample>,
-    runner_candidates: &mut BTreeMap<&'static str, usize>,
 ) {
     let hooked = hooked_segments(calls, hook_events);
     let claude_functions = crate::hook::claude_functions();
@@ -241,10 +240,6 @@ pub(super) fn count_calls(
                 Some((_, promoted)) if hooked.contains(&(index, part)) => promoted,
                 _ => raw_kind,
             };
-            if let ReadCmdKind::Runner(name) = kind {
-                *runner_candidates.entry(name).or_default() += 1;
-                continue;
-            }
             let ab = by_agent.entry(agent.to_string()).or_default();
             let mb = by_model
                 .entry(format!("{agent}/{current_model}"))
@@ -310,8 +305,7 @@ pub(super) fn count_calls(
                 continue;
             }
             match kind {
-                ReadCmdKind::Runner(_)
-                | ReadCmdKind::GitCheck
+                ReadCmdKind::GitCheck
                 | ReadCmdKind::Cat
                 | ReadCmdKind::Head
                 | ReadCmdKind::Tail

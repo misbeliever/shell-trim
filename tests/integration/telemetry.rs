@@ -77,15 +77,6 @@ fn live_locations_stay_out_of_export_and_search_patterns_stay_out_of_telemetry()
         );
         assert!(!events.contains("PRIVATE_SEARCH_PATTERN"), "{events}");
     }
-    let export = telemetry_command(&log)
-        .args(["export", "--since", "all"])
-        .output()
-        .unwrap();
-    assert!(export.status.success());
-    let report = String::from_utf8(export.stdout).unwrap();
-    for name in ["private-checkout", "private-search-root", "private-cargo"] {
-        assert!(!report.contains(name), "{report}");
-    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -542,10 +533,6 @@ fn search_text_is_never_stored_and_fingerprints_need_the_local_key() {
             .unwrap()
             .contains(prints[0])
     );
-    let report = run(&["export", "--since", "all", "--with-text"]);
-    for text in ["hunter2-secret", "old-secret"] {
-        assert!(!report.contains(text), "{text}: {report}");
-    }
 
     // `stats` cleans text written afterwards by an older version
     let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
@@ -898,8 +885,6 @@ fn reports_find_sessions_in_the_folders_codex_and_claude_are_told_to_use() {
     for model in ["gpt-9-test", "claude-9-test"] {
         assert!(stats.contains(model), "{stats}");
     }
-    let report = run(&["export", "-s", "all"]);
-    assert!(report.contains("\"matched_events\":1,"), "{report}");
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -940,20 +925,17 @@ fn reports_outline_drilldown_rate_for_targeted_headings_and_full_retries() {
     let expected = "markdown outline drill-down rate: 50.0% (targeted 1, possible misses 1)";
     assert!(run(&["stats", "--by-lang"]).contains(expected));
 
-    let report = run(&["export", "--since", "all"]);
+    let report = run(&["stats", "--by-lang", "--json"]);
     assert!(
         report.contains(r#""outline_drilldown_pct": 50.0"#),
         "{report}"
     );
-    let report_path = dir.join("report.json");
-    fs::write(&report_path, report).unwrap();
-    assert!(run(&["inspect", report_path.to_str().unwrap()]).contains(expected));
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
+fn stats_splits_raw_into_slice_pass_and_raw() {
     let dir = temp_dir("raw_mode_split");
     let log = dir.join("events.jsonl");
 
@@ -1010,23 +992,6 @@ fn stats_splits_raw_into_slice_pass_raw_and_export_lists_large_passthroughs() {
     assert!(s.contains("slice"), "expected slice in By mode: {s}");
     assert!(s.contains("pass"), "expected pass in By mode: {s}");
     assert!(s.contains("raw"), "expected explicit raw in By mode: {s}");
-
-    let exp_out = telemetry_command(&log)
-        .args(["export", "--with-text", "--since", "all"])
-        .output()
-        .unwrap();
-    assert!(exp_out.status.success());
-    let e = String::from_utf8_lossy(&exp_out.stdout);
-    assert!(e.contains("\"large_passthroughs_count\": 1"), "got: {e}");
-    assert!(!e.contains("exact.txt"), "cat should not be listed: {e}");
-    assert!(
-        e.contains("notes.md"),
-        "expected notes.md in large_passthroughs: {e}"
-    );
-    assert!(
-        !e.contains("\"small.txt\""),
-        "small.txt should not be a large passthrough: {e}"
-    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1103,17 +1068,6 @@ fn repeated_operations_rank_cumulative_output_and_keep_modes_separate() {
         "{ranking}"
     );
 
-    let report = run(&["export", "--since", "all", "--anon"]);
-    assert!(!report.contains("private-fixture-query"), "{report}");
-    let report_path = dir.join("report.json");
-    fs::write(&report_path, report).unwrap();
-    let inspect = run(&["inspect", report_path.to_str().unwrap()]);
-    assert!(inspect.contains("Repeated operations by output tokens"));
-    assert!(
-        inspect.contains("1,800 tok over 3 calls  git:diff"),
-        "{inspect}"
-    );
-
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1139,45 +1093,10 @@ fn telemetry_opt_out_preserves_existing_events() {
 }
 
 #[test]
-fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
-    let dir = temp_dir("turn_savings");
-    let transcripts = dir.join("sessions");
-    fs::create_dir(&transcripts).unwrap();
-    let mut transcript =
-        String::from("{\"type\":\"session_meta\",\"payload\":{\"id\":\"session\"}}\n");
-    for (index, start) in [0, 10, 20, 30].into_iter().enumerate() {
-        if index == 2 {
-            transcript.push_str("{\"type\":\"compacted\"}\n");
-        }
-        for (kind, seconds) in [("task_started", start), ("task_complete", start + 8)] {
-            transcript.push_str(&format!(
-                "{{\"timestamp\":\"1970-01-01T00:00:{seconds:02}.100Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\",\"turn_id\":\"{index}\"}}}}\n"
-            ));
-        }
-    }
-    // Binary tool output in one line must not hide the rest of the session
-    let mut bytes = transcript.into_bytes();
-    let first_line = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
-    bytes.splice(
-        first_line..first_line,
-        b"{\"output\":\"\xff\xfe\"}\n".iter().copied(),
-    );
-    fs::write(transcripts.join("session.jsonl"), bytes).unwrap();
+fn ranges_read_again_in_a_session_are_counted() {
+    let dir = temp_dir("range_overlap");
     let log = dir.join("events.jsonl");
     let mut contents = String::new();
-    for (ts, session, saved) in [
-        (2, "session", 30),
-        (32, "session", 10),
-        (10, "session", 20),
-        (12, "missing", 40),
-    ] {
-        contents.push_str(&format!(
-            "{{\"ts\":{ts},\"agent\":\"codex\",\"session\":\"{session}\",\"cmd\":\"read\",\"path\":\"a.rs\",\"lang\":\"rust\",\"req_mode\":\"auto\",\"eff_mode\":\"minimal\",\"total_lines\":20,\"raw_bytes\":400,\"out_bytes\":100,\"raw_tokens\":{},\"out_tokens\":10}}\n",
-            saved + 10
-        ));
-    }
-    contents.push_str(r#"{"ts":3,"agent":"codex","session":"session","cmd":"read","path":"a.rs","lang":"rust","req_mode":"raw","eff_mode":"raw","raw_bytes":400,"out_bytes":400,"raw_tokens":40,"out_tokens":40}"#);
-    contents.push('\n');
     for (ts, session, range) in [
         (4, "session", "1-5"),
         (5, "session", "3-7"),
@@ -1189,14 +1108,10 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
             "{{\"ts\":{ts},\"agent\":\"codex\",\"session\":\"{session}\",\"cmd\":\"read\",\"path\":\"overlap.rs\",\"lang\":\"rust\",\"req_mode\":\"raw\",\"eff_mode\":\"raw\",\"range\":\"{range}\",\"total_lines\":20,\"raw_bytes\":40,\"out_bytes\":40,\"raw_tokens\":10,\"out_tokens\":10}}\n"
         ));
     }
-    // Output expansion in the fourth turn must not inflate the early share.
-    contents.push_str(r#"{"ts":34,"agent":"codex","session":"session","cmd":"read","path":"expanded.rs","lang":"rust","req_mode":"auto","eff_mode":"minimal","raw_bytes":40,"out_bytes":140,"raw_tokens":10,"out_tokens":35}"#);
-    contents.push('\n');
     fs::write(&log, contents).unwrap();
     let run = |args: &[&str]| {
         let out = telemetry_command(&log)
             .env("TRM_HOME", &dir)
-            .env("TRM_AUDIT_DIR", format!("codex:{}", transcripts.display()))
             .args(args)
             .output()
             .unwrap();
@@ -1208,42 +1123,17 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
         String::from_utf8(out.stdout).unwrap()
     };
     let plain = run(&["stats", "--since", "all", "--json"]);
-    assert!(!plain.contains("turn_savings"));
+    assert!(!plain.contains("overlap"));
     let stats = run(&["stats", "--since", "all", "--recommend", "--json"]);
     assert!(
-        stats.contains(
-            "\"overlapping_reads\":3,\"overlapping_lines\":10,\"early_overlapping_lines\":3"
-        ),
+        stats.contains("\"overlapping_reads\":3,\"overlapping_lines\":10}"),
         "{stats}"
     );
-    let export = run(&["export", "--since", "all", "--anon"]);
-    for report in [stats, export.clone()] {
-        assert!(report.contains("\"matched_events\":8"), "{report}");
-        assert!(
-            report.contains("\"matched_gross_saved_tokens\":15"),
-            "{report}"
-        );
-        assert!(
-            report.contains("\"early_gross_saved_tokens\":30"),
-            "{report}"
-        );
-        assert!(report.contains("\"modeled_replay_tokens\":30"), "{report}");
-    }
     let recommendations = run(&["stats", "--since", "all", "--recommend"]);
     assert!(
         recommendations.lines().any(|line| {
-            line.split_whitespace().collect::<Vec<_>>() == ["a.rs", "10", "10", "1"]
+            line.split_whitespace().collect::<Vec<_>>() == ["overlap.rs", "10", "3"]
         }),
-        "{recommendations}"
-    );
-    assert!(
-        recommendations.lines().any(|line| {
-            line.split_whitespace().collect::<Vec<_>>() == ["overlap.rs", "10", "3", "3"]
-        }),
-        "{recommendations}"
-    );
-    assert!(
-        recommendations.contains("Turn savings:\n  Matched events"),
         "{recommendations}"
     );
     // Titles, text and commands stand apart, and a pipe never gets cut or wrapped text
@@ -1252,13 +1142,6 @@ fn turn_savings_reports_coverage_and_stops_replay_at_compaction() {
         "{recommendations}"
     );
     assert!(!recommendations.contains('\u{1b}'), "{recommendations}");
-    let path = dir.join("report.json");
-    fs::write(&path, export).unwrap();
-    let inspect = run(&["inspect", path.to_str().unwrap()]);
-    assert!(
-        inspect.contains("75.0% of matched positive estimated savings"),
-        "{inspect}"
-    );
     let source = dir.join("truncated.rs");
     fs::write(
         &source,
@@ -1384,90 +1267,6 @@ fn map_before_discovery_suppresses_the_repo_orientation_hint() {
     );
     assert!(stats.starts_with("{\"events\":21,"), "{stats}");
 
-    let _ = fs::remove_dir_all(dir);
-}
-
-#[test]
-fn language_trial_applies_to_one_checkout_and_keeps_old_reads_out() {
-    let dir = temp_dir("recommend_language_trial");
-    fs::create_dir(dir.join(".git")).unwrap();
-    fs::create_dir(dir.join("src")).unwrap();
-    let log = dir.join("events.jsonl");
-    let file = dir.join("src/example.py");
-    let text: String = (0..35)
-        .map(|i| format!("def example_{i}():\n    print(\"example {i}\")\n    return {i}\n\n"))
-        .collect();
-    fs::write(&file, &text).unwrap();
-    let run = |args: &[&str]| {
-        let result = telemetry_command(&log)
-            .env("TRM_HOME", &dir)
-            .current_dir(dir.join("src"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        String::from_utf8(result.stdout).unwrap()
-    };
-    for _ in 0..5 {
-        run(&["read", "example.py"]);
-    }
-    let report = || run(&["stats", "--since", "all", "--recommend"]);
-    run(&["read-mode", "outline", "python"]);
-    let pending = report();
-    assert!(
-        pending.contains("python outline · 0 fresh reads"),
-        "{pending}"
-    );
-    fs::write(dir.join("src/tiny.py"), "def tiny():\n    return 17\n").unwrap();
-    assert_eq!(run(&["read", "tiny.py"]), "def tiny():\n    return 17\n");
-    let outline = run(&["read", "example.py"]);
-    assert!(!outline.contains("    return 17"), "{outline}");
-    assert!(run(&["read", "--mode", "minimal", "example.py"]).contains("    return 17"));
-    assert_eq!(run(&["read", "example.py", "-r", "3-3"]), "    return 0\n");
-    fs::write(
-        dir.join("src/one_symbol.py"),
-        format!("def only():\n{}", "    x = 1\n".repeat(100)),
-    )
-    .unwrap();
-    let setting = dir.join(".git/trm-read-python");
-    fs::write(&setting, "outline 1\n").unwrap();
-    for _ in 0..8 {
-        assert!(run(&["read", "one_symbol.py"]).contains("    x = 1"));
-    }
-    let collecting = report();
-    assert!(
-        collecting.contains("9 attempts · 1 outlined · 8 shown whole"),
-        "{collecting}"
-    );
-    assert!(!collecting.contains("Try raw for python"), "{collecting}");
-    run(&["read", "one_symbol.py"]);
-    let fallback = report();
-    assert!(fallback.contains("9 of 10 Outline attempts"), "{fallback}");
-    assert!(
-        fallback.contains("Run: trm read-mode raw python"),
-        "{fallback}"
-    );
-    run(&["read-mode", "raw", "python"]);
-    fs::write(dir.join(".git/trm-read-python"), "raw 1\n").unwrap();
-    for _ in 0..10 {
-        assert_eq!(run(&["read", "example.py"]), text);
-    }
-    let complete = report();
-    assert!(complete.contains("Trial results:"), "{complete}");
-    assert!(
-        complete.contains("10 reads used the raw preference"),
-        "{complete}"
-    );
-    assert!(
-        !complete.contains("python raw · 10 fresh reads"),
-        "{complete}"
-    );
-    run(&["read-mode", "auto", "python"]);
-    assert!(!report().contains("python raw"));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -2002,15 +1801,12 @@ fn read_keeps_its_config_snapshot_when_a_symlink_is_retargeted() {
 
 #[cfg(unix)]
 #[test]
-fn read_preferences_in_linked_worktrees_do_not_launch_git() {
-    let dir = temp_dir("recommend_worktree_read");
+fn map_settings_in_linked_worktrees_do_not_launch_git() {
+    let dir = temp_dir("map_worktree_setting");
     let repo = dir.join("repo");
     fs::create_dir(&repo).unwrap();
     native(&repo, "git", &["init", "-q"]);
-    let text = (0..35)
-        .map(|i| format!("def example_{i}():\n    print(\"example {i}\")\n    return {i}\n\n"))
-        .collect::<String>();
-    fs::write(repo.join("a.py"), text).unwrap();
+    fs::write(repo.join("a.py"), "def a(): pass\n").unwrap();
     native(&repo, "git", &["add", "a.py"]);
     native(
         &repo,
@@ -2046,20 +1842,14 @@ fn read_preferences_in_linked_worktrees_do_not_launch_git() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    assert!(run(&checkout, &["read", "a.py"]).contains("    return 17"));
-    assert!(
-        run(&checkout, &["read-mode", "outline", "python"]).contains("python read mode: outline")
-    );
-    assert!(!run(&checkout, &["read", "a.py"]).contains("    return 17"));
-    assert!(run(&repo, &["read-mode", "status", "python"]).contains("python read mode: auto"));
+    assert!(run(&checkout, &["map", "off"]).contains("Map: off"));
+    assert!(run(&repo, &["map", "on"]).contains("Map: on"));
     fs::write(
         checkout.join(".git"),
         "gitdir: ../repo/.git/worktrees/checkout\r\n",
     )
     .unwrap();
-    assert!(
-        run(&checkout, &["read-mode", "status", "python"]).contains("python read mode: outline")
-    );
+    assert!(run(&checkout, &["map", "status"]).contains("Map: off"));
     assert!(!trace.exists(), "TRM launched Git during preference lookup");
     let _ = fs::remove_dir_all(dir);
 }
@@ -2417,37 +2207,6 @@ fn commands_recorded_while_logs_are_filed_all_count() {
     assert_eq!(events(store.run(&["stats", "--json"])), 100);
     assert_eq!(store.days().len(), 1, "{:?}", store.days());
     fs::remove_dir_all(&store.home).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn a_window_given_once_does_not_change_saved_totals() {
-    let start = days_ago(20);
-    let record = |ts: u64, mode: &str, shown: &str| {
-        format!(
-            "{{\"ts\":{},\"cmd\":\"read\",\"agent\":\"codex\",\"session\":\"s\",\"path\":\"/a.rs\",\"lang\":\"rust\",\"req_mode\":\"{mode}\",\"eff_mode\":\"{shown}\",\"total_lines\":300,\"raw_bytes\":4000,\"out_bytes\":900,\"raw_tokens\":1053,\"out_tokens\":237}}\n",
-            start + ts
-        )
-    };
-    // Read again in full after 400 s: a miss only for a window longer than the usual 180 s
-    let records = record(100, "auto", "outline") + &record(500, "raw", "raw");
-    let usual: (&[&str], &str) = (&["stats", "--json"], "\"trim_misses\":0,");
-    let longer: (&[&str], &str) = (
-        &["stats", "--window", "600", "--json"],
-        "\"trim_misses\":1,",
-    );
-    for (name, order) in [
-        ("telemetry_window_first", [longer, usual, longer]),
-        ("telemetry_window_later", [usual, longer, usual]),
-    ] {
-        let store = Store::new(name);
-        fs::write(store.logs.join("events.jsonl"), &records).unwrap();
-        for (args, expected) in order {
-            let stats = store.run(args);
-            assert!(stats.contains(expected), "{name} {args:?}: {stats}");
-        }
-        fs::remove_dir_all(&store.home).unwrap();
-    }
 }
 
 #[cfg(unix)]

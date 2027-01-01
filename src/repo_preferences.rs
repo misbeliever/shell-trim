@@ -31,12 +31,13 @@ pub(crate) fn git_dir(root: &Path) -> Option<PathBuf> {
     }
 }
 
-fn setting_path(root: &Path, key: &str) -> Option<PathBuf> {
-    Some(git_dir(root)?.join(format!("trm-{key}")))
+fn setting_path(root: &Path) -> Option<PathBuf> {
+    Some(git_dir(root)?.join("trm-map"))
 }
 
-pub(crate) fn get(root: &Path, key: &str) -> Option<(String, u64)> {
-    let path = setting_path(root, key)?;
+/// The checkout's map setting, and when it was set.
+pub(crate) fn get(root: &Path) -> Option<(String, u64)> {
+    let path = setting_path(root)?;
     read_setting(&path)
 }
 
@@ -68,8 +69,8 @@ struct PreferenceTarget {
 }
 
 impl PreferenceTarget {
-    fn locate(root: &Path, key: &str) -> Option<Self> {
-        let path = setting_path(root, key)?;
+    fn locate(root: &Path) -> Option<Self> {
+        let path = setting_path(root)?;
         let parent = path.parent()?.canonicalize().ok()?;
         #[cfg(unix)]
         let directory = {
@@ -88,7 +89,6 @@ impl PreferenceTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreferenceSnapshot {
     root: PathBuf,
-    key: String,
     target: PreferenceTarget,
     contents: Option<String>,
     #[cfg(unix)]
@@ -96,8 +96,8 @@ pub(crate) struct PreferenceSnapshot {
 }
 
 impl PreferenceSnapshot {
-    pub(crate) fn load(root: &Path, key: &str) -> Option<Self> {
-        let target = PreferenceTarget::locate(root, key)?;
+    pub(crate) fn load(root: &Path) -> Option<Self> {
+        let target = PreferenceTarget::locate(root)?;
         let contents = read_contents(&target.path).ok()?;
         if let Some(contents) = contents.as_deref() {
             parse_setting(contents)?;
@@ -115,7 +115,6 @@ impl PreferenceSnapshot {
         };
         Some(Self {
             root: root.into(),
-            key: key.into(),
             target,
             contents,
             #[cfg(unix)]
@@ -135,7 +134,7 @@ impl PreferenceSnapshot {
     }
 
     fn is_current(&self) -> bool {
-        Self::load(&self.root, &self.key).as_ref() == Some(self)
+        Self::load(&self.root).as_ref() == Some(self)
     }
 }
 
@@ -150,8 +149,7 @@ const STALE_PREFERENCE: &str = "Checkout preference changed. Review the refreshe
 impl PreferenceAction {
     /// What the user still has to do once this is applied.
     pub(crate) fn follow_up(&self) -> Option<&'static str> {
-        (self.expected.key == "map" && self.value == "on")
-            .then_some(crate::install::MAP_NEW_SESSION)
+        (self.value == "on").then_some(crate::install::MAP_NEW_SESSION)
     }
 
     pub(crate) fn apply(&self) -> Result<(), String> {
@@ -159,9 +157,7 @@ impl PreferenceAction {
             return Err(STALE_PREFERENCE.into());
         }
         let value = self.value;
-        if self.expected.key == "map" {
-            crate::install::set_map_note(&self.expected.root, value == "on")?;
-        }
+        crate::install::set_map_note(&self.expected.root, value == "on")?;
         // Writing the same value again would restart its trial
         if self.expected.value().is_some_and(|(now, _)| now == value) {
             return Ok(());
@@ -172,8 +168,8 @@ impl PreferenceAction {
     }
 }
 
-pub(crate) fn set(root: &Path, key: &str, value: &str) -> Result<(), String> {
-    let path = setting_path(root, key).ok_or("could not locate the checkout's Git directory")?;
+pub(crate) fn set(root: &Path, value: &str) -> Result<(), String> {
+    let path = setting_path(root).ok_or("could not locate the checkout's Git directory")?;
     if read_setting(&path).is_some_and(|(current, _)| current == value) {
         return Ok(());
     }
@@ -205,56 +201,6 @@ fn write_setting(
     .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-pub(crate) fn read_key(lang: &str) -> Option<String> {
-    matches!(
-        lang,
-        "swift"
-            | "ts"
-            | "js"
-            | "rust"
-            | "python"
-            | "go"
-            | "c-like"
-            | "kotlin"
-            | "shell"
-            | "yaml"
-            | "json"
-            | "markdown"
-            | "toml"
-            | "sql"
-            | "code"
-            | "text"
-    )
-    .then(|| format!("read-{lang}"))
-}
-
-pub(crate) fn supports_trial_outline(lang: &str) -> bool {
-    lang == "c-like" || crate::lang::Language::from_ext(lang).supports_outline()
-}
-
-pub(crate) fn run_read_mode(mode: &str, lang: &str, dir: &str) -> Result<(), String> {
-    if !matches!(mode, "outline" | "raw" | "auto" | "status") {
-        return Err("read mode must be outline, raw, auto, or status".into());
-    }
-    let key = read_key(lang).ok_or("unknown telemetry language")?;
-    if mode == "outline" && !supports_trial_outline(lang) {
-        return Err(format!(
-            "outline mode is unavailable for {lang}; choose raw or auto"
-        ));
-    }
-    let path = fs::canonicalize(dir).map_err(|error| format!("{dir}: {error}"))?;
-    if !path.is_dir() {
-        return Err(format!("{dir} is not a directory"));
-    }
-    let root = root(&path).ok_or("read mode settings require a Git checkout")?;
-    if mode != "status" {
-        set(root, &key, mode)?;
-    }
-    let value = get(root, &key).map_or_else(|| "auto".into(), |(mode, _)| mode);
-    outln!("{lang} read mode: {value} ({})", root.display());
-    Ok(())
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::{PreferenceSnapshot, STALE_PREFERENCE, get, set};
@@ -272,11 +218,7 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         fs::create_dir(dir.join(".git")).unwrap();
-        let python = PreferenceSnapshot::load(&dir, "read-python")
-            .unwrap()
-            .action("outline");
-
-        PreferenceSnapshot::load(&dir, "map")
+        PreferenceSnapshot::load(&dir)
             .unwrap()
             .action("on")
             .apply()
@@ -286,26 +228,13 @@ mod tests {
                 .unwrap()
                 .contains("run `trm map`")
         );
-        let map = PreferenceSnapshot::load(&dir, "map").unwrap().action("on");
+        let map = PreferenceSnapshot::load(&dir).unwrap().action("on");
 
-        set(&dir, "map", "off").unwrap();
+        set(&dir, "off").unwrap();
         assert_eq!(map.apply().unwrap_err(), STALE_PREFERENCE);
-        assert_eq!(get(&dir, "map").unwrap().0, "off");
+        assert_eq!(get(&dir).unwrap().0, "off");
 
-        // A change to Map does not invalidate the independent language preference.
-        python.apply().unwrap();
-        assert_eq!(get(&dir, "read-python").unwrap().0, "outline");
-        assert_eq!(python.apply().unwrap_err(), STALE_PREFERENCE);
-        assert_eq!(get(&dir, "read-python").unwrap().0, "outline");
-
-        let replace_mode = PreferenceSnapshot::load(&dir, "read-python")
-            .unwrap()
-            .action("raw");
-        set(&dir, "read-python", "auto").unwrap();
-        assert_eq!(replace_mode.apply().unwrap_err(), STALE_PREFERENCE);
-        assert_eq!(get(&dir, "read-python").unwrap().0, "auto");
-
-        let fresh = PreferenceSnapshot::load(&dir, "map").unwrap().action("on");
+        let fresh = PreferenceSnapshot::load(&dir).unwrap().action("on");
         let saved = fs::read(dir.join(".git/trm-map")).unwrap();
         fs::rename(dir.join(".git"), dir.join("old-git")).unwrap();
         fs::create_dir(dir.join(".git")).unwrap();

@@ -132,7 +132,6 @@ pub(super) fn piped_kind(kind: ReadCmdKind, words: &[String]) -> Option<&'static
         ReadCmdKind::Git => "git",
         ReadCmdKind::Ls => "ls",
         ReadCmdKind::Find => "find",
-        ReadCmdKind::Runner(_) => return None,
         trm => explicit_trm_telemetry_cmd(trm, words)?,
     })
 }
@@ -167,8 +166,6 @@ fn trm_prints_the_same(args: &[String]) -> bool {
             return matches!(read.mode, ReadMode::Raw)
                 && read.range.is_none()
                 && read.symbol.is_none()
-                && read.head.is_none()
-                && read.tail.is_none()
                 && read.max_lines.is_none()
                 && read.max_chars.is_none();
         }
@@ -230,26 +227,12 @@ fn classify_words(words: &[String], stdout: Goes, reads_file: bool) -> Option<(R
     }
     // `trm` would take its own flags (`--raw`) and not pass them to the tool
     let same = crate::cli::has_trm_flag(args) || !shortens(program, args);
-    let starts_with =
-        |words: &[&str]| args.len() >= words.len() && args.iter().zip(words).all(|(a, b)| a == b);
     let kind = match program {
         "git" if is_check(args) => ReadCmdKind::GitCheck,
         "git" if !same => ReadCmdKind::Git,
         "cargo" if !same || crate::cargo_cmd::streams(args) => ReadCmdKind::Cargo,
         "swift" if matches!(first, Some("build" | "test")) => ReadCmdKind::Swift,
         "swiftc" => ReadCmdKind::Swift,
-        "pytest" => ReadCmdKind::Runner("pytest"),
-        "python" | "python3" if starts_with(&["-m", "pytest"]) => ReadCmdKind::Runner("pytest"),
-        "go" if first == Some("test") => ReadCmdKind::Runner("go test"),
-        "jest" => ReadCmdKind::Runner("jest"),
-        "vitest" => ReadCmdKind::Runner("vitest"),
-        "npx" if first == Some("jest") => ReadCmdKind::Runner("jest"),
-        "npx" if first == Some("vitest") => ReadCmdKind::Runner("vitest"),
-        "npm" if first == Some("test") || starts_with(&["run", "test"]) => {
-            ReadCmdKind::Runner("npm test")
-        }
-        "phpunit" => ReadCmdKind::Runner("phpunit"),
-        "pest" => ReadCmdKind::Runner("pest"),
         "ls" => ReadCmdKind::Ls,
         // Not one that changes files
         "find"

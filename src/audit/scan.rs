@@ -18,7 +18,6 @@ pub(super) type ScanSessionsResult = (
     BTreeMap<String, AuditBucket>,
     BTreeMap<String, AuditBucket>,
     Vec<BypassSample>,
-    BTreeMap<&'static str, usize>,
     usize,
     // Codex's compressed logs, which are not read
     usize,
@@ -201,7 +200,6 @@ fn scan_files(
     let mut by_agent: BTreeMap<String, AuditBucket> = BTreeMap::new();
     let mut by_model: BTreeMap<String, AuditBucket> = BTreeMap::new();
     let mut samples = Vec::new();
-    let mut runner_candidates = BTreeMap::new();
     let mut calls = Calls::default();
     let (mut files_scanned, mut compressed) = (0, 0);
     for file in files {
@@ -243,18 +241,9 @@ fn scan_files(
         &mut by_agent,
         &mut by_model,
         &mut samples,
-        &mut runner_candidates,
     );
 
-    (
-        by_agent,
-        by_model,
-        samples,
-        runner_candidates,
-        files_scanned,
-        compressed,
-        now,
-    )
+    (by_agent, by_model, samples, files_scanned, compressed, now)
 }
 
 fn file_passes_cutoff(path: &Path, cutoff: Option<u64>) -> bool {
@@ -275,10 +264,6 @@ fn recent_enough(modified: Option<SystemTime>, cutoff: u64) -> bool {
             .as_secs()
             >= cutoff
     })
-}
-
-pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
-    collect_files(dir, "jsonl", cutoff, out);
 }
 
 fn collect_files(dir: &Path, extension: &str, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
@@ -980,7 +965,7 @@ mod cache_tests {
         fs::write(dir.join("a/s.jsonl"), "{}\n").unwrap();
         std::os::unix::fs::symlink(&dir, dir.join("a/loop")).unwrap();
         let mut files = Vec::new();
-        collect_jsonl_files(&dir, None, &mut files);
+        collect_files(&dir, "jsonl", None, &mut files);
         assert_eq!(files, [dir.join("a/s.jsonl")]);
         let _ = fs::remove_dir_all(&dir);
     }

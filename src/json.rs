@@ -48,10 +48,6 @@ impl JsonValue {
             .map(|n| if n <= 0.0 { 0 } else { n.round() as u64 })
     }
 
-    pub(crate) fn as_i64(&self) -> Option<i64> {
-        self.as_f64().map(|n| n.round() as i64)
-    }
-
     pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             JsonValue::Array(arr) => Some(arr.as_slice()),

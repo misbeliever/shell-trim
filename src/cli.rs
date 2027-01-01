@@ -11,9 +11,7 @@ use file_args::{
 };
 use search::{is_trm_limit, parse_search};
 
-pub use reports::{
-    AuditOptions, ExportOptions, InspectOptions, ReportSince, StatsOptions, UiOptions,
-};
+pub use reports::{AuditOptions, StatsOptions, UiOptions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadMode {
@@ -124,8 +122,6 @@ pub struct ReadOptions {
     /// The ranges after the first, of one file
     pub more_ranges: Vec<LineRange>,
     pub symbol: Option<String>,
-    pub head: Option<usize>,
-    pub tail: Option<usize>,
     pub max_lines: Option<usize>,
     pub max_chars: Option<usize>,
     pub line_numbers: bool,
@@ -137,8 +133,6 @@ pub struct ReadOptions {
 pub struct PipeOptions {
     /// Treat text as a log: merge identical neighbouring lines and cut long input
     pub logs: bool,
-    /// Replace a large JSON document with a sample of it
-    pub summary: bool,
     pub raw: bool,
     pub all: bool,
     pub max_lines: Option<usize>,
@@ -149,7 +143,6 @@ impl Default for PipeOptions {
     fn default() -> Self {
         Self {
             logs: false,
-            summary: false,
             raw: false,
             all: false,
             max_lines: None,
@@ -209,7 +202,6 @@ pub enum Command {
     Read(ReadOptions),
     Map(MapOptions),
     MapSetting(Option<bool>, String),
-    ReadModeSetting(String, String, String),
     Search(SearchOptions),
     /// `head`, `tail` and `sed`: always the real tool
     Native(NativeOptions),
@@ -224,8 +216,6 @@ pub enum Command {
     Doctor,
     Stats(StatsOptions),
     Audit(AuditOptions),
-    Export(ExportOptions),
-    Inspect(InspectOptions),
     Install(InstallOptions),
     Uninstall(InstallOptions),
 }
@@ -237,7 +227,6 @@ USAGE:
   trm read [options] [--] <file|-> [files...]
                                            shortened, language-aware reading
   trm cat|head|tail|sed <args...>          the real tool, exact output
-  trm read-mode outline|raw|auto|status <language> [dir]
   trm map on|off|status [dir]            manage the map setting for a Git checkout
   trm map [dir] [--budget N]              repo shape and declarations (default: 600 estimated tokens)
   trm rg [options] <rg-args...>            grouped ripgrep search
@@ -247,19 +236,16 @@ USAGE:
   trm git [options] <args...>              shorter diff, show and bare log; status without hints
   trm ls [options] [args...]               compact directory listing (ls -l: names and sizes)
   trm find [options] [args...]             directory-grouped find (up to 80 paths)
-  trm pipe [--summary] [--logs] [-n N]     piped input is returned as it is, unless you ask:
+  trm pipe [--logs] [-n N]                 piped input is returned as it is, unless you ask:
                                            --logs merges equal lines, keeps the first and last
                                            60 (-n N: N in all) and up to as many between them
-                                           that look like errors or warnings; --summary samples
-                                           large JSON and previews box tables (or run bare
-                                           `cmd | trm`)
+                                           that look like errors or warnings
+                                           (or run bare `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
   trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health
   trm stats [options]                      (alias: trm gain)
   trm audit [options]                      scan Codex/Antigravity/Claude/Copilot/Pi/FreePaw logs for adoption %
-  trm export [options]                     export shareable JSON report with full misses & bypasses (alias: trm report)
-  trm inspect <report.json|->              render a compact summary from a 'trm export' JSON report
   trm install [options]                    install always-on agent rules
   trm uninstall [options]                  cleanly remove trm rules
 
@@ -271,8 +257,6 @@ READ OPTIONS:
       --outline          shorthand for --mode outline
   -r, --range <A-B>      1-based line range (e.g. 40-120, 40:120, 100-, -50); repeatable
   -s, --symbol <name>    exact lines of the declarations that define this name; repeatable
-  -H, --head <N>         read first N lines (raw)
-  -T, --tail <N>         read last N lines (raw)
   -n, --max-lines <N>    cap output lines
   -c, --max-chars <N>    truncate output lines longer than N chars
   -L, --line-numbers     prefix every output line with its 1-based line number
@@ -305,7 +289,6 @@ STATS OPTIONS:
       --model <substr>   filter stats by provider/model substring
       --misses           list possible trim misses (raw or full follow-ups)
       --recommend        analyze logged data and suggest threshold/config tweaks
-      --window <secs>    re-read detection window in seconds (default: 180)
   -j, --json             output stats as JSON
       --reset            clear recorded telemetry
 
@@ -317,18 +300,9 @@ AUDIT OPTIONS:
   -b, --bypasses         list recent bypassed rg/ls/find/git/build commands
   -j, --json             output audit as JSON
       --context          audit turn-0 token bloat across rules, skills & MCP configs
-      --cost             report recorded Codex transcript token usage
       --probe-mcp        start your own stdio MCP servers to count tool schema tokens
       --approve-mcp <name>  start only this server from a project file (repeatable)
       --all              show all rules, skills & tools in --context output
-
-EXPORT OPTIONS (trm export / trm report):
-  -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: 7d)
-  -o, --out <file>       write JSON report to file instead of stdout
-      --with-text        include real paths and command text (only known secret forms masked);
-                         the --out file is then readable by you only
-      --no-redact        like --with-text, with nothing masked
-      --anon             the default: hashed paths (common extensions kept), command and subcommand names only
 
 INSTALL / UNINSTALL OPTIONS:
       --only <target>    limit to: codex | agy | claude | copilot | pi | cursor
@@ -357,20 +331,6 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "-V" | "--version" | "version" => Ok(Command::Version),
         "read" => parse_read(&args[1..]),
         "map" => parse_map(&args[1..]),
-        "read-mode" => match &args[1..] {
-            [flag, ..] if asks_for_help(flag) => Ok(Command::Help),
-            [mode, lang] => Ok(Command::ReadModeSetting(
-                mode.clone(),
-                lang.clone(),
-                ".".into(),
-            )),
-            [mode, lang, dir] => Ok(Command::ReadModeSetting(
-                mode.clone(),
-                lang.clone(),
-                expand_home_path(dir),
-            )),
-            _ => Err("usage: trm read-mode outline|raw|auto|status <language> [dir]".into()),
-        },
         "cat" => parse_cat_alias(&args[1..]),
         "head" => parse_head_tail_alias(&args[1..], false),
         "tail" => parse_head_tail_alias(&args[1..], true),
@@ -402,8 +362,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         },
         "stats" | "gain" => reports::parse_stats(&args[1..]),
         "audit" => reports::parse_audit(&args[1..]),
-        "export" | "report" => reports::parse_export(&args[1..]),
-        "inspect" => reports::parse_inspect(&args[1..]),
+        gone @ ("export" | "report" | "inspect") => Err(format!(
+            "'trm {gone}' is gone. 'trm stats --json' and 'trm audit --json' have the figures"
+        )),
+        "read-mode" => {
+            Err("'trm read-mode' is gone. Use 'trm read' with --outline or --raw".into())
+        }
         "install" => parse_install(&args[1..], false),
         "uninstall" => parse_install(&args[1..], true),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -501,7 +465,8 @@ fn parse_pipe(args: &[String]) -> Result<Command, String> {
             "--raw" => opts.raw = true,
             "--all" => opts.all = true,
             "--logs" => opts.logs = true,
-            "--summary" => opts.summary = true,
+            // Once a preview of JSON and tables. The input is there only once, so go on
+            "--summary" => {}
             "--no-stats" => opts.log_stats = false,
             "-n" | "--max-lines" => {
                 i += 1;
@@ -674,179 +639,13 @@ pub(crate) fn has_trm_flag(args: &[String]) -> bool {
         .any(|a| TRM_FLAGS.contains(&a.as_str()))
 }
 
-/// `git log`, `diff`, `status` and `show` switches that never take the next argument.
-/// Each is checked against the installed git by a test.
-const GIT_SWITCHES: &[&str] = &[
-    "--abbrev",
-    "--abbrev-commit",
-    "--ahead-behind",
-    "--all",
-    "--all-match",
-    "--ancestry-path",
-    "--author-date-order",
-    "--basic-regexp",
-    "--binary",
-    "--bisect",
-    "--boundary",
-    "--branch",
-    "--branches",
-    "--break-rewrites",
-    "--cached",
-    "--cc",
-    "--check",
-    "--cherry",
-    "--cherry-mark",
-    "--cherry-pick",
-    "--children",
-    "--clear-decorations",
-    "--color",
-    "--color-moved",
-    "--color-words",
-    "--column",
-    "--compact-summary",
-    "--cumulative",
-    "--date-order",
-    "--decorate",
-    "--default-prefix",
-    "--dense",
-    "--dirstat",
-    "--dirstat-by-file",
-    "--exit-code",
-    "--ext-diff",
-    "--extended-regexp",
-    "--find-copies",
-    "--find-copies-harder",
-    "--find-renames",
-    "--first-parent",
-    "--fixed-strings",
-    "--follow",
-    "--full-diff",
-    "--full-history",
-    "--full-index",
-    "--function-context",
-    "--graph",
-    "--histogram",
-    "--ignore-all-space",
-    "--ignore-blank-lines",
-    "--ignore-cr-at-eol",
-    "--ignore-space-at-eol",
-    "--ignore-space-change",
-    "--ignore-submodules",
-    "--ignored",
-    "--indent-heuristic",
-    "--invert-grep",
-    "--irreversible-delete",
-    "--ita-invisible-in-index",
-    "--ita-visible-in-index",
-    "--left-only",
-    "--left-right",
-    "--log-size",
-    "--long",
-    "--mailmap",
-    "--merges",
-    "--minimal",
-    "--name-only",
-    "--name-status",
-    "--no-abbrev",
-    "--no-abbrev-commit",
-    "--no-ahead-behind",
-    "--no-branch",
-    "--no-color",
-    "--no-color-moved",
-    "--no-color-moved-ws",
-    "--no-column",
-    "--no-compact-summary",
-    "--no-decorate",
-    "--no-decorate-refs",
-    "--no-decorate-refs-exclude",
-    "--no-exit-code",
-    "--no-ext-diff",
-    "--no-find-copies-harder",
-    "--no-follow",
-    "--no-full-index",
-    "--no-function-context",
-    "--no-ignore-submodules",
-    "--no-ignored",
-    "--no-indent-heuristic",
-    "--no-long",
-    "--no-mailmap",
-    "--no-merges",
-    "--no-notes",
-    "--no-null",
-    "--no-patch",
-    "--no-porcelain",
-    "--no-prefix",
-    "--no-quiet",
-    "--no-relative",
-    "--no-rename-empty",
-    "--no-renames",
-    "--no-short",
-    "--no-show-stash",
-    "--no-source",
-    "--no-text",
-    "--no-textconv",
-    "--no-untracked-files",
-    "--no-use-mailmap",
-    "--no-verbose",
-    "--no-walk",
-    "--not",
-    "--notes",
-    "--null",
-    "--numstat",
-    "--oneline",
-    "--parents",
-    "--patch",
-    "--patch-with-raw",
-    "--patch-with-stat",
-    "--patience",
-    "--perl-regexp",
-    "--pickaxe-all",
-    "--pickaxe-regex",
-    "--porcelain",
-    "--pretty",
-    "--quiet",
-    "--raw",
-    "--reflog",
-    "--regexp-ignore-case",
-    "--relative",
-    "--relative-date",
-    "--remotes",
-    "--remove-empty",
-    "--rename-empty",
-    "--renames",
-    "--reverse",
-    "--right-only",
-    "--short",
-    "--shortstat",
-    "--show-signature",
-    "--show-stash",
-    "--simplify-by-decoration",
-    "--simplify-merges",
-    "--source",
-    "--sparse",
-    "--staged",
-    "--stat",
-    "--submodule",
-    "--summary",
-    "--tags",
-    "--text",
-    "--textconv",
-    "--topo-order",
-    "--unified",
-    "--untracked-files",
-    "--use-mailmap",
-    "--verbose",
-    "--walk-reflogs",
-    "--word-diff",
-];
-
 /// Common switches that cannot swallow the next argument. An unknown flag might.
 /// Short ones may be bundled (`-sb`) when every letter is known, and may end in an
 /// option with its value attached (`-n1`), which leaves nothing to swallow.
 fn takes_no_value(program: &str, flag: &str) -> bool {
     // (switches, options whose value may be attached, long switches)
     let (letters, valued, long): (&str, &str, &[&str]) = match program {
-        "git" => ("bpsuvwz", "GSUn", GIT_SWITCHES),
+        "git" => ("bpsuvwz", "GSUn", &[]),
         "cargo" => (
             "qrv",
             "FZjp",
@@ -873,7 +672,12 @@ fn takes_no_value(program: &str, flag: &str) -> bool {
         _ => return false,
     };
     if flag.starts_with("--") {
-        return long.contains(&flag);
+        // Git's own `--raw` and `--all` show something else. Only a text to look for can be
+        // one of these words; no other value of Git's options is
+        return match program {
+            "git" => !["--author", "--committer", "--grep", "--grep-reflog"].contains(&flag),
+            _ => long.contains(&flag),
+        };
     }
     flag.strip_prefix('-').is_some_and(|bundle| {
         // `git log -5` is a complete limit
@@ -1016,8 +820,6 @@ pub fn exact_output(command: Command, args: &[String]) -> Command {
             if matches!(o.mode, ReadMode::Auto | ReadMode::Raw)
                 && o.range.is_none()
                 && o.symbol.is_none()
-                && o.head.is_none()
-                && o.tail.is_none()
                 && o.max_lines.is_none()
                 && o.max_chars.is_none()
                 && !o.line_numbers =>
@@ -1037,7 +839,7 @@ pub fn exact_output(command: Command, args: &[String]) -> Command {
         Command::Find(o) => native("find", o.args),
         Command::Cargo(o) => native("cargo", o.args),
         Command::Swift(program, o) => native(program, o.args),
-        Command::Pipe(o) if !o.logs && !o.summary => native("cat", Vec::new()),
+        Command::Pipe(o) if !o.logs => native("cat", Vec::new()),
         other => other,
     }
 }
@@ -1156,7 +958,7 @@ mod tests {
 
     #[test]
     fn every_command_of_trm_itself_explains_its_options() {
-        for command in ["read-mode", "doctor", "map", "hook", "stats"] {
+        for command in ["doctor", "map", "hook", "stats"] {
             for flag in ["-h", "--help"] {
                 assert!(
                     matches!(parse(&s(&[command, flag])), Ok(Command::Help)),
@@ -1193,10 +995,9 @@ mod tests {
     }
 
     #[test]
-    fn saved_pipe_output_keeps_explicit_summary() {
+    fn saved_pipe_output_keeps_explicit_logs() {
         let saved = |args: &[&str]| exact_output(parse(&s(args)).unwrap(), &s(args));
         assert!(matches!(saved(&["pipe"]), Command::Native(_)));
-        assert!(matches!(saved(&["pipe", "--summary"]), Command::Pipe(o) if o.summary));
         assert!(matches!(saved(&["pipe", "--logs"]), Command::Pipe(o) if o.logs));
     }
 
@@ -1275,6 +1076,7 @@ mod tests {
             &["ls", "-lI", "--all"],
             &["cargo", "test", "-qp", "--no-stats"],
             &["git", "log", "-xn1", "--no-stats"],
+            &["git", "log", "--author", "--raw"],
         ] {
             let opts = native_args(args);
             assert_eq!(opts.args, &args[1..], "{args:?}");
@@ -1308,12 +1110,11 @@ mod tests {
             &["git", "log", "-n1", "--no-stats"],
             &["git", "log", "-pn10", "--no-stats"],
             &["git", "log", "-1", "--no-merges", "--no-stats"],
-            &["git", "log", "-1", "--merges", "--no-stats"],
             &["git", "log", "-1", "--first-parent", "--no-stats"],
-            &["git", "log", "-1", "--abbrev-commit", "--no-stats"],
             &["git", "status", "--ignored", "--no-stats"],
-            &["git", "diff", "--no-ext-diff", "--no-stats"],
-            &["git", "log", "-1", "--no-decorate", "--no-stats"],
+            &["git", "diff", "--no-color", "--all"],
+            &["git", "diff", "--no-ext-diff", "--raw"],
+            &["git", "show", "--word-diff", "--raw"],
             &["git", "diff", "-U3", "--raw"],
             &["git", "log", "-Sneedle", "--no-stats"],
             &["cargo", "build", "-j4", "--no-stats"],
@@ -1325,73 +1126,5 @@ mod tests {
             assert!(opts.raw || opts.all || !opts.log_stats, "{args:?}");
             assert_eq!(opts.args.len(), args.len() - 2, "{args:?}");
         }
-    }
-
-    #[test]
-    fn listed_git_switches_leave_the_next_argument_alone() {
-        use std::process::Stdio;
-
-        let repo = std::env::temp_dir().join(format!("trm_git_switches_{}", std::process::id()));
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .output()
-                .unwrap()
-        };
-        for args in [
-            &["init", "-q"][..],
-            &[
-                "-c",
-                "user.email=a@b",
-                "-c",
-                "user.name=a",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "x",
-                "--allow-empty",
-            ],
-        ] {
-            assert!(git(args).status.success(), "{args:?}");
-        }
-        // Whether git's complaint is that `flag` is not an option here
-        let unknown = |stderr: &str, flag: &str| {
-            let name = flag.trim_start_matches('-');
-            stderr.lines().any(|line| {
-                line == format!("fatal: unrecognized argument: {flag}")
-                    || line == format!("error: invalid option: {flag}")
-                    || line == format!("error: unknown option `{name}'")
-            })
-        };
-        let mut wrong = Vec::new();
-        for flag in GIT_SWITCHES {
-            let mut accepted = false;
-            for subcommand in ["log", "diff", "status", "show"] {
-                // The path satisfies switches such as --follow that need one
-                let out = git(&[subcommand, flag, "--trm-probe", "--", "path"]);
-                let err = String::from_utf8_lossy(&out.stderr);
-                // git diff answers some leftover arguments with its usage text only
-                let left_over = unknown(&err, "--trm-probe")
-                    || (subcommand == "diff" && err.starts_with("usage: git diff"));
-                let not_here = unknown(&err, flag)
-                    || err.contains(&format!("'{flag}' cannot be used together"));
-                if !out.status.success() && left_over {
-                    accepted = true;
-                } else if out.status.success() || !not_here {
-                    wrong.push(format!("git {subcommand} {flag}: {err}"));
-                }
-            }
-            // An older git may not know a newer switch anywhere; that is harmless
-            if !accepted {
-                eprintln!("note: this git does not accept {flag}");
-            }
-        }
-        let _ = std::fs::remove_dir_all(&repo);
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

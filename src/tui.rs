@@ -714,9 +714,6 @@ mod tests {
             cmd: evil(),
             lang: evil(),
             path: evil(),
-            agent: evil(),
-            model_key: evil(),
-            total_lines: 9,
             raw_tokens: 999,
         });
         for map in [&mut stats.by_cmd, &mut stats.by_agent, &mut stats.by_model] {

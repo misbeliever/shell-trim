@@ -46,9 +46,7 @@ fn pipe_all_and_raw_return_every_byte_and_logs_are_opt_in() {
     let capped = String::from_utf8(run(&["pipe", "-n", "10"], distinct.as_bytes())).unwrap();
     assert!(capped.contains("40 of 50 lines omitted"), "{capped}");
     assert_eq!(run(&["pipe"], json.as_bytes()), json.as_bytes());
-    assert!(run(&["pipe", "--summary"], json.as_bytes()).len() < json.len());
     assert_eq!(run(&["pipe"], table.as_bytes()), table.as_bytes());
-    assert!(run(&["pipe", "--summary"], table.as_bytes()).len() < table.len());
 }
 
 #[test]
@@ -131,7 +129,7 @@ fn pipe_summarizes_json_and_collapses_logs() {
         .collect();
     let json_input = format!("[{}]", items.join(","));
 
-    for (args, summarized) in [(&[][..], false), (&["pipe", "--summary"], true)] {
+    for args in [&[][..], &["pipe"]] {
         let mut child = telemetry_command(&log)
             .args(args)
             .stdin(std::process::Stdio::piped())
@@ -150,13 +148,8 @@ fn pipe_summarizes_json_and_collapses_logs() {
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
         let stdout = String::from_utf8(out.stdout).unwrap();
-        if summarized {
-            assert!(stdout.contains("array[60 items]"), "got: {stdout}");
-            assert!(stdout.contains("[trm: json summary"), "got: {stdout}");
-        } else {
-            // JSON is the caller's data: bare `trm` hands it back as it came
-            assert_eq!(stdout, json_input);
-        }
+        // JSON is the caller's data: bare `trm` hands it back as it came
+        assert_eq!(stdout, json_input);
     }
 
     // 2. `trm pipe` on repeated log lines
@@ -242,7 +235,7 @@ fn passthrough_pipes_stream_before_input_ends() {
 }
 
 #[test]
-fn json_passes_through_unless_a_summary_is_asked_for() {
+fn json_passes_through_whatever_is_asked_for() {
     use std::io::Write;
     use std::process::Stdio;
     let run = |args: &[&str], input: &[u8]| {
@@ -261,7 +254,6 @@ fn json_passes_through_unless_a_summary_is_asked_for() {
         assert!(out.status.success(), "{args:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    // One failure near the end of 100 rows: the row a summary would not show
     let rows: Vec<String> = (0..100)
         .map(|i| {
             let status = if i == 93 { "FAILED" } else { "ok" };
@@ -270,25 +262,14 @@ fn json_passes_through_unless_a_summary_is_asked_for() {
         .collect();
     let json = format!("{{\"error\":null,\"rows\":[{}]}}\n", rows.join(",\n"));
     assert!(json.len() > 2048);
-    for args in [&["pipe"][..], &["pipe", "--logs"]] {
-        assert_eq!(run(args, json.as_bytes()), json, "{args:?}");
-    }
-    let summary = run(&["pipe", "--summary"], json.as_bytes());
-    assert!(!summary.contains("FAILED"), "{summary}");
-    assert!(summary.contains("sample"), "{summary}");
-    assert!(summary.contains("not every row"), "{summary}");
-    assert!(summary.contains("without --summary"), "{summary}");
-    // Asking for everything wins
-    for args in [
-        &["pipe", "--summary", "--raw"][..],
-        &["pipe", "--summary", "--all"],
-    ] {
+    // An old script may still ask for the preview there once was
+    for args in [&["pipe"][..], &["pipe", "--logs"], &["pipe", "--summary"]] {
         assert_eq!(run(args, json.as_bytes()), json, "{args:?}");
     }
 }
 
 #[test]
-fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
+fn a_table_passes_through_whatever_is_asked_for() {
     use std::io::Write;
     use std::process::Stdio;
     let run = |args: &[&str], input: &[u8]| {
@@ -306,7 +287,6 @@ fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
         assert!(out.status.success(), "{args:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    // One failing row after the rows a preview shows (the first ten and the last three)
     let rows: String = (0..40)
         .map(|i| {
             format!(
@@ -319,17 +299,11 @@ fn a_table_is_previewed_only_when_a_summary_is_asked_for() {
         "+----+--------+\n| id | status |\n+----+--------+\n{rows}+----+--------+\n40 rows in set\n"
     );
     // Bare `trm` reads standard input too
-    for args in [&[][..], &["pipe"], &["pipe", "--logs"]] {
-        assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
-    }
-    let preview = run(&["pipe", "--summary"], table.as_bytes());
-    assert!(!preview.contains("FAILED"), "{preview}");
-    assert!(preview.contains("lines omitted"), "{preview}");
-    assert!(preview.contains("a preview, not every line"), "{preview}");
-    assert!(preview.contains("without --summary"), "{preview}");
     for args in [
-        &["pipe", "--summary", "--raw"][..],
-        &["pipe", "--summary", "--all"],
+        &[][..],
+        &["pipe"],
+        &["pipe", "--logs"],
+        &["pipe", "--summary"],
     ] {
         assert_eq!(run(args, table.as_bytes()), table, "{args:?}");
     }
@@ -360,16 +334,6 @@ fn the_limits_hold_for_input_that_is_not_utf8() {
     let out = pipe(&["--max-lines", "4"], &input);
     let shown = b"line 0\nline 1\n[trm: 499 of 522 lines omitted here \xe2\x80\x94 use --raw for all]\nline (x20)\nlast \xff\n";
     assert!(out == shown, "{}", String::from_utf8_lossy(&out));
-
-    let table = [
-        b"+----+\n|id|\n+----+\n".to_vec(),
-        b"|\xe9 |\n".repeat(100),
-        b"+----+\n".to_vec(),
-    ]
-    .concat();
-    let out = pipe(&["--summary"], &table);
-    assert!(out.starts_with(b"+----+\n|id|\n+----+\n|\xe9 |\n") && out.len() < table.len());
-    assert!(String::from_utf8_lossy(&out).contains("(+87 lines omitted)"));
 }
 
 /// An app that shows the output, such as FreePaw, has no `--raw` to offer: it cuts the advice

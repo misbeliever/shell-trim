@@ -1,19 +1,14 @@
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
 
 use crate::cli::AuditOptions;
-use crate::json::JsonParser;
 use crate::style::{self, Cell, Theme};
 
 use super::scan::{AuditCache, ScanSessionsResult, scan_sessions};
-use super::{AuditBucket, AuditSummary, Piped, collect_jsonl_files, parse_iso8601_utc};
+use super::{AuditBucket, AuditSummary, Piped};
 
 pub fn load_summary(since_secs: Option<u64>) -> AuditSummary {
     let cutoff = since_secs.map(|d| crate::telemetry::now_secs().saturating_sub(d));
-    summarize(scan_sessions(cutoff, false, None, false), Some(200))
+    summarize(scan_sessions(cutoff, false, None, false))
 }
 
 pub fn refresh_summary(
@@ -21,18 +16,17 @@ pub fn refresh_summary(
     cache: &mut AuditCache,
     force: bool,
 ) -> Option<AuditSummary> {
-    cache
-        .refresh(cutoff, force)
-        .map(|scan| summarize(scan, Some(200)))
+    cache.refresh(cutoff, force).map(summarize)
 }
 
-pub fn load_summary_full(cutoff: Option<u64>, exclude_undated: bool) -> AuditSummary {
-    summarize(scan_sessions(cutoff, exclude_undated, None, false), None)
-}
+/// The latest bypasses that `-b` lists.
+const BYPASS_ROWS: usize = 20;
 
-fn summarize(scan: ScanSessionsResult, sample_limit: Option<usize>) -> AuditSummary {
-    let (by_agent, by_model, mut samples, runner_candidates, files_scanned, compressed, as_of) =
-        scan;
+/// The latest bypasses that the dashboard keeps.
+const SAMPLES: usize = 200;
+
+fn summarize(scan: ScanSessionsResult) -> AuditSummary {
+    let (by_agent, by_model, mut samples, files_scanned, compressed, as_of) = scan;
 
     let mut adopted = 0usize;
     let mut bypasses = 0usize;
@@ -53,13 +47,6 @@ fn summarize(scan: ScanSessionsResult, sample_limit: Option<usize>) -> AuditSumm
         (adopted as f64 / total as f64) * 100.0
     };
 
-    let mut agents: Vec<(String, usize, usize, f64)> = by_agent
-        .into_iter()
-        .filter(|(_, b)| b.total() > 0)
-        .map(|(k, b)| (k, b.adopted(), b.total(), b.adoption_pct()))
-        .collect();
-    agents.sort_by_key(|a| std::cmp::Reverse(a.2));
-
     let mut models: Vec<(String, usize, usize, f64)> = by_model
         .into_iter()
         .filter(|(_, b)| b.total() > 0)
@@ -68,11 +55,7 @@ fn summarize(scan: ScanSessionsResult, sample_limit: Option<usize>) -> AuditSumm
     models.sort_by_key(|a| std::cmp::Reverse(a.2));
 
     samples.sort_by_key(|s| s.ts.unwrap_or(0));
-    if let Some(limit) = sample_limit
-        && samples.len() > limit
-    {
-        samples.drain(..samples.len() - limit);
-    }
+    samples.drain(..samples.len().saturating_sub(SAMPLES));
     AuditSummary {
         as_of,
         files_scanned,
@@ -80,153 +63,12 @@ fn summarize(scan: ScanSessionsResult, sample_limit: Option<usize>) -> AuditSumm
         adopted,
         bypasses,
         adoption_pct,
-        by_agent: agents,
         by_model: models,
         bypass_samples: samples,
-        runner_candidates,
         piped,
         git_checks,
         exact,
     }
-}
-
-fn codex_usage(line: &str) -> Option<(Option<u64>, [u64; 3])> {
-    if !line.contains("\"total_token_usage\"") {
-        return None;
-    }
-    let record = JsonParser::parse(line).ok()?;
-    let payload = record.get("payload")?;
-    if record.get("type")?.as_str()? != "event_msg"
-        || payload.get("type")?.as_str()? != "token_count"
-    {
-        return None;
-    }
-    let usage = payload.get("info")?.get("total_token_usage")?;
-    let counter = |key| {
-        let value = usage.get(key)?.as_f64()?;
-        (value >= 0.0 && value.fract() == 0.0 && value < u64::MAX as f64).then_some(value as u64)
-    };
-    let input = counter("input_tokens")?;
-    let cached = counter("cached_input_tokens")?;
-    let output = counter("output_tokens")?;
-    let timestamp = record
-        .get("timestamp")
-        .and_then(|value| value.as_str())
-        .and_then(parse_iso8601_utc);
-    Some((timestamp, [input.checked_sub(cached)?, cached, output]))
-}
-
-fn format_usage_tokens(tokens: u128) -> String {
-    let digits = tokens.to_string();
-    let mut exact = String::new();
-    for (index, digit) in digits.bytes().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            exact.push(',');
-        }
-        exact.push(char::from(digit));
-    }
-
-    let (unit, suffix) = match tokens {
-        0..1_000_000 => return exact,
-        1_000_000..999_995_000 => (1_000_000, 'M'),
-        _ => (1_000_000_000, 'B'),
-    };
-    let hundredth = unit / 100;
-    let rounded = tokens / hundredth + u128::from(tokens % hundredth >= hundredth / 2);
-    format!("{}.{:02}{suffix} ({exact})", rounded / 100, rounded % 100)
-}
-
-fn run_cost_audit(opts: &AuditOptions, cutoff: Option<u64>) -> Result<(), String> {
-    let dir = match env::var("TRM_AUDIT_DIR") {
-        Ok(custom) => custom.strip_prefix("codex:").map(PathBuf::from),
-        Err(_) => Some(crate::config::codex_home().join("sessions")),
-    };
-    let mut files = Vec::new();
-    if let Some(dir) = dir {
-        collect_jsonl_files(&dir, None, &mut files);
-    }
-
-    let mut totals = [0u128; 3];
-    let mut files_with_usage = 0;
-    let mut files_unreadable = 0;
-    for path in &files {
-        let Ok(file) = fs::File::open(path) else {
-            files_unreadable += 1;
-            continue;
-        };
-        let mut previous = [0; 3];
-        let mut in_window = false;
-        let mut reader = BufReader::new(file);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => {
-                    files_unreadable += 1;
-                    break;
-                }
-            }
-            // A row can hold output that is not UTF-8
-            let Some((timestamp, counters)) = codex_usage(&String::from_utf8_lossy(&line)) else {
-                continue;
-            };
-            // A repeated snapshot adds zero. Keep the previous baseline if counters regress.
-            if counters
-                .iter()
-                .zip(previous)
-                .any(|(&current, prior)| current < prior)
-            {
-                continue;
-            }
-            if cutoff.is_none_or(|cutoff| timestamp.is_some_and(|ts| ts >= cutoff)) {
-                for ((total, current), prior) in totals.iter_mut().zip(counters).zip(previous) {
-                    *total += u128::from(current - prior);
-                }
-                in_window = true;
-            }
-            previous = counters;
-        }
-        files_with_usage += usize::from(in_window);
-    }
-
-    let [uncached, cached, output] = totals;
-    let input = uncached + cached;
-    let files_scanned = files.len();
-    if opts.json {
-        let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
-        let usage = if files_with_usage == 0 {
-            "null".to_string()
-        } else {
-            format!(
-                "{{\"input_tokens\":{input},\"cached_input_tokens\":{cached},\"uncached_input_tokens\":{uncached},\"output_tokens\":{output}}}"
-            )
-        };
-        outln!(
-            "{{\"agent\":\"codex\",\"since_cutoff_unix_secs\":{cutoff_json},\"files_scanned\":{files_scanned},\"files_with_usage\":{files_with_usage},\"files_unreadable\":{files_unreadable},\"usage\":{usage}}}"
-        );
-    } else {
-        outln!("Codex token usage recorded in transcripts");
-        if let Some(ts) = cutoff {
-            outln!("  Since: Unix timestamp {ts} (UTC, inclusive)");
-        } else {
-            outln!("  Since: all retained history");
-        }
-        outln!("  Transcripts with usage in range: {files_with_usage}/{files_scanned}");
-        if files_unreadable > 0 {
-            outln!("  Transcripts with read errors: {files_unreadable}");
-        }
-        if files_with_usage == 0 {
-            outln!("  No recorded usage found in range.");
-        } else {
-            outln!("  Total input tokens:    {}", format_usage_tokens(input));
-            outln!("  Cached input tokens:   {}", format_usage_tokens(cached));
-            outln!("  Uncached input tokens: {}", format_usage_tokens(uncached));
-            outln!("  Output tokens:         {}", format_usage_tokens(output));
-        }
-    }
-    Ok(())
 }
 
 pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
@@ -234,10 +76,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
         return crate::context_audit::run(opts);
     }
     let cutoff = opts.since.cutoff(crate::telemetry::now_secs());
-    if opts.cost {
-        return run_cost_audit(opts, cutoff);
-    }
-    let (by_agent, by_model, mut samples, _, files_scanned, compressed, now) = scan_sessions(
+    let (by_agent, by_model, mut samples, files_scanned, compressed, now) = scan_sessions(
         cutoff,
         opts.since.excludes_undated(),
         opts.agent_filter.as_deref(),
@@ -441,7 +280,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             outln!("  None found.");
         } else {
             samples.sort_by_key(|s| s.ts.unwrap_or(0));
-            for s in samples.iter().rev().take(20) {
+            for s in samples.iter().rev().take(BYPASS_ROWS) {
                 let preview = if s.cmd.len() > 96 {
                     let mut end = 93;
                     while end > 0 && !s.cmd.is_char_boundary(end) {
@@ -461,6 +300,9 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
                     s.kind,
                     style::escape_controls(&preview)
                 );
+            }
+            if samples.len() > BYPASS_ROWS {
+                outln!("  {} older ones not shown", samples.len() - BYPASS_ROWS);
             }
         }
     }

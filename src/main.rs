@@ -7,12 +7,10 @@ mod cli;
 mod config;
 mod context_audit;
 mod doctor;
-mod export;
 mod filter;
 mod fs_cmd;
 mod git_cmd;
 mod hook;
-mod inspect;
 mod install;
 mod json;
 mod lang;
@@ -29,7 +27,6 @@ mod swift;
 mod sys;
 mod telemetry;
 mod tui;
-mod turn_savings;
 mod wrap;
 
 use std::ffi::OsString;
@@ -86,11 +83,6 @@ fn run(args: &[OsString]) -> ExitCode {
         Ok(cli::Command::Cargo(opts)) => finish_code(cargo_cmd::run(&opts), "trm cargo", 2),
         Ok(cli::Command::Git(opts)) => finish_code(git_cmd::run(&opts), "trm git", 2),
         Ok(cli::Command::Ls(opts)) => finish_code(fs_cmd::run_ls(&opts), "trm ls", 2),
-        Ok(cli::Command::ReadModeSetting(mode, lang, dir)) => finish(
-            repo_preferences::run_read_mode(&mode, &lang, &dir),
-            "trm read-mode",
-            1,
-        ),
         Ok(cli::Command::MapSetting(setting, dir)) => {
             finish(map::run_setting(setting, &dir), "trm map", 1)
         }
@@ -101,8 +93,6 @@ fn run(args: &[OsString]) -> ExitCode {
         Ok(cli::Command::Ui(opts)) => finish(tui::run(&opts), "trm ui", 1),
         Ok(cli::Command::Stats(opts)) => finish(telemetry::run_stats(&opts), "trm stats", 1),
         Ok(cli::Command::Audit(opts)) => finish(audit::run_audit(&opts), "trm audit", 1),
-        Ok(cli::Command::Export(opts)) => finish(export::run(&opts), "trm export", 1),
-        Ok(cli::Command::Inspect(opts)) => finish(inspect::run(&opts), "trm inspect", 1),
         Ok(cli::Command::Install(opts)) => finish_fs(install::run_install(&opts), "trm install", 1),
         Ok(cli::Command::Uninstall(opts)) => {
             finish_fs(install::run_uninstall(&opts), "trm uninstall", 1)

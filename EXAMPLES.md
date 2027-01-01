@@ -57,12 +57,12 @@ pub fn estimate_tokens(bytes: usize) -> usize {
 
 ---
 
-## 3. Wide JSONL / Log Peek &nbsp; ![99% saved](https://img.shields.io/badge/saved-~99%25-10B981?style=flat-square) ![trm read --head](https://img.shields.io/badge/cmd-trm%20read%20--head%20--c-F97316?style=flat-square)
+## 3. Wide JSONL / Log Peek &nbsp; ![99% saved](https://img.shields.io/badge/saved-~99%25-10B981?style=flat-square) ![trm read -r -c](https://img.shields.io/badge/cmd-trm%20read%20--r%20--c-F97316?style=flat-square)
 
 ### ![Before](https://img.shields.io/badge/BEFORE-head%20--n%203%20events.jsonl-DC2626?style=flat-square)
 Single JSONL lines often exceed 5,000–30,000 characters and flood context.
 
-### ![After](https://img.shields.io/badge/AFTER-trm%20read%20events.jsonl%20--head%203%20--c%20100-10B981?style=flat-square)
+### ![After](https://img.shields.io/badge/AFTER-trm%20read%20events.jsonl%20--r%201--3%20--c%20100-10B981?style=flat-square)
 ```text
 {"type":"message","id":"f5b53b9d","parentId":"b91b6604","timestamp":"2026-11-25T03:03:17.118Z","mess… [+28827 chars]
 {"type":"toolCall","id":"call_1","name":"bash","arguments":{"command":"trm read src/main.rs"}}
@@ -193,7 +193,7 @@ test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 ## 8. Net Savings & Real Adoption &nbsp; ![trm stats](https://img.shields.io/badge/cmd-trm%20stats-F97316?style=flat-square) ![trm audit](https://img.shields.io/badge/cmd-trm%20audit-3B82F6?style=flat-square)
 
-Output from five calls on two of this project's source files, with the folder shortened and the empty turn-savings block left out.
+Output from five calls on two of this project's source files, with the folder shortened.
 
 ```text
 $ trm stats --by-agent --by-model --recommend

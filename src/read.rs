@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -188,15 +188,6 @@ fn run_single(
     opts: &ReadOptions,
     config: &OnceCell<ConfigSnapshot>,
 ) -> Result<(), String> {
-    if opts.range.is_none() && opts.symbol.is_none() {
-        if let Some(n) = opts.head {
-            return run_head_tail(path, n, true, opts);
-        }
-        if let Some(n) = opts.tail {
-            return run_head_tail(path, n, false, opts);
-        }
-    }
-
     let mode = opts.mode;
     if mode == ReadMode::Raw && opts.range.is_none() && opts.symbol.is_none() && unformatted(opts) {
         return run_raw_stream(path, opts);
@@ -339,42 +330,6 @@ fn run_single(
         explicit => explicit,
     };
 
-    let mut requested_mode = mode.as_str();
-    if mode == ReadMode::Auto
-        && eff_mode == ReadMode::Minimal
-        && !is_minified_auto
-        && range.is_none()
-        && unformatted(opts)
-        && path != "-"
-        && !is_agent_instruction(path)
-        && let Ok(path_on_disk) = fs::canonicalize(path)
-        && let Some(root) = path_on_disk
-            .parent()
-            .and_then(crate::repo_preferences::root)
-        && let Some((value, _)) =
-            crate::repo_preferences::get(root, &format!("read-{}", lang.name()))
-    {
-        match value.as_str() {
-            "outline" if lang.supports_outline() => {
-                requested_mode = "trial-outline";
-                eff_mode = ReadMode::Outline;
-            }
-            "raw" => {
-                return emit_exact(
-                    path,
-                    lang,
-                    opts,
-                    &input.bytes,
-                    "trial-raw",
-                    None,
-                    total_lines,
-                    None,
-                );
-            }
-            _ => {}
-        }
-    }
-
     // Shortened lines, or the file's own when that would not make the output smaller
     let shortened = |eff_mode: &mut ReadMode| {
         let rows = format_shortened(slice_lines, slice_start_1based, lang, opts.line_numbers);
@@ -483,7 +438,7 @@ fn run_single(
             lang,
             opts,
             &input.bytes,
-            requested_mode,
+            mode.as_str(),
             range.map(|r| r.format()),
             total_lines,
             Some(snapshot),
@@ -493,7 +448,7 @@ fn run_single(
         emit_and_log(
             path,
             lang,
-            requested_mode,
+            mode.as_str(),
             eff_mode_label.unwrap_or_else(|| eff_mode.as_str()),
             range.map(|r| r.format()),
             total_lines,
@@ -760,368 +715,6 @@ fn run_raw_stream(path: &str, opts: &ReadOptions) -> Result<(), String> {
         .log();
     }
     Ok(())
-}
-
-struct StreamSlice {
-    /// Each with its newline, if it has one
-    lines: Vec<Vec<u8>>,
-    start_line: usize,
-    total_lines: Option<usize>,
-    bytes_read: usize,
-    binary: bool,
-}
-
-fn run_head_tail(path: &str, n: usize, head: bool, opts: &ReadOptions) -> Result<(), String> {
-    let slice = if path == "-" {
-        let stdin = io::stdin();
-        let mut input = stdin.lock();
-        if head {
-            read_head(&mut input, n)
-        } else {
-            read_tail_stream(&mut input, n)
-        }
-        .map_err(|e| format!("failed reading stdin: {e}"))?
-    } else {
-        let mut file = File::open(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|e| format!("cannot read '{path}': {e}"))?;
-        if !metadata.file_type().is_file() {
-            let mut input = BufReader::new(file);
-            if head {
-                read_head(&mut input, n)
-            } else {
-                read_tail_stream(&mut input, n)
-            }
-            .map_err(|e| format!("cannot read '{path}': {e}"))?
-        } else if head {
-            let binary =
-                read_binary_prefix(&mut file).map_err(|e| format!("cannot read '{path}': {e}"))?;
-            let mut input = BufReader::new(file);
-            // Known binary: reading lines could hold a file with no newline in memory
-            let mut slice = read_head(&mut input, if binary { 0 } else { n })
-                .map_err(|e| format!("cannot read '{path}': {e}"))?;
-            slice.binary |= binary;
-            slice.bytes_read = metadata.len() as usize;
-            slice
-        } else {
-            let seekable = file
-                .seek(SeekFrom::End(0))
-                .and_then(|_| file.seek(SeekFrom::Start(0)))
-                .is_ok();
-            if seekable {
-                let mut slice = read_tail_file(&mut file, n, opts.line_numbers)
-                    .map_err(|e| format!("cannot read '{path}': {e}"))?;
-                slice.bytes_read = metadata.len() as usize;
-                slice
-            } else {
-                drop(file);
-                let input_file =
-                    File::open(path).map_err(|e| format!("cannot read '{path}': {e}"))?;
-                let mut input = BufReader::new(input_file);
-                read_tail_stream(&mut input, n).map_err(|e| format!("cannot read '{path}': {e}"))?
-            }
-        }
-    };
-
-    if slice.binary {
-        let msg = format!(
-            "[trm: binary file ({}) — skipped]\n",
-            crate::style::fmt_bytes(slice.bytes_read)
-        );
-        crate::output::write(msg.as_bytes())?;
-        return Ok(());
-    }
-    if !head && n == 0 {
-        if let Some(total_lines) = slice.total_lines.filter(|&count| count > 0) {
-            return Err(format!(
-                "range start {} exceeds file length ({} lines)",
-                total_lines + 1,
-                total_lines
-            ));
-        }
-        return Ok(());
-    }
-    if slice.lines.is_empty() && slice.bytes_read == 0 {
-        return Ok(());
-    }
-
-    let lang = Language::detect(path, opts.lang_override.as_deref());
-    let range = if head {
-        Some(
-            LineRange {
-                start: 1,
-                end: Some(n.min(slice.lines.len())),
-            }
-            .format(),
-        )
-    } else if let Some(total_lines) = slice.total_lines {
-        Some(
-            LineRange {
-                start: slice.start_line,
-                end: Some(total_lines),
-            }
-            .format(),
-        )
-    } else {
-        Some(format!("tail:{n}"))
-    };
-    let selected = slice.lines.concat();
-    let total_lines = slice.total_lines.unwrap_or(0);
-    if unformatted(opts) {
-        let range = range.unwrap_or_default();
-        return emit_exact(
-            path,
-            lang,
-            opts,
-            &selected,
-            opts.mode.as_str(),
-            Some(range),
-            total_lines,
-            None,
-        );
-    }
-    let (content, marker) = decode_marked(path, &selected)?;
-    let line_refs = split_lines_preserving_cr(&content);
-    let baseline_bytes = line_refs.iter().map(|line| line.len() + 1).sum();
-    let mut rows = format_raw(&line_refs, slice.start_line, opts.line_numbers);
-    if !head && slice.total_lines.is_none() {
-        // The end was read without a count of the lines before it
-        rows.iter_mut().for_each(|row| row.lines = None);
-    }
-    let output_lines = limited(rows, opts, true);
-    emit_and_log(
-        path,
-        lang,
-        opts.mode.as_str(),
-        "raw",
-        range,
-        total_lines,
-        baseline_bytes,
-        &output_lines,
-        marker,
-        opts.log_stats,
-        None,
-    )
-}
-
-fn read_head<R: BufRead>(reader: &mut R, n: usize) -> io::Result<StreamSlice> {
-    let mut lines = Vec::with_capacity(n.min(1024));
-    let mut bytes_read = 0usize;
-    let mut binary = false;
-    for _ in 0..n {
-        let mut bytes = Vec::new();
-        let (count, is_binary) = read_line_unless_binary(reader, &mut bytes, bytes_read)?;
-        binary |= is_binary;
-        if binary || count == 0 {
-            break;
-        }
-        bytes_read += count;
-        lines.push(bytes);
-    }
-    Ok(StreamSlice {
-        lines,
-        start_line: 1,
-        total_lines: None,
-        bytes_read,
-        binary,
-    })
-}
-
-fn read_tail_stream<R: BufRead>(reader: &mut R, n: usize) -> io::Result<StreamSlice> {
-    let mut kept = VecDeque::with_capacity(n.min(1024));
-    let mut total_lines = 0usize;
-    let mut bytes_read = 0usize;
-    let mut binary = false;
-    loop {
-        let mut bytes = Vec::new();
-        let (count, is_binary) = read_line_unless_binary(reader, &mut bytes, bytes_read)?;
-        binary |= is_binary;
-        if binary || count == 0 {
-            break;
-        }
-        bytes_read += count;
-        total_lines += 1;
-        if n > 0 {
-            kept.push_back(bytes);
-            if kept.len() > n {
-                kept.pop_front();
-            }
-        }
-    }
-    let lines: Vec<Vec<u8>> = kept.into_iter().collect();
-    let start_line = total_lines.saturating_sub(lines.len()) + 1;
-    Ok(StreamSlice {
-        lines,
-        start_line,
-        total_lines: Some(total_lines),
-        bytes_read,
-        binary,
-    })
-}
-
-fn read_tail_file<R: Read + Seek>(
-    reader: &mut R,
-    n: usize,
-    line_numbers: bool,
-) -> io::Result<StreamSlice> {
-    let binary = read_binary_prefix(reader)?;
-    let length = reader.seek(SeekFrom::End(0))?;
-    // Skipped anyway, and a binary tail may have no newline for gigabytes
-    if binary {
-        return Ok(StreamSlice {
-            lines: Vec::new(),
-            start_line: 1,
-            total_lines: None,
-            bytes_read: length as usize,
-            binary,
-        });
-    }
-    if n == 0 {
-        let (total_lines, bytes_read) = count_file_lines(reader, length)?;
-        return Ok(StreamSlice {
-            lines: Vec::new(),
-            start_line: total_lines.saturating_add(1),
-            total_lines: Some(total_lines),
-            bytes_read,
-            binary,
-        });
-    }
-
-    if length == 0 {
-        return Ok(StreamSlice {
-            lines: Vec::new(),
-            start_line: 1,
-            total_lines: Some(0),
-            bytes_read: 0,
-            binary,
-        });
-    }
-    let start = find_tail_start(reader, length, n)?;
-    // Absolute line numbers need a bounded-memory count of the file prefix.
-    let preceding_lines = if line_numbers {
-        count_newlines(reader, start)?
-    } else {
-        0
-    };
-    reader.seek(SeekFrom::Start(start))?;
-    let mut input = BufReader::new(reader);
-    let mut lines = Vec::new();
-    loop {
-        let mut bytes = Vec::new();
-        if input.read_until(b'\n', &mut bytes)? == 0 {
-            break;
-        }
-        lines.push(bytes);
-    }
-    let total_lines = if line_numbers {
-        Some(preceding_lines + lines.len())
-    } else {
-        // Avoid scanning the unselected prefix just to populate telemetry.
-        None
-    };
-    Ok(StreamSlice {
-        lines,
-        start_line: preceding_lines + 1,
-        total_lines,
-        bytes_read: length as usize,
-        binary,
-    })
-}
-
-fn find_tail_start<R: Read + Seek>(reader: &mut R, length: u64, n: usize) -> io::Result<u64> {
-    reader.seek(SeekFrom::Start(length - 1))?;
-    let mut last = [0u8; 1];
-    reader.read_exact(&mut last)?;
-    let needed = n.saturating_add(usize::from(last[0] == b'\n'));
-    let mut found = 0usize;
-    let mut end = length;
-    let mut block = vec![0u8; 16 * 1024];
-    while end > 0 {
-        let start = end.saturating_sub(block.len() as u64);
-        let count = (end - start) as usize;
-        reader.seek(SeekFrom::Start(start))?;
-        reader.read_exact(&mut block[..count])?;
-        for idx in (0..count).rev() {
-            if block[idx] == b'\n' {
-                found += 1;
-                if found == needed {
-                    return Ok(start + idx as u64 + 1);
-                }
-            }
-        }
-        end = start;
-    }
-    Ok(0)
-}
-
-fn count_file_lines<R: Read + Seek>(reader: &mut R, length: u64) -> io::Result<(usize, usize)> {
-    if length == 0 {
-        return Ok((0, 0));
-    }
-    let newlines = count_newlines(reader, length)?;
-    reader.seek(SeekFrom::Start(length - 1))?;
-    let mut last = [0u8; 1];
-    reader.read_exact(&mut last)?;
-    Ok((newlines + usize::from(last[0] != b'\n'), length as usize))
-}
-
-fn count_newlines<R: Read + Seek>(reader: &mut R, length: u64) -> io::Result<usize> {
-    reader.seek(SeekFrom::Start(0))?;
-    let mut remaining = length;
-    let mut block = [0u8; 16 * 1024];
-    let mut count = 0usize;
-    while remaining > 0 {
-        let size = remaining.min(block.len() as u64) as usize;
-        reader.read_exact(&mut block[..size])?;
-        count += block[..size].iter().filter(|&&byte| byte == b'\n').count();
-        remaining -= size as u64;
-    }
-    Ok(count)
-}
-
-fn read_binary_prefix<R: Read + Seek>(reader: &mut R) -> io::Result<bool> {
-    let position = reader.stream_position()?;
-    reader.seek(SeekFrom::Start(0))?;
-    let mut prefix = Vec::with_capacity(BINARY_SNIFF_BYTES);
-    reader
-        .take(BINARY_SNIFF_BYTES as u64)
-        .read_to_end(&mut prefix)?;
-    reader.seek(SeekFrom::Start(position))?;
-    Ok(prefix.contains(&0))
-}
-
-/// Read one line into `line`, unless the sampled prefix shows a NUL first: binary
-/// input may have no newline for gigabytes. Returns the bytes read and whether binary.
-fn read_line_unless_binary<R: BufRead>(
-    reader: &mut R,
-    line: &mut Vec<u8>,
-    previous_bytes: usize,
-) -> io::Result<(usize, bool)> {
-    let mut read = 0;
-    loop {
-        let chunk = match reader.fill_buf() {
-            Ok(chunk) => chunk,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if chunk.is_empty() {
-            return Ok((read, false));
-        }
-        if prefix_contains_nul(chunk, previous_bytes + read) {
-            return Ok((read, true));
-        }
-        let (used, done) = match chunk.iter().position(|&b| b == b'\n') {
-            Some(at) => (at + 1, true),
-            None => (chunk.len(), false),
-        };
-        line.extend_from_slice(&chunk[..used]);
-        reader.consume(used);
-        read += used;
-        if done {
-            return Ok((read, false));
-        }
-    }
 }
 
 fn prefix_contains_nul(bytes: &[u8], previous_bytes: usize) -> bool {
@@ -1641,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_input_stops_range_head_and_tail_reads_early() {
+    fn binary_input_stops_range_reads_early() {
         let zeros = vec![0u8; 100_000];
         let range = LineRange {
             start: 1,
@@ -1657,85 +1250,10 @@ mod tests {
                 input.bytes.len()
             );
         }
-        let head = read_head(&mut Cursor::new(&zeros), 5).unwrap();
-        assert!(head.binary && head.lines.is_empty());
-        let tail = read_tail_stream(&mut Cursor::new(&zeros), 5).unwrap();
-        assert!(tail.binary && tail.lines.is_empty());
         // A NUL past the sampled prefix is not binary
         let mut late = b"a\n".repeat(5000);
         late.push(0);
-        assert!(!read_head(&mut Cursor::new(&late), 2).unwrap().binary);
-    }
-
-    #[test]
-    fn head_reader_stops_after_requested_lines_and_keeps_their_bytes() {
-        let input = Cursor::new(b"one\r\nbad\xff\nlast".to_vec());
-        let mut reader = io::BufReader::with_capacity(1, input);
-
-        let slice = read_head(&mut reader, 2).unwrap();
-
-        assert_eq!(slice.lines, [&b"one\r\n"[..], b"bad\xff\n"]);
-        assert_eq!(slice.total_lines, None);
-        assert_eq!(reader.into_inner().position(), 10);
-    }
-
-    #[test]
-    fn tail_stream_keeps_last_lines_and_counts_trailing_newline_correctly() {
-        let input = Cursor::new(b"one\r\nbad\xff\nlast\n".to_vec());
-        let mut reader = io::BufReader::new(input);
-
-        let slice = read_tail_stream(&mut reader, 2).unwrap();
-
-        assert_eq!(slice.lines, [&b"bad\xff\n"[..], b"last\n"]);
-        assert_eq!(slice.total_lines, Some(3));
-        assert_eq!(slice.start_line, 2);
-    }
-
-    #[test]
-    fn tail_file_scan_handles_zero_lines_and_missing_final_newline() {
-        let mut input = Cursor::new(b"one\ntwo\nlast".to_vec());
-
-        let slice = read_tail_file(&mut input, 1, true).unwrap();
-
-        assert_eq!(slice.lines, [b"last"]);
-        assert_eq!(slice.total_lines, Some(3));
-        assert_eq!(slice.start_line, 3);
-
-        let mut empty = Cursor::new(Vec::<u8>::new());
-        let slice = read_tail_file(&mut empty, 5, false).unwrap();
-        assert!(slice.lines.is_empty());
-        assert_eq!(slice.total_lines, Some(0));
-
-        let mut nonempty = Cursor::new(b"one\ntwo\nlast".to_vec());
-        let slice = read_tail_file(&mut nonempty, 0, false).unwrap();
-        assert!(slice.lines.is_empty());
-        assert_eq!(slice.total_lines, Some(3));
-
-        let mut unknown = Cursor::new(b"one\ntwo\nlast".to_vec());
-        let slice = read_tail_file(&mut unknown, 1, false).unwrap();
-        assert_eq!(slice.total_lines, None);
-    }
-
-    #[test]
-    fn tail_file_scan_finds_slice_across_block_boundary() {
-        let mut contents = b"x\n".repeat(20_000);
-        contents.extend_from_slice(b"last one\r\nlast two");
-        let mut input = Cursor::new(contents);
-
-        let slice = read_tail_file(&mut input, 2, false).unwrap();
-
-        assert_eq!(slice.lines, [&b"last one\r\n"[..], b"last two"]);
-        assert_eq!(slice.total_lines, None);
-    }
-
-    #[test]
-    fn zero_head_does_not_consume_the_stream() {
-        let input = Cursor::new(b"one\ntwo".to_vec());
-        let mut reader = io::BufReader::with_capacity(1, input);
-
-        let slice = read_head(&mut reader, 0).unwrap();
-
-        assert!(slice.lines.is_empty());
-        assert_eq!(reader.into_inner().position(), 0);
+        let input = scan_range(Cursor::new(&late), range, RangeScan::Whole).unwrap();
+        assert!(!input.binary);
     }
 }

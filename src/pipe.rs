@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::cargo_cmd::uncolored;
 use crate::cli::PipeOptions;
-use crate::json::{JsonParser, JsonValue};
+use crate::json::JsonParser;
 use crate::telemetry;
 
 pub fn run(opts: &PipeOptions) -> Result<(), String> {
@@ -20,7 +20,7 @@ pub fn run(opts: &PipeOptions) -> Result<(), String> {
     }
 
     // Nothing to change: copy it through as it arrives, so memory does not grow with it
-    if opts.raw || opts.all || (!opts.summary && !opts.logs) {
+    if opts.raw || opts.all || !opts.logs {
         return pass_through(opts, &raw_bytes_vec, stdin);
     }
     stdin.read_to_end(&mut raw_bytes_vec).map_err(read_failed)?;
@@ -130,25 +130,13 @@ fn lines(raw: &[u8]) -> Vec<&[u8]> {
 }
 
 fn trim_piped(raw: &[u8], opts: &PipeOptions) -> (Vec<u8>, &'static str, &'static str) {
-    let lines = lines(raw);
     if let Ok(text) = std::str::from_utf8(raw)
         && text.trim_start().starts_with(['{', '['])
-        && let Ok(val) = JsonParser::parse(text.trim())
+        && JsonParser::parse(text.trim()).is_ok()
     {
-        // A sample cannot say whether a row it leaves out is the one that matters
-        if opts.summary && (raw.len() > 2048 || lines.len() > 40) {
-            let summary = summarize_json_root(&val, raw.len());
-            return (summary.into_bytes(), "json", "summary");
-        }
         return (raw.to_vec(), "json", "raw");
     }
 
-    // A preview cannot say whether a row it leaves out is the one that matters
-    if opts.summary
-        && let Some(table) = try_trim_table(&lines)
-    {
-        return (table, "sql", "trimmed");
-    }
     // Plain text, CSV and logs can look identical, so only a request changes them, and
     // never binary data or UTF-16. A log can hold a stray NUL
     let nul = raw.iter().filter(|&&byte| byte == 0).count();
@@ -156,119 +144,12 @@ fn trim_piped(raw: &[u8], opts: &PipeOptions) -> (Vec<u8>, &'static str, &'stati
         return (raw.to_vec(), "text", "raw");
     }
 
-    let log_trimmed = trim_logs(&lines, opts);
+    let log_trimmed = trim_logs(&lines(raw), opts);
     if log_trimmed.len() < raw.len() {
         (log_trimmed, "text", "trimmed")
     } else {
         (raw.to_vec(), "text", "raw")
     }
-}
-
-fn summarize_json_root(val: &JsonValue, raw_bytes: usize) -> String {
-    let mut out = String::new();
-    match val {
-        JsonValue::Array(items) => {
-            out.push_str(&format!(
-                "array[{} items] (a sample, first {} shown):\n",
-                items.len(),
-                items.len().min(2)
-            ));
-            for (idx, item) in items.iter().take(2).enumerate() {
-                out.push_str(&format!("  [{idx}] {}\n", format_json_brief(item, 0)));
-            }
-            if items.len() > 2 {
-                out.push_str(&format!("  ... (+{} more items)\n", items.len() - 2));
-            }
-        }
-        JsonValue::Object(entries) => {
-            out.push_str(&format!(
-                "object ({} keys; values are samples):\n",
-                entries.len()
-            ));
-            for (k, v) in entries.iter().take(24) {
-                out.push_str(&format!("  \"{k}\": {}\n", format_json_brief(v, 1)));
-            }
-            if entries.len() > 24 {
-                out.push_str(&format!("  ... (+{} more keys)\n", entries.len() - 24));
-            }
-        }
-        _ => out.push_str(&format!("{}\n", format_json_brief(val, 0))),
-    }
-    out.push_str(&format!(
-        "[trm: json summary of {raw_bytes} B: a sample, not every row — run without --summary or with --raw for the full JSON]\n"
-    ));
-    out
-}
-
-fn format_json_brief(val: &JsonValue, depth: usize) -> String {
-    match val {
-        JsonValue::Null => "null".into(),
-        JsonValue::Bool(b) => b.to_string(),
-        JsonValue::Num(_) | JsonValue::Exact(_) => val.to_compact_string(),
-        JsonValue::Str(s) => {
-            if s.chars().count() > 60 {
-                let end = s.char_indices().nth(57).map_or(s.len(), |(i, _)| i);
-                format!("\"{}…\"", &s[..end])
-            } else {
-                format!("\"{s}\"")
-            }
-        }
-        JsonValue::Array(items) => {
-            if depth >= 2 || items.is_empty() {
-                format!("[{} items]", items.len())
-            } else {
-                let first = format_json_brief(&items[0], depth + 1);
-                format!("[{} items, sample: {first}]", items.len())
-            }
-        }
-        JsonValue::Object(entries) => {
-            if depth >= 2 || entries.is_empty() {
-                format!("{{{} keys}}", entries.len())
-            } else {
-                let preview: Vec<String> = entries
-                    .iter()
-                    .take(5)
-                    .map(|(k, v)| format!("{k}: {}", format_json_brief(v, depth + 1)))
-                    .collect();
-                let more = if entries.len() > 5 {
-                    format!(", +{} more", entries.len() - 5)
-                } else {
-                    String::new()
-                };
-                format!("{{{}{more}}}", preview.join(", "))
-            }
-        }
-    }
-}
-
-/// A preview of one MySQL-style box table: its header, 13 intact lines, a count of
-/// the others and any footer. Any other shape is left to be shown whole.
-fn try_trim_table(lines: &[&[u8]]) -> Option<Vec<u8>> {
-    let border = |l: &[u8]| {
-        l.starts_with(b"+") && l.windows(3).any(|part| part == b"---") && l.ends_with(b"+")
-    };
-    let row = |l: &[u8]| l.starts_with(b"|") && l.ends_with(b"|");
-    if lines.len() < 4 || !(border(lines[0]) && row(lines[1]) && border(lines[2])) {
-        return None;
-    }
-    let end = 3 + lines[3..].iter().position(|l| !row(l))?;
-    let (data, rest) = (&lines[3..end], &lines[end..]);
-    let footer_is_text = rest[1..].iter().all(|l| !row(l) && !border(l));
-    if data.len() <= 15 || !border(rest[0]) || !footer_is_text {
-        return None;
-    }
-    let omitted = format!("| ... (+{} lines omitted) ... |", data.len() - 13);
-    let summary = format!(
-        "[trm: table of {} lines, a preview, not every line (13 shown) — run without --summary or with --raw for the full table]",
-        data.len()
-    );
-    let mut out = lines[..3].to_vec();
-    out.extend(&data[..10]);
-    out.push(omitted.as_bytes());
-    out.extend(&data[data.len() - 3..]);
-    out.extend(rest);
-    out.push(summary.as_bytes());
-    Some(joined(&out))
 }
 
 /// The lines, each with its end.
@@ -614,38 +495,6 @@ mod tests {
     fn trim_piped(raw: &str, opts: &PipeOptions) -> (String, &'static str, &'static str) {
         let (out, kind, mode) = super::trim_piped(raw.as_bytes(), opts);
         (String::from_utf8(out).unwrap(), kind, mode)
-    }
-
-    const SUMMARY: PipeOptions = PipeOptions {
-        logs: false,
-        summary: true,
-        raw: false,
-        all: false,
-        max_lines: None,
-        log_stats: true,
-    };
-
-    #[test]
-    fn summarizes_large_json_array() {
-        let items: Vec<String> = (0..80)
-            .map(|i| {
-                format!(r#"{{"id":{i},"name":"item_{i}","active":true,"payload":"abcdef123456"}}"#)
-            })
-            .collect();
-        let json = format!("[{}]", items.join(","));
-        let opts = PipeOptions {
-            summary: true,
-            ..PipeOptions::default()
-        };
-        // Only when asked for
-        let (out, kind, mode) = trim_piped(&json, &PipeOptions::default());
-        assert_eq!((out.as_str(), kind, mode), (json.as_str(), "json", "raw"));
-        let (out, kind, mode) = trim_piped(&json, &opts);
-        assert_eq!(kind, "json");
-        assert_eq!(mode, "summary");
-        assert!(out.contains("array[80 items]"));
-        assert!(out.contains("[trm: json summary"));
-        assert!(out.len() < json.len());
     }
 
     #[test]
@@ -1135,46 +984,10 @@ mod tests {
         assert_untouched(&markdown);
         let psql = format!(" id | name\n----+------\n{}", "  1 | ann\n".repeat(40));
         assert_untouched(&psql);
-        // A box table the preview cannot represent faithfully: two tables
+        // Box tables
         let table: String = (0..30).map(|i| format!("| {i:<2} |\n")).collect();
         let one = format!("+----+\n| id |\n+----+\n{table}+----+\n");
         assert_untouched(&format!("{one}{one}"));
-    }
-
-    #[test]
-    fn sql_preview_keeps_shown_rows_and_footer_and_counts_the_rest() {
-        let rows: Vec<String> = (0..30).map(|i| format!("| {i:<2} |")).collect();
-        let raw = format!(
-            "+----+\n| id |\n+----+\n{}\n+----+\n30 rows in set\n",
-            rows.join("\n")
-        );
-        // Only on request: a preview cannot say whether an omitted row is the failing one
-        let (same, kind, _) = trim_piped(&raw, &PipeOptions::default());
-        assert_eq!((same.as_str(), kind), (raw.as_str(), "text"));
-        let (out, kind, _) = trim_piped(&raw, &SUMMARY);
-        assert_eq!(kind, "sql");
-        let shown = out.lines().filter(|l| rows.iter().any(|r| r == l)).count();
-        assert_eq!(shown, 13, "{out}");
-        assert!(out.contains("(+17 lines omitted)"), "{out}");
-        assert!(out.contains("30 rows in set"), "{out}");
-    }
-
-    #[test]
-    fn trims_sql_box_table() {
-        let mut lines = vec![
-            "+----+-------+".to_string(),
-            "| id | name  |".to_string(),
-            "+----+-------+".to_string(),
-        ];
-        for i in 0..30 {
-            lines.push(format!("| {i:<2} | row{i:<2} |"));
-        }
-        lines.push("+----+-------+".to_string());
-        let raw = lines.join("\n");
-        let (out, kind, _) = trim_piped(&raw, &SUMMARY);
-        assert_eq!(kind, "sql");
-        assert!(out.contains("(+17 lines omitted)"));
-        assert!(out.contains("| 29 | row29 |"));
     }
 
     #[test]

@@ -560,7 +560,6 @@ fn another_command_reads_exact_output() {
         for (script, lines) in [
             (r#""$T" rg --max 3 let c.rs | grep -c let"#, "3\n"),
             (r#""$T" read c.rs -r 1-7 | grep -c ''"#, "7\n"),
-            (r#""$T" read c.rs --head 4 | grep -c ''"#, "4\n"),
         ] {
             assert_eq!(run(shell, script).1, lines, "{shell}: {script}");
         }

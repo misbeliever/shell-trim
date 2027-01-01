@@ -31,17 +31,6 @@ fn claude_default_mode(settings: &std::path::Path) -> Option<String> {
     Some(mode.to_string())
 }
 
-pub fn installed_agents() -> Vec<(&'static str, &'static str)> {
-    agents()
-        .into_iter()
-        .map(|agent| match rule_status(agent.name, &agent.rules) {
-            // Present, though out of date: what the report records is whether a block exists
-            "stale" => (agent.name, "installed"),
-            status => (agent.name, status),
-        })
-        .collect()
-}
-
 /// Each agent with a rule block and the estimated tokens that block holds.
 pub fn rule_block_costs() -> Vec<(&'static str, usize)> {
     agents()

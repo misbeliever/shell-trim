@@ -40,8 +40,8 @@ pub(in crate::telemetry) fn collect_recommendations(
         discovery_bursts(events, &snap.earlier_maps, &snap.session_starts);
     if bursts >= 3 {
         for (root, count) in repos {
-            let Some(preference) = PreferenceSnapshot::load(&root, "map")
-                .filter(|preference| preference.value().is_none())
+            let Some(preference) =
+                PreferenceSnapshot::load(&root).filter(|preference| preference.value().is_none())
             else {
                 continue;
             };
@@ -56,7 +56,6 @@ pub(in crate::telemetry) fn collect_recommendations(
             });
         }
     }
-    let mut settings = BTreeMap::new();
 
     // 1. Agent-level high miss rate
     for (agent, b) in &snap.by_agent {
@@ -167,155 +166,6 @@ pub(in crate::telemetry) fn collect_recommendations(
         });
     }
 
-    // Automatic full reads since a read mode was chosen for their checkout and language.
-    #[derive(Default)]
-    struct ReadSample {
-        raw: usize,
-        output: usize,
-        fresh: usize,
-        retries: usize,
-        fallbacks: usize,
-    }
-    let mut samples = BTreeMap::<_, ReadSample>::new();
-    let mut trial_misses = BTreeMap::new();
-    for miss in misses.iter().filter(|miss| {
-        miss.cmd == "read"
-            && miss.first_mode == "outline"
-            && miss.first_requested_mode == "trial-outline"
-    }) {
-        *trial_misses
-            .entry((
-                miss.ts,
-                &miss.agent,
-                &miss.session,
-                &miss.path,
-                miss.total_lines,
-            ))
-            .or_insert(0usize) += 1;
-    }
-    for event in events {
-        if event.cmd != "read"
-            || !matches!(
-                event.req_mode.as_str(),
-                "auto" | "trial-outline" | "trial-raw"
-            )
-            || event.range.is_some()
-            || !Path::new(&event.path).is_absolute()
-        {
-            continue;
-        }
-        let path = Path::new(&event.path);
-        let Some(root) = path.parent().and_then(crate::repo_preferences::root) else {
-            continue;
-        };
-        let key = (root, event.lang.as_str());
-        let Some(preference_key) = crate::repo_preferences::read_key(event.lang.as_str()) else {
-            continue;
-        };
-        let Some(preference) = settings
-            .entry(key)
-            .or_insert_with(|| PreferenceSnapshot::load(root, &preference_key))
-            .as_ref()
-        else {
-            continue;
-        };
-        if let Some((mode, since)) = preference
-            .value()
-            .filter(|(mode, _)| matches!(*mode, "outline" | "raw"))
-        {
-            let sample = samples.entry(key).or_default();
-            if event.ts <= since || event.req_mode.strip_prefix("trial-") != Some(mode) {
-                continue;
-            }
-            // Too few outline entries, or no shorter than the file, which was shown
-            if mode == "outline" && matches!(event.eff_mode.as_str(), "minimal" | "raw") {
-                sample.fallbacks += 1;
-            } else if event.eff_mode == mode {
-                sample.fresh += 1;
-                sample.raw += event.avoidable().1;
-                sample.output += event.out_tokens;
-                if mode == "outline"
-                    && let Some(matches) = trial_misses.get_mut(&(
-                        event.ts,
-                        &event.agent,
-                        &event.session,
-                        &event.path,
-                        event.total_lines,
-                    ))
-                    && *matches > 0
-                {
-                    *matches -= 1;
-                    sample.retries += 1;
-                }
-            }
-        }
-    }
-    for ((root, lang), sample) in samples {
-        let ReadSample {
-            raw,
-            output,
-            fresh,
-            retries,
-            fallbacks,
-        } = sample;
-        let Some(Some(preference)) = settings.get(&(root, lang)) else {
-            continue;
-        };
-        if let Some((mode, _)) = preference
-            .value()
-            .filter(|(mode, _)| matches!(*mode, "outline" | "raw"))
-        {
-            let name = repo_name(root);
-            let reduction = if raw > 0 {
-                (raw as f64 - output as f64) / raw as f64 * 100.0
-            } else {
-                0.0
-            };
-            let evidence = format!(
-                "{fresh} fresh automatic {lang} reads in {} using {mode}, with {reduction:.1}% estimated output reduction.",
-                display_path(root)
-            );
-            let attempts = fresh + fallbacks;
-            let mostly_fallbacks = attempts >= 10 && fallbacks >= fresh;
-            if mode == "outline" && (mostly_fallbacks || (fresh >= 10 && retries * 4 >= fresh)) {
-                let evidence = if mostly_fallbacks {
-                    format!(
-                        "{fallbacks} of {attempts} Outline attempts for {lang} in {} showed the whole file, because the outline had too few entries or was not shorter.",
-                        display_path(root)
-                    )
-                } else {
-                    format!("{evidence} {retries} were followed by a raw retry.")
-                };
-                report.actions.push(Recommendation {
-                    title: format!("Try raw for {lang} in {name}"),
-                    evidence,
-                    next_step: Some(format!(
-                        "Run: trm read-mode raw {lang} {}",
-                        shell_quote(&display_path(root))
-                    )),
-                    action: Some(RecommendationAction::Preference(preference.action("raw"))),
-                });
-            } else if fresh >= 10 && mode == "raw" {
-                report.completed.push(format!("{name} · {lang} raw · {fresh} reads used the raw preference. No trimming applied."));
-            } else if fresh >= 10 && mode == "outline" && reduction >= 5.0 && retries * 10 < fresh {
-                report.working_well.push(Recommendation {
-                    title: format!("{name} · {lang} {mode}"),
-                    evidence,
-                    next_step: None,
-                    action: None,
-                });
-            } else {
-                let progress = if mode == "outline" && fallbacks > 0 {
-                    format!("{attempts} attempts · {fresh} outlined · {fallbacks} shown whole")
-                } else {
-                    format!("{fresh} fresh reads")
-                };
-                report
-                    .collecting
-                    .push(format!("{name} · {lang} {mode} · {progress}"));
-            }
-        }
-    }
     for root in events
         .iter()
         .filter_map(|event| {
@@ -332,7 +182,7 @@ pub(in crate::telemetry) fn collect_recommendations(
         })
         .collect::<BTreeSet<_>>()
     {
-        if let Some(preference) = PreferenceSnapshot::load(root, "map")
+        if let Some(preference) = PreferenceSnapshot::load(root)
             && let Some(("on", since)) = preference.value()
         {
             let (mapped, unmapped, used) = map_trial(events, &snap.session_starts, root, since);
@@ -495,7 +345,7 @@ pub(in crate::telemetry) fn collect_recommendations(
                             && event.range.is_none()
                             && (201..=260).contains(&event.total_lines)
                             && event.total_lines > config.small_lines
-                            && crate::repo_preferences::supports_trial_outline(&event.lang)
+                            && has_outline(&event.lang)
                             && !crate::read::is_agent_instruction(&event.path)
                             && !(config.outline_bytes > 0
                                 && event.raw_bytes >= config.outline_bytes
@@ -536,6 +386,11 @@ impl TrialSample {
             100.0 * self.retries as f64 / self.calls as f64
         )
     }
+}
+
+/// Whether `trm read` can outline what telemetry calls this language.
+fn has_outline(lang: &str) -> bool {
+    lang == "c-like" || crate::lang::Language::from_ext(lang).supports_outline()
 }
 
 fn append_trial_result<'a>(

@@ -378,7 +378,7 @@ fn binary_file_is_safely_skipped() {
 }
 
 #[test]
-fn head_tail_and_max_chars_work() {
+fn a_range_and_max_chars_work_and_head_and_tail_name_what_to_use() {
     let dir = temp_dir("head_tail");
     let file = dir.join("events.jsonl");
     let mut lines = Vec::new();
@@ -391,8 +391,8 @@ fn head_tail_and_max_chars_work() {
         .args([
             "read",
             file.to_str().unwrap(),
-            "--head",
-            "3",
+            "-r",
+            "1-3",
             "-c",
             "30",
             "--no-stats",
@@ -405,15 +405,24 @@ fn head_tail_and_max_chars_work() {
     assert!(hs.contains("\"line\":1"));
     assert!(hs.contains("… [+"));
 
-    let t = trm_command()
-        .args(["read", file.to_str().unwrap(), "--tail", "2", "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(t.status.success());
-    let ts = String::from_utf8(t.stdout).unwrap();
-    assert_eq!(ts.lines().count(), 2);
-    assert!(ts.contains("\"line\":19"));
-    assert!(ts.contains("\"line\":20"));
+    for (args, instead) in [
+        (&["--head", "3"][..], "'trm head -n N FILE' or -r 1-N"),
+        (&["--head=3"], "'trm head -n N FILE' or -r 1-N"),
+        (&["-H", "3"], "'trm head -n N FILE' or -r 1-N"),
+        (&["--tail", "3"], "'trm tail -n N FILE'"),
+        (&["--tail=3"], "'trm tail -n N FILE'"),
+        (&["-T", "3"], "'trm tail -n N FILE'"),
+    ] {
+        let out = trm_command()
+            .arg("read")
+            .arg(&file)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains(instead), "{args:?}: {error}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -471,8 +480,6 @@ fn symbol_jump_and_multi_file_read_work() {
             "read",
             f1.to_str().unwrap(),
             f2.to_str().unwrap(),
-            "--head",
-            "1",
             "--no-stats",
         ])
         .output()
@@ -570,21 +577,6 @@ fn raw_slices_preserve_crlf_line_endings() {
         .unwrap();
     assert!(range.status.success());
     assert_eq!(range.stdout, b"    let x = 1;\r\n}\r\n");
-
-    // --head and --tail must preserve \r\n
-    let head = trm_command()
-        .args(["read", file.to_str().unwrap(), "--head", "2", "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(head.status.success());
-    assert_eq!(head.stdout, b"fn alpha() {\r\n    let x = 1;\r\n");
-
-    let tail = trm_command()
-        .args(["read", file.to_str().unwrap(), "--tail", "2", "--no-stats"])
-        .output()
-        .unwrap();
-    assert!(tail.status.success());
-    assert_eq!(tail.stdout, b"    let y = 2;\r\n}\r\n");
 
     // --raw must be byte-for-byte identical to the file
     let raw = trm_command()
@@ -1430,10 +1422,7 @@ fn unformatted_reads_keep_the_selected_bytes_and_text_reads_say_when_they_cannot
         (&["-r", "1-2"], 0..2),
         (&["--raw", "-r", "2-4"], 1..4),
         (&["-r", "5-"], 4..5),
-        (&["--head", "2"], 0..2),
-        (&["--raw", "--head", "9"], 0..5),
-        (&["--tail", "2"], 3..5),
-        (&["--raw", "--tail", "1"], 4..5),
+        (&["--raw", "-r", "1-9"], 0..5),
     ] {
         assert_eq!(
             read_output(&file, args),
@@ -1445,13 +1434,12 @@ fn unformatted_reads_keep_the_selected_bytes_and_text_reads_say_when_they_cannot
         // Nothing replaced: a clean line, and a `\u{fffd}` that is really there
         (&["-r", "1-1", "--minimal"][..], 0),
         (&["-r", "3-4", "-L"], 0),
-        (&["--head", "1", "-L"], 0),
         // The bad byte is cut off before it is shown
         (&["-r", "2-2", "-c", "10"], 0),
         (&["--max-lines", "1", "-L"], 0),
         (&["--minimal"], 1),
         (&["-r", "2-2", "-L"], 1),
-        (&["--tail", "1", "-c", "80"], 1),
+        (&["-r", "5-", "-c", "80"], 1),
         (&["--raw", "-L"], 1),
     ] {
         let out = String::from_utf8(read_output(&file, args)).unwrap();
@@ -1489,7 +1477,6 @@ fn a_literal_replacement_character_is_never_reported_as_replaced() {
     for (args, notices) in [
         (&["--max-lines", "1"][..], 0),
         (&["-r", "1-2", "-L"], 0),
-        (&["--head", "1", "-L"], 0),
         (&["--minimal"], 1),
     ] {
         let out = String::from_utf8(read_output(&file, args)).unwrap();
@@ -1786,13 +1773,7 @@ fn a_cut_read_names_the_lines_it_leaves_out() {
         ("r.log --minimal -n 5", format!("{a_b}one of many  [×50]\nc = 3\nd = 4\n")),
         ("n.ts -n 2", format!("let v1 = 1;\nlet v2 = 2;\n{}", left(88, 2, 3, 90))),
         ("n.ts -r 10-40 -n 1", format!("let v10 = 10;\n{}", left(30, 1, 11, 40))),
-        ("n.ts --head 30 -n 1", format!("let v1 = 1;\n{}", left(29, 1, 2, 30))),
-        ("n.ts --tail 30 -L -n 1", format!("61| let v61 = 61;\n{}", left(29, 1, 62, 90))),
-        // The end of a file is read without a count of its lines
-        (
-            "n.ts --tail 30 -n 1",
-            "let v61 = 61;\n[trm: truncated 29 more lines (--max-lines 1)]\n".to_string(),
-        ),
+        ("n.ts -r 61- -L -n 1", format!("61| let v61 = 61;\n{}", left(29, 1, 62, 90))),
         (
             "n.ts -n 89",
             format!(

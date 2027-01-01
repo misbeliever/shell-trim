@@ -26,8 +26,6 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
     let mut mode = ReadMode::Auto;
     let mut ranges: Vec<LineRange> = Vec::new();
     let mut symbols: Vec<String> = Vec::new();
-    let mut head: Option<usize> = None;
-    let mut tail: Option<usize> = None;
     let mut max_lines: Option<usize> = None;
     let mut max_chars: Option<usize> = None;
     let mut line_numbers = false;
@@ -60,24 +58,6 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
                     return Err("--symbol cannot be empty".into());
                 }
                 symbols.push(v.clone());
-            }
-            "-H" | "--head" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing value for --head")?;
-                let n: usize = v.parse().map_err(|_| format!("invalid --head '{v}'"))?;
-                if n == 0 {
-                    return Err("--head must be >= 1".into());
-                }
-                head = Some(n);
-            }
-            "-T" | "--tail" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing value for --tail")?;
-                let n: usize = v.parse().map_err(|_| format!("invalid --tail '{v}'"))?;
-                if n == 0 {
-                    return Err("--tail must be >= 1".into());
-                }
-                tail = Some(n);
             }
             "-n" | "--max-lines" => {
                 i += 1;
@@ -124,22 +104,6 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
                 }
                 symbols.push(v.to_string());
             }
-            s if s.starts_with("--head=") => {
-                let v = &s["--head=".len()..];
-                let n: usize = v.parse().map_err(|_| format!("invalid --head '{v}'"))?;
-                if n == 0 {
-                    return Err("--head must be >= 1".into());
-                }
-                head = Some(n);
-            }
-            s if s.starts_with("--tail=") => {
-                let v = &s["--tail=".len()..];
-                let n: usize = v.parse().map_err(|_| format!("invalid --tail '{v}'"))?;
-                if n == 0 {
-                    return Err("--tail must be >= 1".into());
-                }
-                tail = Some(n);
-            }
             s if s.starts_with("--max-lines=") => {
                 let v = &s["--max-lines=".len()..];
                 max_lines = Some(
@@ -160,6 +124,12 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
             s if s.starts_with("--lang=") => {
                 lang_override = Some(s["--lang=".len()..].to_string());
             }
+            s if matches!(s.split('=').next(), Some("-H" | "--head")) => {
+                return Err("for the first lines, use 'trm head -n N FILE' or -r 1-N".into());
+            }
+            s if matches!(s.split('=').next(), Some("-T" | "--tail")) => {
+                return Err("for the last lines, use 'trm tail -n N FILE'".into());
+            }
             s if s.starts_with('-') => {
                 return Err(format!("unknown option '{s}'"));
             }
@@ -168,12 +138,8 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
         i += 1;
     }
 
-    let selectors = usize::from(!ranges.is_empty())
-        + usize::from(!symbols.is_empty())
-        + usize::from(head.is_some())
-        + usize::from(tail.is_some());
-    if selectors > 1 {
-        return Err("cannot combine --range, --symbol, --head, and --tail".into());
+    if !ranges.is_empty() && !symbols.is_empty() {
+        return Err("cannot combine --range and --symbol".into());
     }
 
     if paths.is_empty() {
@@ -197,8 +163,6 @@ pub(super) fn parse_read(args: &[String]) -> Result<Command, String> {
         more_ranges: ranges.collect(),
         // One `-s` takes several names this way
         symbol: (!symbols.is_empty()).then(|| symbols.join(",")),
-        head,
-        tail,
         max_lines,
         max_chars,
         line_numbers,
