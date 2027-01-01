@@ -1312,6 +1312,14 @@ mod tests {
         let mut stats = StatsSnapshot::default();
         stats.net_saved = 3_400_000;
         stats.net_pct = 61.5;
+        let bucket = |raw_tokens, out_tokens| telemetry::Bucket {
+            raw_tokens,
+            out_tokens,
+            ..telemetry::Bucket::default()
+        };
+        stats.by_mode = [("slice", bucket(900, 900)), ("grouped", bucket(1000, 268))]
+            .map(|(mode, bucket)| (mode.to_string(), bucket))
+            .into();
         stats.events_count = 506;
         stats.misses_count = 73;
         stats.wasted_tokens = 1_300_000;
@@ -1364,7 +1372,7 @@ mod tests {
             assert_eq!(cards, cols >= 116, "{at}");
             let head = plain[2..6].join("\n");
             for figure in [
-                "(61.5%)",
+                "61.5%",
                 "(1200/1234)",
                 "1200/1234 (97.2%)",
                 "30 piped",
@@ -1373,6 +1381,7 @@ mod tests {
             ]
             .iter()
             .chain(&["1.3M", "claude: 3.0K tok", "▂▃▄▅▆▇█"])
+            .chain(&[if cards { "73% of shortened" } else { "73.2%" }])
             {
                 let other_form = if cards {
                     figure.contains("97.2%)")

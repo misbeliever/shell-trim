@@ -79,8 +79,13 @@ impl Counts {
 
 pub(in crate::telemetry) type Rows = BTreeMap<Group, Counts>;
 
+/// Raised when totals are added up in another way, so that those of days whose records are
+/// still there are corrected. 2: one call counts for at most `MAX_AVOIDABLE_BYTES`.
+const TOTALS_VERSION: u64 = 2;
+
 /// Totals of one day and the size of the records file they were made from.
 struct Totals {
+    version: u64,
     records_bytes: u64,
     rows: Rows,
 }
@@ -389,7 +394,7 @@ fn day_totals(history: &Path, day: u64) -> Option<Arc<Totals>> {
 
 fn serialize_totals(records_bytes: u64, rows: &Rows) -> String {
     let mut out = format!(
-        "{{\"records_bytes\":{records_bytes},\"rows\":{}}}\n",
+        "{{\"version\":{TOTALS_VERSION},\"records_bytes\":{records_bytes},\"rows\":{}}}\n",
         rows.len()
     );
     for (group, counts) in rows {
@@ -435,6 +440,7 @@ fn parse_totals(text: &str) -> Option<Totals> {
         rows.insert(group, counts);
     }
     (rows.len() as u64 == head.get("rows")?.as_u64()?).then_some(Totals {
+        version: head.get("version").and_then(JsonValue::as_u64).unwrap_or(1),
         records_bytes: head.get("records_bytes")?.as_u64()?,
         rows,
     })
@@ -469,8 +475,10 @@ fn days_in(history: &Path) -> Vec<Day> {
         }
     }
     for day in days.values_mut() {
-        day.summarized = day_totals(history, day.number)
-            .is_some_and(|totals| day.records.is_none_or(|len| len == totals.records_bytes));
+        day.summarized = day_totals(history, day.number).is_some_and(|totals| {
+            day.records
+                .is_none_or(|len| len == totals.records_bytes && totals.version >= TOTALS_VERSION)
+        });
     }
     days.into_values().collect()
 }
@@ -490,6 +498,14 @@ pub(in crate::telemetry) fn day_with_next(number: u64) -> Option<(Vec<Event>, Ve
         Some(day_events(&history, day)?.to_vec())
     };
     Some((load(number)?, load(number + 1).unwrap_or_default()))
+}
+
+/// The totals an older version made from the records that `day` still has.
+pub(in crate::telemetry) fn outdated_totals(day: &Day) -> Option<Rows> {
+    let _lock = report_lock();
+    let totals = day_totals(&history_dir()?, day.number)?;
+    (Some(totals.records_bytes) == day.records && totals.version < TOTALS_VERSION)
+        .then(|| totals.rows.clone())
 }
 
 /// Save the totals of a day. `false` if they cannot be saved here.

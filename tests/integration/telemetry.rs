@@ -274,6 +274,7 @@ fn stats_explains_estimated_reduction_and_ripgrep_all_concentration() {
         "\"rg_all_calls\":1",
         "\"rg_all_raw_share_pct\":85.7",
         "\"net_pct_without_rg_all\":70.0",
+        "\"net_pct_of_shortened\":65.2",
     ] {
         assert!(json.contains(expected), "missing {expected}: {json}");
     }
@@ -297,10 +298,26 @@ fn stats_explains_estimated_reduction_and_ripgrep_all_concentration() {
     ] {
         assert!(json.contains(expected), "missing {expected}: {json}");
     }
+    // What was printed unchanged lowers the share of everything, not that of what was shortened
+    fs::write(
+        &log,
+        search(1, "rg", "auto", "grouped", "a", 100, 20)
+            + &search(1000, "rg", "auto", "raw", "b", 300, 300),
+    )
+    .unwrap();
+    let json = report(&["--json"]);
+    assert!(json.contains("\"net_saved_pct\":20.0"), "{json}");
+    assert!(json.contains("\"net_pct_of_shortened\":80.0"), "{json}");
+    let text = report(&[]);
+    assert!(
+        text.contains("Of the output trm shortened: 80.0%"),
+        "{text}"
+    );
     fs::write(&log, search(2, "rg", "all", "raw", "same", 0, 0)).unwrap();
     let json = report(&["--json"]);
     assert!(json.contains("\"rg_all_raw_share_pct\":null"), "{json}");
     assert!(json.contains("\"net_pct_without_rg_all\":null"), "{json}");
+    assert!(json.contains("\"net_pct_of_shortened\":null"), "{json}");
     let text = report(&[]);
     assert!(
         text.contains("rg --all calls: 1, output size unknown"),
@@ -2454,6 +2471,61 @@ fn misses_known_only_from_totals_are_not_reported_as_none() {
     for store in [store, recent] {
         fs::remove_dir_all(&store.home).unwrap();
     }
+}
+
+/// One search in a minified file printed 62 MB and made up most of the savings of a week.
+#[cfg(unix)]
+#[test]
+fn one_huge_output_does_not_decide_the_savings() {
+    let store = Store::new("telemetry_huge_output");
+    let call = |days: u64, raw: u64, out: u64, tokens: [u64; 2]| {
+        format!(
+            "{{\"ts\":{},\"cmd\":\"rg\",\"agent\":\"freepaw\",\"path\":\"rg\",\"lang\":\"search\",\"req_mode\":\"auto\",\"eff_mode\":\"grouped\",\"raw_bytes\":{raw},\"out_bytes\":{out},\"raw_tokens\":{},\"out_tokens\":{}}}\n",
+            days_ago(days) + 60,
+            tokens[0],
+            tokens[1]
+        )
+    };
+    // The real record, one that printed more than the limit itself, and an ordinary one
+    let day = |days| {
+        call(days, 62_440_421, 2_704, [16_875_790, 731])
+            + &call(days, 655_360, 131_072, [177_125, 35_425])
+            + &call(days, 4_000, 1_000, [1_082, 271])
+    };
+    fs::write(store.logs.join("events.jsonl"), day(20) + &day(1)).unwrap();
+    let whole = "{\"events\":6,\"raw_bytes\":401216,\"out_bytes\":269552,\"raw_tokens\":108438,\"out_tokens\":72854,\"gross_saved_tokens\":35584,";
+    let stats = store.run(&["stats", "--json"]);
+    assert!(stats.starts_with(whole), "{stats}");
+
+    // What an older version saved for the day is corrected from its records. The name of a
+    // model stays: its session can be gone by then
+    let totals = store
+        .days()
+        .into_iter()
+        .find(|name| name.ends_with(".totals"))
+        .unwrap();
+    let path = store.logs.join(format!("history/{totals}.jsonl"));
+    let now = fs::read_to_string(&path).unwrap();
+    assert!(now.starts_with("{\"version\":2,"), "{now}");
+    let old = now
+        .replacen("\"version\":2,", "", 1)
+        .replace("\"raw_bytes\":200608", "\"raw_bytes\":63099781")
+        .replace("\"raw_tokens\":54219", "\"raw_tokens\":17053997")
+        .replace("\"model\":\"freepaw\"", "\"model\":\"named-before\"");
+    let now = now.replace("\"model\":\"freepaw\"", "\"model\":\"named-before\"");
+    assert!(old.contains("63099781") && old.contains("17053997") && old.contains("named-before"));
+    fs::write(&path, &old).unwrap();
+    let stats = store.run(&["stats", "--json"]);
+    assert!(stats.starts_with(whole), "{stats}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), now);
+
+    // Without the records it is all that is known of the day
+    fs::write(&path, &old).unwrap();
+    let records = totals.trim_end_matches(".totals");
+    fs::remove_file(store.logs.join(format!("history/{records}.jsonl"))).unwrap();
+    let stats = store.run(&["stats", "--json"]);
+    assert!(stats.contains("\"raw_tokens\":17108216,"), "{stats}");
+    fs::remove_dir_all(&store.home).unwrap();
 }
 
 /// Days whose records are gone still have their totals, which the dashboard's bars show.

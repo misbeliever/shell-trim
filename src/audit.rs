@@ -247,6 +247,8 @@ pub struct BypassSample {
 pub struct AuditSummary {
     pub as_of: u64,
     pub files_scanned: usize,
+    /// Codex's compressed logs of the window, which `trm` cannot read
+    pub compressed: usize,
     pub adopted: usize,
     pub bypasses: usize,
     pub adoption_pct: f64,
@@ -262,11 +264,12 @@ pub struct AuditSummary {
     pub exact: usize,
 }
 
-/// Which calls the report counts: those a recent file holds, whose time (known at last) is
-/// not before the cutoff. An undated one follows `exclude_undated`.
+/// Which calls the report counts: those whose time (known at last) is not before the cutoff.
+/// An undated one follows `exclude_undated`, and stays out if it surely ran before.
 fn mark_counted(calls: &mut [Call], cutoff: Option<u64>, exclude_undated: bool) {
     for call in calls {
-        call.counted = call.recent && !is_early(call.ts, cutoff, exclude_undated);
+        let latest = call.no_later_than.filter(|_| !exclude_undated);
+        call.counted = !is_early(call.ts.or(latest), cutoff, exclude_undated);
     }
 }
 
@@ -283,8 +286,8 @@ struct Call {
     timed: bool,
     /// When its result came back, if the transcript says so
     end: Option<u64>,
-    /// Whether a file new enough for the report holds the call
-    recent: bool,
+    /// For a call without a time: when a later one started, if the chat says so
+    no_later_than: Option<u64>,
     /// Whether the report counts it
     counted: bool,
     model: String,
@@ -352,7 +355,11 @@ impl Calls {
             return;
         };
         let known = &mut self.all[at];
-        known.recent |= call.recent;
+        known.no_later_than = known
+            .no_later_than
+            .into_iter()
+            .chain(call.no_later_than)
+            .min();
         for session in &call.sessions {
             if !known.sessions.contains(session) {
                 known.sessions.push(session.clone());

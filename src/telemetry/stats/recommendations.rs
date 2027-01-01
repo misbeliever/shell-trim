@@ -232,7 +232,7 @@ pub(in crate::telemetry) fn collect_recommendations(
                 sample.fallbacks += 1;
             } else if event.eff_mode == mode {
                 sample.fresh += 1;
-                sample.raw += event.raw_tokens;
+                sample.raw += event.avoidable().1;
                 sample.output += event.out_tokens;
                 if mode == "outline"
                     && let Some(matches) = trial_misses.get_mut(&(

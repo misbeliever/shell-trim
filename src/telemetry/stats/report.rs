@@ -58,7 +58,7 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
 
     if opts.json {
         let reduction_json = format!(
-            ",\"output_reduction\":{{\"token_counts_estimated\":true,\"sized_calls\":{},\"median_gross_tokens\":{},\"rg_all_calls\":{},\"rg_all_raw_share_pct\":{},\"net_pct_without_rg_all\":{}}}",
+            ",\"output_reduction\":{{\"token_counts_estimated\":true,\"sized_calls\":{},\"median_gross_tokens\":{},\"rg_all_calls\":{},\"rg_all_raw_share_pct\":{},\"net_pct_without_rg_all\":{},\"net_pct_of_shortened\":{}}}",
             snap.sized_calls,
             snap.median_reduction
                 .map_or_else(|| "null".into(), |n| format!("{n:.1}")),
@@ -66,6 +66,8 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
             snap.rg_all_raw_share_pct
                 .map_or_else(|| "null".into(), |n| format!("{n:.1}")),
             snap.net_pct_without_rg_all
+                .map_or_else(|| "null".into(), |n| format!("{n:.1}")),
+            snap.shortened_pct()
                 .map_or_else(|| "null".into(), |n| format!("{n:.1}"))
         );
         let turn_json = turns.as_ref().map_or_else(String::new, |summary| {
@@ -141,6 +143,14 @@ pub fn run_stats(opts: &StatsOptions) -> Result<(), String> {
         theme.pct_color(snap.net_pct, &format!("{:>5.1}%", snap.net_pct)),
         theme.bar(snap.net_pct, 12)
     );
+    if let Some(shortened) = snap.shortened_pct() {
+        outln!(
+            "  {} {}  {}",
+            theme.bold("Of the output trm shortened:"),
+            theme.pct_color(shortened, &format!("{shortened:.1}%")),
+            theme.dim("(the rest was printed whole, such as exact ranges)")
+        );
+    }
     let costs = crate::doctor::rule_block_costs();
     if !costs.is_empty() {
         let costs: Vec<String> = costs

@@ -10,6 +10,10 @@ pub(crate) const SEARCH_SINGLE_FILE: u8 = 32;
 // Older logs cannot distinguish intact rows from lines shortened by --max-chars.
 pub(crate) const RG_COMPLETE_ROWS: u8 = 64;
 
+/// The most output of one call that counts as avoided. Agents cut a result at 8 to 40 KB
+/// themselves, so nobody would have read the 62 MB one search in a minified file printed.
+const MAX_AVOIDABLE_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct Event {
     pub ts: u64,
@@ -37,6 +41,17 @@ pub struct Event {
 }
 
 impl Event {
+    /// The raw bytes and tokens that savings are measured against. `raw_bytes` stays what
+    /// the tool printed: retries and recommendations compare that.
+    pub(in crate::telemetry) fn avoidable(&self) -> (usize, usize) {
+        let bytes = self.raw_bytes.min(MAX_AVOIDABLE_BYTES.max(self.out_bytes));
+        if bytes == self.raw_bytes {
+            return (bytes, self.raw_tokens);
+        }
+        let tokens = (self.raw_tokens as u128 * bytes as u128 / self.raw_bytes as u128) as usize;
+        (bytes, tokens.max(self.out_tokens.min(self.raw_tokens)))
+    }
+
     pub(in crate::telemetry) fn model_key(&self) -> String {
         if self.provider == "unknown" && self.model == "unknown" {
             match self.agent.trim() {

@@ -141,6 +141,21 @@ pub struct StatsSnapshot {
 }
 
 impl StatsSnapshot {
+    /// The net reduction without the calls that were printed unchanged, such as exact ranges.
+    /// `None` if there are no others.
+    pub fn shortened_pct(&self) -> Option<f64> {
+        let (mut raw, mut net) = (0, 0);
+        for (mode, bucket) in &self.by_mode {
+            if !matches!(mode.as_str(), "raw" | "pass" | "slice") {
+                raw += bucket.raw_tokens;
+                net += bucket.raw_tokens as isize
+                    - bucket.out_tokens as isize
+                    - bucket.wasted_tokens as isize;
+            }
+        }
+        (raw > 0).then(|| pct(net, raw))
+    }
+
     /// Advance the chart without reloading and tallying seven days of events.
     pub(crate) fn advance_chart(&mut self, now: u64) -> bool {
         let bars = self.daily.bars(now);
@@ -410,10 +425,57 @@ fn summarize_days(recent: u64, window: u64, model_cache: &mut ModelTimelineCache
         events.append(&mut next);
         // Sessions are deleted sooner than totals: name their models now
         enrich_models_from_sessions(&mut events, model_cache);
-        let rows = tally(&events, owned, window, &mut StatsSnapshot::default());
+        let rows = match outdated_totals(&day) {
+            Some(rows) => limit_saved(rows, &events[..owned]),
+            None => tally(&events, owned, window, &mut StatsSnapshot::default()),
+        };
         if !write_totals(&day, &rows) {
             return; // read-only here, as in a sandbox
         }
+    }
+}
+
+/// Takes what one call may not count for out of rows saved before there was a limit. The
+/// rows stay: the sessions that named their models can be gone by now.
+fn limit_saved(mut rows: Rows, events: &[Event]) -> Rows {
+    for event in events {
+        let (bytes, tokens) = event.avoidable();
+        if bytes == event.raw_bytes {
+            continue;
+        }
+        let wanted = group(event);
+        let row = rows
+            .iter_mut()
+            .filter(|(saved, _)| {
+                let model_key = saved.model_key.clone();
+                **saved
+                    == (Group {
+                        model_key,
+                        ..wanted.clone()
+                    })
+            })
+            .max_by_key(|(saved, counts)| (saved.model_key == wanted.model_key, counts.raw_bytes));
+        if let Some((_, counts)) = row {
+            counts.raw_bytes = counts.raw_bytes.saturating_sub(event.raw_bytes - bytes);
+            counts.raw_tokens = counts.raw_tokens.saturating_sub(event.raw_tokens - tokens);
+        }
+    }
+    rows
+}
+
+fn is_rg_all(e: &Event) -> bool {
+    e.cmd == "rg" && e.path == "rg" && e.req_mode == "all"
+}
+
+/// The row of the totals that a call counts in.
+fn group(e: &Event) -> Group {
+    Group {
+        cmd: e.cmd.clone(),
+        agent: e.agent.clone(),
+        model_key: e.model_key(),
+        lang: e.lang.clone(),
+        mode: e.display_mode().to_string(),
+        rg_all: is_rg_all(e),
     }
 }
 
@@ -427,28 +489,20 @@ fn tally(
 ) -> Rows {
     let mut reductions = Vec::new();
     let mut rows = Rows::new();
-    let is_rg_all = |e: &Event| e.cmd == "rg" && e.path == "rg" && e.req_mode == "all";
-    let group = |e: &Event| Group {
-        cmd: e.cmd.clone(),
-        agent: e.agent.clone(),
-        model_key: e.model_key(),
-        lang: e.lang.clone(),
-        mode: e.display_mode().to_string(),
-        rg_all: is_rg_all(e),
-    };
     for e in &events[..owned] {
         let counts = rows.entry(group(e)).or_default();
+        let (raw_bytes, raw_tokens) = e.avoidable();
         counts.calls += 1;
-        counts.raw_bytes += e.raw_bytes;
+        counts.raw_bytes += raw_bytes;
         counts.out_bytes += e.out_bytes;
-        counts.raw_tokens += e.raw_tokens;
+        counts.raw_tokens += raw_tokens;
         counts.out_tokens += e.out_tokens;
         if e.raw_bytes > 0
             && !matches!(e.eff_mode.as_str(), "symbol" | "slice" | "delta" | "block")
             && !(e.cmd == "read" && e.range.is_some())
             && !(e.cmd == "git" && matches!(e.path.as_str(), "git:status" | "git:log"))
         {
-            reductions.push(e.raw_tokens as isize - e.out_tokens as isize);
+            reductions.push(raw_tokens as isize - e.out_tokens as isize);
         }
         if e.display_mode() == "pass" && e.raw_tokens >= LARGE_PASSTHROUGH_MIN_TOKENS {
             snap.large_passthroughs.push(LargePassthrough {
@@ -813,7 +867,7 @@ fn compute_stats_with_cache(
                         }
                     },
                 ),
-                e.raw_tokens,
+                e.avoidable().1,
                 e.out_tokens,
             )
         })
@@ -880,7 +934,7 @@ fn saved_by_day(now: u64, reread_window_secs: u64) -> DailySaved {
     events.sort_by_key(|event| event.ts);
     let mut daily = DailySaved::default();
     for event in &events {
-        daily.add(event.ts, event.raw_tokens, event.out_tokens);
+        daily.add(event.ts, event.avoidable().1, event.out_tokens);
     }
     let mut retries = StatsSnapshot::default();
     tally(&events, events.len(), reread_window_secs, &mut retries);

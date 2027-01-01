@@ -2,9 +2,17 @@
 
 ## Unreleased
 
+### Fixes
+
+- **`trm ui` and `trm stats` no longer overstate savings.** They counted everything a command would have printed, although agents cut long results themselves. One search in a 62 MB file counted as 16.9 million tokens saved and made up 78% of a week. One call now counts for at most 64 KB of raw output, or for what it printed if that is more. Older days are corrected too, as long as their full records are kept (90 days by default), so expect lower figures: in one log, a week went from 58% to 12%.
+- **Adoption appears sooner in `trm ui`.** The audit read every Claude Code log on disk, whatever the time window. It now reads only those changed in the window: 0.8 instead of 6 seconds for the last hour with 2 GB of logs. A week or more gains little.
+- **Old FreePaw commands no longer count in every window.** A command saved without a time counted whenever its chat was used. It now stays out of a window that starts after a later command of the chat that has a time. In one chat, adoption in the last hour was 99% instead of 90%.
+- **`trm audit` and `trm ui` say how many Codex logs they could not read.** Codex compresses its older sessions, and `trm` left them out without a word. This mostly affects windows of 30 days and more.
+
 ### Improvements
 
-- **`trm audit` and `trm ui` use the times of FreePaw's commands.** FreePaw now saves when each command started. A chat used today counted all its commands as today's, however old they were, and its bypasses had no time and came last. Now a command with a time counts only in its own window, and bypasses are listed by time with those of other agents. Commands that an older FreePaw saved, or that it skipped, have no time and count as before.
+- **`trm ui` and `trm stats` also show the savings on shortened output.** Most calls are exact ranges, which `trm` prints unchanged on purpose, so the share of all output says little about how well it shortens. In one week it was 12.5% of all output and 35% of what was shortened. In `--json` it is `net_pct_of_shortened`.
+- **`trm audit` and `trm ui` use the times of FreePaw's commands.** FreePaw now saves when each command started. A chat used today counted all its commands as today's, however old they were, and its bypasses had no time and came last. Now a command with a time counts only in its own window, and bypasses are listed by time with those of other agents. Commands that an older FreePaw saved, or that it skipped, have no time.
 
 ## v0.3.48 — A Dashboard That Stays Live Beside Your Agent
 

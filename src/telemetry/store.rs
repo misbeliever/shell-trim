@@ -13,8 +13,8 @@ pub(crate) use fingerprint::logged_search_fingerprint;
 use fingerprint::{fingerprint_key, search_fingerprint};
 pub(crate) use history::recorded_events;
 pub(super) use history::{
-    Counts, DAY_SECS, Group, Query, Rows, day_with_next, days, expire_records, read_history,
-    write_totals,
+    Counts, DAY_SECS, Group, Query, Rows, day_with_next, days, expire_records, outdated_totals,
+    read_history, write_totals,
 };
 use identity::detect_provider_and_model;
 pub(super) use identity::infer_provider;

@@ -205,6 +205,7 @@ trm stats (5 TRM events)
   Gross saved:        20,074 tokens   93.3%  ███████████░
   Re-read waste:           0 tokens  (0 possible trim misses, 2 outline drill-downs)
   Net reduction:      20,074 tokens   93.3%  ███████████░
+  Of the output trm shortened: 94.7%  (the rest was printed whole, such as exact ranges)
   Median gross reduction: 2683.0 estimated tokens across 3 calls with recorded baselines
 
 By command:

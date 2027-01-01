@@ -31,7 +31,8 @@ pub fn load_summary_full(cutoff: Option<u64>, exclude_undated: bool) -> AuditSum
 }
 
 fn summarize(scan: ScanSessionsResult, sample_limit: Option<usize>) -> AuditSummary {
-    let (by_agent, by_model, mut samples, runner_candidates, files_scanned, as_of) = scan;
+    let (by_agent, by_model, mut samples, runner_candidates, files_scanned, compressed, as_of) =
+        scan;
 
     let mut adopted = 0usize;
     let mut bypasses = 0usize;
@@ -75,6 +76,7 @@ fn summarize(scan: ScanSessionsResult, sample_limit: Option<usize>) -> AuditSumm
     AuditSummary {
         as_of,
         files_scanned,
+        compressed,
         adopted,
         bypasses,
         adoption_pct,
@@ -235,7 +237,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     if opts.cost {
         return run_cost_audit(opts, cutoff);
     }
-    let (by_agent, by_model, mut samples, _, files_scanned, now) = scan_sessions(
+    let (by_agent, by_model, mut samples, _, files_scanned, compressed, now) = scan_sessions(
         cutoff,
         opts.since.excludes_undated(),
         opts.agent_filter.as_deref(),
@@ -276,7 +278,7 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
         outln!(
-            "{{\"files_scanned\":{},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{},\"ls_exact\":{},\"saved\":{},\"find_own\":{},\"rg_own\":{},\"codex_output\":{{\"calls\":{},\"tokens\":{},\"cut_calls\":{},\"hidden_tokens\":{}}}}}",
+            "{{\"files_scanned\":{},\"compressed_logs_not_read\":{compressed},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{},\"ls_exact\":{},\"saved\":{},\"find_own\":{},\"rg_own\":{},\"codex_output\":{{\"calls\":{},\"tokens\":{},\"cut_calls\":{},\"hidden_tokens\":{}}}}}",
             files_scanned,
             total.trm_read,
             total.cat,
@@ -411,6 +413,10 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
             style::fmt_compact(output.tokens()),
             output.calls
         );
+    }
+
+    if compressed > 0 {
+        outln!("  Not read: {compressed} Codex logs of this window, which Codex has compressed");
     }
 
     if !by_agent.is_empty() {

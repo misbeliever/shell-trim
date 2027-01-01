@@ -20,6 +20,8 @@ pub(super) type ScanSessionsResult = (
     Vec<BypassSample>,
     BTreeMap<&'static str, usize>,
     usize,
+    // Codex's compressed logs, which are not read
+    usize,
     u64,
 );
 
@@ -70,7 +72,6 @@ impl Default for CachedAuditFile {
 struct Transcript {
     agent: String,
     path: PathBuf,
-    recent: bool,
     len: u64,
     modified: Option<SystemTime>,
 }
@@ -202,26 +203,23 @@ fn scan_files(
     let mut samples = Vec::new();
     let mut runner_candidates = BTreeMap::new();
     let mut calls = Calls::default();
-    let mut files_scanned = 0;
+    let (mut files_scanned, mut compressed) = (0, 0);
     for file in files {
-        files_scanned += usize::from(file.recent);
-        scan_file(
-            &file.agent,
-            &file.path,
-            file.recent,
-            exclude_undated,
-            &mut calls,
-            cache,
-        );
+        if file.path.extension().is_some_and(|e| e == "zst") {
+            // For a date, files of any age are listed
+            compressed += usize::from(file_passes_cutoff(&file.path, cutoff));
+            continue;
+        }
+        files_scanned += 1;
+        scan_file(&file.agent, &file.path, exclude_undated, &mut calls, cache);
     }
-    // Only now is it known when each call first ran. A call that only old files hold
-    // stays out, as those files do
+    // Only now is it known when each call first ran
     mark_counted(&mut calls.all, cutoff, exclude_undated);
     cache.oldest = calls
         .all
         .iter()
         .filter(|c| c.counted)
-        .filter_map(|c| c.ts)
+        .filter_map(|c| c.ts.or(c.no_later_than))
         .min();
     calls.set_ends();
     if cache.count_output {
@@ -254,6 +252,7 @@ fn scan_files(
         samples,
         runner_candidates,
         files_scanned,
+        compressed,
         now,
     )
 }
@@ -279,6 +278,10 @@ fn recent_enough(modified: Option<SystemTime>, cutoff: u64) -> bool {
 }
 
 pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
+    collect_files(dir, "jsonl", cutoff, out);
+}
+
+fn collect_files(dir: &Path, extension: &str, cutoff: Option<u64>, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -286,8 +289,8 @@ pub(crate) fn collect_jsonl_files(dir: &Path, cutoff: Option<u64>, out: &mut Vec
         let p = entry.path();
         // The entry's own type: a symlinked folder could loop back
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            collect_jsonl_files(&p, cutoff, out);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            collect_files(&p, extension, cutoff, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some(extension)
             && file_passes_cutoff(&p, cutoff)
         {
             out.push(p);
@@ -327,7 +330,11 @@ fn list_dir(agent: &str, dir: &Path, cutoff: Option<u64>, out: &mut Vec<Transcri
     if agent == "freepaw" {
         collect_freepaw_chats(dir, None, &mut files);
     } else {
-        collect_jsonl_files(dir, None, &mut files);
+        collect_files(dir, "jsonl", None, &mut files);
+    }
+    if agent == "codex" {
+        // Codex compresses its sessions after a while. They are only counted
+        collect_files(dir, "zst", None, &mut files);
     }
     for path in files {
         add_file(agent, path, cutoff, out);
@@ -339,13 +346,10 @@ fn add_file(agent: &str, path: PathBuf, cutoff: Option<u64>, out: &mut Vec<Trans
         return;
     };
     let modified = meta.modified().ok();
-    let recent = cutoff.is_none_or(|c| recent_enough(modified, c));
-    // Claude copies calls between files: an older one may hold the first record.
-    if recent || agent == "claude" {
+    if cutoff.is_none_or(|c| recent_enough(modified, c)) {
         out.push(Transcript {
             agent: agent.into(),
             path,
-            recent,
             len: meta.len(),
             modified,
         });
@@ -355,7 +359,6 @@ fn add_file(agent: &str, path: PathBuf, cutoff: Option<u64>, out: &mut Vec<Trans
 fn scan_file(
     agent: &str,
     path: &Path,
-    recent: bool,
     exclude_undated: bool,
     calls: &mut Calls,
     cache: &mut AuditCache,
@@ -446,10 +449,7 @@ fn scan_file(
     }
 
     for (id, call) in &cached.entries {
-        let mut call = call.clone();
-        call.recent = recent;
-        call.counted = false;
-        calls.add(id.clone(), call);
+        calls.add(id.clone(), call.clone());
     }
     for (id, &end) in &cached.context.ends {
         calls.add_end(id, end);
@@ -526,8 +526,8 @@ fn scan_audit_line(
             agent: agent.to_string(),
             ts: context.ts,
             timed,
+            no_later_than: None,
             end: None,
-            recent: false,
             counted: false,
             model: context.model.clone(),
             cmd,
@@ -572,8 +572,8 @@ fn freepaw_calls(chat: &str) -> Option<Vec<(Option<String>, Call)>> {
             agent: "freepaw".to_string(),
             ts,
             timed: ts.is_some(),
+            no_later_than: None,
             end: None,
-            recent: false,
             counted: false,
             model: model.to_string(),
             cmd: arguments.get("command")?.as_str()?.to_string(),
@@ -583,7 +583,14 @@ fn freepaw_calls(chat: &str) -> Option<Vec<(Option<String>, Call)>> {
         };
         Some((id.map(str::to_string), call))
     });
-    Some(calls.collect())
+    let mut calls: Vec<_> = calls.collect();
+    // A chat holds its commands in order, so one without a time ran before the next with one
+    let mut next = None;
+    for (_, call) in calls.iter_mut().rev() {
+        next = call.ts.or(next);
+        call.no_later_than = next;
+    }
+    Some(calls)
 }
 
 /// Whether a row can hold a shell command, by the words every such row has.
@@ -1021,16 +1028,14 @@ mod cache_tests {
 
         let mut cache = AuditCache::default();
         let mut calls = Calls::default();
-        scan_file("codex", &file, true, false, &mut calls, &mut cache);
+        scan_file("codex", &file, false, &mut calls, &mut cache);
         assert_eq!(calls.all.len(), 1);
-        assert!(calls.all[0].recent);
         assert_eq!(calls.all[0].cmd, "trm git status");
 
-        // Replaying with `recent = false` reuses cached entries without re-reading.
+        // Replaying reuses cached entries without re-reading.
         let mut calls2 = Calls::default();
-        scan_file("codex", &file, false, false, &mut calls2, &mut cache);
+        scan_file("codex", &file, false, &mut calls2, &mut cache);
         assert_eq!(calls2.all.len(), 1);
-        assert!(!calls2.all[0].recent);
         assert!(std::ptr::eq(
             calls.all[0].segments(),
             calls2.all[0].segments()
@@ -1042,7 +1047,7 @@ mod cache_tests {
         drop(f);
 
         let mut calls3 = Calls::default();
-        scan_file("codex", &file, true, false, &mut calls3, &mut cache);
+        scan_file("codex", &file, false, &mut calls3, &mut cache);
         assert_eq!(calls3.all.len(), 2);
         assert_eq!(calls3.all[0].cmd, "trm git status");
         assert_eq!(calls3.all[1].cmd, "git diff");
@@ -1051,7 +1056,7 @@ mod cache_tests {
         // Truncate/replace with a shorter file.
         fs::write(&file, format!("{line1}\n")).unwrap();
         let mut calls4 = Calls::default();
-        scan_file("codex", &file, true, false, &mut calls4, &mut cache);
+        scan_file("codex", &file, false, &mut calls4, &mut cache);
         assert_eq!(calls4.all.len(), 1);
 
         // Rewritten in place with the same length and a newer time: read again
@@ -1065,7 +1070,7 @@ mod cache_tests {
             .set_modified(later)
             .unwrap();
         let mut calls5 = Calls::default();
-        scan_file("codex", &file, true, false, &mut calls5, &mut cache);
+        scan_file("codex", &file, false, &mut calls5, &mut cache);
         assert_eq!(calls5.all.len(), 1);
         assert_eq!(calls5.all[0].cmd, "trm git stats!");
 
@@ -1089,7 +1094,7 @@ mod cache_tests {
         let mut scan = |text: &str| {
             fs::write(&file, text).unwrap();
             let mut calls = Calls::default();
-            scan_file("codex", &file, true, false, &mut calls, &mut cache);
+            scan_file("codex", &file, false, &mut calls, &mut cache);
             assert_eq!(calls.outputs.len(), text.matches("_output\"").count());
             calls.all.len()
         };
@@ -1101,7 +1106,6 @@ mod cache_tests {
         scan_file(
             "codex",
             &file,
-            true,
             false,
             &mut dashboard,
             &mut AuditCache::default(),

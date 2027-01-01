@@ -348,19 +348,20 @@ fn figure_cards(
 ) -> Option<Vec<String>> {
     let card_w = w.saturating_sub(3) / 4;
 
-    let net_val = format!(
-        "{} ({:.1}%)",
-        style::fmt_compact_signed(stats.net_saved),
-        stats.net_pct
-    );
+    let shortened = stats.shortened_pct();
+    let saved = style::fmt_compact_signed(stats.net_saved);
+    let net_val = match shortened {
+        Some(pct) => format!("{saved} · {pct:.0}% of shortened"),
+        None => format!("{saved} tok"),
+    };
     let card1 = make_card(
         t,
         card_w,
         "EST. NET REDUCTION",
-        &t.pct_color(stats.net_pct, &net_val),
+        &t.pct_color(shortened.unwrap_or(stats.net_pct), &net_val),
         &format!(
             "{} {} {}",
-            t.bar(stats.net_pct, 8),
+            t.dim(&format!("{:.1}% of all", stats.net_pct)),
             t.dim("7d"),
             t.green(&sparkline(&stats.daily_saved))
         ),
@@ -466,8 +467,13 @@ fn compact_figures(
             figure
         }
     };
+    let shortened = stats.shortened_pct().map(|pct| {
+        let value = t.pct_color(pct, &format!("{pct:.1}%"));
+        format!("{} {value}", t.dim("Of shortened output:"))
+    });
     let figures = [
         with_bar("Est. net reduction:", stats.net_pct, &net),
+        shortened.unwrap_or_default(),
         format!(
             "{} {}",
             t.dim("7d:"),
@@ -503,7 +509,7 @@ fn compact_figures(
         format!("{} {}", t.dim("Context:"), t.cyan(&context)),
     ];
     let mut lines: Vec<String> = Vec::new();
-    for figure in figures {
+    for figure in figures.into_iter().filter(|figure| !figure.is_empty()) {
         match lines.last_mut() {
             Some(line) if style::visible_width(line) + 3 + style::visible_width(&figure) <= w => {
                 line.push_str("   ");

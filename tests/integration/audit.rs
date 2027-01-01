@@ -428,7 +428,7 @@ fn audit_applies_the_cutoff_to_when_a_repeated_call_first_ran() {
         counted(&audit("2020-01-01T00:30:00Z"), 1); // only `y`
     }
 
-    // A relative window skips old files, but not the calls they were first to record
+    // A relative window skips old files. A resumed session keeps the times of the calls it copies
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -437,9 +437,9 @@ fn audit_applies_the_cutoff_to_when_a_repeated_call_first_ran() {
     write("1.jsonl", row("b", Some(&iso_utc(old))));
     write(
         "2.jsonl",
-        row("b", Some(&iso_utc(now - 60))) + &row("c", Some(&iso_utc(now - 60))),
+        row("b", Some(&iso_utc(old))) + &row("c", Some(&iso_utc(now - 60))),
     );
-    // Reading old files must not add what only they hold, dated or not
+    // Old files add nothing, whatever times they hold
     write("3.jsonl", row("d", None));
     write("4.jsonl", row("e", Some(&iso_utc(now - 60))));
     for name in ["1.jsonl", "3.jsonl", "4.jsonl"] {
@@ -1815,6 +1815,12 @@ fn audit_reads_when_a_freepaw_command_started() {
     assert_eq!(counted(&times, "24h"), (1, 3));
     assert_eq!(counted(&times, "20m"), (1, 2));
     assert_eq!(counted(&times, "2020-01-01"), (1, 3));
+    // Without a time, a command ran before the next one with a time: outside 5 minutes here
+    let before = format!(r#""command_started_ms":{{"b2":{}}},"#, ago(5));
+    assert_eq!(counted(&before, "10m"), (1, 4));
+    assert_eq!(counted(&before, "4m"), (0, 1)); // only `b3`, which came later
+    assert_eq!(counted(&before, "2020-01-01"), (1, 0));
+    assert!(!audit(&before, &["-b", "--since", "10m"]).contains("ago ["));
     // The newest first, and those without a time last
     let list = audit(&times, &["-b", "--since", "all"]);
     let rows: Vec<_> = list
@@ -1841,6 +1847,51 @@ fn audit_reads_when_a_freepaw_command_started() {
         assert_eq!(counted(times, "2020-01-01"), (0, 0), "{times}");
     }
     let _ = fs::remove_dir_all(&home);
+}
+
+/// Codex compresses its older sessions, which `trm` cannot read: it says how many.
+#[test]
+fn audit_says_how_many_compressed_logs_it_did_not_read() {
+    let home = temp_dir("audit_compressed");
+    let sessions = home.join(".codex/sessions/2026/12/25");
+    for name in ["a.jsonl", "b.jsonl.zst", "c.jsonl.zst"] {
+        put_bytes(&sessions.join(name), b"{}\n");
+    }
+    fs::File::options()
+        .write(true)
+        .open(sessions.join("c.jsonl.zst"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400))
+        .unwrap();
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (since, unread) in [("24h", 1), ("7d", 2), ("all", 2)] {
+        let json = run(&["audit", "--json", "--since", since]);
+        let fields = format!("\"files_scanned\":1,\"compressed_logs_not_read\":{unread},");
+        assert!(json.contains(&fields), "{since} {json}");
+        let text = run(&["audit", "--since", since]);
+        assert!(
+            text.contains(&format!("Not read: {unread} Codex log")),
+            "{text}"
+        );
+        let screen = run(&["ui", "--once", "--since", since]);
+        let line = format!("Compressed Codex logs, not read: {unread}");
+        assert!(screen.contains(&line), "{screen}");
+    }
+    let claude = run(&["audit", "--agent", "claude", "--since", "all"]);
+    assert!(!claude.contains("Not read"), "{claude}");
+    // A date reads every other log too, whose lines have times of their own
+    let tomorrow = run(&["audit", "--since", "2999-01-01"]);
+    assert!(!tomorrow.contains("Not read"), "{tomorrow}");
+    let past = run(&["audit", "--since", "2020-01-01"]);
+    assert!(past.contains("Not read: 2 Codex logs"), "{past}");
+    fs::remove_dir_all(&home).unwrap();
 }
 
 /// A chat without the times of its commands, as FreePaw saved it before.

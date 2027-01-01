@@ -19,7 +19,7 @@ fn promotes_hook_rewritten_bypasses_when_telemetry_matches() {
         ts: Some(ts),
         timed: true,
         end: None,
-        recent: true,
+        no_later_than: None,
         counted: true,
         model: "unknown".into(),
         cmd: cmd.into(),
@@ -643,7 +643,6 @@ struct CopyFx {
     ts: Option<u64>,
     /// The row had its own time (otherwise the time was a neighbour's)
     timed: bool,
-    recent: bool,
     session: &'static str,
 }
 
@@ -709,7 +708,7 @@ fn fixture_calls(fx: &Fixture) -> Calls {
                 ts: copy.ts,
                 timed: copy.timed,
                 end: None,
-                recent: copy.recent,
+                no_later_than: None,
                 counted: false,
                 model: "model".into(),
                 cmd: copy.cmd.to_string(),
@@ -728,9 +727,9 @@ fn fixture_calls(fx: &Fixture) -> Calls {
     calls
 }
 
-/// The merged calls as the contract says: `(ts, cmd, sessions, recent, counted)`.
+/// The merged calls as the contract says: `(ts, cmd, sessions, counted)`.
 #[allow(clippy::type_complexity)]
-fn model_merge(fx: &Fixture) -> Vec<(Option<u64>, &'static str, Vec<&'static str>, bool, bool)> {
+fn model_merge(fx: &Fixture) -> Vec<(Option<u64>, &'static str, Vec<&'static str>, bool)> {
     let mut groups: Vec<Vec<&CopyFx>> = Vec::new();
     let mut seen: HashMap<&str, usize> = HashMap::new();
     for copy in &fx.copies {
@@ -757,11 +756,10 @@ fn model_merge(fx: &Fixture) -> Vec<(Option<u64>, &'static str, Vec<&'static str
             let mut sessions: Vec<&'static str> = group.iter().map(|c| c.session).collect();
             sessions.sort_unstable();
             sessions.dedup();
-            let recent = group.iter().any(|c| c.recent);
             let early = fx
                 .cutoff
                 .is_some_and(|c| winner.ts.map_or(fx.exclude_undated, |ts| ts < c));
-            (winner.ts, winner.cmd, sessions, recent, recent && !early)
+            (winner.ts, winner.cmd, sessions, !early)
         })
         .collect()
 }
@@ -799,7 +797,7 @@ fn model_credited(fx: &Fixture) -> (HashSet<(usize, usize)>, Contention) {
         candidates: Vec<usize>,
     }
     let mut segments = Vec::new();
-    for (call, (ts, cmd, sessions, _, _)) in merged.iter().enumerate() {
+    for (call, (ts, cmd, sessions, _)) in merged.iter().enumerate() {
         let (Some(ts), true) = (
             ts,
             matches!(firsts[call].0, "claude" | "agy" | "antigravity"),
@@ -912,14 +910,12 @@ fn check_fixture(fx: &Fixture) -> Result<(HashSet<(usize, usize)>, Contention), 
         .map(|c| {
             let mut sessions: Vec<&str> = c.sessions.iter().map(String::as_str).collect();
             sessions.sort_unstable();
-            (c.ts, c.cmd.as_str(), sessions, c.recent, c.counted)
+            (c.ts, c.cmd.as_str(), sessions, c.counted)
         })
         .collect();
     let expected: Vec<_> = merged
         .iter()
-        .map(|(ts, cmd, sessions, recent, counted)| {
-            (*ts, *cmd, sessions.clone(), *recent, *counted)
-        })
+        .map(|(ts, cmd, sessions, counted)| (*ts, *cmd, sessions.clone(), *counted))
         .collect();
     if seen != expected {
         return Err(format!(
@@ -946,7 +942,6 @@ fn copy(
         cmd,
         ts,
         timed: ts.is_some(),
-        recent: true,
         session,
     }
 }
@@ -1079,7 +1074,6 @@ fn random_fixture(seed: u64) -> Fixture {
                 cmd,
                 ts,
                 timed: timed && ts.is_some(),
-                recent: dice.below(4) != 0,
                 session: dice.pick(&sessions),
             });
             if id.is_none() {
@@ -1273,7 +1267,7 @@ fn counted(cmd: &str) -> AuditBucket {
         ts: None,
         timed: false,
         end: None,
-        recent: true,
+        no_later_than: None,
         counted: true,
         model: String::new(),
         cmd: cmd.into(),

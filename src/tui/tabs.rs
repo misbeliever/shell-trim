@@ -126,6 +126,12 @@ fn adoption_column(
     if aud.git_checks > 0 {
         right_col.push(t.dim(&format!("Git checks outside adoption: {}", aud.git_checks)));
     }
+    if aud.compressed > 0 {
+        right_col.push(t.dim(&format!(
+            "Compressed Codex logs, not read: {}",
+            aud.compressed
+        )));
+    }
     if aud.by_model.is_empty() {
         right_col.push(t.dim("  No agent session logs found in this window."));
     } else {
