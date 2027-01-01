@@ -242,7 +242,9 @@ USAGE:
                                            that look like errors or warnings
                                            (or run bare `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
-  trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard, default 24h (alias: trm top)
+  trm ui [overview|agents|misses|live|context|recommend] [-s 1h|24h|7d|30d|all] [--once]
+                                           live dashboard, default 24h (alias: trm top); without
+                                           a terminal, or with --once, prints all rows of that tab
   trm doctor                               check PATH, agent rules, config & telemetry health
   trm stats [options]                      (alias: trm gain)
   trm audit [options]                      scan Codex/Antigravity/Claude/Copilot/Pi/FreePaw logs for adoption %

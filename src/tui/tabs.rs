@@ -103,7 +103,7 @@ pub(super) fn render_overview_tab(
 
 fn audit_time(audit: &AuditSummary) -> String {
     format!(
-        "Audit at {:02}:{:02}:{:02} UTC · r to refresh",
+        "Audit at {:02}:{:02}:{:02} UTC",
         audit.as_of / 3600 % 24,
         audit.as_of / 60 % 60,
         audit.as_of % 60
@@ -117,6 +117,7 @@ fn adoption_column(
     bar_w: usize,
     aud: &AuditSummary,
 ) -> Vec<String> {
+    let col_name_w = if w >= 108 { 24 } else { name_w };
     let mut right_col = Vec::new();
     right_col.push(t.bold("Command adoption by agent/model:"));
     right_col.push(t.dim(&audit_time(aud)));
@@ -135,7 +136,6 @@ fn adoption_column(
     if aud.by_model.is_empty() {
         right_col.push(t.dim("  No agent session logs found in this window."));
     } else {
-        let col_name_w = if w >= 108 { 24 } else { name_w };
         let col_bar_w = if w >= 108 { 10 } else { bar_w };
         let headers: &[(&str, bool)] =
             &[("agent/model", false), ("trm/tot", true), ("adopt%", false)];
@@ -165,7 +165,8 @@ fn adoption_column(
             .map(|l| style::visible_width(l))
             .max()
             .unwrap_or(0)
-            .max(34);
+            .max(34)
+            .max(col_name_w);
         right_col.push(String::new());
         right_col.push(t.bold(&format!(
             "Piped commands, not in adoption ({}):",
@@ -300,9 +301,10 @@ pub(super) fn render_misses_tab(
                     .ts
                     .map(|ts| format!("{:>7} ", telemetry::fmt_age(ts, now)))
                     .unwrap_or_default();
+                let cmd = truncate_ansi(&sample.cmd, crate::audit::COMMAND_CHARS);
                 let b = format!(
                     "{age}[{}/{}] ({}) {}",
-                    sample.agent, sample.model, sample.kind, sample.cmd
+                    sample.agent, sample.model, sample.kind, cmd
                 );
                 body.push(format!(
                     "  {} {}",
@@ -324,7 +326,8 @@ pub(super) fn render_misses_tab(
     } else {
         let now = telemetry::now_secs();
         let max_line = w.saturating_sub(6);
-        for lp in &stats.large_passthroughs {
+        let rows = &stats.large_passthroughs;
+        for lp in rows.iter().take(100) {
             let age = telemetry::fmt_age(lp.ts, now);
             let prefix = format!(
                 "{:>7} {:>6} tok  [{}:{}]  ",
@@ -341,6 +344,9 @@ pub(super) fn render_misses_tab(
                 t.amber("·"),
                 truncate_ansi(&line, max_line)
             ));
+        }
+        if rows.len() > 100 {
+            body.push(t.dim(&format!("  {} older ones not shown", rows.len() - 100)));
         }
     }
 }

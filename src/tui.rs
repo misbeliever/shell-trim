@@ -14,7 +14,7 @@ mod render;
 mod tabs;
 
 use refresh::{Refresh, Workers};
-use render::{is_wide, render_frame, render_loading_frame};
+use render::{is_wide, render_frame, render_loading_frame, render_page};
 
 const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
@@ -27,6 +27,16 @@ pub(crate) const WINDOWS: &[(&str, Option<u64>)] = &[
 ];
 
 const NUM_TABS: usize = 6;
+
+/// What `trm ui` calls its tabs, in their order.
+pub(crate) const TAB_WORDS: [&str; NUM_TABS] = [
+    "overview",
+    "agents",
+    "misses",
+    "live",
+    "context",
+    "recommend",
+];
 
 struct RawTermGuard {
     saved_stty: Option<String>,
@@ -76,7 +86,7 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
         .iter()
         .position(|(label, _)| *label == since)
         .ok_or_else(|| format!("unknown window '{since}'"))?;
-    let mut tab: usize = 0; // Overview, Agents, Misses, Live, Context, Recommendations
+    let mut tab = opts.tab;
     let mut place = Place::default();
     let mut recommendation_detail = false;
     let mut paused = false;
@@ -85,27 +95,11 @@ pub fn run(opts: &UiOptions) -> Result<(), String> {
     if opts.once || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let theme = Theme::detect();
         let (label, secs) = WINDOWS[win_idx];
-        let stats = telemetry::load_snapshot(secs);
+        let stats = telemetry::load_snapshot(secs, tab == 5);
         let aud = audit::load_summary(secs);
         let ctx = context_audit::load_snapshot();
-        let (cols, rows) = term_size();
-        let frame = render_frame(
-            &theme,
-            tab,
-            label,
-            None,
-            place.scroll,
-            place.selected,
-            recommendation_detail,
-            paused,
-            cols,
-            rows,
-            &stats,
-            Some(&aud),
-            &ctx,
-        );
-        crate::output::write_flush(frame.text.as_bytes())?;
-        return Ok(());
+        let page = render_page(&theme, tab, label, &stats, &aud, &ctx);
+        return crate::output::write_flush(page.as_bytes());
     }
 
     crate::sys::note_ending_signals();

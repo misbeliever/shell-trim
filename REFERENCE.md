@@ -119,14 +119,14 @@ flowchart TD
 
 ## Dashboard and reports
 
-`trm ui` shows all of this live. Keys: `1`–`6` or `Tab` for the tabs, `w` for the time window, `p` to pause, `r` to refresh, `q` to quit.
+`trm ui` shows all of this live. Keys: `1`–`6` or `Tab` for the tabs, `w` for the time window, `p` to pause, `r` to refresh, `q` to quit. `trm ui live` opens on that tab. Without a terminal, or with `--once`, it prints all rows of the tab instead, so an agent can read what you see.
 
-| Tab | Shows | The same as text |
+| Tab | Shows | More as text |
 | --- | --- | --- |
 | Overview | Savings by command, and adoption | `trm stats`, `trm audit -m` |
 | Agents | Savings by agent and model | `trm stats -a -m` |
 | Misses | Outputs that were asked for again in full, and commands run without `trm` | `trm stats --misses`, `trm audit -b` |
-| Live | The latest commands | only in the dashboard |
+| Live | The latest 120 commands | `trm ui live --once` |
 | Context | What agents load before the first turn: rules, skills, MCP servers | `trm audit --context` |
 | Recommend | Settings to change; `Enter` applies one | `trm stats --recommend` |
 

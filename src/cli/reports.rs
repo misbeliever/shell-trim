@@ -51,6 +51,7 @@ pub struct AuditOptions {
 pub struct UiOptions {
     pub since_label: Option<String>,
     pub once: bool,
+    pub tab: usize,
 }
 
 pub(super) fn parse_stats(args: &[String]) -> Result<Command, String> {
@@ -214,6 +215,7 @@ pub(super) fn parse_audit(args: &[String]) -> Result<Command, String> {
 pub(super) fn parse_ui(args: &[String]) -> Result<Command, String> {
     let mut since_label = None;
     let mut once = false;
+    let mut tab = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -227,11 +229,24 @@ pub(super) fn parse_ui(args: &[String]) -> Result<Command, String> {
             s if s.starts_with("--since=") => {
                 since_label = Some(parse_ui_window(&s["--since=".len()..])?);
             }
-            other => return Err(format!("unknown ui option '{other}'")),
+            other => {
+                let tabs = crate::tui::TAB_WORDS;
+                let found = tabs.iter().position(|word| *word == other);
+                let found = found.ok_or_else(|| {
+                    format!("unknown ui option '{other}' (tabs: {})", tabs.join(", "))
+                })?;
+                if let Some(first) = tab.replace(found) {
+                    return Err(format!("one tab at a time: {} or {other}", tabs[first]));
+                }
+            }
         }
         i += 1;
     }
-    Ok(Command::Ui(UiOptions { since_label, once }))
+    Ok(Command::Ui(UiOptions {
+        since_label,
+        once,
+        tab: tab.unwrap_or(0),
+    }))
 }
 
 /// The dashboard switches between fixed windows, so it takes no others.

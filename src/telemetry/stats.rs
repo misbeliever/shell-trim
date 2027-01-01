@@ -849,9 +849,9 @@ fn compute_stats_with_cache(
     }
 }
 
-pub fn load_snapshot(since_secs: Option<u64>) -> StatsSnapshot {
+pub fn load_snapshot(since_secs: Option<u64>, recommend: bool) -> StatsSnapshot {
     let mut cache = ModelTimelineCache::default();
-    load_snapshot_with_cache(since_secs, &mut cache, false).0
+    load_snapshot_with_cache(since_secs, &mut cache, recommend).0
 }
 
 pub fn load_snapshot_with_cache(

@@ -8,6 +8,7 @@ mod shell;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use report::COMMAND_CHARS;
 pub use report::{load_summary, refresh_summary, run_audit};
 pub use scan::AuditCache;
 pub(crate) use scan::parse_iso8601_utc;

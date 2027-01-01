@@ -25,6 +25,7 @@
 
 ### Improvements
 
+- **Agents can read every tab of `trm ui`.** Without a terminal it printed only the Overview, cut to one screen, so an agent that was shown rows of another tab could not find them. `trm ui live` now prints all rows of that tab and names the others; `overview`, `agents`, `misses`, `context` and `recommend` do the same. In a terminal, the dashboard opens on that tab.
 - **A cut `trm rg` result says how to see the rest.** The last notice of a file cut at its limit now ends with `— pass --all`.
 - **Much shorter documentation.** The reference went from about 9,000 words to 1,800, with tables and diagrams in place of long paragraphs, and it no longer describes what only matters inside `trm`. `EXAMPLES.md` is gone, as the pictures show the same. The README has a new animation of the current version and a before-and-after picture, both drawn from real output by `scripts/render-demo.py`; the old animation showed a feature removed in v0.3.44. `trm --help` now lists `--all`, `--raw` and `--no-stats` for `git`, `cargo`, `swift`, `ls`, `find` and `pipe`.
 - **`trm ui` and `trm stats` also show the savings on shortened output.** Most calls are exact ranges, which `trm` prints unchanged on purpose, so the share of all output says little about how well it shortens. In one week it was 12.5% of all output and 35% of what was shortened. In `--json` it is `net_pct_of_shortened`.

@@ -2663,6 +2663,72 @@ fn the_weekly_bars_do_not_depend_on_the_window() {
     fs::remove_dir_all(&store.home).unwrap();
 }
 
+/// An agent that is shown rows of the dashboard can print the same rows, whole.
+#[cfg(unix)]
+#[test]
+fn every_tab_of_the_dashboard_prints_without_a_terminal() {
+    let store = Store::new("telemetry_ui_tabs");
+    let path = format!("/work/{}/end.rs", "a-long-folder-name/".repeat(8));
+    let mut records: String = (0..40)
+        .map(|i| trimmed_read(3000 + i, ",\"path\":\"/a.rs\""))
+        .collect();
+    records += &missed_read(600, &path, "");
+    fs::write(store.logs.join("events.jsonl"), records).unwrap();
+    // Kinds of piped commands, in a line that is longer than the table above it
+    let sessions = store.home.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let piped: String = [
+        ("rg x", 400),
+        ("cat a", 300),
+        ("cargo test", 200),
+        ("git log", 100),
+        ("ls", 50),
+    ]
+    .iter()
+    .map(|(command, count)| {
+        format!("{{\"type\":\"function_call\",\"name\":\"exec_command\",\"arguments\":\"{{\\\"cmd\\\":\\\"{command} | wc -l\\\"}}\"}}\n").repeat(*count)
+    })
+    .collect();
+    fs::write(sessions.join("events.jsonl"), piped).unwrap();
+    for (tab, rows) in [
+        (
+            "overview",
+            vec!["Command adoption by agent/model:", "cargo 200 (+2 more)"],
+        ),
+        ("agents", vec!["TRM events by provider/model"]),
+        ("misses", vec![path.as_str(), "Detected bypasses"]),
+        ("live", vec![path.as_str(), "read:outline"]),
+        ("context", vec!["Initial context by agent:"]),
+        (
+            "recommend",
+            vec!["Recommendations (", "No recommendations for this"],
+        ),
+    ] {
+        let page = store.run(&["ui", tab]);
+        assert!(
+            page.starts_with(&format!("trm ui {tab} -s 24h\n")),
+            "{page}"
+        );
+        for row in rows {
+            assert!(page.contains(row), "{row}: {page}");
+        }
+        assert!(!page.contains("[q] quit"), "{page}");
+    }
+    // More rows than a screen has
+    let live = store.run(&["ui", "live"]);
+    assert_eq!(live.matches("read:outline").count(), 41, "{live}");
+    let wrong = trm_command().args(["ui", "events"]).output().unwrap();
+    assert_eq!(wrong.status.code(), Some(2));
+    let error = String::from_utf8(wrong.stderr).unwrap();
+    assert!(error.contains("misses, live, context"), "{error}");
+    let two = trm_command()
+        .args(["ui", "live", "misses"])
+        .output()
+        .unwrap();
+    assert_eq!(two.status.code(), Some(2));
+    fs::remove_dir_all(&store.home).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn the_dashboard_takes_only_its_own_windows() {

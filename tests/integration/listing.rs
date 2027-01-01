@@ -74,15 +74,14 @@ fn ls_find_and_ui_once_work() {
         .unwrap();
     assert!(ui.status.success());
     let ui_s = String::from_utf8(ui.stdout).unwrap();
-    assert!(ui_s.contains("1 Overview"), "got: {ui_s}");
-    assert!(ui_s.contains("5 Context"), "got: {ui_s}");
+    assert!(ui_s.contains("Command adoption"), "got: {ui_s}");
     assert!(ui_s.contains("Est. net reduction:"), "got: {ui_s}");
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn ui_without_a_terminal_prints_one_frame_and_exits() {
+fn ui_without_a_terminal_prints_one_tab_and_exits() {
     let dir = temp_dir("ui_no_terminal");
     let frame = dir.join("frame.txt");
     let mut ui = trm_command()
@@ -108,7 +107,7 @@ fn ui_without_a_terminal_prints_one_frame_and_exits() {
     };
     assert!(status.is_some_and(|s| s.success()), "got: {status:?}");
     let shown = fs::read_to_string(&frame).unwrap();
-    assert_eq!(shown.matches("1 Overview").count(), 1, "got: {shown}");
+    assert_eq!(shown.matches("trm ui overview").count(), 1, "got: {shown}");
     assert!(!shown.contains("\x1b[?1049h"), "got: {shown}");
     let _ = fs::remove_dir_all(&dir);
 }

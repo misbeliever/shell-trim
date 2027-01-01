@@ -105,7 +105,6 @@ pub(super) fn render_recommendations_tab(
             .take(viewport)
             .collect();
         body.extend(join_columns(&visible_list, &visible_detail, list_w, 3));
-        append_working_well(t, body, &report.working_well, w);
     } else if show_detail && let Some(rec) = report.actions.get(selected) {
         body.push(t.bold(&format!(
             "Recommendation {}/{}",
@@ -114,7 +113,6 @@ pub(super) fn render_recommendations_tab(
         )));
         body.push(String::new());
         body.extend(recommendation_detail_lines(t, rec, w));
-        append_working_well(t, body, &report.working_well, w);
     } else {
         body.push(t.bold(&format!("Recommendations ({})", report.actions.len())));
         if report.actions.is_empty() {
@@ -134,8 +132,44 @@ pub(super) fn render_recommendations_tab(
             };
             body.push(format!(" {marker} {title}"));
         }
-        append_working_well(t, body, &report.working_well, w);
     }
+    append_rest(t, w, report, body);
+    inner
+}
+
+/// Every recommendation with its details, without the key that applies it.
+pub(super) fn render_all_recommendations(
+    t: &Theme,
+    w: usize,
+    report: &telemetry::RecommendationReport,
+    body: &mut Vec<String>,
+) {
+    body.push(t.bold(&format!("Recommendations ({})", report.actions.len())));
+    if report.actions.is_empty() {
+        body.push(t.dim("  No recommendations for this window."));
+    }
+    for rec in &report.actions {
+        body.push(String::new());
+        let mut detail = recommendation_detail_lines(t, rec, w);
+        if rec.action.is_some() {
+            detail.pop(); // the key that applies it
+        }
+        while detail.last().is_some_and(String::is_empty) {
+            detail.pop();
+        }
+        body.extend(detail);
+    }
+    append_rest(t, w, report, body);
+}
+
+/// What follows the recommendations.
+fn append_rest(
+    t: &Theme,
+    w: usize,
+    report: &telemetry::RecommendationReport,
+    body: &mut Vec<String>,
+) {
+    append_working_well(t, body, &report.working_well, w);
     if !report.collecting.is_empty() {
         body.push(String::new());
         body.push(t.bold("Collecting data"));
@@ -150,7 +184,6 @@ pub(super) fn render_recommendations_tab(
             body.extend(wrap_words(trial, w.saturating_sub(2)));
         }
     }
-    inner
 }
 
 fn append_working_well(

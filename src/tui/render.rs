@@ -3,11 +3,13 @@ use crate::context_audit::ContextSnapshot;
 use crate::style::{self, Theme, pad_right, plain_width, truncate_ansi};
 use crate::telemetry::StatsSnapshot;
 
-use super::WINDOWS;
-use super::recommendations::{RecommendationView, render_recommendations_tab};
+use super::recommendations::{
+    RecommendationView, render_all_recommendations, render_recommendations_tab,
+};
 use super::tabs::{
     render_agents_tab, render_context_tab, render_live_tab, render_misses_tab, render_overview_tab,
 };
+use super::{TAB_WORDS, WINDOWS};
 
 const TAB_NAMES: [&str; 6] = [
     "1 Overview",
@@ -316,6 +318,45 @@ pub(super) fn render_frame(
         text: finish_frame(lines, w, rows),
         max_scroll: last - first,
     }
+}
+
+/// A tab for a reader without a screen, such as an agent: every row, and none of them cut.
+pub(super) fn render_page(
+    t: &Theme,
+    tab: usize,
+    win_label: &str,
+    stats: &StatsSnapshot,
+    aud: &AuditSummary,
+    ctx: &ContextSnapshot,
+) -> String {
+    const UNCUT: usize = 100_000;
+    let mut lines = vec![format!("trm ui {} -s {win_label}", TAB_WORDS[tab])];
+    lines.extend(compact_figures(t, 100, stats, Some(aud), ctx));
+    lines.push(String::new());
+    let mut body = Vec::new();
+    match tab {
+        // Narrow enough for one table below the other
+        0 => render_overview_tab(t, 100, 10, UNCUT, stats, Some(aud), &mut body),
+        1 => render_agents_tab(t, 10, UNCUT, stats, &mut body),
+        2 => render_misses_tab(t, UNCUT, stats, Some(aud), &mut body),
+        3 => render_live_tab(t, UNCUT, false, stats, &mut body),
+        4 => render_context_tab(t, ctx, &mut body),
+        _ => render_all_recommendations(t, UNCUT, &stats.recommendations, &mut body),
+    }
+    // These two titles name keys
+    match tab {
+        3 => body[0] = t.bold("Live events:"),
+        4 => body[0] = t.bold("Initial context by agent:"),
+        _ => {}
+    }
+    lines.extend(body);
+    let others: Vec<&str> = TAB_WORDS
+        .into_iter()
+        .filter(|w| *w != TAB_WORDS[tab])
+        .collect();
+    lines.push(String::new());
+    lines.push(t.dim(&format!("Other tabs: trm ui {}", others.join(" | "))));
+    lines.join("\n") + "\n"
 }
 
 /// At most `room` lines.
