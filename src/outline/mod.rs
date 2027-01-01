@@ -326,8 +326,12 @@ pub fn find_symbol_ranges(lines: &[&str], lang: Language, symbol: &str) -> Vec<(
         });
         found.extend(defining(&declared.collect::<Vec<_>>(), lang, symbol));
     }
-    found.sort();
-    // One in another of the same name is shown with it
+    without_nested(found)
+}
+
+/// In the order of the file, without those inside another: they are shown with it.
+pub fn without_nested(mut found: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    found.sort_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
     found.dedup_by(|inner, outer| inner.1 <= outer.1);
     found
 }

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::cli::AuditOptions;
+use crate::json::json_string;
 use crate::style::{self, Cell, Theme};
 
 use super::scan::{AuditCache, ScanSessionsResult, scan_sessions};
@@ -21,6 +22,9 @@ pub fn refresh_summary(
 
 /// The latest bypasses that `-b` lists.
 const BYPASS_ROWS: usize = 20;
+
+/// How much of a bypassed command a reader without a screen gets: some hold a whole script.
+pub(crate) const COMMAND_CHARS: usize = 500;
 
 /// The latest bypasses that the dashboard keeps.
 const SAMPLES: usize = 200;
@@ -116,8 +120,49 @@ pub fn run_audit(opts: &AuditOptions) -> Result<(), String> {
 
     if opts.json {
         let cutoff_json = cutoff.map_or_else(|| "null".to_string(), |ts| ts.to_string());
+        let mut more = String::new();
+        if opts.by_model {
+            let rows: Vec<String> = by_model
+                .iter()
+                .filter(|(_, b)| b.total() > 0)
+                .map(|(name, b)| {
+                    format!(
+                        "{}:{{\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1}}}",
+                        json_string(name),
+                        b.adopted(),
+                        b.bypasses(),
+                        b.total(),
+                        b.adoption_pct()
+                    )
+                })
+                .collect();
+            more.push_str(&format!(",\"by_model\":{{{}}}", rows.join(",")));
+        }
+        if opts.bypasses {
+            samples.sort_by_key(|s| s.ts.unwrap_or(0));
+            let rows: Vec<String> = samples
+                .iter()
+                .rev()
+                .take(BYPASS_ROWS)
+                .map(|s| {
+                    format!(
+                        "{{\"ts\":{},\"agent\":{},\"model\":{},\"kind\":{},\"command\":{}}}",
+                        s.ts.map_or_else(|| "null".to_string(), |ts| ts.to_string()),
+                        json_string(&s.agent),
+                        json_string(&s.model),
+                        json_string(s.kind),
+                        json_string(&style::truncate_ansi(&s.cmd, COMMAND_CHARS))
+                    )
+                })
+                .collect();
+            more.push_str(&format!(
+                ",\"recent_bypasses\":[{}],\"older_bypasses\":{}",
+                rows.join(","),
+                samples.len().saturating_sub(BYPASS_ROWS)
+            ));
+        }
         outln!(
-            "{{\"files_scanned\":{},\"compressed_logs_not_read\":{compressed},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{},\"ls_exact\":{},\"saved\":{},\"find_own\":{},\"rg_own\":{},\"codex_output\":{{\"calls\":{},\"tokens\":{},\"cut_calls\":{},\"hidden_tokens\":{}}}}}",
+            "{{\"files_scanned\":{},\"compressed_logs_not_read\":{compressed},\"since_cutoff_unix_secs\":{cutoff_json},\"trm_read\":{},\"cat\":{},\"head\":{},\"tail\":{},\"sed_read\":{},\"trm_rg\":{},\"rg\":{},\"grep\":{},\"trm_build\":{},\"swift\":{},\"cargo\":{},\"trm_git\":{},\"git\":{},\"trm_fs\":{},\"ls\":{},\"find\":{},\"adopted\":{},\"bypasses\":{},\"total\":{},\"adoption_pct\":{:.1},\"piped\":{},\"git_checks\":{},\"exact\":{},\"ls_exact\":{},\"saved\":{},\"find_own\":{},\"rg_own\":{},\"codex_output\":{{\"calls\":{},\"tokens\":{},\"cut_calls\":{},\"hidden_tokens\":{}}}{more}}}",
             files_scanned,
             total.trm_read,
             total.cat,

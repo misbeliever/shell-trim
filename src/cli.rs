@@ -303,7 +303,7 @@ AUDIT OPTIONS:
                          freepaw; with --context cursor, agents, repo instead of freepaw)
   -m, --by-model         show adoption breakdown by agent/model
   -b, --bypasses         list recent bypassed rg/ls/find/git/build commands
-  -j, --json             output audit as JSON (totals only, also with -m and -b)
+  -j, --json             output audit as JSON (-m and -b add to it)
       --context          audit turn-0 token bloat across rules, skills & MCP configs
       --probe-mcp        start your own stdio MCP servers to count tool schema tokens
       --approve-mcp <name>  start only this server from a project file (repeatable)

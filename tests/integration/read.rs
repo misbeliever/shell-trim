@@ -2184,3 +2184,52 @@ function other() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// A match inside another is part of it, and its lines are not printed again.
+#[test]
+fn a_symbol_read_prints_no_line_twice() {
+    let dir = temp_dir("nested_symbol");
+    for (name, text, symbol, expected) in [
+        (
+            "a.rs",
+            "impl fmt::Display for A {\n    fn fmt(&self) -> R {\n        x()\n    }\n}\nfn b() {}\n",
+            "fmt",
+            "[L1-L5]\n",
+        ),
+        (
+            "a.cs",
+            "class Shop {\n    public Shop(int a) {\n        b = a;\n    }\n}\n",
+            "Shop",
+            "[L1-L5]\n",
+        ),
+        (
+            "a.md",
+            "# Install\na\n## Install on Linux\nb\n# Use\nc\n# Install again\nd\n",
+            "Install",
+            "[L1-L4]\n",
+        ),
+    ] {
+        fs::write(dir.join(name), text).unwrap();
+        let out = trm_command()
+            .current_dir(&dir)
+            .args(["read", name, "-s", symbol])
+            .output()
+            .unwrap();
+        let shown = String::from_utf8(out.stdout).unwrap();
+        assert!(shown.starts_with(expected), "{name}: {shown}");
+        for line in text.lines().filter(|line| line.len() > 2) {
+            assert!(
+                shown.matches(line).count() <= 1 || line == "# Install",
+                "{name}: {shown}"
+            );
+        }
+    }
+    // Two that only stand in the same file are both shown
+    let page = trm_command()
+        .current_dir(&dir)
+        .args(["read", "a.md", "-s", "Install"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(page.stdout).unwrap().contains("[L7-L8]"));
+    fs::remove_dir_all(dir).unwrap();
+}

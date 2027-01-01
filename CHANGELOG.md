@@ -9,6 +9,10 @@
 - **Old FreePaw commands no longer count in every window.** A command saved without a time counted whenever its chat was used. It now stays out of a window that starts after a later command of the chat that has a time. In one chat, adoption in the last hour was 99% instead of 90%.
 - **`trm audit` and `trm ui` say how many Codex logs they could not read.** Codex compresses its older sessions, and `trm` left them out without a word. This mostly affects windows of 30 days and more.
 
+- **`trm map on` no longer hides `AGENTS.md` from Claude Code.** It created a `CLAUDE.md` with only its own line, and Claude Code then read that file instead of the rules in `AGENTS.md`. Now it adds the line to `CLAUDE.md` only if Claude Code has instructions of its own in the checkout. If you used `trm map on` before, run it again: it removes a `CLAUDE.md` that holds nothing else.
+- **`trm audit --json` no longer ignores `-m` and `-b`.** `-m` adds `by_model`, and `-b` adds the latest 20 bypasses as `recent_bypasses`, with the number of older ones.
+- **`trm read -s` no longer prints lines twice** when one match is inside another, such as a constructor in a class of the same name.
+
 ### Removed
 
 - **`trm export`, `trm report` and `trm inspect`.** They mostly repeated `trm stats` and `trm audit`, and a report meant for sharing could still hold a password that `trm` did not recognize. Use `trm stats --json` with `--misses` or `--recommend`, `trm audit --json`, and `trm audit -b` for the latest 20 bypasses, which now says how many older ones there are.

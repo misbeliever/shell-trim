@@ -64,6 +64,13 @@ fn claude_instructions(
     files
 }
 
+/// The same for a session that starts in this checkout.
+pub(crate) fn claude_instructions_at(root: &Path) -> Vec<PathBuf> {
+    let ancestors = repo_ancestors(root);
+    let nested = NestedWorktree::find(&ancestors);
+    claude_instructions(&Homes::find(), &ancestors, nested.as_ref())
+}
+
 /// A linked worktree inside its main checkout, which holds the same instruction files.
 struct NestedWorktree {
     root: PathBuf,

@@ -1844,17 +1844,17 @@ fn install_then_uninstall_gives_every_rule_file_back_byte_for_byte() {
         assert!(at_home(&home, &["uninstall", "--only", "codex"]).0);
         assert_eq!(fs::read_to_string(&rules).unwrap(), text);
 
-        fs::write(repo.join("CLAUDE.md"), text).unwrap();
+        fs::write(repo.join("AGENTS.md"), text).unwrap();
         map("on");
         map("on");
         assert!(
-            fs::read_to_string(repo.join("CLAUDE.md"))
+            fs::read_to_string(repo.join("AGENTS.md"))
                 .unwrap()
                 .contains("`trm map`")
         );
         map("off");
-        assert_eq!(fs::read_to_string(repo.join("CLAUDE.md")).unwrap(), text);
-        assert!(!repo.join("AGENTS.md").exists());
+        assert_eq!(fs::read_to_string(repo.join("AGENTS.md")).unwrap(), text);
+        assert!(!repo.join("CLAUDE.md").exists());
     }
     // Text added below the block is the user's too, with its indentation
     fs::remove_file(&rules).unwrap();

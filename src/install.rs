@@ -964,6 +964,28 @@ pub(crate) fn has_map_note(root: &Path) -> bool {
     })
 }
 
+/// Whether the note may stand in the checkout's `CLAUDE.md`. Claude Code reads `AGENTS.md`
+/// only where it has no instructions of its own, so a file with nothing but the note would
+/// hide the rules in `AGENTS.md` from it.
+fn claude_has_instructions(root: &Path) -> bool {
+    let (claude, agents) = (root.join("CLAUDE.md"), root.join("AGENTS.md"));
+    // A link shares its text with another file, and one to nowhere holds no rules
+    if claude.is_symlink() || agents.is_symlink() && (claude.exists() || !agents.exists()) {
+        return true;
+    }
+    let only_note = fs::read(&claude).is_ok_and(|bytes| {
+        let text = String::from_utf8_lossy(&bytes);
+        let block = find_block(&text, &claude, MAP_MARKERS).ok().flatten();
+        block.is_some_and(|block| {
+            let rest = take_out(&text, block, None).unwrap_or_default();
+            crate::context_audit::is_blank(&rest)
+        })
+    });
+    crate::context_audit::claude_instructions_at(root)
+        .iter()
+        .any(|path| !only_note || *path != claude)
+}
+
 /// Adds or removes the note that makes a checkout's agents run `trm map`.
 /// Returns what happened to each file.
 pub(crate) fn set_map_note(root: &Path, enable: bool) -> Result<Vec<String>, String> {
@@ -974,25 +996,35 @@ pub(crate) fn set_map_note(root: &Path, enable: bool) -> Result<Vec<String>, Str
                 .and_then(|target| Ok(target.starts_with(fs::canonicalize(root)?)))
                 .unwrap_or(false)
     };
+    let in_claude = claude_has_instructions(root);
+    let wanted = |name: &str| enable && (name != "CLAUDE.md" || in_claude);
     let apply = |name: &str, dry_run: bool| {
         let path = root.join(name);
         if !usable(&path) {
             Ok("left unchanged, it links outside this checkout or nowhere")
-        } else if enable {
+        } else if wanted(name) {
             upsert_rule_block(&path, MAP_NOTE, None, dry_run)
         } else if fs::read(&path).is_ok_and(|bytes| {
             // A file without the note must never keep map from being turned off
             String::from_utf8_lossy(&bytes).contains(MAP_MARKERS.0)
         }) {
             remove_block(&path, dry_run, None, MAP_MARKERS)
+        } else if enable {
+            Ok("not needed, Claude Code reads AGENTS.md without it")
         } else {
             Ok("absent")
         }
     };
-    if enable && !MAP_NOTE_FILES.iter().any(|name| usable(&root.join(name))) {
+    let holds_note = |name: &&str| wanted(name) && usable(&root.join(name));
+    if enable && !MAP_NOTE_FILES.iter().any(holds_note) {
+        let both = !usable(&root.join("CLAUDE.md"));
         return Err(format!(
-            "{} link outside this checkout or nowhere; map left unchanged",
-            MAP_NOTE_FILES.join(" and ")
+            "{} outside this checkout or nowhere; map left unchanged",
+            if both {
+                "CLAUDE.md and AGENTS.md link"
+            } else {
+                "AGENTS.md links"
+            }
         ));
     }
     // Check every file before writing any

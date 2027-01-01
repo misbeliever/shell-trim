@@ -254,6 +254,6 @@ fn the_dashboard_takes_every_key_and_gives_the_terminal_back() {
     assert!(notes.iter().all(|note| !note.exists()));
     ui.press(b"\r");
     ui.frame_with("Applied.");
-    assert!(notes.iter().all(|note| note.exists()));
+    assert!(!notes[0].exists() && notes[1].exists());
     let _ = fs::remove_dir_all(&home);
 }

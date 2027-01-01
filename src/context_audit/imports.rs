@@ -168,7 +168,7 @@ fn without_frontmatter(content: &str) -> &str {
 
 /// Whether Claude Code passes over an instruction file because nothing is left of it without
 /// its frontmatter and comments.
-pub(super) fn is_blank(content: &str) -> bool {
+pub(crate) fn is_blank(content: &str) -> bool {
     let text = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut rest = match without_frontmatter(text) {
         // A comment right behind a byte order mark is text

@@ -115,7 +115,7 @@ flowchart TD
 
 `trm map` prints the folders, entry points and main declarations of a repository in about 600 tokens (`--budget N` for another size).
 
-`trm map on` adds a line to the checkout's `CLAUDE.md` and `AGENTS.md` that asks agents to run it at the start of a session; `trm map off` removes it, and `trm map` then refuses to run in that checkout. `on` creates the file that is missing. **Careful:** if you had only `AGENTS.md`, Claude Code then reads the new `CLAUDE.md` in its place, unless you add `@AGENTS.md` to it. If you had only `CLAUDE.md`, the same happens in Pi with the new `AGENTS.md`.
+`trm map on` adds a line to the checkout's `AGENTS.md` that asks agents to run it at the start of a session, and to its `CLAUDE.md` if Claude Code has instructions of its own there; `trm map off` removes it, and `trm map` then refuses to run in that checkout. **Careful:** if you had only `CLAUDE.md`, Pi then reads the new `AGENTS.md` in its place.
 
 ## Dashboard and reports
 

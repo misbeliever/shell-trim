@@ -339,3 +339,78 @@ fn repo_map_lists_the_types_of_a_go_group_and_c_typedefs() {
     assert!(!map.contains("type (") && !map.contains("Omitted"), "{map}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Claude Code reads `AGENTS.md` only without instructions of its own: a `CLAUDE.md` with
+/// nothing but the note would hide the project's rules from it.
+#[test]
+fn map_on_leaves_agents_md_readable_for_claude_code() {
+    let dir = temp_dir("map_note_claude");
+    let note = |name: &str| {
+        fs::read_to_string(dir.join(name)).is_ok_and(|text| text.contains("run `trm map`"))
+    };
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .env("TRM_HOME", dir.join("home"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    fs::create_dir(dir.join(".git")).unwrap();
+
+    // Neither file: the one that all agents read
+    run(&["map", "on"]);
+    assert!(note("AGENTS.md") && !dir.join("CLAUDE.md").exists());
+    run(&["map", "off"]);
+    assert!(!dir.join("AGENTS.md").exists());
+
+    fs::write(dir.join("AGENTS.md"), "# Rules\n").unwrap();
+    let out = run(&["map", "on"]);
+    assert!(out.contains("CLAUDE.md: not needed"), "{out}");
+    assert!(note("AGENTS.md") && !dir.join("CLAUDE.md").exists());
+
+    // What an earlier version left behind goes, and an empty file stays as it is
+    let agents = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
+    fs::write(dir.join("CLAUDE.md"), agents.replace("# Rules\n\n", "")).unwrap();
+    let out = run(&["map", "on"]);
+    assert!(out.contains("CLAUDE.md: removed"), "{out}");
+    assert!(note("AGENTS.md") && !dir.join("CLAUDE.md").exists());
+    fs::write(dir.join("CLAUDE.md"), "<!-- later -->\n").unwrap();
+    run(&["map", "on"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("CLAUDE.md")).unwrap(),
+        "<!-- later -->\n"
+    );
+
+    // With instructions of its own Claude Code does not read AGENTS.md: it needs the note
+    fs::write(dir.join("CLAUDE.md"), "# Mine\n").unwrap();
+    run(&["map", "on"]);
+    assert!(note("AGENTS.md") && note("CLAUDE.md"));
+    fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+    fs::write(dir.join("CLAUDE.local.md"), "# Mine\n").unwrap();
+    run(&["map", "on"]);
+    assert!(note("CLAUDE.md"));
+    fs::remove_file(dir.join("CLAUDE.local.md")).unwrap();
+
+    // They can be in a folder above the checkout too
+    let inner = dir.join("inner");
+    fs::create_dir_all(inner.join(".git")).unwrap();
+    fs::write(inner.join("AGENTS.md"), "# Rules\n").unwrap();
+    fs::write(dir.join("CLAUDE.md"), "# Shared\n").unwrap();
+    run(&["map", "on", "inner"]);
+    assert!(note("inner/AGENTS.md") && note("inner/CLAUDE.md"));
+
+    // A link to CLAUDE.md needs its text, also where that is only the note
+    #[cfg(unix)]
+    {
+        fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+        fs::remove_file(inner.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink("CLAUDE.md", inner.join("AGENTS.md")).unwrap();
+        let out = run(&["map", "on", "inner"]);
+        assert!(out.contains("CLAUDE.md: unchanged"), "{out}");
+        assert!(note("inner/AGENTS.md") && note("inner/CLAUDE.md"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

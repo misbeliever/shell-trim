@@ -2208,3 +2208,49 @@ fn stats_and_audit_share_an_inclusive_rollout_cutoff() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_json_holds_the_models_and_bypasses_asked_for() {
+    let dir = temp_dir("audit_json_more");
+    let script = format!("rg 'x{}' src", "é".repeat(900));
+    let mut rows = claude_call("old", 1, "rg \"first\\n\" src", "");
+    for i in 2..23 {
+        rows += &claude_call(&format!("c{i}"), i, &format!("git diff a{i}"), "");
+    }
+    rows += &claude_call("t", 30, "trm git diff", "");
+    rows += &claude_call("s", 40, &script, "");
+    fs::write(dir.join("s.jsonl"), rows).unwrap();
+    let run = |args: &[&str]| {
+        let out = telemetry_command(&dir.join("events.jsonl"))
+            .env("TRM_AUDIT_DIR", format!("claude:{}", dir.display()))
+            .args(["audit", "--since", "all", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let plain = run(&[]);
+    assert!(!plain.contains("by_model") && !plain.contains("recent_bypasses"));
+    let full = run(&["-m", "-b"]);
+    assert!(
+        full.starts_with(plain.trim_end().trim_end_matches('}')),
+        "{full}"
+    );
+    let model = "\"by_model\":{\"claude/unknown\":{\"adopted\":1,\"bypasses\":23,\"total\":24,\"adoption_pct\":4.2}}";
+    assert!(full.contains(model), "{full}");
+    // The latest first, a long one cut with a mark, and the number of those left out
+    let (_, list) = full.split_once("\"recent_bypasses\":[").unwrap();
+    let first = format!(
+        "{{\"ts\":{},\"agent\":\"claude\",\"model\":\"unknown\",\"kind\":\"rg\",\"command\":\"rg 'xéé",
+        START + 40
+    );
+    assert!(list.starts_with(&first), "{list}");
+    assert!(list.contains("é…\"}"), "{list}");
+    assert_eq!(list.matches("\"command\"").count(), 20);
+    assert!(
+        list.trim_end().ends_with("],\"older_bypasses\":3}"),
+        "{list}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

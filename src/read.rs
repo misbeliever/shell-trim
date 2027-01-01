@@ -761,7 +761,7 @@ fn run_symbol_read(
                 missing.push(q);
             }
         } else {
-            for r in found {
+            for r in outline::without_nested(found) {
                 if !ranges.contains(&r) {
                     ranges.push(r);
                 }

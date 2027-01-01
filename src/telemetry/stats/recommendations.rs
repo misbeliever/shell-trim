@@ -49,7 +49,7 @@ pub(in crate::telemetry) fn collect_recommendations(
             report.actions.push(Recommendation {
                 title: format!("Enable map for {}", repo_name(&root)),
                 evidence: format!(
-                    "{count} sessions in {target} had at least 4 discovery calls across 3+ files in their first 3 recorded minutes without a covering map ({eligible_sessions} qualifying sessions overall). Enabling starts the trial and adds a note to the checkout's CLAUDE.md and AGENTS.md asking agents to run trm map at the start of a session."
+                    "{count} sessions in {target} had at least 4 discovery calls across 3+ files in their first 3 recorded minutes without a covering map ({eligible_sessions} qualifying sessions overall). Enabling starts the trial and adds a note to the checkout's AGENTS.md, and to its CLAUDE.md if Claude Code has instructions of its own there, asking agents to run trm map at the start of a session."
                 ),
                 next_step: Some(format!("Run: trm map on {}", shell_quote(&target))),
                 action: Some(RecommendationAction::Preference(preference.action("on"))),
@@ -219,7 +219,7 @@ pub(in crate::telemetry) fn collect_recommendations(
             } else if used == 0 && !crate::install::has_map_note(root) {
                 report.actions.push(Recommendation {
                     title: format!("Tell agents to run map in {name}"),
-                    evidence: "Map is on, but no agent has used it, and neither CLAUDE.md nor AGENTS.md asks for it. Applying adds that note to both and keeps the trial's start.".into(),
+                    evidence: "Map is on, but no agent has used it, and neither CLAUDE.md nor AGENTS.md asks for it. Applying adds that note and keeps the trial's start.".into(),
                     next_step: Some(format!(
                         "Run: trm map on {}",
                         shell_quote(&display_path(root))

@@ -9,7 +9,9 @@ mod mcp_probe;
 mod report;
 mod toml;
 
+pub(crate) use discovery::claude_instructions_at;
 use discovery::{repo_ancestors, scan_rules, scan_skills};
+pub(crate) use imports::is_blank;
 use mcp_config::scan_mcp_configs;
 pub use report::run;
 

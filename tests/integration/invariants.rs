@@ -235,7 +235,7 @@ fn check_file(path: &Path, broken: &mut Vec<String>) {
         }
         if !blocks
             .iter()
-            .any(|&(a, b, _)| (a, b) == (row.start, row.end))
+            .any(|&(a, b, _)| a <= row.start && row.end <= b)
         {
             broken.push(format!(
                 "{name}: -s {symbol} has no block for its outline range L{}-{}",
