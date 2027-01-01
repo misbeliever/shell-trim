@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.49 — Honest Savings and a Dashboard Agents Can Read
 
 ### Fixes
 
