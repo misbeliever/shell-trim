@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 952 743" width="952" height="743" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12">
+<title id="t">cargo test and trm cargo test</title>
+<desc id="d">Left: all lines Cargo prints, those that trm keeps are bright. Right: what trm prints: the failing test, its assertion and Cargo&#x27;s totals.</desc>
+<rect width="952" height="743" rx="12" fill="#0b141e"/>
+<text x="20.0" y="30" fill="#ff9f43" font-weight="700" textLength="192.4" xml:space="preserve">$ cargo test   1,355 bytes</text>
+<text x="496.0" y="30" fill="#55e8b8" font-weight="700" textLength="333.0" xml:space="preserve">$ trm cargo test   521 bytes, 62% fewer bytes</text>
+<path d="M476 16V727" stroke="#263643"/>
+<text x="42.2" y="60" fill="#56646f" textLength="251.6" xml:space="preserve">Compiling shop v0.1.0 (/work/shop)</text>
+<text x="49.6" y="77" fill="#56646f" textLength="414.4" xml:space="preserve">Finished `test` profile [unoptimized + debuginfo] targe…</text>
+<text x="57.0" y="94" fill="#56646f" textLength="407.0" xml:space="preserve">Running unittests src/lib.rs (target/debug/build/shop/…</text>
+<text x="20.0" y="128" fill="#d5dee6" textLength="118.4" xml:space="preserve">running 16 tests</text>
+<text x="20.0" y="145" fill="#56646f" textLength="281.2" xml:space="preserve">test tests::add_keeps_the_total ... ok</text>
+<text x="20.0" y="162" fill="#56646f" textLength="303.4" xml:space="preserve">test tests::cancel_keeps_the_total ... ok</text>
+<text x="20.0" y="179" fill="#56646f" textLength="310.8" xml:space="preserve">test tests::capture_keeps_the_total ... ok</text>
+<text x="20.0" y="196" fill="#56646f" textLength="296.0" xml:space="preserve">test tests::close_keeps_the_total ... ok</text>
+<text x="20.0" y="213" fill="#56646f" textLength="318.2" xml:space="preserve">test tests::discount_keeps_the_total ... ok</text>
+<text x="20.0" y="230" fill="#56646f" textLength="303.4" xml:space="preserve">test tests::export_keeps_the_total ... ok</text>
+<text x="20.0" y="247" fill="#56646f" textLength="288.6" xml:space="preserve">test tests::find_keeps_the_total ... ok</text>
+<text x="20.0" y="264" fill="#56646f" textLength="310.8" xml:space="preserve">test tests::invoice_keeps_the_total ... ok</text>
+<text x="20.0" y="281" fill="#56646f" textLength="296.0" xml:space="preserve">test tests::merge_keeps_the_total ... ok</text>
+<text x="20.0" y="298" fill="#56646f" textLength="288.6" xml:space="preserve">test tests::open_keeps_the_total ... ok</text>
+<text x="20.0" y="315" fill="#56646f" textLength="303.4" xml:space="preserve">test tests::refund_keeps_the_total ... ok</text>
+<text x="20.0" y="332" fill="#56646f" textLength="310.8" xml:space="preserve">test tests::reserve_keeps_the_total ... ok</text>
+<text x="20.0" y="349" fill="#56646f" textLength="288.6" xml:space="preserve">test tests::ship_keeps_the_total ... ok</text>
+<text x="20.0" y="366" fill="#56646f" textLength="296.0" xml:space="preserve">test tests::split_keeps_the_total ... ok</text>
+<text x="20.0" y="383" fill="#56646f" textLength="281.2" xml:space="preserve">test tests::tax_keeps_the_total ... ok</text>
+<text x="20.0" y="400" fill="#d5dee6" textLength="303.4" xml:space="preserve">test tests::total_includes_tax ... FAILED</text>
+<text x="20.0" y="434" fill="#d5dee6" textLength="66.6" xml:space="preserve">failures:</text>
+<text x="20.0" y="468" fill="#d5dee6" textLength="310.8" xml:space="preserve">---- tests::total_includes_tax stdout ----</text>
+<text x="20.0" y="502" fill="#d5dee6" textLength="444.0" xml:space="preserve">thread &#x27;tests::total_includes_tax&#x27; panicked at src/lib.rs:1…</text>
+<text x="20.0" y="519" fill="#d5dee6" textLength="384.8" xml:space="preserve">assertion `left == right` failed: 19% tax is missing</text>
+<text x="34.8" y="536" fill="#d5dee6" textLength="66.6" xml:space="preserve">left: 514</text>
+<text x="27.4" y="553" fill="#d5dee6" textLength="74.0" xml:space="preserve">right: 595</text>
+<text x="20.0" y="570" fill="#d5dee6" textLength="444.0" xml:space="preserve">note: run with `RUST_BACKTRACE=1` environment variable to d…</text>
+<text x="20.0" y="621" fill="#d5dee6" textLength="66.6" xml:space="preserve">failures:</text>
+<text x="49.6" y="638" fill="#d5dee6" textLength="185.0" xml:space="preserve">tests::total_includes_tax</text>
+<text x="20.0" y="672" fill="#d5dee6" textLength="444.0" xml:space="preserve">test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 meas…</text>
+<text x="20.0" y="706" fill="#d5dee6" textLength="303.4" xml:space="preserve">error: test failed, to rerun pass `--lib`</text>
+<text x="496.0" y="60" fill="#d5dee6" textLength="118.4" xml:space="preserve">running 16 tests</text>
+<text x="496.0" y="77" fill="#d5dee6" textLength="303.4" xml:space="preserve">test tests::total_includes_tax ... FAILED</text>
+<text x="496.0" y="111" fill="#d5dee6" textLength="66.6" xml:space="preserve">failures:</text>
+<text x="496.0" y="145" fill="#d5dee6" textLength="310.8" xml:space="preserve">---- tests::total_includes_tax stdout ----</text>
+<text x="496.0" y="179" fill="#d5dee6" textLength="444.0" xml:space="preserve">thread &#x27;tests::total_includes_tax&#x27; panicked at src/lib.rs:1…</text>
+<text x="496.0" y="196" fill="#d5dee6" textLength="384.8" xml:space="preserve">assertion `left == right` failed: 19% tax is missing</text>
+<text x="510.8" y="213" fill="#d5dee6" textLength="66.6" xml:space="preserve">left: 514</text>
+<text x="503.4" y="230" fill="#d5dee6" textLength="74.0" xml:space="preserve">right: 595</text>
+<text x="496.0" y="247" fill="#d5dee6" textLength="444.0" xml:space="preserve">note: run with `RUST_BACKTRACE=1` environment variable to d…</text>
+<text x="496.0" y="298" fill="#d5dee6" textLength="66.6" xml:space="preserve">failures:</text>
+<text x="525.6" y="315" fill="#d5dee6" textLength="185.0" xml:space="preserve">tests::total_includes_tax</text>
+<text x="496.0" y="349" fill="#d5dee6" textLength="444.0" xml:space="preserve">test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 meas…</text>
+<text x="496.0" y="383" fill="#d5dee6" textLength="303.4" xml:space="preserve">error: test failed, to rerun pass `--lib`</text>
+</svg>

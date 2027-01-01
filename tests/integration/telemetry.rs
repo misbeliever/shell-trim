@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn live_locations_stay_out_of_export_and_search_patterns_stay_out_of_telemetry() {
+fn search_patterns_stay_out_of_telemetry() {
     let dir = temp_dir("live_locations").canonicalize().unwrap();
     let log = dir.join("events.jsonl");
     let repo = dir.join("private-checkout");

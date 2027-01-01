@@ -4,17 +4,21 @@
 
 **Give coding agents shorter shell output.** TRM groups search matches by file, outlines large source files, and keeps failing assertions visible in long test runs.
 
-Run [`trm ui`](REFERENCE.md#terminal-dashboard) to see live commands, estimated token savings, and possible trim misses.
+![Animation with real output: cargo test prints 1,355 bytes and trm cargo test 521, with the failure kept. Then trm read, trm rg, and the live trm ui dashboard with made-up calls of three agents](assets/demo.gif)
 
-![Animated terminal showing TRM search, test output, and the trm ui dashboard](assets/demo.gif)
+Passed tests and progress go. The failure, its location, the compared values and the totals stay:
+
+![Left: everything cargo test prints, with the lines trm keeps in bright text. Right: what trm cargo test prints: the failed test, its assertion and Cargo's own totals.](assets/before-after.svg)
+
+[`trm ui`](REFERENCE.md#dashboard-and-reports) shows live commands, estimated savings and possible trim misses.
 
 **Current optimization target — Astra 6.3.** When you switch models, use `trm stats --misses` to see which commands your agent retries for more context.
 
-[Quick start](#quick-start) · [Examples](EXAMPLES.md) · [Command reference](REFERENCE.md) · [Benchmarks](REFERENCE.md#benchmarks) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [Reference](REFERENCE.md) · [Changelog](CHANGELOG.md)
 
 ## Quick start
 
-Install on macOS or Linux with Homebrew. No agent setup is required.
+Install on macOS or x86-64 Linux with Homebrew, then [set up your agent](#set-up-your-agent).
 
 ```sh
 brew install misbeliever/tap/trm
@@ -38,7 +42,7 @@ Make sure `~/.local/bin` is on your `PATH`.
 
 ### Set up your agent
 
-TRM can add instructions to **Codex, Claude Code, Antigravity, GitHub Copilot CLI, Pi, and Cursor**. Install [ripgrep](https://github.com/BurntSushi/ripgrep) first if you want `rg` in the instructions. System `grep` works without it.
+TRM can add instructions to **Codex, Claude Code, Antigravity, GitHub Copilot CLI, Pi, and Cursor**. Homebrew installs [ripgrep](https://github.com/BurntSushi/ripgrep) too. If you built from source, install it first to get `rg` in the instructions. System `grep` works without it.
 
 ```sh
 trm install --dry-run    # Preview the files TRM would edit
@@ -46,11 +50,7 @@ trm install              # Update rules for detected agents
 trm doctor               # Check PATH, rules, hooks, and configuration
 ```
 
-Use `trm install --only codex` to target one agent. Rerun `trm install` after upgrades to refresh the rules. Hooks for Claude Code and Antigravity are opt-in. See [setup, backups, and removal](REFERENCE.md#agent-setup).
-
-## What changes?
-
-In a FreePaw Swift test run, the default 8 KiB preview cut off the failing assertion. TRM 0.3.26 reduced **14,943 bytes to 961 bytes** and kept the assertion, source location, and compared values. That’s a 93.6% reduction in output bytes for this run.
+Use `trm install --only codex` to target one agent. Rerun `trm install` after upgrades to refresh the rules. Hooks for Claude Code and Antigravity are opt-in. See [agent setup](REFERENCE.md#agent-setup).
 
 ## Everyday commands
 
@@ -60,22 +60,22 @@ In a FreePaw Swift test run, the default 8 KiB preview cut off the failing asser
 | [Outline a large file](REFERENCE.md#reading-files) | `trm read src/pipe.rs --outline` |
 | Read a function before editing | `trm read src/pipe.rs -s trim_logs` |
 | Read an exact range | `trm read src/pipe.rs -r 20-40` |
-| [Group matches by file](REFERENCE.md#searching-with-ripgrep) | `trm rg "trim_logs" src/` |
-| [Explore a directory](REFERENCE.md#directory-listings) | `trm ls -la src/` or `trm find src -name '*.rs'` |
-| [Review changes](REFERENCE.md#git) | `trm git diff` or `trm git log` |
-| [Run tests](REFERENCE.md#builds-and-tests) | `trm cargo test` or `trm swift test` |
-| [Inspect a long log](REFERENCE.md#piped-output) | `docker logs api 2>&1 \| trm pipe --logs` |
+| [Group matches by file](REFERENCE.md#searching) | `trm rg "pub fn" src/` |
+| [Explore a directory](REFERENCE.md#what-is-shortened) | `trm ls -la src/` or `trm find src -name '*.rs'` |
+| [Review changes](REFERENCE.md#what-is-shortened) | `trm git diff` or `trm git log` |
+| [Run tests](REFERENCE.md#builds-and-logs) | `trm cargo test` or `trm swift test` |
+| [Inspect a long log](REFERENCE.md#builds-and-logs) | `docker logs api 2>&1 \| trm pipe --logs` |
 
 ### When you need the full output
 
 Omission notices tell you what was left out. Use `--all` to lift supported limits or `--raw` for native output. Output that another command reads (`trm rg x | wc -l`) is exact without either.
 
 ```sh
-trm rg --all "trim_logs" src/
+trm rg --all "pub fn" src/
 trm git --raw diff | tee changes.patch
 ```
 
-Ordinary file redirects preserve the requested output. [Claude Code task captures](REFERENCE.md#commands) are a special case. Plain `trm pipe` passes text through unchanged. Use `--logs` to shorten logs.
+[When output is exact](REFERENCE.md#when-output-is-exact)
 
 ## Measure savings locally
 
@@ -85,9 +85,7 @@ trm ui                     # Live dashboard
 trm audit -s 24h           # Check agent adoption in local transcripts
 ```
 
-TRM estimates tokens from byte counts and adjusts savings for likely retries. A retry can also be deliberate. [Read how estimates work](REFERENCE.md#savings-and-retries).
-
-Usage records stay local and can include file paths. Set `TRM_NO_TELEMETRY=1` to disable logging. See [stored data](REFERENCE.md#local-telemetry), [audits](REFERENCE.md#audits-and-reports), and [configuration](REFERENCE.md#configuration).
+Usage records stay on your computer and can include file paths. Set `TRM_NO_TELEMETRY=1` to record nothing. See [what the numbers mean](REFERENCE.md#dashboard-and-reports), [stored data](REFERENCE.md#stored-data) and [configuration](REFERENCE.md#configuration).
 
 ## Development
 

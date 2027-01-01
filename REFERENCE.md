@@ -1,23 +1,19 @@
-# TRM command reference
+# TRM reference
 
-[Quick start](README.md) · [Agent setup](#agent-setup) · [Commands](#commands) · [Configuration](#configuration) · [Benchmarks](#benchmarks)
+`trm --help` lists every option. This page says what `trm` shortens, when output is exact, and what it changes and stores on your computer.
+
+[Agent setup](#agent-setup) · [What is shortened](#what-is-shortened) · [When output is exact](#when-output-is-exact) · [Commands](#commands) · [Dashboard and reports](#dashboard-and-reports) · [Stored data](#stored-data) · [Configuration](#configuration)
 
 ## Agent setup
 
-```bash
-trm install --dry-run            # preview changes
-trm install                      # upsert fenced rule block across detected agents
-trm install --only cursor        # target: codex | agy | claude | copilot | pi | cursor
-trm install --hook               # install/register PreToolUse hooks for Antigravity and Claude Code
-trm doctor                       # verify PATH, agent rules, hooks, config & telemetry
-trm uninstall                    # cleanly remove only the trm block & hooks
+```sh
+trm install --dry-run      # show what would change
+trm install                # add the rules for every agent found
+trm install --only codex   # codex | agy | claude | copilot | pi | cursor
+trm install --hook         # also add the hooks for Claude Code and Antigravity
+trm doctor                 # check PATH, rules, hooks and configuration
+trm uninstall              # remove the rules and hooks
 ```
-
-*Cursor tip: `trm install` writes `~/.cursor/rules/trm.mdc`, though some Cursor desktop IDE versions also require adding the rule under **Settings → Rules → User Rules**.*
-
-### Managed rules
-
-`trm install` updates the block between `<!-- trm:start -->` and `<!-- trm:end -->` in each detected agent’s rules. Rerun it after upgrading TRM or installing ripgrep. The rules direct agents to `trm read` for shorter reads and leave exact pipelines to native tools.
 
 | Agent | Rule file |
 | --- | --- |
@@ -26,387 +22,151 @@ trm uninstall                    # cleanly remove only the trm block & hooks
 | Claude Code | `~/.claude/CLAUDE.md` |
 | GitHub Copilot CLI | `~/.copilot/copilot-instructions.md` |
 | Pi | `~/.pi/agent/AGENTS.md` |
-| Cursor | `~/.cursor/rules/trm.mdc` |
+| Cursor | `~/.cursor/rules/trm.mdc` (some desktop versions also need it under **Settings → Rules → User Rules**) |
 
-`trm install`, `trm uninstall` and `trm doctor` use the folder `CODEX_HOME` names for Codex and the one `CLAUDE_CONFIG_DIR` names for Claude Code, if set. Set them the same way for each of the three. `trm uninstall` also cleans `~/.codex` and `~/.claude`, where versions up to 0.3.42 always wrote. A file that cannot be edited is reported, also by `--dry-run`, the other agents are still handled, and the exit code is 1.
+- `trm` edits only its own block, between `<!-- trm:start -->` and `<!-- trm:end -->`. Before it replaces or removes one, it saves the file beside it as `<file>.trm-backup-…`.
+- Run `trm install` again after an upgrade, or after installing ripgrep.
+- If you use `CODEX_HOME` or `CLAUDE_CONFIG_DIR`, set it for `install`, `doctor` and `uninstall` alike.
 
-### Hook behavior
+**Hooks are optional.** They put `trm` in front of commands that the agent typed without it; in Antigravity, `grep` also gets a limit of 50 lines. They change nothing in a line with a pipe or a redirect to a file. They leave a command as typed if it has a variable or an unquoted pattern such as `*.rs`, or if `trm` would not shorten it. In Claude Code they leave `grep` and `find` alone, because those are Claude's own tools. In its Auto mode they act only on lines with a build, a test run, `git diff`, `git show` or `git log`.
 
-`trm install --hook` registers the Antigravity hook in `~/.gemini/config/hooks.json` and the Claude Code Bash `PreToolUse` helper at `~/.claude/hooks/trm-rewrite.sh` in `~/.claude/settings.json`. Review Claude Code hooks with `/hooks`. An entry you wrote yourself that runs the helper or `trm hook claude` is kept if its matcher is `Bash`, a list with `Bash` in it, `*`, or empty; under any other matcher, or if the `trm` it names by its path is not there, it is replaced by a `Bash` entry. `trm doctor` says when a hook is set up but cannot run, as when no `trm` is on `PATH`.
+## What is shortened
 
-**Claude Code Auto mode.** The hook rewrites eligible Cargo and Swift builds and tests, plus supported forms of `git diff`, `git show`, and `git log`. A supported chain can also rewrite other eligible segments when it contains one of these commands. Claude Code still reviews the command. In testing, rewriting one call could cause other calls in the same response to be refused and retried. Use `trm` explicitly when you want trimming on a standalone command the Auto hook leaves unchanged. `trm doctor` explains hook coverage and reports outdated managed rules.
+| Command | What a reader gets | How to get the rest |
+| --- | --- | --- |
+| `trm read FILE` | Up to 260 lines: the file. Longer, or Markdown, JSON and YAML from 10 KiB on: an outline with line ranges | `-s NAME`, `-r 40-80`, `--raw` |
+| `trm rg x` | Matches grouped by file: 6 for each of several files, 50 in total, about 180 characters a line | `--all`, `--raw`, `--max N` |
+| `trm ls` | The first 80 names; with `-l` names and sizes, without permissions, owners and dates | `--all` for more names, `--raw` for the columns |
+| `trm find DIR …` | Paths grouped by folder, 80 at most. In a longer list, build and Git folders are left out first | `--all`, `--raw` |
+| `trm git status` | Everything but Git's hints | `--raw` |
+| `trm git log` | The newest 20 commits, one line each | `trm git log -20`, `trm git --raw log` |
+| `trm git diff`, `show` | Shorter headers, one line for a lock or generated file, 120 lines of each file | `trm git --all diff`, `trm git --raw diff` |
+| `trm cargo build`, `check`, `clippy`, `test` | No progress and no passed tests. Errors, warnings, failures and Cargo's totals stay | `trm cargo --raw test` |
+| `trm cargo fmt --check` | The names of files that need formatting | `trm cargo --raw fmt --check` |
+| `trm swift build`, `test` | No progress and no passed tests | `trm swift --raw test` |
+| `cmd \| trm pipe --logs` | Equal neighbouring lines merged. Above 120 lines: the start, the end, and lines that look like errors | leave out `--logs` |
 
-The hooks rewrite each command of a line that `trm` shortens. What `trm` would only pass on stays as written: `cat`, `head`, `tail`, `sed` and `swiftc`; `rg` with an option `trm` does not shorten (`-c`, `--json`, `--help`, …) or that only `trm rg` has (`--max`, `--per-file`, …); `ls` and `find` with other options than those `trm` reads; `cargo test -- --nocapture`. A plain `ls`, which is shortened only above 80 names, is rewritten for Claude Code and not for Antigravity, which adds a notice to every rewritten command. Claude Code gets the timeout and every other field of the call back unchanged. A line chaining commands with `&&` or `;`, and a command written as `/bin/…` or `/usr/bin/…` whose program is first on `PATH`, are rewritten only when every command on the line is a wrapped tool, `cd`, `echo`, `pwd`, `wc`, `true`, `false` or a common program (`mkdir`, `cp`, `mv`, `rm`, `touch`, `chmod`, `date`, `sleep`, `make`, `npm`, `npx`, `node`, `python`, `python3`, `pytest`, `go`), without `${…}`, grouping or a background job. A command is rewritten only when its arguments are literal, quoted or not: one the shell would expand (a glob such as `*.rs`, `~`, a variable, braces) or a flag `trm` would take for itself (`--raw`, `--all`, `--no-stats` before `--`) leaves it as written. Quote a pattern (`'*.rs'`) to pass it on literally; an explicit `trm` command takes globs as usual. A line with a pipe, a redirect, `||`, a substitution or a line break is left as written, apart from a last `2>&1` on `cargo build`, `test`, `check` or `clippy`, whose output `trm` keeps in the order Cargo printed it. In Claude Code, `grep` and `find` stay as written: its shell defines them as functions that run its own tools, which skip ignored files (`grep`) and take other options than the system's (`find`), so `trm grep` and `trm find` would give other results. The same goes for `rg` when none is on `PATH`. `/usr/bin/grep` and `/usr/bin/find` name the system's tools and are still rewritten, and an explicit `trm grep` or `trm find` always runs them; the Claude Code hook adds no limit to a `trm grep` Claude wrote itself. The rules for Claude Code leave `grep` and `find` out for the same reason. Both hooks leave the command unchanged if the input JSON is invalid or exceeds 128 nested arrays or objects.
+**Exact:** `trm cat`, `head`, `tail`, `sed`, `swiftc`, `cmd | trm`, and `trm grep` without a limit. Any other form, such as `trm git log -5` or `trm rg -c x`, runs the real tool.
 
-### Backups and removal
+What is left out is announced in the output, with few exceptions: progress, passed tests, Git's hints and the header lines of a diff.
 
-`trm uninstall` removes trm's own entries and helper. Your own text in a rule file is not changed, and an empty file stays. If trm cannot tell or edit an entry that still names its hook, it says so, keeps the helper and exits with 1. A settings file is laid out anew when the hook is added or removed; its original is saved before the first such change, and a settings file trm created is deleted once nothing else is in it. Before replacing or removing a rule block, trm saves the original file beside it as `<file>.trm-backup-<time>-<n>` (readable only by you) and prints the path; if that fails, the file is left unchanged. Backups are never overwritten or deleted by trm. trm refuses to edit a file whose markers are ambiguous, such as inline, duplicated or inside a code block.
+## When output is exact
+
+Output is shortened only for a reader. If another program or a file gets it, every byte is there.
+
+```mermaid
+flowchart TD
+  A["trm rg x, trm git diff, trm read FILE, …"] --> B{"Where does the output go?"}
+  B -- "a terminal" --> S["Shortened"]
+  B -- "a pipe the agent reads" --> S
+  B -- "another command: trm rg x | wc -l" --> E["Exact"]
+  B -- "a file: trm rg x > out" --> E
+  B -- "not certain" --> E
+```
+
+- The file in which Claude Code collects the output of a command counts as a reader.
+- A script that runs `trm` and reads its output looks like an agent. Add `--raw` there.
+- What you ask for yourself still applies: `trm rg --max 5 x > out` writes 5 matches.
 
 ## Commands
 
-[Reading files](#reading-files) · [Search](#searching-with-ripgrep) · [Builds](#builds-and-tests) · [Git](#git) · [Pipes](#piped-output) · [Listings](#directory-listings) · [Dashboard](#terminal-dashboard) · [Map](#repository-map) · [Stats](#savings-and-retries) · [Audit](#audits-and-reports)
-
-**Saved and piped output is exact.** When stdout is redirected to a file (`> out`, `>> out`) or read by another command (`trm rg x | wc -l`, `n=$(trm git log)`, `diff <(trm git diff) old.diff`), `read`, `cat`, `rg`, `git`, `ls`, `find`, `cargo`, `swift` and `pipe` run the real tool, so copies, patches and counts are complete. Selections you ask for are kept (`-r`, `-s`, `--outline`, `rg --max`, …). This includes `>> out 2>&1`. For `cargo` and `swift`, which print most of their output on stderr, it also holds when only stderr is saved or read by a command (`2> log`, `2>&1 >/dev/null | grep …`). Output an agent or a terminal reads directly is still trimmed. An agent also reads through a pipe, so TRM looks at the shells above it: a shell that prints somewhere else than TRM does has given TRM's output to another command, and so has one that passed it on as a file (`<(trm …)`). If TRM cannot tell, output is exact, as it always is in `csh` and `tcsh` except on a terminal. A script or program that runs `trm` and captures its output itself looks like an agent, so add `--raw` there. Like saved output, piped output is not counted in `trm stats`. The one file whose output is trimmed is Claude Code's own command capture, recognized only by its full path: `/tmp/claude-<your user id>/<project>/<session id>/tasks/<name>.output` (`/private/tmp` on macOS), for the current session. A file you create in that exact place is trimmed too. Everything else gets exact output, including other tools that capture output in a file and Claude Code captures kept elsewhere.
+Put `--raw`, `--all` and `--no-stats` right after the tool's name, as in `trm cargo --raw test`. Later in the line they can belong to the tool itself.
 
 ### Reading files
 
-Use `trm read` to select a range, symbol, or outline. **`trm cat`, `trm head`, `trm tail` and `trm sed` run the real tools and print exact output**; the modes below apply to `trm read` only. They take a quoted `~` as a name, as the real tools do.
-
-```bash
-# Auto mode: whole file (<=260L), outline (>260L)
-trm read Sources/App/DictationController.swift
-
-# Jump directly to a function or type body (exact raw lines, 1 call)
-trm read Sources/App/DictationController.swift -s finish
-
-# Exact raw slice before editing
-trm read Sources/App/DictationController.swift -r 150-175
-
-# Several ranges (or -s symbols) of a file at once, each under a header such as [L150-L175]
-trm read Sources/App/DictationController.swift -r 1-20 -r 150-175
-
-# Quick peek at wide JSONL (replaces head and cut); `trm tail -n 30 FILE` is the real tail
-trm read logs/events.jsonl -r 1-5 -c 300
-
-# Multi-file reads & explicit mode overrides. A file that cannot be read, or lacks the
-# -s symbol, is reported on stderr and the others are still read; the exit code is then 1
-trm read src/a.rs src/b.rs
-# Choose one explicit mode
-trm read src/big.ts --outline
-# Outline only the symbols that overlap lines 400-600, with the file's line numbers
-trm read src/big.ts --outline -r 400-600
-# Or use --minimal or --raw (also --all)
-# After --, every argument is a path
-trm read --outline -- -odd-name.rs
+```sh
+trm read src/app.rs                     # the file, or an outline if it is long
+trm read src/app.rs -s finish           # the exact lines of a function, type or heading
+trm read src/app.rs -r 1-20 -r 150-175  # exact lines
+trm read events.jsonl -r 1-5 -c 300     # a look at very long lines
+trm read src/a.rs src/b.rs              # several files
 ```
 
-**Exact bytes.** `--raw` and `-r` print the selected bytes unchanged, including CRLF line endings, invalid UTF-8 and a missing final newline. Adding `-L`, `-c` or `--max-lines`, choosing a text mode, or using `auto` or `-s` produces text: if invalid bytes show up in it as `�`, a notice says so. `trm read` skips binary files (a NUL byte near the start); `trm cat` copies any file exactly.
-
-**Large files.** Default trimming can buffer the whole file, even when it prints only a short result. For large text files, `--raw` and `-r` stream the selected bytes when used without text-formatting options.
-
-**Character limits.** `--max-chars` counts Unicode code points in `read`, `rg`, and `grep`. A single emoji can contain several code points.
-
-**How `auto` mode stays edit-safe:**
-| Condition | Effective Mode | Behavior |
-|---|---|---|
-| `-r`, `-s` | `raw` / `symbol` | Exact unmodified lines—never breaks exact-match edits (`-s` returns the declarations that define the name, with their attributes and doc comments, e.g. Go `-s T` returns `type T` and its receiver methods; if none does, those in a function in JavaScript, TypeScript, Rust and Swift; if there is none either, it prints an error with the lines the word is on, such as that of a constant, and the closest names; the letter case of a Markdown heading does not matter; a last line names other lines that declare the name, such as a local variable's, in JavaScript, TypeScript, Rust, Swift, Go and Kotlin). In shell, SQL, TOML and other files without an outline, `-s` says that it cannot look |
-| `≤ 80` lines | `raw` | Zero overhead on small files |
-| `≤ 80` lines & `≥ 12 KB` | `minified` | Truncates wide minified blobs safely in `auto` mode (`--raw` for full) |
-| `81–260` lines, or more without an outline | `minimal` | The whole file, comments included. Only two things are shortened, and marked: in logs and plain text (`.log`, `.txt`, `.out`, `.err`, `.stdout`, `.stderr`, rotated logs such as `app.log.old` or `app.log-20261228`, stdin), three or more equal lines in a row that are not blank become one with `[×N]`; and lines of over 500 bytes are cut after 240 with `[+N chars]`. If neither applies, `auto` prints the file's exact bytes |
-| `> 260` lines | `outline` | Collapses imports & bodies into declarations with their lines (`L5-20\| fn a()`). Lines outside every declaration, such as constants, top-level calls and comments, get one row per run with its first line. If one function takes up at least half of the file and 200 lines, as a React component can, the functions in it are listed too (JavaScript, TypeScript, Rust, Swift). The file is shown instead if it has fewer than three declarations (from 30,000 bytes on, those in the large function count too), or the outline is not shorter |
-
-> Outlines for **Swift** (nested `/* /* */ */` comments, `///` docs, `// MARK:`, protocols, actors, extensions), **Rust**, **TypeScript/JS**, **Python**, **Go**, **C/C++/Obj-C**, **C#**, **Kotlin**, **Markdown**, **JSON**, and **YAML**. Other files have no outline.
-
----
-
-### Searching with ripgrep
-
-`trm rg` wraps ripgrep and accepts its flags. It shortens only searches it understands:
-
-| Options | Result |
-|---|---|
-| `-n`, `-i`, `-S`, `-s`, `-w`, `-x`, `-F`, `-e`, `-g`, `-t`, `-T`, `-u`, `-H`, `--hidden`, `--no-ignore`, `--sort`, `-v`, `-m`, `-A`, `-B`, `-C` and their long forms | Grouped |
-| `-l`, `--files`, `--files-without-match` | Grouped by folder on a terminal, in `rg`'s order with `--sort` or `--sortr`. Pipes and redirects get native output. |
-| Anything else, including `-c`, `-o`, `-r`, `--column`, `--json` and `--stats` | `rg` itself: its own bytes, exit status and terminal |
-
-For `-A`, `-B`, and `-C`, matching lines take priority over context across all files. Remaining space goes to nearby context in file order. Omission notices distinguish skipped matches from context.
-
-When only one file matches, or you pass `--max N`, `trm rg` uses the total match budget unless you pass `--per-file` or change the configured per-file limit from its default of six. So `trm rg --max 20 x` shows the first 20 matches, like `rg x | head -20`, and says how many it left out.
-
-**With `RIPGREP_CONFIG_PATH` set, every search is `rg` itself**, because a config can change what any option prints, so there are no `rg` savings. `--max`, `--per-file` and `--max-chars` apply even when the cut result is longer than native output. When a run cannot honor one of those limits, including when captured output cannot be parsed, one line on stderr says so. If any captured line is not a match or context row (a binary-file message, a name containing a newline, text that is not UTF-8), every captured line is printed. The search runs once; a second `rg` only finds the match inside long lines that are already captured. That output, and grouped searches that would not be shorter, are what `rg -n` prints. File names appear only where `rg` prints them: not when it searches one file, unless you pass `-H`. Shortened rows from standard input alone never name it. Line numbers are always there, because agents use them to open the match. `trm stats` measures against the output of your own command, so line numbers you did not ask for count as a cost. On a terminal, `rg` adds them itself and names each file once above its rows; `trm` measures against that.
-
-`trm grep` runs the real `grep`, so flags, patterns and searched files behave exactly as in `grep`. Its output is exact unless you ask for a limit with `--max N` or `--max-chars N`, and a limit applies only when every flag is on the safe list: `-r -R -n -i -w -x -E -F -H -I -s -v`, `-A/-B/-C N`, `--include=`, `--exclude=`, `--exclude-dir=`. Any other flag (`-c`, `-l`, `-o`, `-e`, `--line-buffered`, …) runs exactly like `grep`, streaming included. The `--hook` rewrite, which in Claude Code leaves its own `grep` and any `trm grep` as written, touches only safe-list `grep` commands with no pipe or redirect, where the output goes straight to the agent, and adds both limits (`--all` to opt out). Shortened matches are printed as they arrive, so a search that times out still shows them; the omitted-line count follows when `grep` finishes. A row cut by `--max-chars` keeps its file name and line number, and at least 20 characters of the text around the first match, even where a long file name takes up the limit. For a regular expression `trm` asks `grep` where the match is (`grep -o -b`). If `grep` cannot say, or would take too long to (a pattern with `\1` in a very long line), or if it is not clear where the file name ends, the row stays whole. Indentation counts as characters left out. A row that is only a little too long stays whole where the cut form would not be shorter. `tail -f` is always handed to the real `tail`. `--max` and `--max-chars` go **before** `grep`'s own arguments (`trm grep --max 50 -rn foo .`): later, `grep` would read `--max` as its per-file `--max-count`, so `trm` stops with an error. They stay literal after `--` or as the value of a flag such as `-e`. `--max` limits the total lines across all files, and a notice counts the lines it dropped. Other `trm` options (`--all`, `--raw`, `--no-stats`) work before or after the pattern and paths, but directly after a `grep` flag they are passed to `grep` as that flag's value. The grouping below applies to `trm rg` only.
-
-- **Matches** are grouped by file and capped at 6/file & 50 total (180 chars/line, or a little more where a cut would not be shorter), or only at N total with `--max N`; each omission notice names the limit that applied. The rows under a `path (count)` line read `12:text`, or `12-text` for context, and a file with one row is printed as `path:12:text`. A path that would read as such a row, like `12-notes.md`, gets `./` in front.
-- **Long lines** are cut around their first match, so the match stays in view, with the characters left out counted on each side: `40:[+212 chars] …text… [+95 chars]`. A `.*` at the start of a pattern does not count as part of the match, except with `-w`. Lines without a match, such as context, keep their start. Where the match cannot be found, a line keeps its start too, and a note at its end says so. That can happen in lines of several KB when `-w` is used with a pattern that repeats (`*`, `+`, `{`), because finding the match there could take very long.
-
-```bash
-# Grouped & capped
-trm rg "func " Sources/
-trm rg "estimate_tokens" src/
-
-# File list: grouped by directory on a terminal, exact elsewhere
-trm rg --files Sources/
-
-# Escape hatches
-trm rg --all "TODO" Sources/
+```mermaid
+flowchart TD
+  A["trm read FILE"] --> C{"AGENTS.md, CLAUDE.md, GEMINI.md or SKILL.md?"}
+  C -- "yes" --> W["The whole file"]
+  C -- "no" --> D{"Markdown, JSON or YAML from 10 KiB on?"}
+  D -- "yes" --> O["Outline with line ranges"]
+  D -- "no" --> E{"How many lines?"}
+  E -- "up to 260" --> W
+  E -- "more" --> F{"A language with outlines?"}
+  F -- "yes" --> O
+  F -- "no" --> W
 ```
 
----
+- **Languages with outlines:** Swift, Rust, TypeScript and JavaScript, Python, Go, C, C++, Objective-C, Java, C#, Kotlin, Markdown, JSON and YAML.
+- In a whole file, very long lines are cut and equal lines of a log are merged, both with a mark.
+- `-r` and `-s` print lines unchanged, so they are safe to edit from.
+- `-s` also takes a Markdown heading or a JSON or YAML key, such as `-s jobs.build`.
 
-### Builds and tests
+### Searching
 
-Strips compile progress (`[12/54] Compiling ...`, `Compiling foo v...`) and passing test lines (`Test Case ... passed`, `✔ Test ...`, `test ... ok`). Everything else is printed as the tool prints it: errors, warnings, failing tests, and the tool's own totals.
+- `trm rg` takes ripgrep's options. With one it does not shorten, such as `-c`, `-o` or `--json`, or with `RIPGREP_CONFIG_PATH` set, it runs `rg` itself.
+- Long lines are cut around their first match: `40:[+212 chars] …text… [+95 chars]`.
+- `trm grep` runs the real `grep`. Give a limit before its own options: `trm grep --max 50 -rn foo .`.
 
-`cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `swift build`, and `swift test` stream diagnostics as they arrive. Separate streams stay separate. After 30 seconds of silence, TRM flushes any unfinished line. It waits for both streams to finish their current lines before printing recent hidden progress. For Cargo, only lines laid out exactly as Cargo's own status count as progress, and a failing build script's output under `--- stdout` and `--- stderr` is always shown. With `-v`, the commands Cargo runs and its `Fresh` lines are shown too. So are changes of dependencies (`Updating serde v1.0.1 -> v1.0.2`, `Removing …`, `Adding …`), but not `Adding` lines that end in `(available: …)` or `(requires Rust …)`: a first build without a lock file prints one for every crate that has a newer version. `trm cargo test` leaves out Cargo's status lines and lines that are exactly `test NAME ... ok` or `test NAME ... ignored`, and prints everything else as Cargo does: `running N tests`, each `test result:` line, failed tests, and the marks of `-q`. TRM never adds results up. The lines of passed and ignored tests are held back and dropped only when a `test result:` line follows that counts at least as many; ignored tests with a reason then get one line for each reason, such as `[trm: 2 ignored, needs network]`. Those that no result counts so far, as after a crash, are printed before the next `running N tests` or at the end if there are up to 10, and only counted there if there are more. A test program that prints nothing but `running 0 tests` and its result is left out; the last line counts these programs and the tests that a filter kept from running in them. From `failures:` on everything is shown until Cargo names the next program; where stdout and stderr arrive separately, to the end. The subcommand can stand after `+toolchain` and the options every subcommand takes, as in `trm cargo +nightly --locked t`. Cargo’s test harness and Swift may buffer some output before TRM receives it.
+### Builds and logs
 
-For Swift, only lines laid out exactly as SwiftPM's own progress are hidden; numbered steps of a build plugin are shown. The compiler command that SwiftPM prints after a failed step, often 5 to 7 KB, is replaced by its length if an error in a Swift file came before it. When a build fails and no line says `error:`, the last hidden progress lines follow. `swift test` shows the total of every run where Swift prints it, also `Executed 0 tests`; only the totals of single XCTest classes and targets, which it repeats, are left out. When a run has no total, as after a crash, up to 10 hidden lines are shown as Swift printed them. Of more, only those of tests and suites that started and did not end, which names the test that crashed, and a count of the rest. With `--parallel`, which prints no XCTest total, the last step follows at the end (`[11/11] Testing AppTests.Login/testToken`). `swift test list` runs as Swift itself.
-
-TRM ends when the tool does, for these and every other command it shortens. If a process that the tool started is still running, such as a server a test left behind, TRM does not wait for it and says so on stderr; its later output is not shown. A SIGTERM, SIGINT or SIGHUP that ends TRM is passed on to the tool, except where a terminal has already sent it to both, as with Ctrl-C.
-
-When Cargo's stdout and stderr go to the same pipe or a recognized Claude Code capture file, TRM reads both through one pipe to preserve the order of retained lines. This also applies to an explicit `trm cargo test 2>&1` captured through a shared pipe. Test runs that request test output with `--nocapture`, `--no-capture` or `--show-output` pass through unfiltered. `cargo fmt --check` lists each file that needs formatting once, without the diffs; its stderr stays as it is, and output that is not UTF-8 is printed unchanged.
-
-```bash
-trm swift build
-trm swift test
-trm swiftc main.swift
-trm cargo build --release
-trm cargo test
-trm cargo clippy
-
-# Escape hatch for full unmodified output
-trm swift --raw test
-trm cargo --raw test
-```
-
----
-
-### Git
-
-Shortens `git status`, `git log` without arguments, and eligible `git diff` and `git show`.
-
-`trm git status` is `git status` without its hints such as `(use "git add <file>..." to update what will be committed)`: Git leaves them out itself (`advice.statusHints=false`) and prints everything else. With any argument, or with `status.showUntrackedFiles` set, status runs as typed: then a hint alone can tell that untracked files are not listed.
-
-`trm git log` prints the newest 20 commits in `--oneline` form and always ends with a notice that says so and names `trm git log -20` and `trm git --raw log`. With any argument, such as `-5`, it runs as Git itself.
-
-Eligible `diff` and `show` capture output to remove header boilerplate, replace lockfiles, `*.min.js`, `*.min.css` and `*.pb.go` with a one-line `+N/-M` stand-in, and cap large diffs while preserving file mode lines, the old name of a file compared with another, and the `index` line of a symbolic link. When Git ends with an error, its output is printed as it is. The combined diff of a merge, as `git diff` prints it during a conflict, is neither capped nor are its lockfiles replaced. A cut diff ends with the command that prints it in full; with several cut files it shows the command for one of them, and the others need their own name in it. Use `--all` to lift the `diff` limits or `--raw` for native output.
-
-`diff` and `show` run as Git with `--full-index`, `--abbrev` or `--combined-all-paths`, which change only lines TRM leaves out. `show` also prints Git's own output when text around the diffs, such as a tag's message or a patch file shown by its hash, has lines that look like those of a diff.
-
-Other forms, including `git show <rev>:<path>` and `trm git --raw diff`, run as Git itself and keep its terminal behavior and exit status. Native passthrough records usage without output sizes for tracked verbs (`diff`, `status`, `log`, and `show`).
-
-```bash
-trm git status
-trm git diff
-trm git log
-trm git show HEAD
-```
-
-*Note: `--raw` (and `--all` on `git status` and `git diff`) are handled as `trm` flags rather than forwarded to `git`; invoke `git diff --raw` directly if you need git's raw diff format.*
-
-**Where wrapper flags go** (`git`, `cargo`, `swift`, `ls`, `find`): `--raw`, `--all` and `--no-stats` are always safe at the start (`trm cargo --raw test`). Later in the command they are taken only where they cannot be a native option's value or an argument to a program being run; otherwise they are passed through unchanged. If the tool's own error then says that flag is not one of its options, trm adds one line to stderr saying to put it first. Other failures, unfamiliar error wording, output saved to a file and passed-through commands get no hint.
-
-**Passthrough builds:** `--raw`, `swiftc`, and any `cargo` or `swift` command `trm` does not trim (such as `run`), is the real tool: live output, its own input, streams and exit status. Statistics record the run without sizes.
-
----
-
-### Piped output
-
-Activates when piping into bare `trm` (`cmd | trm`) or via `trm pipe`. By default, text input passes through unchanged, including JSON, tables, CSV, and logs. Pipe large JSON through `jq` to pick what you need.
-
-With `--logs` (or `-n N`, which caps lines), identical neighbouring log lines merge. Of more than 120 lines (or N), the first and last are kept, and up to as many again from between them that look like errors: lines with a word such as `error`, `failed`, `not found` or `segmentation fault`. Errors that differ in more than digits come first, then others like them, then lines that have such a word only in a name (`Compiling ParseError.swift`), then warnings. Each is shown with the 2 lines before it and the 8 after it, or all that follow while they are indented (up to 40), while there is room. `0 errors`, `Failures: 0`, `"error":null` and the lines of passed tests do not count; in doubt, as with `KeyError: 0`, a line does. Each gap has a notice that counts the lines left out and those among them that look like errors. Words cannot recognise every failure, so a notice without errors does not say that nothing was wrong there. Pipe into `trm` without options to see everything. Lines with differing digits or timestamps are never merged. Lines are compared and printed byte for byte, so two that differ only in bytes that are not UTF-8 stay apart. Binary data and UTF-16 are never merged or cut this way. `--raw` or `--all` returns the full input whatever else is asked for.
-
-```bash
-curl -s https://api.example.com/events | trm
-docker logs api --tail 500 | trm pipe --logs
-```
-
----
-
-### Directory listings
-
-`trm ls` shortens one directory at a time: with `-l`, `-a`, `-h` and their clusters it leaves out permissions, owners, dates and the sizes of folders, and groups `dirs` and `files`, each file with its size as `ls` prints it, such as `a.json (900)` (names that could be misread there are shown quoted and escaped). The last line says what is left out; `--all` does not bring it back, `--raw` does. With no flag, `-a` or `-1` it keeps one name per line and caps long listings at 80 entries. Every other form, including `-li`, `-lt`, `-lT`, file arguments and several paths, is `ls` itself and is recorded without sizes. A listing TRM cannot read with certainty, or a long listing that contains a symlink, pipe, socket or device, stays native. So does, on a terminal, one with a name that holds control characters, which `ls` prints as `?`. `trm find` groups paths by directory and shows up to 80 of them. A longer list leaves out all paths in build and git folders, such as `target`, `node_modules`, `dist` or `.git`, and past 80 others it is cut at its end; a notice counts both and names these folders. If the search asks for such a folder by name, or finds nothing outside them, up to 80 paths are shown all the same. A folder after `!` or `-not` or before `-prune -o` is not asked for. No path is left out of a shorter list, whatever its folder is called. If the grouped list would not be smaller than native output, native output is shown. `--all` shows every path; `--raw` gives exact `find` output. Only searches that name a starting path and use common tests (`-name`, `-type`, `-maxdepth`, `-o`, `-prune`, …) are shortened; TRM runs them with `-print0` so a newline in a name stays part of that name. Names containing a newline, `"`, `\`, `, ` or ` (+`, or starting with `(+`, are shown quoted and escaped. If any name is not valid UTF-8, the whole result prints as native output. Anything else, including `-print`, `-exec` and `-ls`, prints as native `find` output.
-
-```bash
-trm ls -la
-trm find . -name "*.swift"
-```
-
----
-
-### Terminal dashboard
-
-Run `trm ui` or `trm top` for the dashboard. Without a terminal it prints one frame and exits. It needs a screen of at least 20x6, and shows its figures without cards where they would not fit and with `NO_COLOR`.
-
-The dashboard checks live statistics every two seconds. At startup you can use the dashboard while the session audit loads. The audit time is shown in UTC. Changing the time window refreshes adoption and bypasses. Returning to Overview or Misses checks for changes, and opening Context rescans its sources. Recommendations load on tab 6. Press `r` to refresh the dashboard immediately, including recommendations if you are viewing them.
-
-Without focus the live statistics go on, so you can keep the dashboard in a pane next to an agent. In terminals that report focus changes, returning also checks the audit, Context and the current tab. A manual pause with `p` lasts until you press `p` again. The single-frame `--once` command waits for the audit. Use `trm audit` for Codex output and truncation counts.
-
-- **KPI Header Cards**: Net saved as a share of the output `trm` shortened and of all its output, net savings of the last seven days, whatever the window, Adoption %, Health (misses/waste), and Turn-0 Tax
-- **`[1] Overview`**: 2-column wide layout with Command breakdown & Agent/Model adoption
-- **`[2] Agents`**: Per-agent and per-provider/model token savings
-- **`[3] Misses`**: Possible trim misses, bypassed legacy commands & large passthroughs
-- **`[4] Live`**: Recent TRM commands and their locations. Shows the Git checkout, Cargo project folder, and explicit grep and ripgrep search paths when available. Git and Cargo paths wrap on narrow terminals. Press `p` to pause or resume.
-- **`[5] Context`**: Turn-0 tax by agent, enabled skills by source & configured MCP servers
-- **`[6] Recommend`**: Select actionable recommendations and inspect their evidence and next steps
-- Keys: `1–6` / `←→` / `Tab` switch views · `w` cycle window (`1h`/`24h`/`7d`/`30d`/`all`) · `↑↓` / `j`/`k` / `PgUp`/`PgDn` navigate or scroll; past the last recommendation they scroll to the rest of the tab · `Enter` opens recommendation details on narrow terminals · `p` pause · `r` refresh · `q` quit
-
-```bash
-trm ui              # interactive dashboard
-trm ui --once       # single snapshot frame
-```
-
----
-
-#### Apply recommendations
-
-In the Recommend tab, press Enter to apply the selected change. Diagnostic cards open Misses. On narrow terminals, open the detail first. Check **Collecting data** to see how much fresh evidence has arrived.
-
-Use `trm map on|off|status [dir]` to manage a checkout's map setting. `on` (also applied from the Recommend tab) starts a trial and adds a short marked note to the checkout's `CLAUDE.md` and `AGENTS.md`, asking agents to run `trm map` at the start of a session; `off` removes it. Only new agent sessions that read those files count, and running `trm map` yourself in a terminal does not.
-
-Recommendations that edit the active config use calls recorded with that config and its relevant settings. If the config or checkout target or the applicable setting changes while a card is open, applying it refreshes the report without writing. Global trials compare calls recorded with the same config and the relevant before or after settings. Trials stop reporting while the active setting differs from the one applied. Map cost comparisons use measured output from reads and verified single-file searches in the same checkout. They leave out sessions with discovery output of unknown size or scope.
+- Test runs with `--nocapture` or `--show-output` are not shortened.
+- `trm pipe --logs` knows failures by words such as `error` or `failed`. If it names none, that does not prove there was none.
 
 ### Repository map
 
-```bash
-trm map
-trm map src --budget 400
-```
+`trm map` prints the folders, entry points and main declarations of a repository in about 600 tokens (`--budget N` for another size).
 
-The map shows entry points, directory counts, up to 12 files of the top folder, and selected top-level declarations with line references. It uses the files Git tracks, with build folders such as `dist` last, and new files that Git does not ignore, without those in build folders or installed packages (`venv`, `site-packages`). Without Git it walks the directory and skips all of these. It favors source directories and public declarations, caps declarations per file, and shows tests and fixtures as counts unless you map those directories directly. The default budget is 600 estimated output tokens. Roughly one quarter is available for repo shape, with the rest used for symbols and omission counts. Use `--budget N` for a different budget (minimum 32).
+`trm map on` adds a line to the checkout's `CLAUDE.md` and `AGENTS.md` that asks agents to run it at the start of a session; `trm map off` removes it, and `trm map` then refuses to run in that checkout. `on` creates the file that is missing. **Careful:** if you had only `AGENTS.md`, Claude Code then reads the new `CLAUDE.md` in its place, unless you add `@AGENTS.md` to it. If you had only `CLAUDE.md`, the same happens in Pi with the new `AGENTS.md`.
 
-### Savings and retries
+## Dashboard and reports
 
-`trm gain` is an alias for `trm stats`.
-`trm stats` estimates net token savings, as a share of all output and of the output `trm` shortened, which leaves out what it printed unchanged, such as exact ranges. It flags **possible trim misses** when an agent requests raw or full output after a matching trimmed run within 180 seconds by default. For single-file `rg` searches, a later `--all` result with more rows and bytes counts as a recheck if telemetry confirms the first grouped output omitted no rows and shortened no lines. Each retry is compared with the immediately preceding matching run for that agent and session. Command matches use the original arguments and working directory. Older command events without a fingerprint still contribute to savings. A narrow reread after an outline counts as a drill-down. A raw retry can also be a deliberate verification run.
+`trm ui` shows all of this live. Keys: `1`–`6` or `Tab` for the tabs, `w` for the time window, `p` to pause, `r` to refresh, `q` to quit.
 
-```bash
-trm stats -s 7d -a -m -l --misses --recommend
-```
+| Tab | Shows | The same as text |
+| --- | --- | --- |
+| Overview | Savings by command, and adoption | `trm stats`, `trm audit -m` |
+| Agents | Savings by agent and model | `trm stats -a -m` |
+| Misses | Outputs that were asked for again in full, and commands run without `trm` | `trm stats --misses`, `trm audit -b` |
+| Live | The latest commands | only in the dashboard |
+| Context | What agents load before the first turn: rules, skills, MCP servers | `trm audit --context` |
+| Recommend | Settings to change; `Enter` applies one | `trm stats --recommend` |
 
-- `-s, --since <window>` — duration, `YYYY-MM-DD` at midnight UTC, `YYYY-MM-DDTHH:MM:SSZ`, or `all` (default)
-- `-a, --by-agent` / `-m, --by-model` / `-l, --by-lang` — compare savings and miss rates across agents, models, and languages
-- `-j, --json` — output stats as JSON; the options above and below add `by_agent`, `by_model`, `by_lang`, `misses`, `recommendations`, `working_well`, `collecting` and `trial_results`
-- `--misses` — list possible misses from raw or full follow-ups
-- `--recommend` — rank repeated operations by cumulative output tokens and suggest tuning or narrower commands
-- `--reset` — delete the recorded telemetry, the history and the saved model names
-- **Sandbox-safe logging:** writes to `~/.local/share/trm/events.jsonl` when writable, spills to `/tmp/trm-telemetry-<uid>/events.jsonl` inside sandboxed agent shells (with `TRM_HOME` set, to `.local/share/trm-fallback/` in that home), and auto-merges into the persistent log when you run `trm stats`. Records older than today's log are kept by day in `~/.local/share/trm/history/`
-- **Another location:** `TRM_TELEMETRY_DIR=<dir>` keeps both logs under one folder, `<dir>/primary/events.jsonl` and, when that cannot be written, `<dir>/fallback/events.jsonl`. `TRM_LOG_PATH=<file>` names a single log with no fallback and takes precedence
+Without `-s`, `trm ui` shows 24 hours, `trm audit` 7 days and `trm stats` everything. Give them the same window, such as `-s 24h`, before you compare.
 
----
+**What the numbers mean**
 
-### Audits and reports
+- **Savings** come from what `trm` recorded. Tokens are estimated from bytes, and one call counts for at most 64 KB of raw output, because agents cut long results themselves.
+- **A possible miss** is a shortened output that the same agent asked for again in full within 180 seconds. What the first one cost is taken off the savings.
+- **Adoption** is the share of commands that ran through `trm`, of those it could have shortened. Piped commands and exact output are counted apart. It comes from the agents' own session logs on your computer (Codex, Claude Code, Antigravity, Copilot CLI, Pi and FreePaw), which `trm` only reads. Sessions that Codex has compressed cannot be read, and the reports say how many.
 
-Scans your local **Codex**, **Antigravity**, **Claude Code**, **Copilot CLI**, **Pi**, and **FreePaw** session transcripts (read-only) to measure how often agents actually use `trm` vs. falling back to raw `rg`, `ls`, `find`, `git`, or build commands — and audits static **turn-0** token bloat across rules, skill metadata, and MCP servers.
+**MCP servers:** `trm audit --context` starts nothing. `--probe-mcp` starts the servers of your own agent configuration to measure them. Servers that a project's files define run only if you name them with `--approve-mcp <name>`.
 
-```bash
-# Adoption % by agent and model over the last 24h
-trm audit -s 24h -m
+## Stored data
 
-# Inspect the exact legacy commands agents are still running
-trm audit -s 24h -b
+Everything stays on your computer, in `~/.local/share/trm/`.
 
-# Audit turn-0 rule, skill & MCP config bloat (--probe-mcp starts your own stdio MCP servers)
-trm audit --context
-trm audit --context --probe-mcp
-```
+| What | Kept |
+| --- | --- |
+| One record for each command: time, agent, session, model, file path or kind of command, and sizes. For `ls` and `find` also their arguments | 90 days (`history_days`; `0` keeps them) |
+| Sums for each day, without paths or session names | For good |
 
-Use `-s 'Heading name'` to read a Markdown section, `-s 'key'` for an outlined JSON or YAML key, or `-r START-END` for exact lines. Markdown headings underlined with `===` or `---` count too; a `#` in indented code, front matter or a closed HTML comment does not. JSON outlines list the keys of the two outer levels that start a line, whatever the indentation. YAML mappings of 20 lines or more also list all their immediate child paths, such as `jobs.build`; `-s jobs.build` returns that exact block. `trm stats --by-lang` shows the outline drill-down rate for each language with observed outcomes. The rate is targeted follow-ups divided by targeted follow-ups plus possible outline misses. The comparison uses the existing retry window, so it excludes outlines without a matched follow-up.
-
-`trm stats --recommend` lists repeated operations. It ranks groups with at least two calls and 300 estimated output tokens, with counts for explicit raw, explicit full, and automatic passthrough requests. File reads group by path, and current command events group by invocation. Older commands group by their recorded labels and may combine different invocations.
-
-**MCP probing runs commands.** `--probe-mcp` starts the stdio MCP servers in your own agent configuration, with your home folder as their working directory, or the folder that `claude mcp add` saved them for; they still inherit your environment, `PATH` included. Servers defined by project files (`.mcp.json`, `.cursor/mcp.json` in the repository or its parents) are **not** started: their command, arguments and environment variable names are listed. `--approve-mcp <name>` starts only that project server, for that run; add `--probe-mcp` to start your own as well. A name that matches no project server, or more than one, is an error and nothing starts. When some servers are not measured, MCP and total figures are marked partial, with how many were not started, are remote (never measured) or failed; `--json` reports the same counts.
-
-A server starts only with exactly the command, arguments, environment and folder its entry gives. An entry with a setting that `trm` does not know or that has the wrong type is listed as `skipped` with the reason, and so is a command given as a relative path in your own configuration, unless it was saved for one folder. A file that names servers but cannot be read is one such entry, and none of its servers start. In servers that Claude Code reads, `${NAME}` and `${NAME:-default}` are filled in as it does, and a server whose variable is not set is skipped; Codex's are used as written, and those of other agents are skipped if they use variables. The servers that `claude mcp add` saved for the current folder or its repository are listed as your own. A server has three seconds to start and list all its tools; one that lists only some of them in that time counts as failed.
-
-**Who is charged for a project file.** The turn-0 table charges each agent only for the project files it reads at startup, as its documentation says. `--agent <name>` shows the same row and lists the files behind it; `--json` names the readers of every file in `read_by`.
-
-| Project file | Charged to |
-| :-- | :-- |
-| `AGENTS.md` | Codex, Pi, Antigravity, Cursor, Copilot CLI; Claude Code when there is no `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` with text in the folder or above it, or when one it loads imports the file with `@AGENTS.md` |
-| `AGENTS.override.md` | Codex and Pi, in place of the `AGENTS.md` beside it, also in `~/.codex` and `~/.pi/agent`; Codex passes over an empty one in `~/.codex` only |
-| `CLAUDE.md` | Claude Code, Cursor, Copilot CLI; Pi when the same folder has no `AGENTS.md` |
-| `.claude/CLAUDE.md` | Claude Code, Copilot CLI |
-| `CLAUDE.local.md` | Claude Code |
-| `GEMINI.md` | Antigravity, Copilot CLI |
-| `.cursor/rules/*.mdc` | Cursor, except files with `alwaysApply: false` |
-| `.agents/rules/*.md` | Antigravity, only files with `trigger: always_on` |
-| `.agents/skills` | all but Claude Code |
-| `.github/skills` | Copilot CLI |
-| `.mcp.json` | Claude Code, Copilot CLI |
-| `.cursor/mcp.json` | Cursor |
-
-Claude Code ignores a file that is empty or holds only HTML comments. Claude Code and Pi also read their instruction files in the folders above the repository. In a git worktree inside its main checkout, such as `.claude/worktrees/<name>`, Claude Code reads only `CLAUDE.local.md` from the main checkout, and Pi leaves out the main checkout's file when the worktree has its own of that name. Any instruction file or `.agents/rules` file in this table that Claude Code imports with `@path` is charged to it too, also a rule Antigravity does not load at startup. Claude Code does not follow an import of a `.mdc`, `.mdx` or `.markdown` file, so `.cursor/rules` are never charged to it. Settings that change what an agent reads are not taken into account, and other project files, such as `.claude/skills`, `.github/copilot-instructions.md` or a file outside this table that an instruction file imports, are not scanned.
-
-The context audit flags always-on rule files of about 1,000 estimated tokens or more and skill bodies of about 2,000 tokens or more. Skill bodies are loaded on demand and are reported separately from startup metadata. The audit also lists repeated global and repo rule blocks for the same agent. It matches text after normalizing whitespace and shows file paths and line numbers. Review the matches before consolidating instructions. Use `--all` for the full list or `--json` for structured findings.
-
-Codex compresses its older sessions (`.jsonl.zst`), and `trm` cannot read those. Audits and `trm ui` say how many of the window they left out (`compressed_logs_not_read` in `--json`).
-
-Audits read Codex's folder from `CODEX_HOME` and Claude Code's from `CLAUDE_CONFIG_DIR` when these are set, otherwise `~/.codex` and `~/.claude`. `--agent` takes `codex`, `claude`, `agy`, `copilot`, `pi` or `freepaw`, and with `--context` `cursor`, `agents` (the shared `~/.agents`) or `repo` instead of `freepaw`. A call that a forked, branched or resumed session holds again counts once.
-
-`trm audit` defaults to the last seven days. Use `--since all` for retained history, `--since YYYY-MM-DD` for midnight UTC, or `--since YYYY-MM-DDTHH:MM:SSZ` for a specific UTC time. The cutoff is inclusive and appears in `trm audit --json` as `since_cutoff_unix_secs`. Transcript entries without their own timestamp can inherit the most recent timestamp in the session log. An explicit date or timestamp excludes commands with no usable timestamp. Duration windows and `all` keep their existing treatment of undated commands. FreePaw saves when each command started. Those that an older version saved, and those it skipped, for example after a timeout, have no time. Such a command ran before the next one with a time, so a duration window that starts after that leaves it out; otherwise it counts if its chat was used in the window. An explicit date leaves all of them out. Lists of recent bypasses put commands without a time last, so use `trm audit -b --agent freepaw` to see those. FreePaw tasks without a saved chat are in no count.
-
-Adoption and bypasses come from local agent transcripts, which can predate your rollout. They count only commands whose output `trm` shortens: a bypass is one the agent ran without it, such as `git diff` or `git show HEAD`. What `trm` would print unchanged (`git status -s`, `git diff --color`, `cargo run`, `swiftc`, `rg --files`, `cargo test -- --nocapture`) is in no count without `trm`, and exact output through it, as is a run with `--raw`. `cat`, `head`, `tail`, `sed -n` and `grep` print the same through `trm` as without it, so they are counted apart as exact output, outside adoption. So is every `ls` except a long listing of one folder (`ls -l`, `ls -la`), the only form `trm ls` always shortens: a plain `ls` changes only for more than 80 names, which a transcript does not tell. Claude Code's `find` is its own tool, not the one `trm find` runs, so it is counted there too (`find_own` in `--json`). So is its `rg` when `trm audit` finds none on `PATH` (`rg_own`), as `trm rg` could not run. `trm grep` with `--max` or `--max-chars` does shorten and counts as adoption. A plain `cat` of a large code file is also counted as exact, although `trm read` could have shortened it. A command whose output goes to a file or to `/dev/null` counts as exact output too, with or without `trm`, because there is nothing to save; the native ones are `saved` in `--json`. Redirecting only errors (`2> file`) changes nothing, and neither does `cargo build > /dev/null`, whose messages the agent still reads. `Codex tool output` is the text all of Codex's tool calls returned in the window, about four bytes to a token, and how much of it Codex left out to stay under its own output limit. A command cut before its output reached the script is not seen, so the hidden part is a minimum. In `--json` it is `codex_output`; other agents are not measured. Savings and misses come from events recorded by `trm`. Compact `git status` and `git log` count as use but claim no savings, because the full output is never produced; older guessed figures for them are ignored. One call counts for at most 64 KB of raw output, or for what it printed if that is more: agents cut long results themselves, so without `trm` they would not have read the rest either. Token figures in savings telemetry are estimates converted from byte counts. Set `TRM_NO_TELEMETRY=1` in the environment that runs `trm` to stop recording new events. The existing logs remain available for reports. Without new events, audit may count commands rewritten by hooks as bypasses. It recognizes such a command by the event `trm` logged between the call and its end. Where the transcript does not say when a call ended, as with Antigravity, it looks 60 seconds ahead, so a longer build counts as a bypass. Events stay on disk locally and can contain file paths, `ls` and `find` arguments (including name patterns), tool and model names, and size estimates. Live location metadata stays in the local log. Grep and ripgrep search patterns stay out of the log. Reports still include timestamps, agent and model names, and configuration values.
-
-*Smart command classification skips the lines that feed a heredoc and counts a pipeline once, by its first command (`rg foo | head -n 10` is one piped `rg`), apart from adoption. It ignores the filters after it, heredoc writes (`cat <<EOF > f`) and in-place edits (`sed -i`). It reads a subset of shell: ordinary commands, pipes, quotes, escapes, `&&`, `;`, `&`, comments and substitutions. It does not promise to match Bash on everything. A command it cannot read with confidence, for example one with a `case` statement inside `$(…)`, is left out of every count. Short flags: `-s` (`--since`), `-m` (`--by-model`), `-b` (`--bypasses`), `-j` (`--json`).*
-
-## Local telemetry
-
-**What the local log stores:** search patterns are never written. A search is labelled `rg` or `grep`, and retries are matched with a hash keyed by a random local `fingerprint.key`. For piped `rg` searches, the hash includes all matching rows before trimming. Inputs with identical matching rows can still look like retries. Piped `rg --raw` and piped `grep` retries cannot be verified because the native command writes directly to stdout, so they are excluded from retry matching. `trm audit` credits a hook-rewritten search only when that hash can be rebuilt from the transcript (Claude Code, which records the working folder); otherwise the call counts as not using `trm`. Text stored by older versions is removed on the first search or `trm stats` after upgrading; searches keep retrying until one cleanup of every log copy succeeds (marked by `<log file name>.search-text-removed` beside the log). `trm stats --reset` deletes all telemetry.
-
-**How long it is kept:** `trm stats`, `trm ui` and `trm audit` move records from the main log into `history/YYYY-MM-DD.jsonl`, one file per UTC day; a command does so itself once the main log passes 4 MB. Full records stay for 90 days (`history_days`; `0` keeps them all). Before they are deleted, the day's totals by command, agent, model, language and mode are saved in `history/YYYY-MM-DD.totals.jsonl`, which is kept for good and holds no paths or session names. Nothing is deleted for its age when the config file cannot be read, or when a line in it about history is not understood; if `history_days` is given twice, the longer time counts. One day holds at most 50 MB, so a runaway script cannot fill the disk or push out other days. Logs that cannot be moved there, as in a sandbox, are limited to 50 MB together, and a log named by `TRM_LOG_PATH` stays one file of at most 10 MB; both drop their oldest records first.
-
-A window shows what exists: `--since 30d` with six days of history covers six days. Sums always cover the whole window. To stay fast, `trm stats` and `trm ui` take days older than 14 days from their totals, so the median and lists of single calls cover the last 14 days; `--recommend` and `--misses` read every full record in the window. If a window starts partway through a day that only has totals, that day is left out. Totals count retries within `reread_window_secs` as set when they were saved.
+- Search patterns of `rg` and `grep` are never stored.
+- In a sandbox that blocks this folder, records wait in `/tmp/trm-telemetry-<user id>/` until the next report collects them.
+- `TRM_NO_TELEMETRY=1` records nothing. `trm stats --reset` deletes everything.
 
 ## Configuration
 
-All thresholds have sensible defaults and can be overridden via `~/.config/trm/config.toml` (or `$TRM_CONFIG`):
+`~/.config/trm/config.toml`, or the file `TRM_CONFIG` names. These are the defaults:
 
 ```toml
-small_lines = 80
-outline_lines = 260
-minified_bytes = 12288
-outline_bytes = 10240
+small_lines = 80          # trm read leaves shorter files as they are, below the two byte limits
+minified_bytes = 12288    # short files this large get their very long lines cut
+outline_lines = 260       # longer files become an outline
+outline_bytes = 10240     # the same for Markdown, JSON and YAML; 0 turns it off
 rg_max_total = 50
 rg_per_file = 6
 rg_max_chars = 180
-reread_window_secs = 180
+reread_window_secs = 180  # how long a second request counts as a possible miss
 history_days = 90
 ```
 
-These names also count below a `[read]`, `[rg]` or `[stats]` header, which `trm` can add itself. `trm doctor` lists every line that has no effect.
-
-In automatic mode, Markdown, JSON, and YAML files of at least 10 KiB (10,240 bytes) can use an outline even below the small-file line limit. The outline needs at least three headings or key entries and must be smaller than the full text. Set `outline_bytes = 0` to disable the byte rule. The earlier `markdown_outline_bytes` setting is accepted as an alias. Agent instruction files such as `AGENTS.md`, `CLAUDE.md`, and `SKILL.md` stay full in automatic mode. Explicit read modes and ranges take precedence.
-
----
-
-## Benchmarks
-
-### Listing benchmark
-
-Measured stdout bytes with `trm 0.3.48` on macOS using a generated checkout. Native and TRM commands run with the same arguments and capture stdout through a pipe.
-
-| Command | Native stdout | TRM stdout | Byte reduction |
-|---|---:|---:|---:|
-| `trm ls -la src/` | 1,497 B | 516 B | 65.5% |
-| `trm find .` | 2,998 B | 603 B | 79.9% |
-| `trm rg --files` | 636 B | 636 B | 0.0% |
-
-The measured `find` output shows the 40 paths of the checkout itself and counts the 82 under `target/`. Both `rg --files` runs honor the fixture's `.ignore` file; `trm` groups that list only on a terminal.
-
-Regenerate with Python 3 and ripgrep installed. Native listing metadata can vary by machine.
-
-```sh
-trm cargo build --release --locked
-python3 scripts/benchmark-listings.py target/release/trm
-```
-
-### Search and test output benchmark
-
-In five synthetic searches, `trm rg --all` returned the same matches as `trm grep` with 48–61% fewer output bytes.
-
-Run `python3 scripts/benchmark-claude-tools.py target/release/trm` with Cargo and ripgrep installed. It compares five synthetic searches with identical match sets and runs passing and failing Cargo tests. The report counts stdout and stderr together and shows exit status alongside estimated tokens. Use paired Claude sessions to measure adoption and follow-up output.
-
-### Diff benchmark
-
-Run `python3 scripts/benchmark-diffs.py target/release/trm`. It compares native and TRM output for synthetic diffs with many small files and long lines. It also simulates a total line limit and a line width limit, which TRM does not have, and reports whether a changed value stays visible.
-
-### Read latency benchmark
-
-Build with `cargo build --release --locked` and run `python3 scripts/benchmark-latency.py target/release/trm`. The script reports median and p95 latency, input throughput, stdout size, and peak memory for startup, 10 KiB, 1 MiB and 10 MiB text reads, a 10,000-line Rust outline, 100,000 log lines through `trm pipe --logs`, and `trm map` on 5,000 generated files. Timings include process startup and pipe capture. Use the same machine and sample count when comparing builds.
-
-The benchmark scripts disable telemetry. Set `TRM_NO_TELEMETRY=1` for ad hoc benchmarks too, so repeated test calls stay out of Live and savings reports.
-
-### Historical token estimates
-
-Earlier measurements on a 74-file production Swift macOS codebase and `shell-trim` itself used per-language estimates of roughly 3.2–4.2 bytes per token. These rows have yet to be rerun on the current code.
-
-| Command | Workload | Est. Raw Tokens | Est. Output Tokens | Saved |
-|---|---|---:|---:|---:|
-| `trm read` | `outline` (large Swift files) | 62,621 | 5,858 | **90.6%** |
-| `trm read` | `auto` (all 74 Swift files) | 114,523 | 57,467 | **49.8%** |
-| `trm rg` | grouped content search | 20,823 | 2,105 | **89.9%** |
-| `trm cargo test` | 89 Rust tests (all passing) | 1,730 | 10 | **99.4%** |
-| `trm git log` | 20 commits (compact oneline) | 1,115 | 470 | **57.8%** |
-
-The historical Cargo benchmark used an all-passing run and printed a total of its own; `trm` now prints Cargo's result line for each test program, about 30 tokens. The outline benchmark excludes follow-up `-r` or `-s` drill-downs.
+`trm doctor` names every line that has no effect.

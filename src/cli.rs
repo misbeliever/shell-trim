@@ -242,7 +242,7 @@ USAGE:
                                            that look like errors or warnings
                                            (or run bare `cmd | trm`)
   trm hook <agy|claude>                    PreToolUse hook handler (rewrites raw commands via stdin JSON)
-  trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard (alias: trm top)
+  trm ui [-s|--since 1h|24h|7d|30d|all] [--once]  interactive terminal dashboard, default 24h (alias: trm top)
   trm doctor                               check PATH, agent rules, config & telemetry health
   trm stats [options]                      (alias: trm gain)
   trm audit [options]                      scan Codex/Antigravity/Claude/Copilot/Pi/FreePaw logs for adoption %
@@ -280,6 +280,11 @@ and its flags are among -rRniwxEFHIsv, -A/-B/-C, --include=, --exclude[-dir]=):
       --no-stats         do not record telemetry
   (all other flags and paths are passed straight to rg or grep)
 
+OPTIONS OF trm git / cargo / swift / ls / find / pipe (give them first):
+      --all              lift trm's own limits, where the command has one
+      --raw              the exact output of the tool
+      --no-stats         do not record telemetry
+
 STATS OPTIONS:
   -s, --since <window>   duration, all, YYYY-MM-DD, or UTC timestamp (default: all)
   -a, --by-agent         show breakdown by agent (gross/net, misses, drill-downs)
@@ -298,7 +303,7 @@ AUDIT OPTIONS:
                          freepaw; with --context cursor, agents, repo instead of freepaw)
   -m, --by-model         show adoption breakdown by agent/model
   -b, --bypasses         list recent bypassed rg/ls/find/git/build commands
-  -j, --json             output audit as JSON
+  -j, --json             output audit as JSON (totals only, also with -m and -b)
       --context          audit turn-0 token bloat across rules, skills & MCP configs
       --probe-mcp        start your own stdio MCP servers to count tool schema tokens
       --approve-mcp <name>  start only this server from a project file (repeatable)
