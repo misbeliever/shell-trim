@@ -62,7 +62,7 @@ fn run(args: &[OsString]) -> ExitCode {
     });
     match command {
         Ok(cli::Command::Help) => {
-            finish(output::text(format_args!("{}", cli::HELP_TEXT)), "trm", 1)
+            finish(output::text(format_args!("{}", cli::help(&args))), "trm", 1)
         }
         Ok(cli::Command::Version) => finish(
             output::line(format_args!("trm {}", env!("CARGO_PKG_VERSION"))),

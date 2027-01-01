@@ -220,7 +220,7 @@ pub enum Command {
     Uninstall(InstallOptions),
 }
 
-pub const HELP_TEXT: &str = "\
+const HELP_TEXT: &str = "\
 trm — fast, language-aware shell output trimmer for AI coding agents
 
 USAGE:
@@ -379,6 +379,50 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "uninstall" => parse_install(&args[1..], true),
         other => Err(format!("unknown subcommand '{other}'")),
     }
+}
+
+/// The help for the command that `args` name, or all of it.
+pub fn help(args: &[String]) -> String {
+    let named = args.iter().find(|a| !a.starts_with('-') && *a != "help");
+    let command = match named.map_or("", String::as_str) {
+        "top" => "ui",
+        "gain" => "stats",
+        "swiftc" => "swift",
+        other => other,
+    };
+    let options: &[&str] = match command {
+        "read" => &["READ ", "AUTO MODE "],
+        "rg" | "grep" => &["SEARCH "],
+        "git" | "cargo" | "swift" | "ls" | "find" | "pipe" => &["OPTIONS OF "],
+        "stats" => &["STATS "],
+        "audit" => &["AUDIT "],
+        "install" | "uninstall" => &["INSTALL "],
+        _ => &[],
+    };
+    let mut out = String::new();
+    let mut wanted = false;
+    let usage = HELP_TEXT
+        .split("\n\n")
+        .find(|part| part.starts_with("USAGE"));
+    for line in usage.unwrap_or_default().lines() {
+        if let Some(entry) = line.strip_prefix("  trm ") {
+            let name = entry.split(' ').next().unwrap_or_default();
+            wanted = name.split('|').any(|name| name == command);
+        }
+        if wanted {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        return HELP_TEXT.to_string();
+    }
+    for part in HELP_TEXT.split("\n\n") {
+        if options.iter().any(|heading| part.starts_with(heading)) {
+            out.push_str(&format!("\n{}\n", part.trim_end()));
+        }
+    }
+    out + "\nAll commands: trm --help\n"
 }
 
 fn asks_for_help(arg: &str) -> bool {
@@ -974,6 +1018,25 @@ mod tests {
             }
         }
         assert!(matches!(parse(&s(&["doctor"])), Ok(Command::Doctor)));
+        // Only its own part, which names nothing of the others
+        for (args, own) in [
+            (["ui", "--help"], "overview|agents"),
+            (["top", "-h"], "overview|agents"),
+            (["read", "--help"], "\nREAD OPTIONS:"),
+            (["stats", "--help"], "\nSTATS OPTIONS:"),
+            (["audit", "--help"], "\nAUDIT OPTIONS:"),
+            (["map", "--help"], "trm map on|off"),
+            (["pipe", "--help"], "\nOPTIONS OF trm git"),
+            (["uninstall", "--help"], "\nINSTALL / UNINSTALL"),
+            (["help", "rg"], "\nSEARCH OPTIONS"),
+        ] {
+            let text = help(&s(&args));
+            assert!(text.starts_with("  trm ") && text.contains(own), "{text}");
+            assert!(text.len() < HELP_TEXT.len() / 2, "{text}");
+        }
+        for args in [&["--help"][..], &[], &["help"], &["help", "bogus"]] {
+            assert_eq!(help(&s(args)), HELP_TEXT);
+        }
         assert!(parse(&s(&["doctor", "bogus"])).is_err());
     }
 
