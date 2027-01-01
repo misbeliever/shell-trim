@@ -25,6 +25,7 @@
 
 ### Improvements
 
+- **A cut `trm rg` result says how to see the rest.** The last notice of a file cut at its limit now ends with `— pass --all`.
 - **Much shorter documentation.** The reference went from about 9,000 words to 1,800, with tables and diagrams in place of long paragraphs, and it no longer describes what only matters inside `trm`. `EXAMPLES.md` is gone, as the pictures show the same. The README has a new animation of the current version and a before-and-after picture, both drawn from real output by `scripts/render-demo.py`; the old animation showed a feature removed in v0.3.44. `trm --help` now lists `--all`, `--raw` and `--no-stats` for `git`, `cargo`, `swift`, `ls`, `find` and `pipe`.
 - **`trm ui` and `trm stats` also show the savings on shortened output.** Most calls are exact ranges, which `trm` prints unchanged on purpose, so the share of all output says little about how well it shortens. In one week it was 12.5% of all output and 35% of what was shortened. In `--json` it is `net_pct_of_shortened`.
 - **`trm audit` and `trm ui` use the times of FreePaw's commands.** FreePaw now saves when each command started. A chat used today counted all its commands as today's, however old they were, and its bypasses had no time and came last. Now a command with a time counts only in its own window, and bypasses are listed by time with those of other agents. Commands that an older FreePaw saved, or that it skipped, have no time.

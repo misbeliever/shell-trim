@@ -1278,6 +1278,9 @@ fn omitted_rows(matches: usize, context: usize) -> String {
 /// After a line cut from its start, because where its match is could not be found in time.
 const UNPLACED: &str = " [trm: the match may be in the part left out — use --raw]";
 
+/// How to see the rows that a limit left out.
+const ALL_HINT: &str = " — pass --all";
+
 /// `None` unless every row is understood and at least one is a row. Files are listed by
 /// path, so a repeated search shows, and cuts, the same files; parallel rg prints them in
 /// the order they finish. `keep_order` keeps rg's order when it was asked for one.
@@ -1321,6 +1324,8 @@ fn format_matches(
     let mut overflow_files: Vec<(&str, usize)> = Vec::new();
     let mut overflow_matches: usize = 0;
     let mut overflow_context = 0;
+    // Where the last notice of a cut file ends
+    let mut last_notice = None;
 
     let stdin_only = order.len() == 1 && order[0] == "<stdin>";
     let bare = stdin_only || !named;
@@ -1407,8 +1412,8 @@ fn format_matches(
                     count - matches - shown_context,
                 )
             };
-            let hint = if stdin_only { " — pass --all" } else { "" };
-            out.push_str(&format!("… (+{omitted} over the {cap} limit{hint})\n"));
+            out.push_str(&format!("… (+{omitted} over the {cap} limit)\n"));
+            last_notice = Some(out.len() - ")\n".len());
         }
     }
 
@@ -1429,6 +1434,12 @@ fn format_matches(
             overflow_files.len(),
             preview.join(", ")
         ));
+    } else if let Some(end) = last_notice {
+        // Once is enough, and the notice above says it too
+        out.insert_str(end, ALL_HINT);
+        for (place, ..) in long.iter_mut().filter(|(place, ..)| *place > end) {
+            *place += ALL_HINT.len();
+        }
     }
 
     if !long.is_empty() {

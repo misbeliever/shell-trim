@@ -485,7 +485,7 @@ fn rg_limit_notices_name_the_limit_that_dropped_matches() {
     // No row to stand beside the name of a file with one match
     fs::write(dir.join("c.txt"), "needle line\n").unwrap();
     let none = run(&["--per-file", "0"]);
-    let heading = "./c.txt (1)\n… (+1 more over the per-file limit)\n";
+    let heading = "./c.txt (1)\n… (+1 more over the per-file limit — pass --all)\n";
     assert!(none.contains(heading), "{none}");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1426,4 +1426,45 @@ fn rg_help_is_ripgreps_own() {
         ours.arg("rg");
         assert_eq!(run(ours), run(Command::new("rg")), "{args:?}");
     }
+}
+
+/// The last notice of a cut file says how to see the rest, unless the total one does.
+#[test]
+fn a_cut_search_says_once_how_to_see_the_rest() {
+    let dir = temp_dir("rg_hint");
+    let long = "y".repeat(400);
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        // The cut long lines after the last notice must stay in their place
+        let count = if name == "c.txt" { 2 } else { 9 };
+        let rows: String = (0..count)
+            .map(|i| format!("needle {name} {i} {long}\n"))
+            .collect();
+        fs::write(dir.join(name), rows).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = trm_command()
+            .current_dir(&dir)
+            .arg("rg")
+            .args(args)
+            .args(["needle", "."])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let cut = run(&[]);
+    let notices: Vec<&str> = cut.lines().filter(|l| l.starts_with('…')).collect();
+    assert_eq!(
+        notices,
+        [
+            "… (+3 more over the per-file limit)",
+            "… (+3 more over the per-file limit — pass --all)"
+        ],
+        "{cut}"
+    );
+    for row in ["1:needle c.txt 0 yyy", "2:needle c.txt 1 yyy"] {
+        assert!(cut.lines().any(|line| line.starts_with(row)), "{cut}");
+    }
+    assert_eq!(run(&["--max", "5"]).matches("--all").count(), 1);
+    assert!(!run(&["--all"]).contains("--all"));
+    fs::remove_dir_all(dir).unwrap();
 }
