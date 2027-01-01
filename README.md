@@ -12,7 +12,7 @@ Passed tests and progress go. The failure, its location, the compared values and
 
 [`trm ui`](REFERENCE.md#dashboard-and-reports) shows live commands, estimated savings and possible trim misses.
 
-**Current optimization target — Astra 6.3.** When you switch models, use `trm stats --misses` to see which commands your agent retries for more context.
+When you switch models, use `trm stats --misses` to see which commands your agent retries for more context.
 
 [Quick start](#quick-start) · [Reference](REFERENCE.md) · [Changelog](CHANGELOG.md)
 
